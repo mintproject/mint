@@ -224,12 +224,68 @@ def test_submit_stores_the_token_with_the_keeper_and_hands_the_step_its_address(
     assert "token_fetch_token" not in response.text
 
 
-def test_submit_refuses_an_app_step_that_is_not_the_runners_own_or_approved(monkeypatch, keeper, submitted):
+def test_a_plan_is_refused_for_an_app_step_that_is_not_the_runners_own_or_approved(monkeypatch, keeper):
+    # The check a submit makes, made when the flow is planned: no plan is accepted that a submit refuses.
     stored_flow(monkeypatch, app_piece(owner="bob"))
+    response = plan()
+    assert response.status_code == 403 and response.json()["detail"]["code"] == "APP_STEP_NOT_APPROVED"
+
+
+def test_submit_refuses_an_app_step_that_stopped_being_the_runners_own_after_planning(monkeypatch, keeper, submitted):
+    piece = app_piece(owner="alice")
+    stored_flow(monkeypatch, piece)
     plan_id = plan().json()["plan_id"]
+    STORE.transform_spec[piece]["owner_username"] = "bob"
     response = client.post("/workflows/submit", headers=ALICE, json={"plan_id": plan_id, "args": {}})
     assert response.status_code == 403 and response.json()["detail"]["code"] == "APP_STEP_NOT_APPROVED"
     assert submitted == []
+
+
+def test_a_dry_run_makes_the_same_checks_as_a_submit(monkeypatch, keeper, submitted):
+    piece = app_piece(owner="alice")
+    stored_flow(monkeypatch, piece)
+    plan_id = plan().json()["plan_id"]
+    dry = {"plan_id": plan_id, "args": {}, "dry_run": True}
+    assert client.post("/workflows/submit", headers=ALICE, json=dry).status_code == 200
+    STORE.transform_spec[piece]["owner_username"] = "bob"
+    refused = client.post("/workflows/submit", headers=ALICE, json=dry)
+    assert refused.status_code == 403 and refused.json()["detail"]["code"] == "APP_STEP_NOT_APPROVED"
+    STORE.transform_spec[piece]["owner_username"] = "alice"
+    monkeypatch.setattr(settings, "run_token_keeper_enabled", False)
+    refused = client.post("/workflows/submit", headers=ALICE, json=dry)
+    assert refused.status_code == 422 and refused.json()["detail"]["code"] == "APP_STEP_RENEWAL_UNAVAILABLE"
+    assert submitted == []
+
+
+def test_a_submit_with_no_token_for_the_keeper_is_refused_not_skipped(monkeypatch, keeper, submitted):
+    stored_flow(monkeypatch, app_piece(owner="alice"))
+    plan_id = plan().json()["plan_id"]
+
+    async def no_token(args, caller_token):
+        return {**args, "tapis_token": {"value": ""}}
+    monkeypatch.setattr(main_module, "_with_run_token", no_token)
+    response = client.post("/workflows/submit", headers=ALICE, json={"plan_id": plan_id, "args": {}})
+    assert response.status_code == 422 and response.json()["detail"]["code"] == "APP_STEP_TOKEN_MISSING"
+    assert submitted == []
+    assert all(run["status"] == "failed" for run in STORE.run.values())
+
+
+@pytest.mark.parametrize("env", ["MY_TOKEN", "AUTH", "whisper_hf"])
+@pytest.mark.parametrize("arg", ["tapis_token", "token_url", "token_fetch_token", "signal_token", "ckan_token"])
+def test_an_env_name_the_adapter_does_not_own_bound_to_a_credential_never_reaches_the_job(monkeypatch, keeper, env, arg):
+    stored_flow(monkeypatch, app_piece(env={env: arg, "STAGE": "stage"}))
+    response = plan()
+    if response.status_code != 200:
+        # Refused outright for the arguments an app piece may not bind at all.
+        assert response.status_code == 422 and arg in response.json()["detail"]["message"]
+        return
+    assert arg == "tapis_token"
+    assert spec_of(app_task(pipeline_of(response)))["env_keys"] == ["STAGE"]
+
+
+def test_a_chains_job_env_never_binds_a_credential():
+    env = tapis._env_variables({"stage": "run", "env_from_args": {"MY_TOKEN": "tapis_token", "TOP_N": "top_n"}})
+    assert env == [{"key": "STAGE", "value": "run"}, {"key": "TOP_N", "value": "${args.top_n}"}]
 
 
 def test_submit_refuses_when_the_keeper_was_turned_off_after_planning(monkeypatch, keeper, submitted):
@@ -239,11 +295,3 @@ def test_submit_refuses_when_the_keeper_was_turned_off_after_planning(monkeypatc
     response = client.post("/workflows/submit", headers=ALICE, json={"plan_id": plan_id, "args": {}})
     assert response.status_code == 422 and response.json()["detail"]["code"] == "APP_STEP_RENEWAL_UNAVAILABLE"
     assert submitted == []
-
-
-def test_a_dry_run_stores_nothing_and_shows_no_credential(monkeypatch, keeper, submitted):
-    stored_flow(monkeypatch, app_piece(owner="bob"))
-    plan_id = plan().json()["plan_id"]
-    response = client.post("/workflows/submit", headers=ALICE, json={"plan_id": plan_id, "args": {}, "dry_run": True})
-    assert response.status_code == 200, response.text
-    assert submitted == [] and "token_fetch_token" not in response.json().get("args", {})

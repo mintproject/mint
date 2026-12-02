@@ -922,9 +922,11 @@ def _app_piece_task(
         "exec_system": exec_system,
         "job_name": f"{pipeline_id}-{task_id}"[:64],
         "stage": str(step.get("stage") or step.get("name") or "run"),
-        # Never an input the adapter owns: the job's environment is the app's, and the
+        # Never an input the adapter owns, and never an env bound to a credential under
+        # another name (MY_TOKEN: tapis_token): the job's environment is the app's, and the
         # runner's token and the keeper's address and credential stay in this task.
-        "env_keys": sorted(env for env in env_map if env in inputs and env not in _APP_PIECE_OWN_INPUTS),
+        "env_keys": sorted(env for env, arg in env_map.items()
+                           if env in inputs and env not in _APP_PIECE_OWN_INPUTS and not _carries_secret(arg)),
         "file_inputs": file_inputs,
         "outputs": outputs,
         "job_uuid_output": ids["values"].get("job_uuid"),
@@ -1100,6 +1102,11 @@ def _flow_inputs(
 _INPUT_SECRET_PARAMS = frozenset({
     "credentials_url", "signal_url", "signal_token", "signal_expires", "token_url",
     "token_fetch_token", "token_fetch_expires", "ckan_token", "stac_token", "tapis_token"})
+
+
+def _carries_secret(arg: Any) -> bool:
+    """Whether a pipeline argument is one the adapter fills with a credential."""
+    return str(arg).strip().lower() in _INPUT_SECRET_PARAMS
 
 
 def _input_stage_tasks(
@@ -1537,6 +1544,8 @@ def _env_variables(step: dict[str, Any]) -> list[dict[str, str]]:
     one image, many stages dispatched by STAGE); the rest bind from pipeline args."""
     env = [{"key": "STAGE", "value": step.get("stage") or step.get("name") or "run"}]
     for key, arg in (normalize_env_from_args(step.get("env_from_args") or {}) or {}).items():
+        if _carries_secret(arg):
+            continue  # a credential never goes to a job's environment, whatever the name
         env.append({"key": key, "value": f"${{args.{arg}}}"})
     return env
 

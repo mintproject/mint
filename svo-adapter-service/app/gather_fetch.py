@@ -237,6 +237,22 @@ def content_range_start(value):
     return int(match.group(1)) if match else None
 
 
+def content_range_total(value):
+    """The complete length in a ``Content-Range: bytes 100-199/500`` header, or None
+    (also when the server does not know it, ``/*``)."""
+    match = re.match(r"^bytes \d+-\d+/(\d+)$", value or "")
+    return int(match.group(1)) if match else None
+
+
+def validator_of(response):
+    """What ``If-Range`` can name for this answer: its strong ETag, else its
+    Last-Modified. None for a weak ETag (``W/``), which cannot vouch for the same bytes."""
+    etag = response.getheader("ETag")
+    if etag:
+        return None if etag.startswith("W/") else etag
+    return response.getheader("Last-Modified") or None
+
+
 def open_https(url, timeout, bearer=None, bearer_host=None, resume_from=0, validator=None):
     """GET an ``https`` link, following redirects by hand.
 

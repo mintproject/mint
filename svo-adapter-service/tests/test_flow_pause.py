@@ -973,3 +973,77 @@ def test_a_user_value_is_never_overwritten_by_a_reported_one(monkeypatch, tapis_
     assert refused.status_code == 409 and code_of(refused) == "FLOW_RESUME_ARGUMENT_CLASH"
     assert len(tapis_stub["submits"]) == 1
     assert STORE.run[run_id]["segment_json"]["args"]["resume_step1_output_1"] == {"value": "the user's"}
+
+
+# ================================ an app step after the pause ====================================
+# Design: docs/design/2026-12-02-transcription-flow-step.md, 2a. The second segment renews like the first.
+
+@pytest.fixture
+def keeper_on(monkeypatch):
+    monkeypatch.setattr(settings, "run_signal_secrets", "current-secret")
+    monkeypatch.setattr(settings, "run_token_enabled", True)
+    monkeypatch.setattr(settings, "run_token_keeper_enabled", True)
+    monkeypatch.setattr(settings, "run_token_encryption_keys", Fernet.generate_key().decode())
+
+
+def paused_with_app_step(monkeypatch, tapis_stub, owner="alice"):
+    steps = flow_steps()
+    app = client.post("/transform-specs", json={
+        "name": "score-app", "method": "tapis_job", "tapis_app_id": "whisper", "transform_type": "custom",
+        "file_inputs": [{"name": "docs", "from_arg": "source_uri", "target_path": "docs"}],
+        "contracts": [{"role": "input", "standard_variable_uri": V + "clean"},
+                      {"role": "input", "standard_variable_uri": V + "lexicon"},
+                      {"role": "output", "standard_variable_uri": V + "counts"}]}).json()["id"]
+    STORE.transform_spec[app]["owner_username"] = owner
+    steps[2]["etl_process_id"] = app
+    stored_flow(monkeypatch, steps=steps)
+    plan_id = plan().json()["plan_id"]
+    response = submit(plan_id)
+    assert response.status_code == 200, response.text
+    run_id = response.json()["run_id"]
+    first_segment_done(tapis_stub)
+    poll(run_id)
+    return run_id, app
+
+
+def test_a_resume_stores_a_token_for_the_child_run_when_the_second_segment_has_an_app_step(
+        monkeypatch, tapis_stub, keeper_on):
+    run_id, _ = paused_with_app_step(monkeypatch, tapis_stub)
+    # The first segment has no app step: no keeper for it.
+    assert "token_url" not in tapis_stub["submits"][0]["args"]
+    response = resume(run_id)
+    assert response.status_code == 200, response.text
+    child_id = response.json()["run_id"]
+    args = tapis_stub["submits"][1]["args"]
+    assert args["token_url"]["value"].endswith(f"/runs/{child_id}/token")
+    assert args["token_fetch_token"]["value"] and args["token_fetch_expires"]["value"].isdigit()
+    assert STORE.run[child_id]["run_token_enc"] and STORE.run[child_id]["run_token_deadline_at"]
+    assert "run-token-for-alice" not in str(STORE.run[child_id]["run_token_enc"])
+
+
+def test_a_resume_with_an_empty_token_is_refused_and_the_run_stays_paused(monkeypatch, tapis_stub, keeper_on):
+    run_id, _ = paused_with_app_step(monkeypatch, tapis_stub)
+
+    async def no_token(args, caller_token):
+        return {**args, "tapis_token": {"value": ""}}
+    monkeypatch.setattr(main_module, "_with_run_token", no_token)
+    failed = resume(run_id)
+    assert failed.status_code == 422 and code_of(failed) == "APP_STEP_TOKEN_MISSING"
+    assert len(tapis_stub["submits"]) == 1
+    assert poll(run_id)["flow"]["status"] == "awaiting_edit"
+
+
+def test_a_resume_is_refused_when_the_keeper_was_turned_off_meanwhile(monkeypatch, tapis_stub, keeper_on):
+    run_id, _ = paused_with_app_step(monkeypatch, tapis_stub)
+    monkeypatch.setattr(settings, "run_token_keeper_enabled", False)
+    failed = resume(run_id)
+    assert failed.status_code == 422 and code_of(failed) == "APP_STEP_RENEWAL_UNAVAILABLE"
+    assert len(tapis_stub["submits"]) == 1
+
+
+def test_a_resume_is_refused_when_the_app_step_is_no_longer_the_runners_own(monkeypatch, tapis_stub, keeper_on):
+    run_id, app = paused_with_app_step(monkeypatch, tapis_stub)
+    STORE.transform_spec[app]["owner_username"] = "bob"
+    failed = resume(run_id)
+    assert failed.status_code == 403 and code_of(failed) == "APP_STEP_NOT_APPROVED"
+    assert len(tapis_stub["submits"]) == 1

@@ -1236,7 +1236,7 @@ def test_the_hash_is_written_to_the_plan_event_and_the_runs_submit_event(monkeyp
 
 # a run's size
 
-def test_a_run_over_the_file_cap_is_refused_with_a_message_that_says_approval_is_needed(monkeypatch):
+def test_a_run_over_the_file_cap_is_refused_with_a_message_that_says_who_can_change_it(monkeypatch):
     collection_flow(monkeypatch)
     monkeypatch.setattr(settings, "flow_collection_max_resources", 1000)
     monkeypatch.setattr(settings, "flow_run_max_files", 3)
@@ -1244,7 +1244,8 @@ def test_a_run_over_the_file_cap_is_refused_with_a_message_that_says_approval_is
     response = plan_collection(files=many)
     assert response.status_code == 422
     detail = response.json()["detail"]
-    assert detail["code"] == "FLOW_RUN_TOO_LARGE" and "needs approval" in detail["message"]
+    assert detail["code"] == "FLOW_RUN_TOO_LARGE" and "administrator has to raise" in detail["message"]
+    assert "approval" not in detail["message"]   # there is no approval route to point at
     assert detail["size"]["files"] == 4
 
 
@@ -1283,7 +1284,8 @@ def test_the_size_of_a_run_is_checked_again_at_submit(monkeypatch):
 def test_a_plans_own_size_is_in_the_plan(monkeypatch):
     collection_flow(monkeypatch)
     flow = plan_collection().json()["plan_json"]["flow"]
-    assert flow["size"] == {"files": 3, "max_bytes": settings.flow_collection_max_bytes}
+    # Nobody declared a limit, so no bytes are counted: the gather's own budget holds the input.
+    assert flow["size"] == {"files": 3, "max_bytes": 0}
 
 
 # binding to the thread's dataset
@@ -1381,3 +1383,59 @@ def test_a_catalog_that_refuses_or_fails_is_a_refusal_that_names_no_token(monkey
     with pytest.raises(ValueError) as caught:
         main_module._catalog_package_resources("ckan.example.org", "ds", "SECRET-TOKEN")
     assert "SECRET-TOKEN" not in str(caught.value)
+
+
+def test_a_flow_with_five_collection_inputs_at_the_defaults_is_not_refused_for_limits_nobody_set():
+    five = [{"input": f"in:{n}", "gather": f"gather-{n}", "resources": [{"url": "u"}]} for n in range(5)]
+    assert main_module._check_flow_run_size(five) == {"files": 5, "max_bytes": 0}
+
+
+def test_an_old_plan_with_no_declared_limits_passes_at_submit_whatever_the_byte_cap(monkeypatch):
+    collection_flow(monkeypatch)
+    plan_id = plan_collection().json()["plan_id"]
+    monkeypatch.setattr(settings, "flow_run_max_bytes", 1)
+    dry = {"plan_id": plan_id, "args": {}, "dry_run": True}
+    assert client.post("/workflows/submit", headers=AUTH, json=dry).status_code == 200
+
+
+def test_only_the_bytes_authors_declared_count_toward_the_run_cap(monkeypatch):
+    size = main_module._flow_run_size([
+        {"resources": [{"url": "a"}], "max_bytes": 7}, {"resources": [{"url": "b"}]}])
+    assert size == {"files": 2, "max_bytes": 7}
+
+
+def test_the_author_caps_are_checked_again_at_submit(monkeypatch):
+    limited_flow(monkeypatch, {"in:corpus": {"max_bytes": 14 * GIB}})
+    plan_id = plan_collection().json()["plan_id"]
+    monkeypatch.setattr(settings, "flow_collection_max_bytes_cap", 6 * GIB)
+    refused = client.post("/workflows/submit", headers=AUTH, json={"plan_id": plan_id, "args": {}, "dry_run": True})
+    assert refused.status_code == 422 and refused.json()["detail"]["code"] == "FLOW_COLLECTION_LIMIT_REFUSED"
+    monkeypatch.setattr(settings, "flow_collection_max_bytes_cap", 20 * GIB)
+    monkeypatch.setattr(settings, "flow_collection_resource_seconds_cap", 7200)
+    limited_flow(monkeypatch, {"in:corpus": {"resource_seconds": 7200}})
+    plan_id = plan_collection().json()["plan_id"]
+    monkeypatch.setattr(settings, "flow_collection_resource_seconds_cap", 600)
+    refused = client.post("/workflows/submit", headers=AUTH, json={"plan_id": plan_id, "args": {}, "dry_run": True})
+    assert refused.status_code == 422 and refused.json()["detail"]["code"] == "FLOW_COLLECTION_LIMIT_REFUSED"
+
+
+def test_a_files_time_limit_never_passes_half_the_gather_tasks_own_limit(monkeypatch):
+    from app.gather_piece import GATHER_MAX_EXEC_SECONDS
+    monkeypatch.setattr(settings, "flow_collection_resource_seconds_cap", 10 ** 6)
+    assert main_module._resource_seconds_cap() == GATHER_MAX_EXEC_SECONDS // 2
+    limited_flow(monkeypatch, {"in:corpus": {"resource_seconds": GATHER_MAX_EXEC_SECONDS // 2 + 1}})
+    assert plan_collection().status_code == 422
+    default = type(settings).model_fields["flow_collection_resource_seconds_cap"].default
+    assert default * 3 <= GATHER_MAX_EXEC_SECONDS   # at least three full-length tries fit
+
+
+def test_the_plan_records_the_pieces_it_resolved_to_and_the_hash_covers_them(monkeypatch):
+    pieces = collection_flow(monkeypatch)
+    flow = plan_collection().json()["plan_json"]["flow"]
+    assert [item["etl_process_id"] for item in flow["pieces"]] == [pieces["ingest"], pieces["score"], pieces["report"]]
+    assert all(item["transform_spec_id"] for item in flow["pieces"])
+    row = {"configuration_id": "c", "steps": []}
+    a = [{"step": 1, "transform_spec_id": "p", "version": "1", "tapis_app_id": "whisper", "app_version": "0.2.1"}]
+    b = [{**a[0], "app_version": "0.2.2"}]
+    assert main_module._flow_row_sha256(row, a) != main_module._flow_row_sha256(row, b)
+    assert main_module._flow_row_sha256(row, a) == main_module._flow_row_sha256(row, [dict(a[0])])

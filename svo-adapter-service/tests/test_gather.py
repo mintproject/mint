@@ -897,3 +897,51 @@ def test_the_retry_and_resume_settings_reach_the_gather_spec(monkeypatch):
     code = tapis._gather_task({"gather": "gather-1", "label": "x", "resources": []})["code"].replace("\\", "")
     for fragment in ('"tries": 7', '"backoff_seconds": 3.0', '"backoff_cap_seconds": 90.0', '"resume": false'):
         assert fragment in code
+
+
+def test_a_206_from_a_file_with_a_different_etag_is_not_spliced_in(monkeypatch):
+    first = Reply(chunks=[b"abc"], headers={"ETag": '"v1"', "Content-Length": "6"})
+    other = Reply(206, body=b"def", headers={"Content-Range": "bytes 3-5/6", "ETag": '"v2"'})
+    network = Network({("a.example", "/f"): [first, other, Reply(body=b"ABCDEF", headers={"ETag": '"v2"'})]})
+    run_timed(monkeypatch, network, [res("https://a.example/f", "f")], resume=True)
+    assert uploads(network) == {"f": b"ABCDEF"}
+
+
+def test_a_206_with_a_different_total_is_not_spliced_in(monkeypatch):
+    first = Reply(chunks=[b"abc"], headers={"ETag": '"v1"', "Content-Length": "6"})
+    other = Reply(206, body=b"defgh", headers={"Content-Range": "bytes 3-7/8", "ETag": '"v1"'})
+    network = Network({("a.example", "/f"): [first, other, Reply(body=b"abcdef")]})
+    run_timed(monkeypatch, network, [res("https://a.example/f", "f")], resume=True)
+    assert uploads(network) == {"f": b"abcdef"}
+
+
+def test_a_206_that_repeats_the_same_etag_and_total_is_taken(monkeypatch):
+    first = Reply(chunks=[b"abc"], headers={"ETag": '"v1"', "Content-Length": "6"})
+    rest = Reply(206, body=b"def", headers={"Content-Range": "bytes 3-5/6", "ETag": '"v1"'})
+    network = Network({("a.example", "/f"): [first, rest]})
+    run_timed(monkeypatch, network, [res("https://a.example/f", "f")], resume=True)
+    assert uploads(network) == {"f": b"abcdef"}
+
+
+def test_a_weak_etag_is_never_resumed_on(monkeypatch):
+    first = Reply(chunks=[b"abc"], headers={"ETag": 'W/"v1"', "Last-Modified": "Mon, 01 Jan 2024 00:00:00 GMT",
+                                            "Content-Length": "6"})
+    network = Network({("a.example", "/f"): [first, Reply(body=b"abcdef")]})
+    run_timed(monkeypatch, network, [res("https://a.example/f", "f")], resume=True)
+    assert all("Range" not in c.headers for c in https_calls(network))
+    assert uploads(network) == {"f": b"abcdef"}
+
+
+def test_the_partial_file_is_closed_when_the_task_stops_for_any_reason(monkeypatch):
+    opened = []
+    real = __import__("tempfile").TemporaryFile
+
+    def tracked(*args, **kwargs):
+        handle = real(*args, **kwargs)
+        opened.append(handle)
+        return handle
+    monkeypatch.setattr("tempfile.TemporaryFile", tracked)
+    network = Network({("a.example", "/f"): MemoryError()})   # nothing the task expects
+    with pytest.raises(SystemExit):
+        run_timed(monkeypatch, network, [res("https://a.example/f", "f")])
+    assert opened and all(handle.closed for handle in opened)

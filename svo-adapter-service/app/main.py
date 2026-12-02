@@ -2764,7 +2764,7 @@ def _flow_collection_limits(flow: dict[str, Any]) -> dict[str, dict[str, int]]:
     marked = (flow.get("thread_bindings") or {}).get("collections")
     marked = [item for item in marked if isinstance(item, str)] if isinstance(marked, list) else []
     caps = {"max_bytes": int(settings.flow_collection_max_bytes_cap),
-            "resource_seconds": int(settings.flow_collection_resource_seconds_cap)}
+            "resource_seconds": _resource_seconds_cap()}
 
     def refuse(input_id: str, message: str) -> HTTPException:
         return HTTPException(422, detail={
@@ -2787,20 +2787,22 @@ def _flow_collection_limits(flow: dict[str, Any]) -> dict[str, dict[str, int]]:
 
 
 def _flow_run_size(collections: list[dict[str, Any]]) -> dict[str, int]:
-    """The most a run's gather tasks may copy: files, and bytes counted as each
-    collection's limit (a gather stops when it reaches it). One file given to an
-    ordinary input is no collection: it counts as a file and adds no bytes to the limit."""
+    """What a run's gather tasks may copy, as far as the plan says: every file, and the bytes
+    its authors declared with ``collection_limits`` (a gather stops at its limit). An input
+    with no declared limit adds no bytes here: the gather's own running budget
+    (``flow_collection_max_bytes``) holds it, as it always did. So a flow with many
+    collection inputs is not refused for limits nobody set."""
     return {
         "files": sum(len(item.get("resources") or []) for item in collections),
-        "max_bytes": sum(int(item.get("max_bytes") or settings.flow_collection_max_bytes)
-                         for item in collections if not item.get("single")),
+        "max_bytes": sum(int(item["max_bytes"]) for item in collections
+                         if not item.get("single") and item.get("max_bytes")),
     }
 
 
 def _check_flow_run_size(collections: list[dict[str, Any]], *, flow_id: str | None = None) -> dict[str, int]:
     """Refuse a run that would gather more than the server's per-run caps; return its size."""
     size = _flow_run_size(collections)
-    log.info("flow run size: %d files, up to %d bytes (flow %s)", size["files"], size["max_bytes"], flow_id)
+    log.info("flow run size: %d files, up to %d declared bytes (flow %s)", size["files"], size["max_bytes"], flow_id)
     for name, cap, noun in (("files", settings.flow_run_max_files, "files"),
                             ("max_bytes", settings.flow_run_max_bytes, "bytes")):
         if cap > 0 and size[name] > cap:
@@ -2808,15 +2810,54 @@ def _check_flow_run_size(collections: list[dict[str, Any]], *, flow_id: str | No
                 "code": "FLOW_RUN_TOO_LARGE", "flow_id": flow_id, "size": size,
                 "limit": {"files": settings.flow_run_max_files, "bytes": settings.flow_run_max_bytes},
                 "message": f"this run would gather {size[name]} {noun}, above this service's limit of {cap}; "
-                           "a run this large needs approval, so ask an administrator"})
+                           "an administrator has to raise the limit before it can run"})
     return size
 
 
-def _flow_row_sha256(flow: dict[str, Any]) -> str:
-    """A hash of what the flow's row decides about a plan, written into the plan so a
-    change to the row after a plan was made can be seen. It does not approve anything."""
-    return _stable_hash({key: flow.get(key) for key in (
-        "configuration_id", "steps", "outputs", "parameters", "thread_bindings", "settings")})
+def _resource_seconds_cap() -> int:
+    """The longest one file may be given, per try: the server's cap, and never more than
+    half the gather task's own limit, so a retry still fits inside it."""
+    from .gather_piece import GATHER_MAX_EXEC_SECONDS  # noqa: PLC0415 — only the planner needs it
+    return min(int(settings.flow_collection_resource_seconds_cap), GATHER_MAX_EXEC_SECONDS // 2)
+
+
+def _check_collection_caps(collections: list[dict[str, Any]], *, flow_id: str | None = None) -> None:
+    """The author's limits held to the server's caps as they are now (a plan may be older
+    than a change to them)."""
+    caps = {"max_bytes": int(settings.flow_collection_max_bytes_cap), "resource_seconds": _resource_seconds_cap()}
+    for item in collections:
+        for name, cap in caps.items():
+            if item.get(name) and int(item[name]) > cap:
+                raise HTTPException(422, detail={
+                    "code": "FLOW_COLLECTION_LIMIT_REFUSED", "flow_id": flow_id, "input": item.get("input"),
+                    "message": f"{name} {item[name]} is above this service's cap of {cap}"})
+
+
+def _resolved_pieces(rows: list[dict[str, Any]], specs: list[dict[str, Any] | None]) -> list[dict[str, Any]]:
+    """The pieces a flow's steps resolved to when it was planned: which catalog piece, and for a
+    Tapis app the app and its version (None when the piece names none: the job then runs
+    ``${LATEST}``, which only Tapis can resolve, at run time)."""
+    resolved = []
+    for step, spec in zip(rows, specs):
+        spec = spec or {}
+        item = {
+            "step": step.get("position"), "etl_process_id": step.get("etl_process_id"),
+            "transform_spec_id": spec.get("id"), "version": spec.get("version"),
+            "tapis_app_id": spec.get("tapis_app_id"), "app_version": spec.get("app_version"),
+            "container_image": spec.get("container_image"),
+            "approved_source_sha256": spec.get("approved_source_sha256"),
+        }
+        resolved.append({key: value for key, value in item.items() if value is not None})
+    return resolved
+
+
+def _flow_row_sha256(flow: dict[str, Any], pieces: list[dict[str, Any]] | None = None) -> str:
+    """A hash of what the flow's row decides about a plan and of the pieces it resolved to,
+    written into the plan so a change to either after a plan was made can be seen. It is
+    recorded for audit: it does not approve, and it blocks nothing."""
+    return _stable_hash({**{key: flow.get(key) for key in (
+        "configuration_id", "steps", "outputs", "parameters", "thread_bindings", "settings")},
+        **({"pieces": pieces} if pieces is not None else {})})
 
 
 def _catalog_package_resources(host: str, package: str, bearer: str | None) -> list[dict[str, Any]]:
@@ -3454,6 +3495,7 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
           "resources": [{"name": "", "url": str(bound[input_id]["resource_uri"])}]})
         for input_id, gather_id in gathers.items()]
     run_size = _check_flow_run_size(flow_collections, flow_id=body.flow_id)
+    pieces = _resolved_pieces(rows, specs)
     # A flow that pauses keeps its staging folder for the whole run: the edited file
     # is stored there when the run resumes, whether or not the flow gathers anything.
     pausing = settings.flow_pause_enabled and any(step.get("pause_after") for step in rows)
@@ -3476,12 +3518,9 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
         raise HTTPException(403, detail={"code": "STORED_SOURCE_REFUSED", "problems": problems})
     if opt_in:
         plan_json["stored_source_opt_in"] = {"username": caller, "piece_ids": sorted(opt_in)}
-    if any(step.get("tapis_app_id") for step in plan_json["steps"]) and not run_tokens.keeper_configured():
-        # Fail closed at plan time: such a step renews the runner's token through the keeper.
-        raise HTTPException(422, detail={
-            "code": "APP_STEP_RENEWAL_UNAVAILABLE", "flow_id": body.flow_id,
-            "message": "this service cannot renew a run's Tapis token, which a Tapis app step needs "
-                       "because its job may queue for hours"})
+    # The checks a submit makes of an app step, now, so that no plan is made that a submit refuses.
+    await _check_app_step_renewal(
+        h, [step for step in plan_json["steps"] if step.get("tapis_app_id")], bearer)
     try:
         # Prove the plan builds into a pipeline now, not when someone submits it.
         tapis.generate_tapis_workflow({
@@ -3508,7 +3547,8 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
         "outputs": flow["outputs"],
         "thread_bindings": flow["thread_bindings"],
         # What the flow's row held when this plan was made, and the most the run may gather.
-        "row_sha256": _flow_row_sha256(flow),
+        "pieces": pieces,
+        "row_sha256": _flow_row_sha256(flow, pieces),
         **({"size": run_size} if flow_collections else {}),
         **({"declared_bytes": {key: value["declared_bytes"] for key, value in collection_binding.items()
                                if value["declared_bytes"]}} if collection_binding else {}),
@@ -4271,17 +4311,23 @@ def _validate_deferred_execution_id(
         })
 
 
-async def _store_run_token(h: Any, run_id: str, args: dict[str, Any]) -> int | None:
+async def _store_run_token(h: Any, run_id: str, args: dict[str, Any]) -> int:
     """Put the run's token with the keeper and hand the task the means to fetch it.
 
     Stores an encrypted copy on the run row, with its deadline, and sets the
     ``token_url`` and fetch-credential arguments. Returns when the credential
-    expires, or None when the run has no token to keep. Raises 502 when the copy
-    cannot be stored, after marking the run failed, so the run is never dispatched.
+    expires. Raises 422 when the run has no token, and 502 when the copy cannot be
+    stored, after marking the run failed, so the run is never dispatched.
     """
     run_token_value = str((args.get("tapis_token") or {}).get("value") or "")
     if not run_token_value:
-        return None
+        # Fail closed: a step that renews must have a token to renew. Not a silent skip,
+        # which would send the run out to fail hours later.
+        await h.execute(UPDATE_RUN, {"id": run_id, "set": {
+            "status": "failed", "error_message": "the run has no Tapis token for the keeper to keep"}})
+        raise HTTPException(422, detail={
+            "code": "APP_STEP_TOKEN_MISSING",
+            "message": "a Tapis app step needs the run's Tapis token to renew, and the request carried none"})
     dispatch_estimate = datetime.now(tz=timezone.utc)
     try:
         ciphertext = run_tokens.encrypt_run_token(run_id, run_token_value)
@@ -4310,12 +4356,13 @@ async def _store_run_token(h: Any, run_id: str, args: dict[str, Any]) -> int | N
     return fetch_expires
 
 
-async def _check_app_step_renewal(h: Any, plan_json: dict[str, Any], token: str | None) -> None:
+async def _check_app_step_renewal(h: Any, app_steps: list[dict[str, Any]], token: str | None) -> None:
     """A flow's Tapis app step may queue for hours, so it renews the runner's token
     through the keeper. Refuse, before anything is dispatched, a run whose keeper is
     off, and one whose app step is not approved: the renewal path is only for the
-    runner's own pieces and approved ones (the rule a secret follows)."""
-    app_steps = tapis.flow_app_steps(plan_json)
+    runner's own pieces and approved ones (the rule a secret follows). Run when a flow
+    is planned, at every submit (a dry run too) and at a resume, so that a plan is
+    never accepted that a submit would refuse."""
     if not app_steps:
         return
     if not run_tokens.keeper_configured():
@@ -4768,13 +4815,13 @@ async def submit_workflow(
                         if pause is not None else plan.get("plan_json") or {})
     flow_bound = await _bind_flow_secrets_and_check_conflict(
         h, token, submit_plan_json, has_model_task=body.model_task is not None, dry_run=body.dry_run)
-    if not body.dry_run:
-        await _check_app_step_renewal(h, submit_plan_json, token)
+    await _check_app_step_renewal(h, tapis.flow_app_steps(submit_plan_json), token)
     flow_record = (plan.get("plan_json") or {}).get("flow")
     run_size = None
     if isinstance(flow_record, dict) and flow_record.get("collections"):
         # The caps again, as they are now: a plan may be older than a change to them.
-        run_size = _check_flow_run_size(flow_record["collections"], flow_id=(flow_record.get("configuration_id")))
+        _check_collection_caps(flow_record["collections"], flow_id=flow_record.get("configuration_id"))
+        run_size = _check_flow_run_size(flow_record["collections"], flow_id=flow_record.get("configuration_id"))
 
     service_args = dict(body.args or {})
     source_id = plan.get("source_data_object_id")
@@ -4927,6 +4974,12 @@ async def submit_workflow(
     args = _validate_plan_args(
         workflow_plan.get("plan_json") or {}, service_args, token, require_required=not body.dry_run
     )
+    allocation = args.get("allocation", {}).get("value") if isinstance(args.get("allocation"), dict) else None
+    if allocation not in (None, "") and not re.fullmatch(r"[A-Za-z0-9_-]+", str(allocation)):
+        # Sent to the scheduler as "-A <allocation>"; it is a project name and nothing else.
+        raise HTTPException(422, detail={
+            "code": "INVALID_ALLOCATION",
+            "message": "the allocation may hold only letters, digits, hyphens and underscores"})
     secret_report, bound_secrets = await _resolve_run_secrets(h, body, token)
     segment_args = _replayable_args(args) if pause is not None else None
     if not body.dry_run:
@@ -5063,7 +5116,7 @@ async def submit_workflow(
         # A task that starts after the signal credential's normal lifetime
         # must still be able to report `started`; let it live as long as
         # the keeper does.
-        if fetch_expires and signals_armed and fetch_expires > expires:
+        if signals_armed and fetch_expires > expires:
             args["signal_token"] = {"value": run_state.make_signal_token(run["id"], fetch_expires)}
             args["signal_expires"] = {"value": str(fetch_expires)}
 
@@ -6329,7 +6382,7 @@ async def resume_run(run_id: str, body: ResumeRunIn, request: Request, authoriza
         raise HTTPException(403, detail={"code": "STORED_SOURCE_REFUSED", "problems": problems})
     flow_bound = await _bind_flow_secrets_and_check_conflict(
         h, token, later, has_model_task=False, dry_run=False)
-    await _check_app_step_renewal(h, later, token)
+    await _check_app_step_renewal(h, tapis.flow_app_steps(later), token)
 
     service_args = dict((run.get("segment_json") or {}).get("args") or {})
     taken = sorted((set(values) | {flow_segments.EDIT_URL_ARG}) & set(service_args))

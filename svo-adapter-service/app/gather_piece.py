@@ -116,10 +116,14 @@ def _gather():
                 raise Transient("Tapis could not be reached (%s)" % type(error).__name__)
         try:
             check_status(response.status, ranged=bool(offset))
-            if offset and response.status == 206 \
-                    and content_range_start(response.getheader("Content-Range")) != offset:
-                # A part, but not the one asked for: never splice it in. Start over.
-                raise Transient("the server resumed at the wrong place", 416)
+            if offset and response.status == 206:
+                total = content_range_total(response.getheader("Content-Range"))
+                changed = validator_of(response) not in (None, state["validator"])
+                if content_range_start(response.getheader("Content-Range")) != offset or changed \
+                        or (state["total"] is not None and total != state["total"]):
+                    # A part, but not of the file that was started, or not the part asked for:
+                    # never splice it in. Start over.
+                    raise Transient("the server resumed with a different file or the wrong part", 416)
             if not offset or response.status != 206:
                 # All of the file is coming: from the start, or because the server sent it
                 # again (the file changed, or it ignores Range). What was kept is dropped.
@@ -127,7 +131,9 @@ def _gather():
                 out.truncate()
                 budget.used = state["before"]
                 if place["scheme"] == "https":
-                    state["validator"] = response.getheader("ETag") or response.getheader("Last-Modified")
+                    state["validator"] = validator_of(response)
+                    length = response.getheader("Content-Length")
+                    state["total"] = int(length) if length and length.isdigit() else None
             copy_stream(response, out, budget, time.monotonic() + _SPEC["resource_seconds"])
             return out.tell()
         except (OSError, http.client.HTTPException) as error:
@@ -196,29 +202,33 @@ def _gather():
         before = budget.used
         # One spill file across the tries: a broken transfer of a file the server can
         # resume carries on from what arrived (_SPEC["resume"]); anything else starts over.
-        state = {"validator": None, "before": before}
+        state = {"validator": None, "total": None, "before": before}
         tries = int(_SPEC.get("tries") or FETCH_TRIES)
         spill = tempfile.TemporaryFile()
         size = None
-        for attempt in range(tries):
-            if not (_SPEC.get("resume") and state["validator"] and spill.tell()):
-                spill.seek(0)
-                spill.truncate()
-            budget.used = before + spill.tell()
-            try:
-                size = download(index, resource, spill, budget, state)
-                break
-            except Transient as error:
-                last = error
-                if error.status == 416:
-                    state["validator"] = None
-                if attempt + 1 < tries:
-                    time.sleep(backoff_seconds(
-                        attempt, _SPEC.get("backoff_seconds") or 1, _SPEC.get("backoff_cap_seconds") or 60))
-            except GatherError as error:
-                spill.close()
-                _die(error.code, "resource %d at %s: %s" % (index, host, error.message),
-                     index=index, host=host, **error.details)
+        try:
+            for attempt in range(tries):
+                if not (_SPEC.get("resume") and state["validator"] and spill.tell()):
+                    spill.seek(0)
+                    spill.truncate()
+                budget.used = before + spill.tell()
+                try:
+                    size = download(index, resource, spill, budget, state)
+                    break
+                except Transient as error:
+                    last = error
+                    if error.status == 416:
+                        state["validator"] = None
+                    if attempt + 1 < tries:
+                        time.sleep(backoff_seconds(
+                            attempt, _SPEC.get("backoff_seconds") or 1, _SPEC.get("backoff_cap_seconds") or 60))
+                except GatherError as error:
+                    spill.close()
+                    _die(error.code, "resource %d at %s: %s" % (index, host, error.message),
+                         index=index, host=host, **error.details)
+        except BaseException:
+            spill.close()  # whatever stopped the task, the partial file is not left open
+            raise
         if size is None:
             spill.close()
             _die("GATHER_RESOURCE_FAILED", "resource %d at %s: %s" % (index, host, last.message),

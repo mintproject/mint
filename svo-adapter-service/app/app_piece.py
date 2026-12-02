@@ -89,13 +89,16 @@ def _request(path, method="GET", payload=None, renew=True):
         with _ur.urlopen(_ur.Request(_base + path, data=body, headers=headers, method=method), timeout=90) as response:
             return json.loads(response.read().decode())
     except _ue.HTTPError as error:
-        # A 401 is an expired token: one fetch from the keeper and one retry. A 403 is a
-        # real refusal and ends the step. A submit is never repeated (see below).
-        if error.code == 401 and renew and method == "GET" and _fetch_token():
+        # A 401 is an expired token, and Tapis did not process the request (so a submit is
+        # safe to repeat): one fetch from the keeper and one retry. A 403 is a real refusal
+        # and ends the step. Any other failed submit is not repeated (see below).
+        if error.code == 401 and renew and _fetch_token():
             return _request(path, method, payload, renew=False)
         if error.code in (401, 403):
             _die("APP_PIECE_AUTH_FAILED",
-                 "Tapis rejected the run's token" + (" and no fresh one could be fetched" if error.code == 401 else ""),
+                 "Tapis rejected the run's token"
+                 + ((" and no fresh one could be fetched" if renew else ", and the renewed one too")
+                    if error.code == 401 else ""),
                  http_status=error.code, path=path, attempts=_attempts[-10:])
         if error.code >= 500 or error.code in (408, 429):
             raise _Transient()

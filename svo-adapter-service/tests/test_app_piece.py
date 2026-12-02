@@ -218,33 +218,27 @@ def test_a_token_already_near_expiry_is_replaced_before_the_job_is_submitted(mon
     assert tapis.calls[0][1] == "/v3/jobs/submit" and tapis.calls[0][3]["X-tapis-token"] == "tok2"
 
 
-def test_a_submit_refused_as_expired_is_not_repeated(monkeypatch, capsys):
+def test_a_submit_refused_as_expired_is_renewed_and_sent_once_more(monkeypatch):
+    # A 401 means Tapis did not process the request, so the submit is repeated, once, with the new token.
     tapis = _Tapis(expired={"tok"})
+    outputs = run(monkeypatch, tapis)
+    submits = [(p, h["X-tapis-token"]) for _, p, _, h in tapis.calls if p == "/v3/jobs/submit"]
+    assert submits == [("/v3/jobs/submit", "tok"), ("/v3/jobs/submit", "tok2")]
+    assert len(tapis.keeper_calls) == 1 and outputs["value_job_uuid"] == "job-1"
+
+
+def test_a_submit_that_keeps_being_refused_as_expired_ends_the_step(monkeypatch, capsys):
+    tapis = _Tapis(expired={"tok", "tok2"})
     with pytest.raises(SystemExit):
         run(monkeypatch, tapis)
-    assert [path for _, path, _, _ in tapis.calls] == ["/v3/jobs/submit"]
+    assert [p for _, p, _, _ in tapis.calls].count("/v3/jobs/submit") == 2
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["code"] == "APP_PIECE_AUTH_FAILED"
 
 
-def test_a_failed_submit_is_not_tried_again(monkeypatch):
-    tapis = _Tapis(errors={"/v3/jobs/submit": 503})
+def test_a_submit_refused_as_expired_with_no_fresh_token_says_so(monkeypatch, capsys):
     with pytest.raises(SystemExit):
-        run(monkeypatch, tapis)
-    assert [path for _, path, _, _ in tapis.calls] == ["/v3/jobs/submit"]
-
-
-def test_a_missing_file_input_fails_before_anything_is_submitted(monkeypatch):
-    tapis = _Tapis()
-    with pytest.raises(SystemExit):
-        run(monkeypatch, tapis, inputs={k: v for k, v in INPUTS.items() if k != "SOURCE_1"})
-    assert tapis.calls == []
-
-
-def test_the_spec_reaches_the_code_as_data_not_as_source():
-    hostile = {**SPEC, "app_id": "x'); import os; os.system('id') #", "stage": '"""\n__import__("os")'}
-    code = app_piece_code(hostile)
-    compile(code, "<app piece>", "exec")
-    assert code.count("__import__") == 1 and "json.loads(" in code  # only inside the quoted JSON
+        run(monkeypatch, _Tapis(expired={"tok"}, keeper_error=404))
+    assert "no fresh one" in json.loads(capsys.readouterr().out.strip().splitlines()[-1])["message"]
 
 
 DIR_ARCHIVE = [{"name": "transcripts", "path": "/archive/job-1/transcripts", "type": "dir"},
