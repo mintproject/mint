@@ -1101,6 +1101,46 @@ Built in `svo-adapter-service` from this spec. Adapter suite: 4 failed / 1524 pa
   `thread_bindings` when a flow is saved is **UNVERIFIED**; the adapter and its checker accept it.
 - The gather task's own 6 h limit is unchanged.
 
+**Review fixes (QA and security, 2026-12-02), recorded as deviations from the block above.**
+
+- *Job env.* `env_keys` now also drops any env whose bound argument is a credential
+  (`_INPUT_SECRET_PARAMS`, `tapis_token` included), so `MY_TOKEN: tapis_token` no longer reaches the job.
+  The chain path (`tapis._env_variables`, a plain `tapis_job` task) follows the same rule; that is a behaviour
+  change for a chain piece that bound a credential into its job env on purpose.
+- *App-step checks everywhere.* `_check_app_step_renewal` (keeper configured, step approved) now runs at plan,
+  at every submit including a dry run, and at resume. The plan-time keeper refusal was already in place.
+- *Empty token.* `_store_run_token` refuses (422 `APP_STEP_TOKEN_MISSING`, run marked failed) instead of
+  returning silently; at resume the claim is released and the run stays paused.
+- *Run cap counts declared bytes only.* The per-run byte cap sums only the `max_bytes` an author declared in
+  `collection_limits`; an input with no limit adds none and stays under the gather's running budget. The file
+  cap (500) is unchanged. The message now says an administrator has to raise the limit (there is no approval
+  route). Plans made earlier have no declared bytes, so they pass at submit. Author caps are checked again at
+  submit.
+- *Resource time cap.* `flow_collection_resource_seconds_cap` defaults to 2 h and is never above half of
+  `GATHER_MAX_EXEC_SECONDS` (6 h), so three full-length tries fit. The per-try limit is not a total budget: the
+  gather's 6 h limit still bounds the sum.
+- *Authoring.* model-catalog-api `buildRows` stores `thread_bindings.collection_limits` by input id (it was a
+  400 as an unknown role); `ui-react` `flow-authoring.ts` keeps it through a copy, a check and a save. **The
+  form has no control to edit the limits yet**; an author sets them by the API or by copying a flow that has
+  them. Deferred.
+- *Pinning.* The plan now records `plan_json.flow.pieces` (catalog piece, spec id and version, app id, app
+  version and image where the piece names them, approval sha) and `row_sha256` covers them. A piece that names
+  no app version still runs `${LATEST}`: pinning it needs a live Tapis lookup, so it is **not** done. The hash
+  is audit only; nothing compares it. A piece author should set `app_version`.
+- *Submit after a 401.* The app piece renews once and repeats the job submit (a 401 means Tapis did not process
+  it); any other failed submit is still not repeated. The "no fresh one" message is only used when a fetch was
+  tried.
+- *Resume hardening.* A 206 is spliced in only if its ETag or Last-Modified equals the first answer's and its
+  `Content-Range` total equals the first size; a weak ETag is never resumed on; the spill file is closed on any
+  exit.
+- *Allocation.* `INVALID_ALLOCATION` (422) at submit unless `^[A-Za-z0-9_-]+$` (all runs). In a flow the
+  allocation is a managed argument the submitter cannot send, so there the value is the service's default.
+- *Phase 3 blocker, trust rule unchanged.* `_step_untrusted` counts a catalog-registered app piece (one with a
+  `mint_etl_process_id`) as untrusted for anyone but its owner. With the checks above running at plan, an app
+  piece registered through the catalog by an admin and run by an analyst is refused (403
+  `APP_STEP_NOT_APPROVED`). **The user must decide how an approved app piece is recognised (for example a
+  content or image approval) before `transcribe-recordings` can be run by analysts. Not changed here.**
+
 ## User feedback / decisions
 
 - 2026-12-02, after Phase 0: "continue with your recommendations". Approved: (1) Decision B amended — pin
