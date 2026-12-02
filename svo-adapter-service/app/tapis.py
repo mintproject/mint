@@ -35,7 +35,7 @@ from typing import Any
 
 from .config import settings
 from .etl_contract import normalize_env_from_args
-from .run_tokens import run_token_ttl
+from .run_tokens import RUN_TOKEN_FETCH_CODE, run_token_ttl
 from . import step_secrets
 from .stored_source import allowed_args, runnable_code
 
@@ -258,6 +258,21 @@ def output_file_error(value: Any) -> str | None:
 
 _INPUT_STAGING_CALL = "    _stage_inputs(_definition)\n"
 
+OUTPUT_DIRECTORY_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,254}$"
+
+
+def output_directory_error(value: Any) -> str | None:
+    """Why ``value`` is not an acceptable archived output folder, or None.
+
+    One plain folder name in the job archive root: no glob and no ``/``, so the
+    file-name grammar (``OUTPUT_FILE_PATTERN``) is left as it is.
+    """
+    if not isinstance(value, str) or not re.fullmatch(OUTPUT_DIRECTORY_PATTERN, value) or value in (".", ".."):
+        return "output directory must be one folder name of 1-255 characters from A-Za-z0-9._-"
+    if value.lower().startswith("tapisjob"):
+        return "output directory must not name a Tapis job service file (tapisjob*)"
+    return None
+
 
 def _model_execution_code(model_task: dict[str, Any]) -> str:
     """Return the SVO-owned model submit/poll/output-discovery function.
@@ -423,35 +438,7 @@ def _model_execution_code(model_task: dict[str, Any]) -> str:
         _token_url = _input("TOKEN_URL", "", allow_environment=False).strip()
         _fetch_cred = _input("TOKEN_FETCH_TOKEN", "", allow_environment=False).strip()
         _fetch_expires = _input("TOKEN_FETCH_EXPIRES", "", allow_environment=False).strip()
-        _auth["fetches"] = 0
-
-        def _fetch_token():
-            # True when a different, non-empty token was installed.
-            if not (_token_url and _fetch_cred) or _auth["fetches"] >= 20:
-                return False
-            _auth["fetches"] += 1
-            request = _ur.Request(
-                _token_url, data=b"", method="POST",
-                headers={"X-Run-Token-Credential": _fetch_cred,
-                         "X-Run-Token-Expires": _fetch_expires,
-                         "Accept": "application/json"})
-            for _try in range(3):
-                try:
-                    with _ur.urlopen(request, timeout=5) as response:
-                        fresh = ((json.loads(response.read().decode()) or {}).get("token") or "").strip()
-                    _note({"method": "FETCH", "path": "run-token", "status": "ok" if fresh else "empty"})
-                    if fresh and fresh != _auth["token"]:
-                        _auth["token"] = fresh
-                        return True
-                    return False
-                except _ue.HTTPError as exc:
-                    _note({"method": "FETCH", "path": "run-token", "status": exc.code})
-                    if exc.code in (401, 404, 429):
-                        return False  # refused for good; do not hammer the adapter
-                except Exception:
-                    _note({"method": "FETCH", "path": "run-token", "status": "transport_error"})
-                time.sleep(2 * (_try + 1))
-            return False
+        __RUN_TOKEN_FETCH__
 
         def _token_expired_or_due():
             expires_at = _claims(_auth["token"]).get("exp")
@@ -767,6 +754,8 @@ def _model_execution_code(model_task: dict[str, Any]) -> str:
     source = source.replace(
         "__INPUT_STAGING_DEFS__\n", _INPUT_STAGING_DEFS if stages else "", 1
     ).replace(
+        "__RUN_TOKEN_FETCH__\n", RUN_TOKEN_FETCH_CODE, 1
+    ).replace(
         "    __INPUT_STAGING_CALL__\n", _INPUT_STAGING_CALL if stages else "", 1
     )
     return (
@@ -847,6 +836,21 @@ def flow_output_ids(step: dict[str, Any]) -> dict[str, dict[str, str]] | None:
     }
 
 
+# Pipeline arguments the keeper fills (see STANDARD_PARAMS) that an app piece's task reads
+# to renew the runner's token. Task inputs only, never the Tapis job's environment.
+_APP_PIECE_KEEPER_INPUTS = {
+    "TOKEN_URL": "token_url", "TOKEN_FETCH_TOKEN": "token_fetch_token",
+    "TOKEN_FETCH_EXPIRES": "token_fetch_expires"}
+_APP_PIECE_OWN_INPUTS = frozenset({"TAPIS_BASE_URL", "TAPIS_TOKEN", "ALLOCATION", *_APP_PIECE_KEEPER_INPUTS})
+
+
+def flow_app_steps(plan_json: dict[str, Any]) -> list[dict[str, Any]]:
+    """The steps of a flow plan that run as a Tapis app (none for a chain)."""
+    if not isinstance(plan_json.get("flow"), dict):
+        return []
+    return [step for step in plan_json.get("steps") or [] if step.get("tapis_app_id")]
+
+
 def _app_piece_task(
     step: dict[str, Any],
     pipeline_id: str,
@@ -863,9 +867,13 @@ def _app_piece_task(
     refused = sorted(set(map(str, env_map.values())) & (_INPUT_SECRET_PARAMS - {"tapis_token"}))
     if refused:
         raise ValueError(f"an app piece in a flow may not bind: {', '.join(refused)}")
+    keeper_envs = sorted(str(env) for env in env_map if str(env) in _APP_PIECE_KEEPER_INPUTS)
+    if keeper_envs:
+        raise ValueError(f"an app piece in a flow may not set the task input: {', '.join(keeper_envs)}")
     inputs: dict[str, dict[str, Any]] = {
         env: {"type": "string", "value_from": {"args": str(arg)}} for env, arg in env_map.items()}
-    for env, arg in (("TAPIS_BASE_URL", "tapis_base_url"), ("TAPIS_TOKEN", "tapis_token"), ("ALLOCATION", "allocation")):
+    for env, arg in (("TAPIS_BASE_URL", "tapis_base_url"), ("TAPIS_TOKEN", "tapis_token"), ("ALLOCATION", "allocation"),
+                     *_APP_PIECE_KEEPER_INPUTS.items()):
         inputs[env] = {"type": "string", "value_from": {"args": arg}}
     _declare_wire_params(step, params)
     linked, taken_away = _flow_inputs(step, env_map, task_ids_by_step, steps_by_number)
@@ -895,19 +903,28 @@ def _app_piece_task(
 
     ids = flow_output_ids(step) or {"outputs": {}, "values": {}}
     files = (step.get("flow_outputs") or {}).get("files") or {}
+    directories = (step.get("flow_outputs") or {}).get("directories") or {}
     outputs = []
     for position, output_id in sorted(ids["outputs"].items(), key=lambda item: int(item[0])):
         wanted = files.get(position)
+        folder = directories.get(position)
         if wanted is not None and output_file_error(wanted):
             raise ValueError(f"output {position}: {output_file_error(wanted)}")
-        outputs.append({"id": output_id, "file": wanted})
+        if folder is not None and output_directory_error(folder):
+            raise ValueError(f"output {position}: {output_directory_error(folder)}")
+        if wanted is not None and folder is not None:
+            raise ValueError(f"output {position}: an output is a file or a folder, not both")
+        outputs.append({"id": output_id, "directory": folder} if folder is not None
+                       else {"id": output_id, "file": wanted})
     spec = {
         "app_id": str(step["tapis_app_id"]),
         "app_version": str(step.get("app_version") or "${LATEST}"),
         "exec_system": exec_system,
         "job_name": f"{pipeline_id}-{task_id}"[:64],
         "stage": str(step.get("stage") or step.get("name") or "run"),
-        "env_keys": sorted(env for env in env_map if env in inputs),
+        # Never an input the adapter owns: the job's environment is the app's, and the
+        # runner's token and the keeper's address and credential stay in this task.
+        "env_keys": sorted(env for env in env_map if env in inputs and env not in _APP_PIECE_OWN_INPUTS),
         "file_inputs": file_inputs,
         "outputs": outputs,
         "job_uuid_output": ids["values"].get("job_uuid"),

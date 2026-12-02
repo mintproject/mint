@@ -3248,6 +3248,15 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
                 if isinstance(contract.get("schema_requirement_json"), dict)
                 and contract["schema_requirement_json"].get("archived_file")},
         }
+        # Likewise a folder in the archive (a directory output): handed on whole, so a
+        # later step reads only what the app put there. Recorded only when there is one.
+        directories = {
+            str(output_position): contract["schema_requirement_json"]["archived_directory"]
+            for output_position, contract in flow_graph.piece_outputs(view).items()
+            if isinstance(contract.get("schema_requirement_json"), dict)
+            and contract["schema_requirement_json"].get("archived_directory")}
+        if directories:
+            step_json["flow_outputs"]["directories"] = directories
         if step.get("pause_after"):
             step_json["pause_after"] = True
         for name, value in (step.get("settings") or {}).items():
@@ -3332,6 +3341,12 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
         raise HTTPException(403, detail={"code": "STORED_SOURCE_REFUSED", "problems": problems})
     if opt_in:
         plan_json["stored_source_opt_in"] = {"username": caller, "piece_ids": sorted(opt_in)}
+    if any(step.get("tapis_app_id") for step in plan_json["steps"]) and not run_tokens.keeper_configured():
+        # Fail closed at plan time: such a step renews the runner's token through the keeper.
+        raise HTTPException(422, detail={
+            "code": "APP_STEP_RENEWAL_UNAVAILABLE", "flow_id": body.flow_id,
+            "message": "this service cannot renew a run's Tapis token, which a Tapis app step needs "
+                       "because its job may queue for hours"})
     try:
         # Prove the plan builds into a pipeline now, not when someone submits it.
         tapis.generate_tapis_workflow({
@@ -4115,6 +4130,67 @@ def _validate_deferred_execution_id(
         })
 
 
+async def _store_run_token(h: Any, run_id: str, args: dict[str, Any]) -> int | None:
+    """Put the run's token with the keeper and hand the task the means to fetch it.
+
+    Stores an encrypted copy on the run row, with its deadline, and sets the
+    ``token_url`` and fetch-credential arguments. Returns when the credential
+    expires, or None when the run has no token to keep. Raises 502 when the copy
+    cannot be stored, after marking the run failed, so the run is never dispatched.
+    """
+    run_token_value = str((args.get("tapis_token") or {}).get("value") or "")
+    if not run_token_value:
+        return None
+    dispatch_estimate = datetime.now(tz=timezone.utc)
+    try:
+        ciphertext = run_tokens.encrypt_run_token(run_id, run_token_value)
+    except Exception as exc:  # noqa: BLE001 — never echo key material
+        await h.execute(UPDATE_RUN, {"id": run_id, "set": {
+            "status": "failed", "error_message": "run-token keeper could not store the token"}})
+        raise HTTPException(502, detail={"code": "RUN_TOKEN_STORE_FAILED",
+                                         "message": safe_error_message(exc)})
+    token_exp = run_tokens.token_expires_at(run_token_value)
+    deadline = run_tokens.keeper_deadline(dispatch_estimate)
+    await h.execute(UPDATE_RUN, {"id": run_id, "set": {
+        "run_token_enc": ciphertext,
+        "run_token_expires_at": token_exp.isoformat() if token_exp else None,
+        "run_token_deadline_at": deadline.isoformat(),
+        "run_token_renewals": 0,
+    }})
+    fetch_expires = run_state.token_fetch_expiry(dispatch_estimate)
+    args["token_url"] = {"value": run_state.token_url(run_id)}
+    args["token_fetch_token"] = {"value": run_state.make_token_fetch_credential(run_id, fetch_expires)}
+    args["token_fetch_expires"] = {"value": str(fetch_expires)}
+    await h.execute(INSERT_PROVENANCE, {"obj": {
+        "workflow_run_id": run_id, "event_type": "run.token.stored",
+        "payload_json": {"expires_at": token_exp.isoformat() if token_exp else None,
+                         "deadline_at": deadline.isoformat()},
+    }})
+    return fetch_expires
+
+
+async def _check_app_step_renewal(h: Any, plan_json: dict[str, Any], token: str | None) -> None:
+    """A flow's Tapis app step may queue for hours, so it renews the runner's token
+    through the keeper. Refuse, before anything is dispatched, a run whose keeper is
+    off, and one whose app step is not approved: the renewal path is only for the
+    runner's own pieces and approved ones (the rule a secret follows)."""
+    app_steps = tapis.flow_app_steps(plan_json)
+    if not app_steps:
+        return
+    if not run_tokens.keeper_configured():
+        raise HTTPException(422, detail={
+            "code": "APP_STEP_RENEWAL_UNAVAILABLE",
+            "message": "this service cannot renew a run's Tapis token, which a Tapis app step needs "
+                       "because its job may queue for hours"})
+    registry = await _registry(h, plannable=False)
+    bad = _untrusted_step({"steps": app_steps}, registry, await _caller_or_none(token))
+    if bad is not None:
+        raise HTTPException(403, detail={
+            "code": "APP_STEP_NOT_APPROVED", "step": bad.get("step"),
+            "message": "a Tapis app step keeps your token fresh for as long as its job runs, so it may be "
+                       "only an approved piece or your own; this step is neither"})
+
+
 async def _with_run_token(args: dict[str, Any], caller_token: str | None) -> dict[str, Any]:
     """Swap the caller's token arg for a bounded per-run token (when enabled)."""
     try:
@@ -4551,6 +4627,8 @@ async def submit_workflow(
                         if pause is not None else plan.get("plan_json") or {})
     flow_bound = await _bind_flow_secrets_and_check_conflict(
         h, token, submit_plan_json, has_model_task=body.model_task is not None, dry_run=body.dry_run)
+    if not body.dry_run:
+        await _check_app_step_renewal(h, submit_plan_json, token)
 
     service_args = dict(body.args or {})
     source_id = plan.get("source_data_object_id")
@@ -4828,42 +4906,17 @@ async def submit_workflow(
     # Token keeper (run_tokens.py, design rev 2): keep an encrypted copy of the
     # per-run token so a task the engine starts late can fetch a live one from
     # POST /runs/{id}/token with a per-run credential derived like the signal
-    # token. Stored before dispatch; a run the keeper cannot maintain is never
-    # submitted.
-    if signals_armed and run_tokens.keeper_configured():
-        run_token_value = str((args.get("tapis_token") or {}).get("value") or "")
-        if run_token_value:
-            dispatch_estimate = datetime.now(tz=timezone.utc)
-            try:
-                ciphertext = run_tokens.encrypt_run_token(run["id"], run_token_value)
-            except Exception as exc:  # noqa: BLE001 — never echo key material
-                await h.execute(UPDATE_RUN, {"id": run["id"], "set": {
-                    "status": "failed", "error_message": "run-token keeper could not store the token"}})
-                raise HTTPException(502, detail={"code": "RUN_TOKEN_STORE_FAILED",
-                                                 "message": safe_error_message(exc)})
-            token_exp = run_tokens.token_expires_at(run_token_value)
-            deadline = run_tokens.keeper_deadline(dispatch_estimate)
-            await h.execute(UPDATE_RUN, {"id": run["id"], "set": {
-                "run_token_enc": ciphertext,
-                "run_token_expires_at": token_exp.isoformat() if token_exp else None,
-                "run_token_deadline_at": deadline.isoformat(),
-                "run_token_renewals": 0,
-            }})
-            fetch_expires = run_state.token_fetch_expiry(dispatch_estimate)
-            args["token_url"] = {"value": run_state.token_url(run["id"])}
-            args["token_fetch_token"] = {"value": run_state.make_token_fetch_credential(run["id"], fetch_expires)}
-            args["token_fetch_expires"] = {"value": str(fetch_expires)}
-            # A task that starts after the signal credential's normal lifetime
-            # must still be able to report `started`; let it live as long as
-            # the keeper does.
-            if fetch_expires > expires:
-                args["signal_token"] = {"value": run_state.make_signal_token(run["id"], fetch_expires)}
-                args["signal_expires"] = {"value": str(fetch_expires)}
-            await h.execute(INSERT_PROVENANCE, {"obj": {
-                "workflow_run_id": run["id"], "event_type": "run.token.stored",
-                "payload_json": {"expires_at": token_exp.isoformat() if token_exp else None,
-                                 "deadline_at": deadline.isoformat()},
-            }})
+    # token. A composite model run has it when signals are armed; a flow with a
+    # Tapis app step always has it (its job may queue for hours). Stored before
+    # dispatch; a run the keeper cannot maintain is never submitted.
+    if (signals_armed or tapis.flow_app_steps(submit_plan_json)) and run_tokens.keeper_configured():
+        fetch_expires = await _store_run_token(h, run["id"], args)
+        # A task that starts after the signal credential's normal lifetime
+        # must still be able to report `started`; let it live as long as
+        # the keeper does.
+        if fetch_expires and signals_armed and fetch_expires > expires:
+            args["signal_token"] = {"value": run_state.make_signal_token(run["id"], fetch_expires)}
+            args["signal_expires"] = {"value": str(fetch_expires)}
 
     try:
         result = await run_in_threadpool(
@@ -6127,6 +6180,7 @@ async def resume_run(run_id: str, body: ResumeRunIn, request: Request, authoriza
         raise HTTPException(403, detail={"code": "STORED_SOURCE_REFUSED", "problems": problems})
     flow_bound = await _bind_flow_secrets_and_check_conflict(
         h, token, later, has_model_task=False, dry_run=False)
+    await _check_app_step_renewal(h, later, token)
 
     service_args = dict((run.get("segment_json") or {}).get("args") or {})
     taken = sorted((set(values) | {flow_segments.EDIT_URL_ARG}) & set(service_args))
@@ -6228,6 +6282,9 @@ async def _start_second_segment(
         for entry in flow_bound:
             args[f"{step_secrets.TOKEN_ARG_PREFIX}{entry['step']}"] = {"value": step_secrets.make_credential(
                 settings.step_secret_key, child["id"], entry["step"], entry["secrets"], expires)}
+    if tapis.flow_app_steps(later) and run_tokens.keeper_configured():
+        # A Tapis app step in the second segment renews its token like one in the first.
+        await _store_run_token(h, child["id"], args)
     try:
         # The edited file is part of this segment's gather task, so it is registered
         # afresh every time: a retry after a failed edit must not run the old one.

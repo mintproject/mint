@@ -25,6 +25,17 @@ def fresh():
     main_module._CALLER_CACHE.clear()
 
 
+@pytest.fixture
+def keeper_on(monkeypatch):
+    """A Tapis app step renews its token through the keeper, so the planner needs one."""
+    from cryptography.fernet import Fernet
+    monkeypatch.setattr(settings, "run_signal_secrets", "current-secret")
+    monkeypatch.setattr(settings, "public_base_url", "https://svo.example")
+    monkeypatch.setattr(settings, "run_token_enabled", True)
+    monkeypatch.setattr(settings, "run_token_keeper_enabled", True)
+    monkeypatch.setattr(settings, "run_token_encryption_keys", Fernet.generate_key().decode())
+
+
 def register(name, inputs, outputs, *, settings_=(), stored=False):
     body = {"name": name, "method": "tapis_function", "contracts": [
         *({"role": "input", "standard_variable_uri": V + i} for i in inputs),
@@ -497,7 +508,7 @@ def app_piece(**over):
     return response.json()["id"]
 
 
-def test_a_piece_that_runs_as_a_tapis_app_hands_its_archived_files_to_a_later_step(monkeypatch):
+def test_a_piece_that_runs_as_a_tapis_app_hands_its_archived_files_to_a_later_step(monkeypatch, keeper_on):
     first = app_piece()
     second = register("report", ["counts", "clean"], ["report"])
     stored_flow({}, monkeypatch, outputs=[{"step": 2, "output": 1}], steps=[
@@ -522,7 +533,7 @@ def test_a_piece_that_runs_as_a_tapis_app_hands_its_archived_files_to_a_later_st
         "task_output": {"task_id": "step-1-custom", "output_id": "result"}}
 
 
-def test_an_app_pieces_output_file_name_is_checked_when_the_flow_is_planned(monkeypatch):
+def test_an_app_pieces_output_file_name_is_checked_when_the_flow_is_planned(monkeypatch, keeper_on):
     piece = app_piece(contracts=[
         {"role": "input", "standard_variable_uri": V + "corpus"},
         {"role": "output", "standard_variable_uri": V + "clean",

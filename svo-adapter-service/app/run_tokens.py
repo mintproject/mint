@@ -105,6 +105,45 @@ from datetime import datetime as _datetime, timedelta as _timedelta, timezone as
 _JWT_SHAPE = ("eyJ",)
 
 
+# The fetch half of the keeper's client, spliced into every generated task that
+# renews through it: the composite model stage (tapis._model_execution_code) and an
+# app piece in a flow (app_piece). One copy, so the two cannot drift apart. It
+# expects the task to hold ``_auth`` (a dict whose "token" is the live token),
+# ``_note`` (a callable taking one dict), ``_token_url``, ``_fetch_cred`` and
+# ``_fetch_expires``, and to have imported ``json``, ``time`` and urllib as
+# ``_ue``/``_ur``. Column 0 on purpose: it is spliced after the host source is dedented.
+RUN_TOKEN_FETCH_CODE = """_auth["fetches"] = 0
+
+def _fetch_token():
+    # True when a different, non-empty token was installed.
+    if not (_token_url and _fetch_cred) or _auth["fetches"] >= 20:
+        return False
+    _auth["fetches"] += 1
+    request = _ur.Request(
+        _token_url, data=b"", method="POST",
+        headers={"X-Run-Token-Credential": _fetch_cred,
+                 "X-Run-Token-Expires": _fetch_expires,
+                 "Accept": "application/json"})
+    for _try in range(3):
+        try:
+            with _ur.urlopen(request, timeout=5) as response:
+                fresh = ((json.loads(response.read().decode()) or {}).get("token") or "").strip()
+            _note({"method": "FETCH", "path": "run-token", "status": "ok" if fresh else "empty"})
+            if fresh and fresh != _auth["token"]:
+                _auth["token"] = fresh
+                return True
+            return False
+        except _ue.HTTPError as exc:
+            _note({"method": "FETCH", "path": "run-token", "status": exc.code})
+            if exc.code in (401, 404, 429):
+                return False  # refused for good; do not hammer the adapter
+        except Exception:
+            _note({"method": "FETCH", "path": "run-token", "status": "transport_error"})
+        time.sleep(2 * (_try + 1))
+    return False
+"""
+
+
 def keeper_configured() -> bool:
     """True when the keeper may store, serve and renew tokens.
 

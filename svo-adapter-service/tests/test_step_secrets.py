@@ -288,6 +288,12 @@ def test_a_builtin_piece_that_declares_a_secret_is_refused_at_plan(monkeypatch):
 
 
 def test_an_app_piece_that_declares_a_secret_is_refused_at_plan(monkeypatch):
+    # With the keeper on, so the secret is what refuses the step (an app step needs the keeper).
+    monkeypatch.setattr(settings, "run_token_enabled", True)
+    monkeypatch.setattr(settings, "run_token_keeper_enabled", True)
+    monkeypatch.setattr(settings, "run_token_encryption_keys", Fernet.generate_key().decode())
+    monkeypatch.setattr(settings, "run_signal_secrets", "current-secret")
+    monkeypatch.setattr(settings, "public_base_url", ADAPTER)
     piece_id = client.post("/transform-specs", json={
         "name": "app", "method": "tapis_job", "tapis_app_id": "some-app", "transform_type": "custom",
         "secrets": SECRETS, "file_inputs": [{"name": "docs", "from_arg": "source_uri", "target_path": "docs"}],
