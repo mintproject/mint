@@ -353,7 +353,7 @@ export function buildRows(body: Json, plan: FlowRegistration, pieces: Json, user
   })
 
   const bindings: Json = {}
-  const { collections, ...roles } = object(body.thread_bindings, 'thread_bindings')
+  const { collections, collection_limits: collectionLimits, ...roles } = object(body.thread_bindings, 'thread_bindings')
   for (const [role, target] of Object.entries(roles)) {
     const to = object(target, `thread_bindings.${role}`)
     if (typeof to.input === 'string' && to.input in inputIds) bindings[role] = { input: inputIds[to.input] }
@@ -379,6 +379,28 @@ export function buildRows(body: Json, plan: FlowRegistration, pieces: Json, user
       throw new FlowError(400, 'FLOW_REQUEST_INVALID', 'thread_bindings.collections names an input more than once')
     }
     bindings.collections = ids
+  }
+
+  // The author's limits for a collection input (the adapter holds them to its caps when a
+  // flow is planned): { <input key>: { max_bytes, resource_seconds } }, stored by input id.
+  if (collectionLimits !== undefined) {
+    const marked = new Set((bindings.collections as string[] | undefined) ?? [])
+    const limits: Json = {}
+    for (const [key, entry] of Object.entries(object(collectionLimits, 'thread_bindings.collection_limits'))) {
+      if (!(key in inputIds) || !marked.has(inputIds[key])) {
+        throw new FlowError(400, 'FLOW_REQUEST_INVALID',
+          `thread_bindings.collection_limits must name inputs listed in thread_bindings.collections: ${key} is not one`)
+      }
+      const limit = object(entry, `thread_bindings.collection_limits.${key}`)
+      const names = Object.keys(limit)
+      if (!names.length || names.some((name) => name !== 'max_bytes' && name !== 'resource_seconds')
+        || names.some((name) => !Number.isSafeInteger(limit[name]) || (limit[name] as number) <= 0)) {
+        throw new FlowError(400, 'FLOW_REQUEST_INVALID',
+          `thread_bindings.collection_limits.${key} holds max_bytes and/or resource_seconds, each a whole number above 0`)
+      }
+      limits[inputIds[key]] = limit
+    }
+    bindings.collection_limits = limits
   }
 
   return {

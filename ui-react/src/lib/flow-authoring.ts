@@ -61,6 +61,17 @@ export interface DraftBindings {
   end_date: BindingTarget;
   /** Keys of the inputs that each take a collection of files. */
   collections: string[];
+  /**
+   * The author's limits for a collection input, by input key (the adapter holds them to
+   * its caps). The form does not edit them yet; they are kept so that saving a flow
+   * that has them does not drop them. Absent when there are none.
+   */
+  collectionLimits?: Record<string, CollectionLimit>;
+}
+
+export interface CollectionLimit {
+  max_bytes?: number;
+  resource_seconds?: number;
 }
 
 export interface FlowDraft {
@@ -80,6 +91,14 @@ export interface FlowDraft {
 }
 
 export const MAX_STEPS = 24;
+
+/** `thread_bindings.collection_limits` of a draft, for the inputs that are still collections. */
+function collectionLimitsJson(draft: FlowDraft): Json | undefined {
+  const limits = Object.entries(draft.bindings.collectionLimits ?? {}).filter(
+    ([key]) => draft.bindings.collections.includes(key),
+  );
+  return limits.length > 0 ? Object.fromEntries(limits) : undefined;
+}
 export const BINDING_ROLES = ['region', 'start_date', 'end_date'] as const;
 export type BindingRole = (typeof BINDING_ROLES)[number];
 
@@ -173,6 +192,8 @@ export function buildCheckBody(draft: FlowDraft, known?: ReadonlySet<string>) {
     if (target) bindings[role] = target;
   }
   if (draft.bindings.collections.length > 0) bindings.collections = draft.bindings.collections;
+  const limits = collectionLimitsJson(draft);
+  if (limits) bindings.collection_limits = limits;
   return {
     inputs: draft.inputs.map((input) => ({
       id: input.key,
@@ -206,6 +227,8 @@ export function buildSaveBody(draft: FlowDraft, known?: ReadonlySet<string>) {
     if (target) bindings[role] = target;
   }
   if (draft.bindings.collections.length > 0) bindings.collections = draft.bindings.collections;
+  const limits = collectionLimitsJson(draft);
+  if (limits) bindings.collection_limits = limits;
   const parent = (part: { id: string; label: string }) => ({
     ...(part.id ? { id: part.id } : {}),
     ...(part.label ? { label: part.label } : {}),
@@ -445,6 +468,13 @@ export function removeInput(draft: FlowDraft, key: string): FlowDraft {
       start_date: unbound(draft.bindings.start_date),
       end_date: unbound(draft.bindings.end_date),
       collections: draft.bindings.collections.filter((item) => item !== key),
+      ...(draft.bindings.collectionLimits
+        ? {
+            collectionLimits: Object.fromEntries(
+              Object.entries(draft.bindings.collectionLimits).filter(([item]) => item !== key),
+            ),
+          }
+        : {}),
     },
   };
 }
@@ -765,6 +795,17 @@ export function draftFromStoredFlow(stored: StoredFlowSource): FlowDraft {
     bindings.collections = stored_.collections.flatMap((id) =>
       typeof id === 'string' ? [keyOf.get(id) ?? id] : [],
     );
+  }
+  if (isRecord(stored_.collection_limits)) {
+    const limits: Record<string, CollectionLimit> = {};
+    for (const [id, raw] of Object.entries(stored_.collection_limits)) {
+      if (!isRecord(raw)) continue;
+      const limit: CollectionLimit = {};
+      if (typeof raw.max_bytes === 'number') limit.max_bytes = raw.max_bytes;
+      if (typeof raw.resource_seconds === 'number') limit.resource_seconds = raw.resource_seconds;
+      if (Object.keys(limit).length > 0) limits[keyOf.get(id) ?? id] = limit;
+    }
+    if (Object.keys(limits).length > 0) bindings.collectionLimits = limits;
   }
 
   const settings: Record<string, SettingRule> = {};
