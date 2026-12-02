@@ -991,7 +991,12 @@ def _gather_task(collection: dict[str, Any]) -> dict[str, Any]:
         "tapis_host": (urllib.parse.urlsplit(settings.tapis_base_url).hostname or "").lower(),
         "tapis_systems": [name.strip() for name in settings.flow_collection_tapis_systems.split(",")
                           if name.strip()],
-        "resource_seconds": int(settings.flow_collection_resource_seconds),
+        # An input's own limit, set by the flow's author and capped by the server, else the default.
+        "resource_seconds": int(collection.get("resource_seconds") or settings.flow_collection_resource_seconds),
+        "tries": max(1, int(settings.flow_collection_resource_tries)),
+        "backoff_seconds": float(settings.flow_collection_retry_backoff_seconds),
+        "backoff_cap_seconds": float(settings.flow_collection_retry_backoff_cap_seconds),
+        "resume": bool(settings.flow_collection_resume_enabled),
         # The one https host that gets the runner's token (the catalog); empty = none.
         # One file for an ordinary input: the result is the staged file, not the folder.
         "single": bool(collection.get("single")),

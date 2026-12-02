@@ -769,3 +769,131 @@ def test_an_edited_files_address_is_read_from_a_task_input_not_from_the_plan(mon
     outputs = run(monkeypatch, network, [], inputs={**INPUTS, "EDIT_URL": url}, single=True,
                   catalog_host=CATALOG, check="lexicon", url_input=True)
     assert outputs["result"].endswith("/lexicon.json") and uploads(network) == {"lexicon.json": GOOD}
+
+
+# --- robustness for one big file: tries, backoff, resume, per-input time ---------------------
+# Design: docs/design/2026-12-02-transcription-flow-step.md, 2d.
+
+def run_timed(monkeypatch, network, resources, **over):
+    """Like run(), but with the waits recorded."""
+    outputs = install(monkeypatch, network)
+    waits: list[float] = []
+    monkeypatch.setattr("time.sleep", waits.append)
+    exec(compile(gather_code(spec(resources, **over)), "<gather>", "exec"), {"__name__": "__gather__"})
+    return outputs, waits
+
+
+def test_the_number_of_tries_and_the_wait_between_them_come_from_the_spec(monkeypatch, capsys):
+    network = Network({("a.example", "/x"): [Reply(503)] * 4 + [Reply(body=b"ok")]})
+    _, waits = run_timed(monkeypatch, network, [res("https://a.example/x", "x")],
+                         tries=5, backoff_seconds=2, backoff_cap_seconds=60)
+    assert len(https_calls(network)) == 5 and waits == [2, 4, 8, 16]
+    assert last_line(capsys)["status"] == "ok"
+
+
+def test_the_wait_never_passes_its_cap(monkeypatch):
+    network = Network({("a.example", "/x"): [Reply(429)] * 5 + [Reply(body=b"ok")]})
+    _, waits = run_timed(monkeypatch, network, [res("https://a.example/x", "x")],
+                         tries=6, backoff_seconds=10, backoff_cap_seconds=25)
+    assert waits == [10, 20, 25, 25, 25]
+
+
+def test_a_server_error_that_never_clears_stops_after_the_set_number_of_tries(monkeypatch, capsys):
+    network = Network({("a.example", "/x"): Reply(502)})
+    with pytest.raises(SystemExit):
+        run_timed(monkeypatch, network, [res("https://a.example/x")], tries=4)
+    assert len(https_calls(network)) == 4 and last_line(capsys)["http_status"] == 502
+
+
+def test_the_backoff_helper():
+    assert [gather_fetch.backoff_seconds(n, 2, 60) for n in range(7)] == [2, 4, 8, 16, 32, 60, 60]
+
+
+def test_a_broken_transfer_of_a_resumable_file_carries_on_from_what_arrived(monkeypatch, capsys):
+    first = Reply(chunks=[b"abc", b"def"], headers={"ETag": '"v1"', "Content-Length": "10"})  # ends at 6 of 10
+    rest = Reply(206, body=b"ghij", headers={"Content-Range": "bytes 6-9/10", "Content-Length": "4"})
+    network = Network({("a.example", "/big"): [first, rest]})
+    run_timed(monkeypatch, network, [res("https://a.example/big", "big")], resume=True)
+    calls = https_calls(network)
+    assert "Range" not in calls[0].headers
+    assert calls[1].headers["Range"] == "bytes=6-" and calls[1].headers["If-Range"] == '"v1"'
+    assert uploads(network) == {"big": b"abcdefghij"}
+    assert last_line(capsys)["status"] == "ok"
+
+
+def test_a_resume_counts_every_byte_against_the_limit_once(monkeypatch, capsys):
+    first = Reply(chunks=[b"x" * 60], headers={"ETag": '"v1"', "Content-Length": "100"})
+    rest = Reply(206, body=b"y" * 40, headers={"Content-Range": "bytes 60-99/100", "Content-Length": "40"})
+    network = Network({("a.example", "/big"): [first, rest]})
+    run_timed(monkeypatch, network, [res("https://a.example/big", "big")], resume=True, max_bytes=100)
+    assert len(uploads(network)["big"]) == 100   # 100 bytes in a 100-byte budget: not counted twice
+    over = Network({("a.example", "/big"): [Reply(chunks=[b"x" * 60], headers={"ETag": '"v1"', "Content-Length": "100"}),
+                                           Reply(206, body=b"y" * 40, headers={"Content-Range": "bytes 60-99/100"})]})
+    with pytest.raises(SystemExit):
+        run_timed(monkeypatch, over, [res("https://a.example/big", "big")], resume=True, max_bytes=99)
+    assert last_line(capsys)["code"] == "GATHER_TOO_LARGE"
+
+
+def test_a_server_that_sends_the_whole_file_again_has_the_copy_start_over(monkeypatch):
+    first = Reply(chunks=[b"abc"], headers={"ETag": '"v1"', "Content-Length": "6"})
+    again = Reply(200, body=b"abcdef", headers={"ETag": '"v2"', "Content-Length": "6"})  # changed, or no Range
+    network = Network({("a.example", "/f"): [first, again]})
+    run_timed(monkeypatch, network, [res("https://a.example/f", "f")], resume=True)
+    assert uploads(network) == {"f": b"abcdef"}   # not abcabcdef
+
+
+def test_a_partial_answer_that_starts_in_the_wrong_place_is_not_spliced_in(monkeypatch):
+    first = Reply(chunks=[b"abc"], headers={"ETag": '"v1"', "Content-Length": "6"})
+    wrong = Reply(206, body=b"def", headers={"Content-Range": "bytes 0-2/6", "Content-Length": "3"})
+    whole = Reply(body=b"abcdef")
+    network = Network({("a.example", "/f"): [first, wrong, whole]})
+    run_timed(monkeypatch, network, [res("https://a.example/f", "f")], resume=True)
+    assert uploads(network) == {"f": b"abcdef"}   # the misplaced part was never spliced in
+
+
+def test_a_416_starts_the_file_over_without_a_range(monkeypatch):
+    first = Reply(chunks=[b"abc"], headers={"ETag": '"v1"', "Content-Length": "6"})
+    network = Network({("a.example", "/f"): [first, Reply(416), Reply(body=b"abcdef")]})
+    run_timed(monkeypatch, network, [res("https://a.example/f", "f")], resume=True)
+    calls = https_calls(network)
+    assert "Range" in calls[1].headers and "Range" not in calls[2].headers
+    assert uploads(network) == {"f": b"abcdef"}
+
+
+def test_without_a_validator_or_with_resume_off_a_broken_transfer_starts_over(monkeypatch):
+    for headers, resume in (({"Content-Length": "6"}, True), ({"ETag": '"v1"', "Content-Length": "6"}, False)):
+        first = Reply(chunks=[b"abc"], headers=headers)
+        network = Network({("a.example", "/f"): [first, Reply(body=b"abcdef")]})
+        run_timed(monkeypatch, network, [res("https://a.example/f", "f")], resume=resume)
+        assert all("Range" not in c.headers for c in https_calls(network))
+        assert uploads(network) == {"f": b"abcdef"}
+
+
+def test_the_token_is_still_only_for_the_catalog_host_on_a_resumed_request(monkeypatch):
+    first = Reply(chunks=[b"abc"], headers={"ETag": '"v1"', "Content-Length": "6"})
+    rest = Reply(206, body=b"def", headers={"Content-Range": "bytes 3-5/6"})
+    network = Network({("ckan.example", "/f"): [first, rest]})
+    run_timed(monkeypatch, network, [res("https://ckan.example/f", "f")], resume=True, catalog_host="ckan.example")
+    assert [auth_of(c) for c in https_calls(network)] == ["Bearer " + TOKEN, "Bearer " + TOKEN]
+
+
+def test_a_files_own_time_limit_comes_from_the_spec(monkeypatch):
+    from app import tapis
+    from app.config import settings
+    monkeypatch.setattr(settings, "flow_collection_resource_seconds", 1800)
+    plain = tapis._gather_task({"gather": "gather-1", "label": "x", "resources": []})
+    long_one = tapis._gather_task({"gather": "gather-1", "label": "x", "resources": [], "resource_seconds": 7200})
+    assert '"resource_seconds": 1800' in plain["code"].replace("\\", "")
+    assert '"resource_seconds": 7200' in long_one["code"].replace("\\", "")
+
+
+def test_the_retry_and_resume_settings_reach_the_gather_spec(monkeypatch):
+    from app import tapis
+    from app.config import settings
+    monkeypatch.setattr(settings, "flow_collection_resource_tries", 7)
+    monkeypatch.setattr(settings, "flow_collection_retry_backoff_seconds", 3)
+    monkeypatch.setattr(settings, "flow_collection_retry_backoff_cap_seconds", 90)
+    monkeypatch.setattr(settings, "flow_collection_resume_enabled", False)
+    code = tapis._gather_task({"gather": "gather-1", "label": "x", "resources": []})["code"].replace("\\", "")
+    for fragment in ('"tries": 7', '"backoff_seconds": 3.0', '"backoff_cap_seconds": 90.0', '"resume": false'):
+        assert fragment in code

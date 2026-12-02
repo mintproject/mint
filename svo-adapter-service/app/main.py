@@ -2749,6 +2749,135 @@ def _flow_collections(body: FlowPlanIn, flow: dict[str, Any], used: list[str]) -
     return {input_id: f"gather-{n}" for n, input_id in enumerate(wanted, start=1)}
 
 
+def _flow_collection_limits(flow: dict[str, Any]) -> dict[str, dict[str, int]]:
+    """The author's limits for each collection input of a flow, checked against the
+    server's caps: ``{input: {"max_bytes": n, "resource_seconds": n}}``.
+
+    They are read from the flow row (``thread_bindings.collection_limits``) and from
+    nowhere else, so a runner cannot raise them. Refused, so that nothing is planned,
+    when one names an input the flow does not mark as a collection or asks for more
+    than the server allows.
+    """
+    limits = (flow.get("thread_bindings") or {}).get(flow_graph.COLLECTION_LIMITS)
+    if limits is None:
+        return {}
+    marked = (flow.get("thread_bindings") or {}).get("collections")
+    marked = [item for item in marked if isinstance(item, str)] if isinstance(marked, list) else []
+    caps = {"max_bytes": int(settings.flow_collection_max_bytes_cap),
+            "resource_seconds": int(settings.flow_collection_resource_seconds_cap)}
+
+    def refuse(input_id: str, message: str) -> HTTPException:
+        return HTTPException(422, detail={
+            "code": "FLOW_COLLECTION_LIMIT_REFUSED", "input": input_id, "message": message})
+
+    if not isinstance(limits, dict):
+        raise refuse("", "collection_limits is an object with one entry per collection input")
+    checked: dict[str, dict[str, int]] = {}
+    for input_id, entry in limits.items():
+        if input_id not in marked:
+            raise refuse(str(input_id), "the flow does not mark this input as taking a collection")
+        if not (isinstance(entry, dict) and set(entry) <= set(caps)
+                and all(type(value) is int and value > 0 for value in entry.values())):
+            raise refuse(str(input_id), "a limit is max_bytes and/or resource_seconds, a whole number above 0")
+        for name, value in entry.items():
+            if value > caps[name]:
+                raise refuse(str(input_id), f"{name} {value} is above this service's cap of {caps[name]}")
+        checked[str(input_id)] = {name: int(value) for name, value in entry.items()}
+    return checked
+
+
+def _flow_run_size(collections: list[dict[str, Any]]) -> dict[str, int]:
+    """The most a run's gather tasks may copy: files, and bytes counted as each
+    collection's limit (a gather stops when it reaches it). One file given to an
+    ordinary input is no collection: it counts as a file and adds no bytes to the limit."""
+    return {
+        "files": sum(len(item.get("resources") or []) for item in collections),
+        "max_bytes": sum(int(item.get("max_bytes") or settings.flow_collection_max_bytes)
+                         for item in collections if not item.get("single")),
+    }
+
+
+def _check_flow_run_size(collections: list[dict[str, Any]], *, flow_id: str | None = None) -> dict[str, int]:
+    """Refuse a run that would gather more than the server's per-run caps; return its size."""
+    size = _flow_run_size(collections)
+    log.info("flow run size: %d files, up to %d bytes (flow %s)", size["files"], size["max_bytes"], flow_id)
+    for name, cap, noun in (("files", settings.flow_run_max_files, "files"),
+                            ("max_bytes", settings.flow_run_max_bytes, "bytes")):
+        if cap > 0 and size[name] > cap:
+            raise HTTPException(422, detail={
+                "code": "FLOW_RUN_TOO_LARGE", "flow_id": flow_id, "size": size,
+                "limit": {"files": settings.flow_run_max_files, "bytes": settings.flow_run_max_bytes},
+                "message": f"this run would gather {size[name]} {noun}, above this service's limit of {cap}; "
+                           "a run this large needs approval, so ask an administrator"})
+    return size
+
+
+def _flow_row_sha256(flow: dict[str, Any]) -> str:
+    """A hash of what the flow's row decides about a plan, written into the plan so a
+    change to the row after a plan was made can be seen. It does not approve anything."""
+    return _stable_hash({key: flow.get(key) for key in (
+        "configuration_id", "steps", "outputs", "parameters", "thread_bindings", "settings")})
+
+
+def _catalog_package_resources(host: str, package: str, bearer: str | None) -> list[dict[str, Any]]:
+    """The resources of one catalog dataset, read with the runner's own token (so a
+    private dataset the runner cannot read is refused here, as it would be at the gather).
+    Raises ValueError with a reason that holds no token."""
+    headers = {"Accept": "application/json", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}
+    try:
+        response = httpx.get(f"https://{host}/api/3/action/package_show", params={"id": package},
+                             headers=headers, timeout=20, follow_redirects=False)
+    except httpx.HTTPError as error:
+        raise ValueError(f"the catalog could not be reached ({type(error).__name__})") from error
+    if response.status_code in (401, 403, 404):
+        raise ValueError(f"the catalog would not show this dataset (HTTP {response.status_code})")
+    if response.status_code != 200:
+        raise ValueError(f"the catalog answered HTTP {response.status_code}")
+    try:
+        resources = response.json()["result"]["resources"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError("the catalog's answer was not a dataset") from error
+    return [item for item in resources if isinstance(item, dict)]
+
+
+async def _bind_collections_to_datasets(body: FlowPlanIn, bearer: str | None) -> dict[str, dict[str, Any]]:
+    """Hold each collection to the dataset the thread bound to it (when the setting is
+    on): every file must be a resource of that catalog dataset, so a list of links
+    someone edited cannot have the runner's token send anything elsewhere. Returns, per
+    input, the dataset and the size the catalog declares for the files chosen."""
+    if not settings.flow_collection_bind_to_dataset or not body.collections:
+        return {}
+    host = (settings.flow_collection_catalog_host or "").strip().lower()
+    found: dict[str, dict[str, Any]] = {}
+
+    def refuse(code: str, input_id: str, message: str, **extra: Any) -> HTTPException:
+        return HTTPException(422, detail={"code": code, "input": input_id, "message": message, **extra})
+
+    if not host:
+        raise refuse("FLOW_COLLECTION_BINDING_UNAVAILABLE", "",
+                     "collections are bound to a dataset, but this service has no catalog host to check them against")
+    for input_id, collection in body.collections.items():
+        package = (body.collection_datasets.get(input_id) or "").strip()
+        if not package:
+            raise refuse("FLOW_COLLECTION_DATASET_REQUIRED", input_id,
+                         "name the catalog dataset this collection was chosen from")
+        try:
+            resources = await run_in_threadpool(_catalog_package_resources, host, package, bearer)
+        except ValueError as error:
+            raise refuse("FLOW_COLLECTION_DATASET_UNREADABLE", input_id, str(error), dataset=package) from error
+        by_url = {str(item.get("url") or ""): item for item in resources}
+        stray = [index for index, resource in enumerate(collection.resources) if resource.url not in by_url]
+        if stray:
+            raise refuse("FLOW_COLLECTION_NOT_IN_DATASET", input_id,
+                         f"{len(stray)} of the files are not resources of the dataset {package}",
+                         dataset=package, indexes=stray[:20])
+        declared = [by_url[resource.url].get("size") for resource in collection.resources]
+        found[input_id] = {
+            "dataset": package,
+            "declared_bytes": sum(int(size) for size in declared if isinstance(size, (int, float))) or None}
+    return found
+
+
 def _flow_region(region: dict[str, Any] | None, used: list[str], inputs: dict[str, str],
                  flow: dict[str, Any]) -> tuple[str | None, str | None]:
     """The flow input that takes the thread's region, and the region as GeoJSON
@@ -3148,6 +3277,8 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
                     and source["flow_input"] not in used):
                 used.append(source["flow_input"])
     collection_gathers = _flow_collections(body, flow, used)
+    collection_limits = _flow_collection_limits(flow)
+    collection_binding = await _bind_collections_to_datasets(body, bearer)
     gathers = dict(collection_gathers)
     region_input, region_text = _flow_region(body.region, used, body.inputs, flow)
     unbound = [input_id for input_id in used
@@ -3313,12 +3444,16 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
 
     flow_collections = [
         ({"input": input_id, "label": body.collections[input_id].label, "gather": gather_id,
-          "resources": [{"name": r.name, "url": r.url} for r in body.collections[input_id].resources]}
+          "resources": [{"name": r.name, "url": r.url} for r in body.collections[input_id].resources],
+          # The author's limits for this input, already held to the server's caps.
+          **collection_limits.get(input_id, {}),
+          **({"dataset": collection_binding[input_id]["dataset"]} if input_id in collection_binding else {})}
          if input_id in body.collections else
          # One file: the step reads the staged file, not a folder holding it.
          {"input": input_id, "label": input_id, "gather": gather_id, "single": True,
           "resources": [{"name": "", "url": str(bound[input_id]["resource_uri"])}]})
         for input_id, gather_id in gathers.items()]
+    run_size = _check_flow_run_size(flow_collections, flow_id=body.flow_id)
     # A flow that pauses keeps its staging folder for the whole run: the edited file
     # is stored there when the run resumes, whether or not the flow gathers anything.
     pausing = settings.flow_pause_enabled and any(step.get("pause_after") for step in rows)
@@ -3372,6 +3507,11 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
         "collections": flow_collections,
         "outputs": flow["outputs"],
         "thread_bindings": flow["thread_bindings"],
+        # What the flow's row held when this plan was made, and the most the run may gather.
+        "row_sha256": _flow_row_sha256(flow),
+        **({"size": run_size} if flow_collections else {}),
+        **({"declared_bytes": {key: value["declared_bytes"] for key, value in collection_binding.items()
+                               if value["declared_bytes"]}} if collection_binding else {}),
         "pause_after": [int(step["position"]) for step in rows if step.get("pause_after")],
     }
     if pausing:
@@ -3388,7 +3528,8 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
     }}))["insert_adapter_workflow_plan_one"]
     await h.execute(INSERT_PROVENANCE, {"obj": {
         "event_type": "plan_generated",
-        "payload_json": {"plan_id": created["id"], "steps": len(rows), "flow_id": flow["configuration_id"]},
+        "payload_json": {"plan_id": created["id"], "steps": len(rows), "flow_id": flow["configuration_id"],
+                         "flow_row_sha256": plan_json["flow"]["row_sha256"]},
     }})
     return {"status": "transform_required", "plan_id": created["id"], "plan_json": plan_json}
 
@@ -4629,6 +4770,11 @@ async def submit_workflow(
         h, token, submit_plan_json, has_model_task=body.model_task is not None, dry_run=body.dry_run)
     if not body.dry_run:
         await _check_app_step_renewal(h, submit_plan_json, token)
+    flow_record = (plan.get("plan_json") or {}).get("flow")
+    run_size = None
+    if isinstance(flow_record, dict) and flow_record.get("collections"):
+        # The caps again, as they are now: a plan may be older than a change to them.
+        run_size = _check_flow_run_size(flow_record["collections"], flow_id=(flow_record.get("configuration_id")))
 
     service_args = dict(body.args or {})
     source_id = plan.get("source_data_object_id")
@@ -4841,7 +4987,10 @@ async def submit_workflow(
         "workflow_run_id": run["id"], "event_type": "workflow_submit_requested",
         "payload_json": {"plan_id": body.plan_id, "dry_run": body.dry_run,
                          **({"through_step": pause} if pause is not None else {}),
-                         **({"framing": framing} if framing else {})},
+                         **({"framing": framing} if framing else {}),
+                         **({"flow_row_sha256": flow_record["row_sha256"]}
+                            if isinstance(flow_record, dict) and flow_record.get("row_sha256") else {}),
+                         **({"gather_size": run_size} if run_size else {})},
     }})
     if stored_source_audit is not None and not body.dry_run:
         # Recorded against the run, so its provenance shows whose code ran.

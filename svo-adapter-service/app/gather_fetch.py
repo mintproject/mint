@@ -210,10 +210,14 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-def check_status(status):
-    """Nothing for a 200; otherwise the exception that says what to do about it."""
-    if status == 200:
+def check_status(status, ranged=False):
+    """Nothing for a 200 (or a 206 to a ranged request); otherwise the exception that
+    says what to do about it."""
+    if status == 200 or (ranged and status == 206):
         return
+    if ranged and status == 416:
+        # The partial file is no longer a prefix of what the server has: start over.
+        raise Transient("the server would not resume the transfer", status)
     if status in (401, 403):
         raise GatherError("GATHER_RESOURCE_NEEDS_LOGIN", "the resource needs a login", http_status=status)
     if status in (408, 429) or status >= 500:
@@ -221,8 +225,24 @@ def check_status(status):
     raise GatherError("GATHER_RESOURCE_FAILED", "the server answered HTTP %d" % status, http_status=status)
 
 
-def open_https(url, timeout, bearer=None, bearer_host=None):
+def backoff_seconds(attempt, base, cap):
+    """How long to wait after failed attempt number ``attempt`` (0 for the first):
+    ``base`` doubled each time, never more than ``cap``."""
+    return min(cap, base * (2 ** attempt))
+
+
+def content_range_start(value):
+    """The first byte of a ``Content-Range: bytes 100-199/500`` header, or None."""
+    match = re.match(r"^bytes (\d+)-\d+/(\d+|\*)$", value or "")
+    return int(match.group(1)) if match else None
+
+
+def open_https(url, timeout, bearer=None, bearer_host=None, resume_from=0, validator=None):
     """GET an ``https`` link, following redirects by hand.
+
+    With ``resume_from`` the request asks for the rest of the file (``Range``), only if
+    the file is still the one ``validator`` (its ETag or Last-Modified) names
+    (``If-Range``); otherwise the server sends all of it, with a 200.
 
     ``bearer`` is sent as ``Authorization: Bearer`` only to a hop whose host is
     exactly ``bearer_host`` (lower-cased; the port is always 443). It is decided
@@ -245,6 +265,9 @@ def open_https(url, timeout, bearer=None, bearer_host=None):
             headers = {"User-Agent": USER_AGENT, "Accept": "*/*", "Accept-Encoding": "identity"}
             if bearer and bearer_host and place["host"].lower() == bearer_host:
                 headers["Authorization"] = "Bearer " + bearer
+            if resume_from and validator:
+                headers["Range"] = "bytes=%d-" % resume_from
+                headers["If-Range"] = validator
             try:
                 connection.request("GET", place["target"], headers=headers)
                 response = connection.getresponse()
@@ -266,7 +289,7 @@ def open_https(url, timeout, bearer=None, bearer_host=None):
             url = urllib.parse.urldefrag(urllib.parse.urljoin(url, location))[0]
             continue
         try:
-            check_status(response.status)
+            check_status(response.status, ranged=bool(resume_from and validator))
         except BaseException:
             response.close()
             connection.close()

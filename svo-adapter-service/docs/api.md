@@ -211,12 +211,29 @@ submit with `/workflows/submit`.
 | `FLOW_DOES_NOT_BUILD` | 422 | the flow checks out but cannot be made into a pipeline, for example a linked setting the piece reads through no task input |
 | `FLOW_COLLECTION_REFUSED` | 422 | a collection for an input the flow does not mark, that no step reads, that also has a data object, or that the thread's region fills; or too many resources. Names the `input` and the reason |
 | `FLOW_COLLECTION_RESOURCE_REFUSED` | 422 | a resource link the gather task would not fetch. Names the resource `index` and the reason, never the link |
+| `FLOW_COLLECTION_LIMIT_REFUSED` | 422 | the flow's `collection_limits` name an input that is not a collection input, are not whole numbers above 0, or ask for more than the server's cap. Names the `input` |
+| `FLOW_RUN_TOO_LARGE` | 422 | the run would gather more files or bytes than `flow_run_max_files` / `flow_run_max_bytes`; it needs approval. Also at submit. Gives the `size` and the `limit` |
+| `FLOW_COLLECTION_DATASET_REQUIRED`, `FLOW_COLLECTION_DATASET_UNREADABLE`, `FLOW_COLLECTION_NOT_IN_DATASET`, `FLOW_COLLECTION_BINDING_UNAVAILABLE` | 422 | with `flow_collection_bind_to_dataset` on: the collection names no dataset, the runner cannot read it in the catalog, a file is not one of its resources (`indexes`), or the service has no catalog host to check against |
+| `APP_STEP_RENEWAL_UNAVAILABLE` | 422 | the flow has a Tapis app step and the token keeper is not configured. At plan and at submit |
+| `APP_STEP_NOT_APPROVED` | 403 | at submit: a Tapis app step that is neither the runner's own piece nor an approved one. Its token is renewed for as long as its job runs, so only those may be given that |
 | `STORED_SOURCE_REFUSED` | 403 | the caller may not run one of the pieces |
 
 **An input that takes a collection.** A flow's `thread_bindings` may carry
 `"collections": ["<flow input id>", ...]`, the inputs that each take a collection of
 files. `POST /flows/check` reports `FLOW_THREAD_BINDING` for an entry that is not an input
 of the flow, or is repeated. `collections` is not a role like `region`.
+
+The flow's author may also set limits for such an input, in the same object:
+`"collection_limits": {"<flow input id>": {"max_bytes": 15032385536, "resource_seconds": 7200}}`.
+Either key is optional. They are read from the flow row only (a runner cannot send them), checked
+when the flow is planned, and copied into `plan_json.flow.collections[]` and the gather spec.
+A limit is refused (422 `FLOW_COLLECTION_LIMIT_REFUSED`) for an input that is not marked as a
+collection, a value that is not a whole number above 0, or a value above the server's cap:
+`flow_collection_max_bytes_cap` (default 20 GiB) and `flow_collection_resource_seconds_cap`
+(default 6 h). Without a limit, `flow_collection_max_bytes` and `flow_collection_resource_seconds`
+apply. `plan_json.flow.row_sha256` is a sha256 of what the flow's row held when the plan was made
+(steps, outputs, parameters, thread bindings, settings). It is also written to the `plan_generated`
+and `workflow_submit_requested` events. It makes a change to the row visible; it approves nothing.
 
 For such an input `POST /plans/flow` takes the files in a new field instead of a data
 object:
@@ -238,6 +255,20 @@ object:
   no user name or password, fragment, control character or `..` segment. `http://` is
   refused (422 `FLOW_COLLECTION_RESOURCE_REFUSED`). The address a name resolves to is
   checked when the task fetches it, not here.
+- **A run's size.** All the collections of one run total at most `flow_run_max_files` files
+  (default 500) and `flow_run_max_bytes` bytes (default 20 GiB; the sum of each collection's
+  byte limit, since a gather stops there; one file given to an ordinary input counts as a file
+  and no bytes). Above either the plan, and again the submit, is refused with 422
+  `FLOW_RUN_TOO_LARGE` and a message that the run needs approval. `0` removes a cap. Each plan's
+  size is logged and recorded as `plan_json.flow.size`, and at submit as `gather_size` in the
+  `workflow_submit_requested` event.
+- **Binding to the thread's dataset** (setting `flow_collection_bind_to_dataset`, default off).
+  `POST /plans/flow` then also takes `"collection_datasets": {"<flow input id>": "<catalog
+  dataset id or name>"}`. The adapter reads that dataset (`package_show` on
+  `flow_collection_catalog_host`, with the runner's own token, so a dataset the runner cannot
+  read is refused here as it would be at the gather) and refuses a list with any file that is
+  not one of its resources. The list may be a selection of them. The dataset and the size the
+  catalog declares are recorded in the plan.
 - For the fit check the files are taken as what the first piece input linked to the
   marked input asks for, as the region is.
 - The plan gets one gather task per collection, `gather-1`, `gather-2`, ... in the order
@@ -263,8 +294,9 @@ input take `SOURCE_<k>` from that `result` and wait for the task.
 - **The Tapis address is the adapter's own.** A submission that sends `tapis_base_url`
   for a flow is refused (`FLOW_ARGUMENT_FIXED`); the adapter sets it from its setting, and
   the gather task refuses to start if it was handed any other host.
-- One file may take at most `flow_collection_resource_seconds` (default 1800) to arrive.
-  A body shorter than the length the server declared is tried again.
+- One file may take at most `flow_collection_resource_seconds` (default 1800, or the input's
+  own `resource_seconds`) to arrive. A body shorter than the length the server declared is
+  tried again.
 - The Tapis token is sent only to the Tapis address (to read a `tapis://` resource and to
   store the files), never to an `https` resource, on any host or redirect.
 - An `https` host is resolved and refused unless every address is public unicast (not
@@ -273,9 +305,15 @@ input take `SOURCE_<k>` from that `result` and wait for the task.
   host name kept for certificate verification, SNI and the `Host` header. Redirects are
   followed by hand, at most 5, `https` only, each target checked again.
 - A collection totals at most `flow_collection_max_bytes` (default 5 GiB), counted as
-  bytes arrive, not from `Content-Length`. Every request has a timeout; a download is
-  tried up to 3 times on a 5xx, 408, 429 or network error, an upload once more only when
-  no answer came back.
+  bytes arrive, not from `Content-Length`; the input's own `max_bytes` replaces it. Every
+  request has a timeout; a download is tried up to `flow_collection_resource_tries` times
+  (default 5) on a 5xx, 408, 429 or network error, waiting `flow_collection_retry_backoff_seconds`
+  (default 2), doubled each time and at most `flow_collection_retry_backoff_cap_seconds`
+  (default 60). A broken transfer of an `https` file whose first answer had an `ETag` or
+  `Last-Modified` carries on from the bytes that arrived (`Range` with `If-Range`, setting
+  `flow_collection_resume_enabled`, default on); a server that answers the whole file again, or
+  a part that starts in the wrong place, has the file fetched again from the start. An upload is
+  tried once more only when no answer came back.
 - A file is named for the resource's `name` if that is a plain base name, else the last
   path segment of its link, else `resource-<index>`; characters outside `A-Za-z0-9._-`
   become `_`, at most 200 characters, and repeats get `-2`, `-3` before the extension.
@@ -348,15 +386,33 @@ job, waits for it, and finds the piece's outputs in the job's archive on storage
 - An output contract names its file with `schema_requirement_json.archived_file`, a file
   name or a glob in the archive's top folder. It must match exactly one file. An output
   with no file name is the archive folder itself.
+- An output contract may instead name a folder with `schema_requirement_json.archived_directory`:
+  one plain folder name in the archive's top folder (`A-Za-z0-9._-`, no `/`, no glob). The
+  output is `tapis://<system>/<archive>/<folder>`, and only that folder is handed on. A name that
+  is not a folder in the archive fails the step with `APP_PIECE_OUTPUT_MISSING`. An output is a
+  file or a folder, not both. The plan records the folders as `flow_outputs.directories`.
 - A file input of the app is filled from a linked input: `{"name": ..., "from_input": k}`,
   or the piece's existing `{"from_arg": "source_uri"}`, which is the step's first linked
   input.
 - A piece that declares the value `job_uuid` returns the job's id.
 - The job is submitted once and never resubmitted. The step fails with `APP_PIECE_JOB_FAILED`,
   `APP_PIECE_OUTPUT_MISSING` or `APP_PIECE_OUTPUT_AMBIGUOUS`, each with the job id.
-- **Limit:** the step uses the token the run was submitted with for its whole wait. A job
-  that outlasts that token fails with `APP_PIECE_AUTH_FAILED`. The model stage renews its
-  token; an app piece does not yet.
+- **The token is renewed.** A job may queue for hours, so the step renews the runner's token
+  the way the model stage does. It is given `TOKEN_URL`, `TOKEN_FETCH_TOKEN` and
+  `TOKEN_FETCH_EXPIRES` as inputs of its own function task, never as the job's environment
+  (an app piece may not bind them, and `TAPIS_TOKEN`, `TAPIS_BASE_URL`, `ALLOCATION` and these three
+  are never sent to the job). On a 401 it fetches the run's live token from `POST /runs/{id}/token`
+  and tries again once; a second 401 ends the step with `APP_PIECE_AUTH_FAILED`, and so does a 403
+  at once. A token that is within 5 minutes of expiry is replaced before the job is submitted. The
+  submit itself is never repeated.
+- **There is no setting that turns this off, and it fails closed.** The planner refuses a flow with
+  a Tapis app step when the token keeper is not configured (`APP_STEP_RENEWAL_UNAVAILABLE`, at plan
+  and at submit), and the step refuses to start without the keeper's address
+  (`APP_PIECE_TOKEN_RENEWAL_REQUIRED`). Submit refuses an app step that is not the runner's own piece
+  or an approved one (`APP_STEP_NOT_APPROVED`). The keeper serves only a run that is `running`
+  or `submitting`, inside its deadline and renewal cap (`SVO_ADAPTER_RUN_TOKEN_KEEPER_*`), and records
+  `run.token.fetched` and `run.token.refused` events. A flow that pauses stores a token for its
+  second segment as well when that has an app step.
 - In a chain, an app piece is still a plain job task, as before.
 
 **Accepting a flow's settings.** A piece runs with the submitter's token, and approval
