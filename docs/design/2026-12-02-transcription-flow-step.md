@@ -1141,6 +1141,12 @@ Built in `svo-adapter-service` from this spec. Adapter suite: 4 failed / 1524 pa
   `APP_STEP_NOT_APPROVED`). **The user must decide how an approved app piece is recognised (for example a
   content or image approval) before `transcribe-recordings` can be run by analysts. Not changed here.**
 
+- *Planned resolution of the Phase 3 blocker (user decision "A", 2026-12-02).* An app piece gets an explicit
+  approval flag, set by an admin through the admin route and tied to the Tapis app id and app version.
+  `_step_untrusted` will treat an app step as trusted when it carries an approval for exactly that app id and
+  version. **Not implemented in Phase 2**: it changes the catalog schema, so it is Phase 3 work. The trust rule
+  in code is unchanged until then.
+
 ## User feedback / decisions
 
 - 2026-12-02, after Phase 0: "continue with your recommendations". Approved: (1) Decision B amended — pin
@@ -1231,3 +1237,8 @@ Built in `svo-adapter-service` from this spec. Adapter suite: 4 failed / 1524 pa
 - `run_tokens.py:178` (JWT `exp`) and `gather_piece.py` catalog-host enforcement were not re-read in this pass.
 - The captions folder path, the 0.1.5 app's registered contents, and the `tapis.py:1287` gather loop's effect
   beyond the lines read (carried or **UNVERIFIED**).
+
+- 2026-12-02, trust rule for catalog-registered app pieces: option A chosen. An admin approves an app piece
+  through the admin route; the approval names the Tapis app id and app version, and `_step_untrusted` trusts an
+  app step only when the approval matches both exactly. Scheduled for Phase 3 (catalog/schema change); the code
+  keeps the current rule meanwhile.
