@@ -156,15 +156,27 @@ describe('request bodies', () => {
       collectionLimits: { corpus: { max_bytes: 15032385536, resource_seconds: 7200 } },
     };
     const limits = { corpus: { max_bytes: 15032385536, resource_seconds: 7200 } };
-    expect(buildSaveBody(draft).thread_bindings).toEqual({ collections: ['corpus'], collection_limits: limits });
-    expect(buildCheckBody(draft).thread_bindings).toEqual({ collections: ['corpus'], collection_limits: limits });
+    expect(buildSaveBody(draft).thread_bindings).toEqual({
+      collections: ['corpus'],
+      collection_limits: limits,
+    });
+    expect(buildCheckBody(draft).thread_bindings).toEqual({
+      collections: ['corpus'],
+      collection_limits: limits,
+    });
     const removed = removeInput(draft, 'corpus');
     expect(buildSaveBody(removed).thread_bindings).toEqual({});
   });
 
   it('sends no limits for an input that is no longer a collection', () => {
     const draft = twoSteps();
-    draft.bindings = { region: '', start_date: '', end_date: '', collections: [], collectionLimits: { corpus: { max_bytes: 1 } } };
+    draft.bindings = {
+      region: '',
+      start_date: '',
+      end_date: '',
+      collections: [],
+      collectionLimits: { corpus: { max_bytes: 1 } },
+    };
     expect(buildSaveBody(draft).thread_bindings).toEqual({});
   });
 

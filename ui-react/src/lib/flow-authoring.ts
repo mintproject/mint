@@ -94,8 +94,8 @@ export const MAX_STEPS = 24;
 
 /** `thread_bindings.collection_limits` of a draft, for the inputs that are still collections. */
 function collectionLimitsJson(draft: FlowDraft): Json | undefined {
-  const limits = Object.entries(draft.bindings.collectionLimits ?? {}).filter(
-    ([key]) => draft.bindings.collections.includes(key),
+  const limits = Object.entries(draft.bindings.collectionLimits ?? {}).filter(([key]) =>
+    draft.bindings.collections.includes(key),
   );
   return limits.length > 0 ? Object.fromEntries(limits) : undefined;
 }
