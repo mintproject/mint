@@ -650,8 +650,8 @@ the list is kept here so a reader sees what was asked. The only item still open 
 Phase 0 gate (b). Item 5's second half (is ~40 h enough for MODFLOW-scale runs) stays a check for Phase 0 gate (e).
 
 1. **Owner.** Recommended: the thread's creator, plus thread writers who can run, plus admin for view and cancel. Confirm.
-2. **Branch failure.** Recommended: decided by Phase 0 gate (b). If siblings continue, they run; if the pipeline stops, the
-   graph stops and G recovers completed work. Not decidable until gate (b) is run.
+2. **Branch failure.** Resolved 2026-12-03 by gate (b): the engine stops the pipeline on any failed task, so node tasks
+   never fail at the Tapis level; they report an outcome and dependants skip themselves. Siblings continue. See Decisions.
 3. **Inputs without a fingerprint.** Recommended: always rerun (fail closed). Confirm.
 4. **Converter placement.** Recommended: a visible node the user can remove. Confirm.
 5. **Token settings as repository variables.** Recommended: yes, so a pod recreate keeps them. And about 40 h per run is
@@ -732,6 +732,25 @@ Dated 2026-12-03. Source of each change is named.
   reads them). Flow outputs produced by our own pipelines can be hashed by the producing task and recorded on
   `graph_run_node`, so reuse never depends on Tapis metadata alone. UNVERIFIED: whether an outside URL behind a CKAN
   resource gives an ETag; such inputs rerun.
+
+- 2026-12-03, Phase 0 gate (b) failure isolation — **the engine stops the whole pipeline on the first task failure.**
+  Observed on dev (`adapter-ops`, pipeline `tmg-canary-fail`, run 14:53Z): `a_fail` exited 1 at 14:54:01Z; at
+  14:54:02Z the run was `failed`; the independent one-second task `b_ok`, already `active`, was abandoned and is
+  still `active` ten minutes later; `d_after_b`, `c_after_a` and `e_after_a_canfail` (declared with
+  `can_fail: true`) stayed `pending` and never ran. So `can_fail` does not keep a run alive past a failed task, and
+  siblings are not isolated by the engine.
+  **Consequence for the design (resolves open question 2):** a failing branch must not be a *failed task*. The
+  compiler emits every node task so that it exits 0 and reports its outcome as an output (`status: ok | error`,
+  with the reason), the way the adapter's app-piece task already prints a `status: error` payload; a downstream
+  task reads its upstream's outcome and marks itself `skipped` (exit 0, `status: skipped_upstream`) when an
+  upstream failed. `graph_run_node` records ok / error / skipped per node from those outputs, and the run's own
+  Tapis status is `completed` whenever the pipeline ran to the end, so the Ensemble Manager must not read success
+  from the Tapis run status alone (poller change). Siblings then keep running (the user's preferred answer), the
+  run never leaves tasks orphaned `active`, and completed nodes are filed for reuse (G). Trade-off: a genuine
+  infrastructure failure (image pull, node loss) that kills a task process still fails the whole run; that is the
+  case the retry-with-reuse path (G) covers.
+- 2026-12-03, Phase 0 gate (a) engine canary, smoke run: one 20-task graph-shaped pipeline (root → three chains of
+  six → fan-in) completed in 91 s, first task terminal at 27 s; 0 wedged. The 20-run batch result follows.
 
 ## User feedback / decisions
 
