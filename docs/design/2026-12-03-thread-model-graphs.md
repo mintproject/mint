@@ -654,8 +654,9 @@ Phase 0 gate (b). Item 5's second half (is ~40 h enough for MODFLOW-scale runs) 
    never fail at the Tapis level; they report an outcome and dependants skip themselves. Siblings continue. See Decisions.
 3. **Inputs without a fingerprint.** Recommended: always rerun (fail closed). Confirm.
 4. **Converter placement.** Recommended: a visible node the user can remove. Confirm.
-5. **Token settings as repository variables.** Recommended: yes, so a pod recreate keeps them. And about 40 h per run is
-   enough for the longest graph expected? Recommended: yes for the driving example; confirm for MODFLOW-scale runs.
+5. **Token settings as repository variables.** Done 2026-12-03 for TTL and sweep. Coverage: gate (e) found ~40 h covers
+   p90 but not the tail (max 62 h end to end); raise `run_token_keeper_max_renewals` to 23 so coverage meets the 72 h
+   deadline (see Decisions).
 6. **Formulation: split or per-run pause option.** Recommended: split into a pre-review and post-review flow (no new
    code path; flows stay insert-only).
 7. **Localex and Wings.** Recommended: out of scope for this spec. Confirm.
@@ -751,6 +752,17 @@ Dated 2026-12-03. Source of each change is named.
   case the retry-with-reuse path (G) covers.
 - 2026-12-03, Phase 0 gate (a) engine canary, smoke run: one 20-task graph-shaped pipeline (root → three chains of
   six → fan-in) completed in 91 s, first task terminal at 27 s; 0 wedged. The 20-run batch result follows.
+
+- 2026-12-03, Phase 0 gate (e) token coverage — **fits the common case, not the tail; one config change closes the gap.**
+  From the last 300 finished Tapis jobs of this account (2026-08-24 to 2026-12-03, ls6, GPU and CPU queues mixed;
+  the Jobs list does not carry the queue name): queue wait p50 0.2 h, p90 12 h, max 45 h; created→ended p90 16 h,
+  max 62 h (the longest were GPU jobs on the same queues whisper uses). Dev coverage today is TTL 4 h + 12 renewals
+  × 3 h ≈ 40 h per run, under a 72 h hard deadline. So a graph with one queued GPU node fits at p90 and fails at
+  the tail. Recommendation (to apply in Phase 1): set `run_token_keeper_max_renewals` so that coverage reaches
+  the deadline (4 h + 23 × 3 h ≈ 73 h → 23), and state the 72 h deadline as the graph's hard limit in the UI;
+  a graph expected to exceed it (several GPU nodes in sequence on a slow week) is split by the user, or waits on
+  the retry-with-reuse path (G) after the deadline fails it. The repository variable for the renewal cap is not
+  set; add it with the two set today.
 
 ## User feedback / decisions
 
