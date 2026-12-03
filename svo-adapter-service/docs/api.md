@@ -610,6 +610,7 @@ steps that read it skip themselves. Its last stdout line is the report
   submitter accepts. A node with defaults the submitter does not replace by sending a value, or
   with linked settings, that is not listed is `409 GRAPH_SETTINGS_NOT_ACCEPTED`, with
   `nodes: {<key>: {"defaults", "links"}}`.
+  A node whose pieces send data to an outside service must be listed too (below).
 - `force_fresh`: keys of nodes to run even when an earlier run completed them with the same identity
   (see "Reusing completed nodes"). A key that is not a node of the graph is
   `422 GRAPH_FORCE_FRESH_UNKNOWN`.
@@ -640,7 +641,7 @@ under `result`, and `job` is `{"uuid", "verified", "health"}` from the run row (
 own failure shows `failed` before its task ends).
 `status` is `pending`, `running`, `completed`, `failed`, `cancelled`, `skipped` (a node that never
 ran because a task it waits for failed or was skipped) or `reused` (see below; such a node has
-`reused_from: {"run_id", "node_key", "completed_at"}` and no steps). `steps` are the node's own steps and gathers,
+`reused_from: {"run_id", "node_key", "completed_at", "reason", "age_seconds"}` and no steps). `steps` are the node's own steps and gathers,
 as in `flow`, plus `inferred: true` on a step taken as completed (below). `outputs` are the node's
 declared outputs with `value` and `location`. A reported location is taken only when it is a
 `tapis://<system>/...` URI (no `..`), on one of the systems in `SVO_ADAPTER_GRAPH_OUTPUT_TAPIS_SYSTEMS`
@@ -733,9 +734,35 @@ with no pinned app version, a file input that has no fingerprint, `input_sources
 produces), a non-empty `required_secrets` or a secret the catalog declares for the configuration is
 `incomplete`.
 
-**Fail closed.** A node with any unknown fingerprint, a secret binding, or a publishing step, or
+**Fail closed, and why.** A node with any unknown fingerprint, a secret binding, or a publishing step, or
 linked from such a node, has identity `incomplete:<hash>` and always runs. So does a node named
-in `force_fresh`, one with no declared outputs, and one that declares a published record.
+in `force_fresh`, one with no declared outputs, and one that declares a published record. Each identity
+comes with its **reasons** (`graph_reuse.node_identity_details`: `{key: (identity, reasons)}`), a subset of
+`secret` (a step with a secret, or a model that binds one), `publishes`, `unpinned_app`,
+`unfingerprinted_input` (an input, collection file or edited copy nobody can vouch for) and
+`upstream_incomplete` (linked from an incomplete node). The stored identity string is unchanged:
+`<hash>`, or `incomplete:<hash>` for any reason that is not waived.
+
+**Reuse policy.** A node input may carry `reuse_policy`: `if_identical` or `always_rerun` (anything else is
+the plan problem `GRAPH_REUSE_POLICY_INVALID`). The node's record in the plan carries it when set, and the
+digest covers it (a plan with no policy hashes as before). Unset, the policy is the **default**:
+`always_rerun` when `secret` is among the reasons (a flow step declares a secret, or a model node binds
+one) and `if_identical` otherwise. The plan response shows each node's `reuse: {"policy", "default",
+"reasons"}` in `graph.nodes[]`. At plan the reasons are the static ones (`secret`, `publishes`,
+`unpinned_app`); the fingerprint reasons depend on the run's arguments and are known at submit.
+
+At submit `always_rerun` runs the node as `force_fresh` does (its identity is still computed and written),
+and so runs every node linked from it. An explicit `if_identical` on a node whose **only** reason is `secret`
+waives it: the identity is complete, and its hash input holds `waived: ["secret"]` and the sorted
+`secret_names` (names only, never a value), so a later run with the same inputs takes that run's result.
+Nothing else is waived: a node that also publishes, has an unpinned app or an input without a fingerprint
+(or is linked from such a node) stays `incomplete:` whatever its policy. Wording shown to the person:
+"reused by your policy: this node calls an external service with your secret, so its result is not
+guaranteed reproducible; the earlier result with the same inputs is taken as the accepted one."
+
+First run after the switch: earlier runs wrote an `incomplete:` identity for the node, which never matches,
+so the first run with `if_identical` runs the node and writes the complete identity; the next identical run
+can reuse it. A node reused this way records `reason: "policy"`; any other reuse is `identical`.
 
 **Decision.** A node is taken from an earlier run when that run is of this adapter, was planned by
 the same person for the same `thread_id` (never another user's: cross-user reuse is off), has
@@ -743,6 +770,11 @@ ended, and has a `graph_run_node` row for the same node key with status `complet
 (complete) identity, and `outputs_json` giving a `tapis://` location for every declared output. Each
 location is checked with a Tapis Files read under the runner's token; any failure runs the node.
 A node linked from a node that runs always runs. The newest match wins.
+
+**E5, another person's runs.** There is no switch: the candidate query filters on the caller's runs of this
+thread (`plan_json _contains {planned_by: <caller>, graph: {thread_id}}`), and the result is checked again
+in Python (`planned_by` and `thread_id` of each row). Another user's completed node with an equal identity
+is never a candidate, and a policy-waived identity matches across people no more than any other.
 
 **What a reused node does.** It adds no task. Its outputs enter the pipeline as declared, managed
 arguments `n<key>__reused_<i>` (`i` from 1: the position of the output among the node's declared
@@ -753,10 +785,22 @@ armed, no model job is recorded), its one output enters as `n<key>__reused_0`, a
 wire reads it. A client value for one of these names is `422 FLOW_ARGUMENT_FIXED`. The node's row
 is written with status `reused`, `reused_from_run_id`, `reused_from_node_key`, `identity_hash` and
 the earlier `outputs_json`; a `graph.node.reused` provenance event records `{node, reason: "identity
-match", identity_hash, reused_from_run_id, reused_from_node_key, age_seconds}`. The poll view
-shows the node as `reused` with `reused_from` and its outputs. If every node would be reused, submit is
+match", reuse_reason: "identical" | "policy", identity_hash, reused_from_run_id, reused_from_node_key,
+age_seconds}`. The poll view shows the node as `reused` with `reused_from` (`run_id`, `node_key`,
+`completed_at`, and `reason` and `age_seconds` read from that event) and its outputs. If every node would be reused, submit is
 `409 GRAPH_NOTHING_TO_RUN` (with `reused_from: {node: run_id}`): look at that run, or name a node in
 `force_fresh`.
+
+### What a node sends out (E6)
+
+The plan response's `graph.sends_data` is a flat list `[{"node", "service", "what", "step"}]` from the
+`sends_data_to` each piece declares (`step` is the step's number in the graph). Each node of
+`graph.nodes[]` also carries `unaccepted: {"sends_data": [{"service", "what", "step"}]}` (empty when it sends
+nothing), and `reuse` (above); both exist in the plan response only, not in the stored plan. A node with
+`sends_data` must be in `accepted_nodes` at submit, or the submit is `409 GRAPH_SETTINGS_NOT_ACCEPTED` with
+`nodes: {<key>: {"defaults": {}, "links": [], "sends_data": [...]}}`. A node taken from an earlier run in
+this same run needs no acceptance, since it sends nothing now: the check runs after the reuse decision, so
+a refusal for it is a second round after any refusal of defaults, links or edits. A dry run accepts nothing.
 
 ### Editing an output
 

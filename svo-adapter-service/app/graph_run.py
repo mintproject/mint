@@ -166,7 +166,9 @@ def _reused_node(plan_json: dict[str, Any], key: str, row: dict[str, Any]) -> di
         "outputs": [{**item, "value": found.get("value"), "location": found.get("location")}
                     for item, found in zip(declared, earlier)],
         "reused_from": {"run_id": row.get("reused_from_run_id"), "node_key": row.get("reused_from_node_key"),
-                        "completed_at": row.get("reused_from_completed_at")},
+                        "completed_at": row.get("reused_from_completed_at"),
+                        "reason": row.get("reuse_reason") or "identical",
+                        "age_seconds": row.get("reuse_age_seconds")},
     }
 
 
@@ -181,7 +183,9 @@ def view(
     cancelled, skipped (a node that never ran because a task it waits for failed or did not run)
     or reused. ``reused`` holds the ``graph_run_node`` rows of the nodes this run took from an
     earlier run (see graph_reuse), by node key: they have no tasks, and show as ``reused`` with
-    ``reused_from`` (``run_id``, ``node_key``, ``completed_at``) and the outputs they were given.
+    ``reused_from`` (``run_id``, ``node_key``, ``completed_at``, ``reason`` -- ``identical``, or ``policy``
+    when the node's policy waived its secret -- and ``age_seconds``, how old the earlier result was when this
+    run took it) and the outputs they were given.
     ``run`` is the run's row, for what it knows of a model node's job.
     """
     reused = reused or {}

@@ -1303,6 +1303,17 @@ Dated 2026-12-03. Source of each change is named.
   - **Cross-check fix.** The Ensemble Manager dropped `original_location` from `edited`; it now passes it and the UI
     note shows it, so the spec's "the original is never overwritten" is visible to the user.
 
+- 2026-12-03, Phase 2b second half built (reuse policy, reasons, E5 negatives, E6 acceptance; adapter 1999 passed with
+  the 9 known environment failures). Deviations: `node_identities` keeps returning identity strings (the Phase 2a tests
+  index it so); the `(hash, reasons)` form is `node_identity_details`, and `model_identity` returns the tuple. A model
+  node whose secret declaration cannot be read, or whose `required_secrets` hint is malformed, counts as a secret with no
+  names and so cannot be waived (fail closed). The reuse reason and age are not stored on the node row (the poller
+  overwrites `outputs_json`); they are read back from the run's `graph.node.reused` provenance event (`reuse_reason`),
+  and a failed read shows `identical` with no age. The plan response's per-node `unaccepted` carries only `sends_data`
+  (defaults and links stay in `settings`); `unaccepted.edits` stays top-level. Because the E6 acceptance check runs after
+  the reuse decision (a reused node sends nothing), a refusal for `sends_data` can arrive as a second round after a
+  defaults, links or edits refusal; the UI avoids it by accepting nodes with `settings.sends_data` up front.
+
 ## User feedback / decisions
 
 - 2026-12-03, first review:

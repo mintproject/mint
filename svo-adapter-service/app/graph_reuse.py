@@ -9,7 +9,17 @@ A node's identity is the hash of a canonical record of everything that decides w
 its flow row and pieces, each bound dataset (its link and a fingerprint of its content), the
 region, the settings it will run with, and the identities of the nodes linked into it. It is
 written by the server at submit and never read from a client. Anything that cannot be known
-makes the identity ``incomplete:<hash>``, and such a node is always run (fail closed).
+makes the identity ``incomplete:<hash>``, and such a node is always run (fail closed). Each node's
+identity comes with the *reasons* it is incomplete (``REASONS``: ``secret``, ``publishes``,
+``unpinned_app``, ``unfingerprinted_input``, ``upstream_incomplete``; an edited output nobody can
+fingerprint counts as ``unfingerprinted_input``).
+
+A node's reuse policy (``if_identical`` or ``always_rerun``; unset, ``always_rerun`` for a node that
+uses a secret and ``if_identical`` for the rest) can waive only ``secret``: a node that explicitly says
+``if_identical`` and whose one reason is ``secret`` has a complete identity whose hash holds the secret
+names (never a value), so a second run after the switch can take the first's result. Nothing else is
+waived, and a waived identity is one a policy produced: it matches only the same person's runs of the
+same thread, like every identity.
 
 What gets a fingerprint today (``fingerprint``):
 
@@ -53,6 +63,14 @@ from .config import settings
 from .etl_contract import canonical_key
 
 INCOMPLETE = "incomplete:"
+# Why an identity is incomplete (a node with any of these is run again), and what a policy may waive.
+SECRET, PUBLISHES, UNPINNED_APP = "secret", "publishes", "unpinned_app"
+UNFINGERPRINTED_INPUT, UPSTREAM_INCOMPLETE = "unfingerprinted_input", "upstream_incomplete"
+REASONS = (SECRET, PUBLISHES, UNPINNED_APP, UNFINGERPRINTED_INPUT, UPSTREAM_INCOMPLETE)
+# The one reason a policy waives. Reserved for later: "nondeterministic". Never the others.
+WAIVABLE = frozenset({SECRET})
+IF_IDENTICAL, ALWAYS_RERUN = "if_identical", "always_rerun"
+POLICIES = (IF_IDENTICAL, ALWAYS_RERUN)
 # The run-wide arguments a piece may read that decide what it makes. The rest of the shared
 # arguments are credentials, the adapter's own addresses, or where a run writes.
 _SHARED_SETTINGS = frozenset({"start_date", "end_date", "aoi_geojson_uri", "lat", "lon"})
@@ -100,11 +118,58 @@ query GraphReusedNodes($run: String!) {
   }
 }
 """
+GRAPH_REUSED_EVENTS = """
+query GraphReusedEvents($run: String!) {
+  adapter_provenance_event(where: {workflow_run_id: {_eq: $run}, event_type: {_eq: "graph.node.reused"}}) { payload_json }
+}
+"""
 GRAPH_REUSED_FROM_RUNS = """
 query GraphReusedFromRuns($ids: [String!]!) {
   adapter_workflow_run(where: {id: {_in: $ids}}) { id completed_at }
 }
 """
+
+
+def default_policy(reasons: Any) -> str:
+    """The policy a node has when it names none: a node that uses a secret always runs (what it makes
+    cannot be vouched for from what is hashed here), any other node is reused when identical."""
+    return ALWAYS_RERUN if SECRET in reasons else IF_IDENTICAL
+
+
+def secret_names(steps: list[dict[str, Any]]) -> list[str]:
+    """The sorted names of the secrets the steps declare (names only, never a value)."""
+    found: set[str] = set()
+    for step in steps:
+        declared = step.get("secrets")
+        for item in (declared.keys() if isinstance(declared, dict) else declared or []):
+            name = item.get("name") if isinstance(item, dict) else item
+            if isinstance(name, str) and name:
+                found.add(name)
+    return sorted(found)
+
+
+def static_reasons(node: dict[str, Any], steps: list[dict[str, Any]]) -> set[str]:
+    """What a flow node's plan alone says about its identity: a step with a secret, a step that
+    publishes, an app step with no pinned version (and no approved digest). The fingerprint reasons
+    need the run's arguments and are known at submit."""
+    reasons: set[str] = set()
+    if any(step.get("secrets") for step in steps):
+        reasons.add(SECRET)
+    if any(str(step.get("transform_type") or "").lower() == tapis.PUBLISH_STEP_TYPE for step in steps):
+        reasons.add(PUBLISHES)
+    if any(step.get("tapis_app_id") and not step.get("app_version") and not any(
+            piece.get("approved_app_digest") for piece in node.get("pieces") or [] if isinstance(piece, dict)
+            and piece.get("tapis_app_id") == step["tapis_app_id"]) for step in steps):
+        reasons.add(UNPINNED_APP)
+    return reasons
+
+
+def _waiver(policy: str | None, reasons: set[str], names: list[str] | None) -> dict[str, Any]:
+    """The part of an identity's input that records a waived secret, or {}: only an explicit
+    ``if_identical`` waives, only a secret, only when it is the one reason, and only with names to record."""
+    if policy == IF_IDENTICAL and reasons and reasons <= WAIVABLE and names:
+        return {"waived": sorted(reasons), "secret_names": sorted(names)}
+    return {}
 
 
 def _hash(value: Any) -> str:
@@ -328,21 +393,29 @@ def _job_parameters(parameter_set: Any) -> dict[str, Any]:
 
 def model_identity(
     node: dict[str, Any], task: dict[str, Any] | None, fingerprinted: Callable[[Any], str | None],
-    *, binds_secrets: bool,
-) -> str:
-    """The identity of a graph's model node, from the model task it is submitted with. Fails closed:
-    no job, an unpinned app, a file input nobody can vouch for, inputs the run produces, or a secret
-    makes it ``incomplete:``."""
+    *, binds_secrets: bool, policy: str | None = None, secret_names: list[str] | None = None,
+) -> tuple[str, frozenset[str]]:
+    """The identity of a graph's model node, from the model task it is submitted with, and the
+    reasons it is not complete. Fails closed: no job or an unpinned app (``unpinned_app``), a file input
+    nobody can vouch for (``unfingerprinted_input``), inputs the run produces (``upstream_incomplete``)
+    or a secret (``secret``, waived only by an explicit ``if_identical`` policy) make it ``incomplete:``."""
     job = (task or {}).get("job_definition") or {}
-    complete = bool(task) and not binds_secrets and bool(job.get("appId") and job.get("appVersion")) \
-        and not task.get("input_sources")
+    reasons: set[str] = set()
+    if binds_secrets:
+        reasons.add(SECRET)
+    if not (task and job.get("appId") and job.get("appVersion")):
+        reasons.add(UNPINNED_APP)
+    if task and task.get("input_sources"):
+        reasons.add(UPSTREAM_INCOMPLETE)
     files = []
     for item in job.get("fileInputs") or []:
         if not isinstance(item, dict) or item.get("name") in _CREDENTIAL_FILES:
             continue
         marked = fingerprinted(item.get("sourceUrl"))
-        complete = complete and bool(marked)
+        if not marked:
+            reasons.add(UNFINGERPRINTED_INPUT)
         files.append({"name": item.get("name"), "source_url": item.get("sourceUrl"), "fingerprint": marked})
+    waiver = _waiver(policy, reasons, secret_names)
     digest = _hash({
         "model": node["configuration_id"],
         "app": {"id": job.get("appId"), "version": job.get("appVersion"),
@@ -350,21 +423,40 @@ def model_identity(
         "file_inputs": sorted(files, key=lambda item: json.dumps(item, sort_keys=True, default=str)),
         "parameters": _job_parameters(job.get("parameterSet")),
         "output": {key: (task or {}).get(key) for key in ("output_name", "output_file", "output_format")},
-        "input_sources": (task or {}).get("input_sources")})
-    return digest if complete else INCOMPLETE + digest
+        "input_sources": (task or {}).get("input_sources"), **waiver})
+    return (digest if reasons <= set(waiver.get("waived") or ()) else INCOMPLETE + digest), frozenset(reasons)
 
 
 def node_identities(
     plan_json: dict[str, Any], resolved: dict[str, Any], token: str | None,
     read: Callable[[Any, str | None], str | None] | None = None,
     *, model_task: dict[str, Any] | None = None, model_secrets: bool = False,
+    policies: dict[str, str] | None = None, model_secret_names: list[str] | None = None,
 ) -> dict[str, str]:
-    """The identity of each node of a graph plan, as of this submit. ``resolved`` is the run's
+    """The identity of each node of a graph plan, as of this submit (see ``node_identity_details``)."""
+    return {key: identity for key, (identity, _) in node_identity_details(
+        plan_json, resolved, token, read, model_task=model_task, model_secrets=model_secrets,
+        policies=policies, model_secret_names=model_secret_names).items()}
+
+
+def node_identity_details(
+    plan_json: dict[str, Any], resolved: dict[str, Any], token: str | None,
+    read: Callable[[Any, str | None], str | None] | None = None,
+    *, model_task: dict[str, Any] | None = None, model_secrets: bool = False,
+    policies: dict[str, str] | None = None, model_secret_names: list[str] | None = None,
+) -> dict[str, tuple[str, frozenset[str]]]:
+    """The identity of each node of a graph plan, as of this submit, and the reasons it is not
+    complete: ``{key: (identity, reasons)}`` with reasons among ``REASONS``. ``resolved`` is the run's
     arguments after defaults (``_validate_plan_args``). Reads fingerprints, so it waits on the
     network. Nodes are in an order a node comes after the nodes linked into it.
 
+    An identity is ``incomplete:<hash>`` when it has any reason, unless the node's explicit policy in
+    ``policies`` is ``if_identical`` and the one reason is ``secret``: that is waived (the hash then
+    includes ``waived`` and the sorted ``secret_names``, names only), and the reasons still list it.
+
     A model node's identity comes from ``model_task``, the job the run is submitted with, and
-    ``model_secrets`` says whether that model takes a secret."""
+    ``model_secrets`` says whether that model takes a secret (``model_secret_names`` its names)."""
+    policies = policies or {}
     read = read or fingerprint
     graph, flow = plan_json["graph"], plan_json["flow"]
     defined = {parameter["name"]: parameter for parameter in plan_json.get("parameters") or []}
@@ -376,14 +468,16 @@ def node_identities(
         return seen[url]
 
     edits = edited_outputs(plan_json)
-    identities: dict[str, str] = {}
+    identities: dict[str, tuple[str, frozenset[str]]] = {}
     for node in graph["nodes"]:
         key = node["key"]
         if node.get("kind") == "model":
-            identities[key] = model_identity(node, model_task, fingerprinted, binds_secrets=model_secrets)
+            identities[key] = model_identity(
+                node, model_task, fingerprinted, binds_secrets=model_secrets, policy=policies.get(key),
+                secret_names=model_secret_names)
             continue
         steps = [step for step in plan_json["steps"] if step.get("node_key") == key]
-        complete = True
+        reasons: set[str] = set()
         inputs: list[dict[str, Any]] = []
         for item in flow.get("inputs") or []:
             if item.get("node") != key:
@@ -397,12 +491,14 @@ def node_identities(
                 files = [{"name": resource.get("name"), "url": resource.get("url"),
                           "fingerprint": fingerprinted(resource.get("url"))}
                          for resource in collection.get("resources") or []]
-                complete = complete and bool(files) and all(file["fingerprint"] for file in files)
+                if not (files and all(file["fingerprint"] for file in files)):
+                    reasons.add(UNFINGERPRINTED_INPUT)
                 inputs.append({"input_id": item["input_id"], "resources": files})
                 continue
             uri = defined.get(item.get("arg"), {}).get("default")
             marked = fingerprinted(uri)
-            complete = complete and bool(marked)
+            if not marked:
+                reasons.add(UNFINGERPRINTED_INPUT)
             # The data object id is not part of the identity: the Ensemble Manager registers
             # a new data object for every plan, so the id would never match across runs. The
             # resource and its fingerprint are what identify an input.
@@ -416,30 +512,27 @@ def node_identities(
                 if edit is not None:
                     # The consumer reads the edited file, not what the source made: it depends on that
                     # file's fingerprint (and is incomplete when there is none).
-                    complete = complete and bool(edit.get("fingerprint"))
+                    if not edit.get("fingerprint"):
+                        reasons.add(UNFINGERPRINTED_INPUT)
                     upstream.append({**target, "output": link["from"]["output"],
                                      "identity": f"edit:{edit.get('fingerprint') or ''}"})
                     continue
-                source = identities[link["from"]["node"]]
-                complete = complete and not source.startswith(INCOMPLETE)
+                source = identities[link["from"]["node"]][0]
+                if source.startswith(INCOMPLETE):
+                    reasons.add(UPSTREAM_INCOMPLETE)
                 upstream.append({**target, "output": link["from"]["output"], "identity": source})
-        # An app step with no pinned version runs whatever the latest is at run time.
-        complete = complete and not any(
-            step.get("tapis_app_id") and not step.get("app_version") and not any(
-                piece.get("approved_app_digest") for piece in node["pieces"] if isinstance(piece, dict)
-                and piece.get("tapis_app_id") == step["tapis_app_id"])
-            for step in steps)
-        # Used with a secret, or publishing: neither is captured by what is hashed here.
-        complete = complete and not any(
-            step.get("secrets") or str(step.get("transform_type") or "").lower() == tapis.PUBLISH_STEP_TYPE
-            for step in steps)
+        # An app step with no pinned version runs whatever the latest is at run time; a step used with a
+        # secret, or publishing, makes what neither is captured by what is hashed here.
+        reasons |= static_reasons(node, steps)
+        waiver = _waiver(policies.get(key), reasons, secret_names(steps))
         digest = _hash({
             "flow": node["row_sha256"], "pieces": node["pieces"], "inputs": sorted(inputs, key=lambda i: i["input_id"]),
             "sources": [hashlib.sha256(str(step["python_source"]).encode()).hexdigest()
                         for step in steps if step.get("python_source")],
             "settings": _node_settings(plan_json, key, steps, resolved),
-            "upstream": sorted(upstream, key=lambda u: (u.get("input") or "", u.get("setting") or "", u["output"], u["identity"]))})
-        identities[key] = digest if complete else INCOMPLETE + digest
+            "upstream": sorted(upstream, key=lambda u: (u.get("input") or "", u.get("setting") or "", u["output"], u["identity"])),
+            **waiver})
+        identities[key] = (digest if reasons <= set(waiver.get("waived") or ()) else INCOMPLETE + digest), frozenset(reasons)
     return identities
 
 
@@ -497,9 +590,11 @@ def _consumers_wired(plan_json: dict[str, Any], key: str) -> bool:
 
 async def decide(
     h, plan_json: dict[str, Any], identities: dict[str, str], *, force_fresh: set[str], caller: str,
-    verify: Callable[[str], Awaitable[bool]], now: datetime | None = None,
+    verify: Callable[[str], Awaitable[bool]], now: datetime | None = None, waived: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, dict[str, Any]]:
-    """The nodes to take from earlier runs, by key: ``{run_id, node_key, completed_at, outputs, age_seconds}``.
+    """The nodes to take from earlier runs, by key: ``{run_id, node_key, completed_at, outputs, age_seconds,
+    reason}``. ``reason`` is ``policy`` for a node whose identity had a secret waived by its policy
+    (``waived``) and ``identical`` for the rest.
 
     A candidate is a completed node of an ended run of this adapter, planned by the same person
     for the same thread, with the same identity, which was not named in ``force_fresh`` and whose
@@ -538,7 +633,8 @@ async def decide(
                 continue
             ended = run.get("completed_at") or row.get("updated_at")
             reused[key] = {"run_id": row["run_id"], "node_key": key, "completed_at": ended, "outputs": outputs,
-                           "outputs_json": row.get("outputs_json"), "age_seconds": _age(ended, now)}
+                           "outputs_json": row.get("outputs_json"), "age_seconds": _age(ended, now),
+                           "reason": "policy" if key in waived else "identical"}
             break
     return reused
 
@@ -600,10 +696,22 @@ def reduce_plan(plan_json: dict[str, Any], reused: dict[str, dict[str, Any]]) ->
 
 async def load_reused(h, run_id: str) -> dict[str, dict[str, Any]]:
     """The ``graph_run_node`` rows of a run's reused nodes, by key, each with the time the run
-    it came from ended (``reused_from_completed_at``). Empty when the run reused nothing."""
+    it came from ended (``reused_from_completed_at``) and, from the run's ``graph.node.reused``
+    provenance events, why it was reused (``reuse_reason``) and how old the earlier result was
+    (``reuse_age_seconds``). Empty when the run reused nothing."""
     rows = (await h.execute(GRAPH_REUSED_NODES, {"run": run_id}))["adapter_graph_run_node"]
     if not rows:
         return {}
     ended = {run["id"]: run.get("completed_at") for run in (await h.execute(
         GRAPH_REUSED_FROM_RUNS, {"ids": sorted({str(row["reused_from_run_id"]) for row in rows})}))["adapter_workflow_run"]}
-    return {row["node_key"]: {**row, "reused_from_completed_at": ended.get(row.get("reused_from_run_id"))} for row in rows}
+    noted: dict[str, dict[str, Any]] = {}
+    try:
+        for event in (await h.execute(GRAPH_REUSED_EVENTS, {"run": run_id}))["adapter_provenance_event"]:
+            payload = event.get("payload_json") or {}
+            noted[str(payload.get("node"))] = payload
+    except Exception:  # noqa: BLE001 — the reason is a convenience; the reuse itself is in the node rows
+        noted = {}
+    return {row["node_key"]: {**row, "reused_from_completed_at": ended.get(row.get("reused_from_run_id")),
+                              "reuse_reason": noted.get(row["node_key"], {}).get("reuse_reason"),
+                              "reuse_age_seconds": noted.get(row["node_key"], {}).get("age_seconds")}
+            for row in rows}

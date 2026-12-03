@@ -3974,6 +3974,10 @@ async def _graph_static_problems(
             nodes=model_keys))
     steps = 0
     for node in body.nodes:
+        if node.reuse_policy is not None and node.reuse_policy not in graph_reuse.POLICIES:
+            problems.append(_graph_problem(
+                "GRAPH_REUSE_POLICY_INVALID",
+                f"reuse_policy is one of {', '.join(graph_reuse.POLICIES)}, not {node.reuse_policy!r}", node=node.key))
         if node.kind not in ("flow", "model"):
             problems.append(_graph_problem(
                 "GRAPH_NODE_KIND_UNSUPPORTED",
@@ -4202,6 +4206,41 @@ async def _describe_edit_origins(
             edit["stale"] = True
 
 
+def graph_sends_data(plan_json: dict[str, Any]) -> list[dict[str, Any]]:
+    """What the steps of each node send out, for every node: ``{node, service, what, step}`` with the
+    step's number in the graph. Read from the plan's steps, so a submit reads what the planner showed."""
+    return [{"node": step["node_key"], "service": item["service"], "what": item["what"], "step": item["step"]}
+            for step in plan_json.get("steps") or [] if isinstance(step, dict) and step.get("node_key")
+            for item in step_secrets.sends_data_summary([step])]
+
+
+async def _graph_reuse_and_sends_data(h, plan_json: dict[str, Any]) -> dict[str, Any]:
+    """The plan's ``graph`` record as the plan response shows it: each node with its ``reuse`` block
+    (``policy``, ``default``, and the static ``reasons`` an identity would be incomplete: secret,
+    publishes, unpinned_app; the fingerprint reasons are known at submit) and the ``unaccepted`` list of
+    what it sends (``sends_data``), and the graph's flat ``sends_data`` list. The stored plan is not changed."""
+    graph = plan_json["graph"]
+    sends = graph_sends_data(plan_json)
+    nodes = []
+    for record in graph["nodes"]:
+        key = record["key"]
+        if record.get("kind") == "model":
+            try:
+                reasons = {graph_reuse.SECRET} if secrets_store.parse_declarations(
+                    await secrets_store.fetch_configuration(h, record["configuration_id"])) else set()
+            except Exception:  # noqa: BLE001 — a declaration that cannot be read counts as a secret (fail closed)
+                reasons = {graph_reuse.SECRET}
+        else:
+            reasons = graph_reuse.static_reasons(record, [step for step in plan_json["steps"] if step.get("node_key") == key])
+        default = graph_reuse.default_policy(reasons)
+        nodes.append({**record,
+                      "reuse": {"policy": record.get("reuse_policy") or default, "default": default,
+                                "reasons": sorted(reasons)},
+                      "unaccepted": {"sends_data": [{name: item[name] for name in ("service", "what", "step")}
+                                                    for item in sends if item["node"] == key]}})
+    return {**graph, "nodes": nodes, "sends_data": sends}
+
+
 @app.post("/plans/graph", tags=["Core: Planning"])
 async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Header(None)):
     """Plan a graph of flows, linked output to input, as ONE plan: one Tapis Workflows pipeline.
@@ -4363,9 +4402,11 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
             records.append({
                 "key": key, "kind": "model", "configuration_id": models[key]["configuration_id"],
                 "task_id": tapis.MODEL_NODE_TASK_ID,
-                "output_index": output_index, "outputs": models[key]["outputs"]})
+                "output_index": output_index, "outputs": models[key]["outputs"],
+                **({"reuse_policy": nodes[key].reuse_policy} if nodes[key].reuse_policy else {})})
             identity.append({"key": key, "kind": "model", "configuration_id": models[key]["configuration_id"],
-                             "output_index": output_index, "outputs": models[key]["outputs"]})
+                             "output_index": output_index, "outputs": models[key]["outputs"],
+                             **({"reuse_policy": nodes[key].reuse_policy} if nodes[key].reuse_policy else {})})
             continue
         node_flow = planned[key].plan_json["flow"]
         node_settings = graph_plan.settings_of(plan_json, key, shared_given[key])
@@ -4380,9 +4421,11 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
             **({"name": flows[key].get("name") or flows[key].get("label")}
                if flows[key].get("name") or flows[key].get("label") else {}),
             "row_sha256": node_flow["row_sha256"], "step_range": [min(numbers[key].values()), max(numbers[key].values())],
-            "settings": node_settings, "inputs": inputs, "pieces": node_flow["pieces"]})
+            "settings": node_settings, "inputs": inputs, "pieces": node_flow["pieces"],
+            **({"reuse_policy": nodes[key].reuse_policy} if nodes[key].reuse_policy else {})})
         identity.append({
             "key": key, "flow_id": nodes[key].flow_id, "row_sha256": node_flow["row_sha256"],
+            **({"reuse_policy": nodes[key].reuse_policy} if nodes[key].reuse_policy else {}),
             "inputs": {item["input_id"]: {"data_object_id": item.get("data_object_id"),
                                           "resource_uri": item.get("resource_uri")}
                        for item in inputs if "data_object_id" in item},
@@ -4404,7 +4447,7 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
     plan_json.update(await _flow_secret_plan(plan_json["steps"], caller))
     if edit_records:
         await _describe_edit_origins(h, body, plan_json, bearer, caller)
-    shown = {**plan_json["graph"], "problems": []}
+    shown = {**await _graph_reuse_and_sends_data(h, plan_json), "problems": []}
     if body.check_only:
         return {"status": "ok", "plan_id": None, "plan_json": plan_json, "graph": shown}
     created = (await h.execute(INSERT_PLAN, {"obj": {
@@ -5719,16 +5762,21 @@ def _bind_edit_urls(service_args: dict[str, Any], plan_json: dict[str, Any]) -> 
         service_args[argument] = edit["url"]
 
 
-async def _model_takes_secrets(h, task: dict[str, Any], configuration_id: str) -> bool:
-    """Whether a graph's model job takes a secret, which an identity does not capture: the descriptor's
-    ``required_secrets`` hint, or any secret the catalog declares for the configuration. Fails closed:
-    a declaration that cannot be read counts as one."""
-    if task.get("required_secrets"):
-        return True
+async def _model_secret_names(h, task: dict[str, Any], configuration_id: str) -> list[str] | None:
+    """The names of the secrets a graph's model job takes, which an identity does not capture: the
+    descriptor's ``required_secrets`` hint and any secret the catalog declares for the configuration.
+    An empty list means none. None means the declaration cannot be read: that counts as a secret
+    (fail closed) with no names to record, so a policy cannot waive it."""
+    hinted = {str(item.get("name")) for item in task.get("required_secrets") or [] if isinstance(item, dict)} \
+        if isinstance(task.get("required_secrets"), list) else set()
+    if task.get("required_secrets") and not hinted:
+        return None
     try:
-        return bool(secrets_store.parse_declarations(await secrets_store.fetch_configuration(h, configuration_id)))
+        declared = {item.name for item in secrets_store.parse_declarations(
+            await secrets_store.fetch_configuration(h, configuration_id))}
     except Exception:  # noqa: BLE001
-        return True
+        return None
+    return sorted(hinted | declared)
 
 
 async def _reuse_completed_nodes(
@@ -5737,26 +5785,41 @@ async def _reuse_completed_nodes(
     """For a submit of a graph plan: each node's identity as of now, and the nodes an earlier run
     completed that this run takes from it (see graph_reuse). Returns the plan this run is built
     from (without the reused nodes), the identities, and the reused nodes by key. A client names
-    no identity: the server computes and writes it. With every node reused there is nothing to run."""
+    no identity: the server computes and writes it. With every node reused there is nothing to run.
+
+    A node's reuse policy applies here: ``always_rerun`` (its own, or the default of a node that
+    uses a secret) runs it as ``force_fresh`` does, its identity still written; an explicit
+    ``if_identical`` on a node whose one reason is a secret waives it (the identity is complete and the
+    reuse says ``policy``). The first run after that switch runs the node, since the earlier rows hold
+    an ``incomplete:`` identity; the next can take its result."""
     plan_json = plan.get("plan_json") or {}
     if not settings.graph_reuse_enabled:
         return plan, {}, {}
     resolved = _validate_plan_args(plan_json, dict(body.args), token, require_required=False)
     identities: dict[str, str] = {}
     try:
-        model = next((node for node in plan_json["graph"]["nodes"] if node.get("kind") == "model"), None)
-        model_secrets = bool(model and body.model_task is not None and await _model_takes_secrets(
-            h, body.model_task, str(model["configuration_id"])))
-        identities = await run_in_threadpool(
-            graph_reuse.node_identities, plan_json, resolved, token,
-            model_task=body.model_task, model_secrets=model_secrets)
+        nodes = plan_json["graph"]["nodes"]
+        model = next((node for node in nodes if node.get("kind") == "model"), None)
+        model_names = await _model_secret_names(h, body.model_task, str(model["configuration_id"])) \
+            if model and body.model_task is not None else []
+        details = await run_in_threadpool(
+            graph_reuse.node_identity_details, plan_json, resolved, token,
+            model_task=body.model_task, model_secrets=model_names is None or bool(model_names),
+            policies={node["key"]: node["reuse_policy"] for node in nodes if node.get("reuse_policy")},
+            model_secret_names=model_names)
+        identities = {key: identity for key, (identity, _) in details.items()}
+        # A node's policy is its own, else the default its reasons give; "always_rerun" runs it.
+        rerun = {node["key"] for node in nodes
+                 if (node.get("reuse_policy") or graph_reuse.default_policy(details[node["key"]][1])) == graph_reuse.ALWAYS_RERUN}
+        waived = {key for key, (identity, reasons) in details.items()
+                  if graph_reuse.SECRET in reasons and not identity.startswith(graph_reuse.INCOMPLETE)}
 
         async def exists(location: str) -> bool:
             return await run_in_threadpool(graph_reuse.stat_location, token, location) is not None
 
         reused = await graph_reuse.decide(
-            h, plan_json, identities, force_fresh=set(body.force_fresh), caller=str(plan_json.get("planned_by")),
-            verify=exists)
+            h, plan_json, identities, force_fresh=set(body.force_fresh) | rerun,
+            caller=str(plan_json.get("planned_by")), verify=exists, waived=waived)
     except Exception:  # noqa: BLE001 — reuse is an optimisation: when it cannot be decided every node runs
         log.warning("graph reuse could not be decided for plan %s; every node will run",
                     plan.get("id"), exc_info=True)
@@ -5768,6 +5831,26 @@ async def _reuse_completed_nodes(
             "message": "every node is already done, with the same inputs and settings, in an earlier run; "
                        "look at that run, or name a node in force_fresh to run it again"})
     return {**plan, "plan_json": graph_reuse.reduce_plan(plan_json, reused)}, identities, reused
+
+
+def _check_graph_sends_data_accepted(
+    plan_json: dict[str, Any], body: SubmitWorkflowIn, reused: dict[str, dict[str, Any]],
+) -> None:
+    """A node that sends data to an outside service runs only when the submitter accepted that node
+    (``accepted_nodes``): the same gate as a flow author's settings, in the same response shape under
+    ``nodes[<key>].sends_data``. A node taken from an earlier run in this very run sends nothing now and
+    needs no acceptance (it was accepted when it ran)."""
+    needed: dict[str, list[dict[str, Any]]] = {}
+    for item in graph_sends_data(plan_json):
+        if item["node"] not in reused and item["node"] not in body.accepted_nodes:
+            needed.setdefault(item["node"], []).append(
+                {name: item[name] for name in ("service", "what", "step")})
+    if needed:
+        raise HTTPException(409, detail={
+            "code": "GRAPH_SETTINGS_NOT_ACCEPTED",
+            "nodes": {key: {"defaults": {}, "links": [], "sends_data": found} for key, found in needed.items()},
+            "message": "these nodes' pieces send data to an outside service; send the node in accepted_nodes "
+                       "to run it"})
 
 
 def _replayable_args(args: dict[str, Any]) -> dict[str, Any]:
@@ -5844,7 +5927,10 @@ async def submit_workflow(
         await _check_graph_submit(h, body, plan.get("plan_json") or {}, token)
         if not body.dry_run:
             # From here on this run is the plan without the nodes it takes from earlier runs.
+            graph_plan_json = plan.get("plan_json") or {}
             plan, node_identities, reused_nodes = await _reuse_completed_nodes(h, body, plan, token)
+            # After the reuse decision: a node taken from an earlier run sends nothing in this one.
+            _check_graph_sends_data_accepted(graph_plan_json, body, reused_nodes)
             if any(node.get("kind") == "model" and node["key"] in reused_nodes for node in graph_record["nodes"]):
                 # A reused model is not run: no model task, no signals, no model job.
                 body.model_task = None
@@ -6162,7 +6248,8 @@ async def submit_workflow(
         for key, found in reused_nodes.items():
             await h.execute(INSERT_PROVENANCE, {"obj": {
                 "workflow_run_id": run["id"], "event_type": "graph.node.reused",
-                "payload_json": {"node": key, "reason": "identity match", "identity_hash": node_identities[key],
+                "payload_json": {"node": key, "reason": "identity match", "reuse_reason": found["reason"],
+                                 "identity_hash": node_identities[key],
                                  "reused_from_run_id": found["run_id"], "reused_from_node_key": found["node_key"],
                                  "age_seconds": found["age_seconds"]}}})
     if stored_source_audit is not None and not body.dry_run:

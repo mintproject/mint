@@ -178,6 +178,10 @@ class GraphNodeIn(FlowPlanIn):
     # with the rest), hence optional here.
     flow_id: str | None = Field(default=None, min_length=1, max_length=500)
     configuration_id: str | None = Field(default=None, min_length=1, max_length=500)
+    # Whether an earlier identical result may stand in for this node ("if_identical") or the node always
+    # runs ("always_rerun"). Unset, a node that calls a service with the runner's secret always runs and any
+    # other node is reused when identical. Any other value is a graph problem (GRAPH_REUSE_POLICY_INVALID).
+    reuse_policy: str | None = Field(default=None, max_length=40)
 
 
 class GraphLinkEndIn(BaseModel):

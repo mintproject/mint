@@ -149,6 +149,11 @@ class InMemoryHasura:
             row for (run_id, _), row in STORE.graph_run_node.items()
             if run_id == v["run"] and row.get("status") == "reused"]}
 
+    def _op_GraphReusedEvents(self, v):
+        return {"adapter_provenance_event": [
+            e for e in STORE.provenance
+            if e.get("workflow_run_id") == v["run"] and e.get("event_type") == "graph.node.reused"]}
+
     def _op_GraphReusedFromRuns(self, v):
         return {"adapter_workflow_run": [STORE.run[i] for i in v["ids"] if i in STORE.run]}
 
