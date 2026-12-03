@@ -911,6 +911,49 @@ Dated 2026-12-03. Source of each change is named.
     single-flow poll path still trusts Tapis task status and the same defects apply there (small follow-up).
   - Links are created through `PUT /v1/threads/{id}/graph`; the UI draws them and runs the graph but does not edit
     them (as planned for Phase 1).
+- 2026-12-03, review of 1a/1b (QA/QC and security, both read-only; adapter 1757 / EM 668 / UI 1783 tests confirmed
+  by the reviewer). Verdict: fit for a draft PR after one fix round, not for merge. Findings and what is done about
+  each (fix round on the same branch):
+  - **Acceptance bypass (security high, also pre-existing for single flows):** a setting counted as "sent" when its
+    name was a key in `args`, whatever the value, and an empty or null value was then replaced by the author's
+    default, so per-node acceptance could be skipped. Fixed: a name counts as sent only with a non-empty value;
+    negative tests for `""`, `None` and `{"value": ""}` on flow and graph plans.
+  - **Shared-name arguments (security medium, QA bug):** run-wide names (`start_date`, `end_date`, `allocation`,
+    `lat`, `lon`, publish parameters, managed and credential arguments, `flow_staging_uri`) stay unprefixed; a flow
+    default on such a name had no node to accept it, two nodes' defaults on one merged silently, and the Ensemble
+    Manager prefixed every thread value so a date-bound flow failed with `UNKNOWN_PARAMETERS`. Fixed: the adapter
+    records which node gave each shared default, refuses conflicting defaults (`GRAPH_SHARED_SETTING_CONFLICT`),
+    shows them under the node for acceptance and in the digest, and publishes `plan_json.graph.shared_arguments`;
+    the Ensemble Manager sends thread values for those names unprefixed and refuses conflicting values.
+  - **Stored-source pieces could not be graph nodes (QA bug):** the pipeline builder allowed only unprefixed declared
+    setting names, so any stored-source piece with a setting failed with `GRAPH_DOES_NOT_BUILD`. Fixed: the prefixed
+    form of each declared name is allowed for a node step. Tests add an approved stored-source piece, a secret-using
+    piece and an app piece inside graph nodes. Approval hashes, pins and secret checks read the catalog spec, not the
+    rewritten step, so no approved piece looked unapproved (verified by the reviewer).
+  - **Skipped nodes held the lock forever (QA bug, the main failure path):** the Ensemble Manager closed only
+    completed, failed and cancelled nodes, so after an upstream failure the skipped node kept the run open and the
+    thread locked. Fixed: skipped nodes close as failed ("upstream node failed"), the node's `message` is kept, and a
+    terminal adapter run closes every unfiled node.
+  - **Planner must be the submitter at the adapter (security medium):** only the Ensemble Manager enforced it.
+    Fixed: `GRAPH_PLAN_NOT_YOURS` at the adapter.
+  - **Digest echoed and pieces not re-hashed (security medium):** the mismatch error returned the correct digest, and
+    a piece change after plan was not seen by the flow-row check. Fixed: no echo; pieces re-resolved at submit and a
+    difference is `GRAPH_CHANGED_SINCE_PLAN`.
+  - **Report line could override a Tapis failure (security medium, QA risk):** fixed: a report never overrides
+    `failed`/`cancelled`. Confining reported locations to the node's folder is not possible for app pieces (their
+    outputs live in the job archive); locations are held to `tapis://` on an allow-listed system
+    (`graph_output_tapis_systems`, empty = any, the default) and 2b's reuse verifies them with the runner's token.
+  - **Snapshot not compared to the plan at submit (security, QA, spec D):** fixed in the Ensemble Manager
+    (`GRAPH_CHANGED_SINCE_PLAN` when the saved nodes or links differ), with the saved snapshot validated at plan and
+    submit (a writer can write `thread.graph_json` directly through Hasura).
+  - **Resubmit after a refusal was a no-op (QA risk):** the run record inserted before dispatch made a second
+    submit of the same plan return the failed record. Fixed so a pre-dispatch refusal leaves the plan resubmittable.
+  - **Graph lock is check-then-insert (security medium): accepted as best effort for Phase 1**, documented at the
+    lock; a partial unique index on open graph runs per thread is the follow-up.
+  - **Not fixed, recorded:** Hasura row-permission tests for `graph_json` and `graph_run_node` (E4 negatives) do not
+    exist offline; thread readers can drive reconcile writes through `GET /graph/runs/{id}` as they can for flow
+    runs today; `output_handoff` is visible to thread readers as flow run records are; the UI shows catalog output
+    labels on links, which may not match the flow's own output names (cosmetic).
 - 2026-12-03, Phase 0 gate (e) token coverage — **fits the common case, not the tail; one config change closes the gap.**
   From the last 300 finished Tapis jobs of this account (2026-08-24 to 2026-12-03, ls6, GPU and CPU queues mixed;
   the Jobs list does not carry the queue name): queue wait p50 0.2 h, p90 12 h, max 45 h; created→ended p90 16 h,
