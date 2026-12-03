@@ -7,8 +7,13 @@ import {
   useUpdateThreadMutation,
   useInsertThreadProvenanceMutation,
 } from '@/graphql/generated/modeling';
+import {
+  StandardVariableCombobox,
+  type StandardVariableOption,
+} from '@/components/autocomplete/StandardVariableCombobox';
 import { useAuth } from '@/lib/auth/useAuth';
 import { useToast } from '@/components/ui/use-toast';
+import { recommendProblemStatement } from '@/lib/modeling/problemStatementRecommendations';
 import { StepShell } from './StepShell';
 import {
   SpatialScopeMap,
@@ -24,6 +29,21 @@ interface FramingStepProps {
   onBack?: () => void;
   spatialSelection?: SpatialSelection | null;
   onSpatialSelectionChange?: (selection: SpatialSelection | null) => void;
+  /** The parent task's name, a hint for ranking outcomes. */
+  taskName?: string | null;
+  /** A plain model (not a flow) is on the sub-task, so a driver means something. */
+  hasPlainModel?: boolean;
+}
+
+/**
+ * Build a minimal option from what the thread stores.
+ *
+ * The stored id is a standard variable URI (#106), unreadable in the combobox trigger, so the
+ * label carried by the relationship is used when there is one.
+ */
+function optionFromId(id?: string | null, label?: string | null): StandardVariableOption | null {
+  if (!id) return null;
+  return { id, label: label || id, description: null };
 }
 
 function fmtDate(iso?: string | null): string {
@@ -38,6 +58,8 @@ export function FramingStep({
   onBack,
   spatialSelection,
   onSpatialSelectionChange,
+  taskName,
+  hasPlainModel = false,
 }: FramingStepProps) {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -50,6 +72,78 @@ export function FramingStep({
   const [startDate, setStartDate] = useState(fmtDate(thread.start_date));
   const [endDate, setEndDate] = useState(fmtDate(thread.end_date));
   const [saving, setSaving] = useState(false);
+  const [outcome, setOutcome] = useState<StandardVariableOption | null>(
+    optionFromId(thread.response_variable_id, thread.response_variable?.label),
+  );
+  const [driver, setDriver] = useState<StandardVariableOption | null>(
+    optionFromId(thread.driving_variable_id, thread.driving_variable?.label),
+  );
+  const [recommendedOutcomeIds, setRecommendedOutcomeIds] = useState<string[]>([]);
+  // A driver only matters to a plain model; one already saved stays visible.
+  const showDriver = hasPlainModel || Boolean(thread.driving_variable_id);
+
+  const taskContext = taskName?.trim() || '';
+  // The saved goal, not the field being typed, so typing does not refetch on every key.
+  const goalContext = thread.name?.trim() || '';
+  const recommendationTitle = taskContext || goalContext;
+
+  useEffect(() => {
+    if (!recommendationTitle) {
+      setRecommendedOutcomeIds([]);
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    void recommendProblemStatement(
+      {
+        title: recommendationTitle,
+        description: goalContext || taskContext,
+        goals: goalContext ? [goalContext] : [],
+        // Outcomes are not filtered by region: an adapter-produced outcome may have no
+        // direct region link and still be a valid output for a model there.
+        region_id: null,
+        start_date: thread.start_date,
+        end_date: thread.end_date,
+        ...(thread.region_id
+          ? {
+              spatial_conditions: {
+                spatial_scope_type: 'custom',
+                spatial_scope_id: thread.region_id,
+                spatial_resolution: 'region',
+              },
+            }
+          : {}),
+        limit: 10,
+      },
+      { signal: controller.signal },
+    )
+      .then((response) => {
+        if (active) setRecommendedOutcomeIds(response.results.svo.map((item) => item.id));
+      })
+      .catch(() => {
+        // The ranking is a hint; the full catalog stays usable.
+        if (active) setRecommendedOutcomeIds([]);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [
+    goalContext,
+    recommendationTitle,
+    taskContext,
+    thread.end_date,
+    thread.region_id,
+    thread.start_date,
+  ]);
+
+  const selectedModelConfigurationIds = useMemo(
+    () =>
+      (thread.thread_models ?? [])
+        .map((model) => model.modelcatalog_configuration_id)
+        .filter((id): id is string => Boolean(id)),
+    [thread.thread_models],
+  );
 
   useEffect(() => {
     setName(thread.name ?? '');
@@ -57,6 +151,8 @@ export function FramingStep({
     setRegionId(thread.region_id ?? '');
     setStartDate(fmtDate(thread.start_date));
     setEndDate(fmtDate(thread.end_date));
+    setOutcome(optionFromId(thread.response_variable_id, thread.response_variable?.label));
+    setDriver(optionFromId(thread.driving_variable_id, thread.driving_variable?.label));
   }, [thread]);
 
   const [updateThread] = useUpdateThreadMutation();
@@ -81,8 +177,8 @@ export function FramingStep({
           startDate: datesOn ? startDate : thread.start_date,
           endDate: datesOn ? endDate : thread.end_date,
           regionId: regionOn && regionId ? regionId : null,
-          drivingVariableId: thread.driving_variable_id ?? null,
-          responseVariableId: thread.response_variable_id ?? null,
+          drivingVariableId: driver?.id ?? null,
+          responseVariableId: outcome?.id ?? null,
         },
       });
       if (user?.username) {
@@ -104,7 +200,7 @@ export function FramingStep({
   return (
     <StepShell
       title="Framing"
-      description="Set the scope of this sub-task. The region and time period you set here narrow the datasets available later."
+      description="Set the scope of this sub-task. The outcome narrows the models; the region and time period narrow the datasets."
       canContinue={canContinue && !saving}
       continueHint={goalSet ? undefined : 'A goal name is required'}
       continueLabel={saving ? 'Saving…' : 'Continue'}
@@ -127,6 +223,58 @@ export function FramingStep({
             className="rounded border border-gray-300 px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-blue-500"
           />
         </div>
+
+        <section className="space-y-2" data-testid="framing-outcome">
+          <div>
+            <label htmlFor="response-variable" className="font-semibold">
+              Outcome <span className="font-normal text-muted-foreground">(optional)</span>
+            </label>
+            <p className="mt-1 text-xs text-muted-foreground">
+              What the run should produce. When set, Build the run shows the models that produce it
+              first.
+            </p>
+          </div>
+          <StandardVariableCombobox
+            id="response-variable"
+            value={outcome}
+            onChange={setOutcome}
+            disabled={readOnly}
+            placeholder="Choose an outcome…"
+            scope="indicator"
+            scopeLabel="a model produces"
+            preferredIds={recommendedOutcomeIds}
+          />
+          {outcome && (
+            <p className="text-xs text-muted-foreground" role="status">
+              Build the run lists the models that produce <strong>{outcome.label}</strong> first.
+            </p>
+          )}
+        </section>
+
+        {showDriver && (
+          <section className="space-y-2" data-testid="framing-driver">
+            <div>
+              <label htmlFor="driving-variable" className="font-semibold">
+                Driver <span className="font-normal text-muted-foreground">(optional)</span>
+              </label>
+              <p className="mt-1 text-xs text-muted-foreground">
+                An input you might vary later. It marks the input; it does not narrow the models.
+              </p>
+            </div>
+            <StandardVariableCombobox
+              id="driving-variable"
+              value={driver}
+              onChange={setDriver}
+              disabled={readOnly}
+              placeholder="Choose a possible driver…"
+              scope="driver"
+              scopeLabel={outcome ? 'possible upstream drivers' : 'a model uses or adjusts'}
+              driverOutcomeId={outcome?.id}
+              driverOutcomeLabel={outcome?.label}
+              driverConfigurationIds={selectedModelConfigurationIds}
+            />
+          </section>
+        )}
 
         <fieldset className="space-y-4 rounded border p-3">
           <legend className="px-1 text-xs font-medium text-gray-500">

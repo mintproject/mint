@@ -321,10 +321,11 @@ describe('MintThread', () => {
     await waitFor(() => expect(screen.getByTestId('rail-step-framing')).toBeInTheDocument(), {
       timeout: 3000,
     });
-    expect(screen.getByTestId('rail-step-variables')).toBeInTheDocument();
     expect(screen.getByTestId('rail-step-models')).toBeInTheDocument();
     expect(screen.getByTestId('rail-step-datasets')).toBeInTheDocument();
-    expect(screen.getByTestId('rail-step-summary')).toBeInTheDocument();
+    expect(screen.getByTestId('rail-step-review')).toBeInTheDocument();
+    expect(screen.getByTestId('rail-step-runs')).toBeInTheDocument();
+    expect(screen.queryByTestId('rail-step-summary')).not.toBeInTheDocument();
     // The stand-alone page keeps the rail column.
     expect(
       screen.getByRole('complementary', { name: 'Sub-task step navigation' }),
@@ -391,7 +392,7 @@ describe('MintThread', () => {
   it('marks Datasets done once a binding exists in the database', async () => {
     renderMintThread([getThreadWithModelMock, executionMock, regionsMock, modelTreeMock]);
     const datasets = await screen.findByTestId('rail-step-datasets');
-    await waitFor(() => expect(datasets).toHaveTextContent(/all inputs assigned/i), {
+    await waitFor(() => expect(datasets).toHaveTextContent(/all inputs have data/i), {
       timeout: 3000,
     });
   });
@@ -408,7 +409,7 @@ describe('MintThread', () => {
     try {
       renderMintThread([getThreadWithModelMock, executionFinishedMock, regionsMock, modelTreeMock]);
 
-      const resultsStep = await screen.findByTestId('rail-step-results');
+      const resultsStep = await screen.findByTestId('rail-step-runs');
       await waitFor(() => expect(resultsStep).not.toBeDisabled(), { timeout: 3000 });
       resultsStep.click();
 

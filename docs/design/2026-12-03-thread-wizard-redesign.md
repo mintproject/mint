@@ -581,6 +581,16 @@ Each question has a proposed default; the spec is written to that default.
 - The gaps filter moved from the Ensemble Manager to the adapter. The adapter's `main.py:4264-4304` stops checking past a node that has an unbound input.
 - Added terms, goals and non-goals, the Review & run variants, the Phase 1 step order, acceptance criteria, and the Appendix method.
 
+**Deviations made while building (2026-12-03):**
+
+- `Checkbox` wraps the native input, not Radix, to avoid a new dependency.
+- `FlowSettingsDialog` stays, for a per-model flow run on a sub-task without a Run map. Graph runs accept inline.
+- The map's reuse select no longer shows the plan's reasons. They appear in Review & run after Prepare run, where a plan exists.
+- Nothing stores the wizard's step position (it always opens on Framing), so "a saved `summary` maps to `review`" has nothing to migrate. The `variables`, `results` and `summary` ids are removed outright.
+- Settings stays locked until every input has data, as today. Review & run opens once a model is chosen, because it lists what is missing itself.
+- After a per-model send from Review & run, the page moves to Monitor & results, as it does for a graph run. A declined acceptance stays on Review & run.
+- `MintSummary` is no longer rendered. The file is left for the Clean up phase.
+
 ## User feedback / decisions
 
 - 2026-12-03: "I think the UI UX from the part is still really confusing. We can skip parts to start a job. Lets audit the whole problem formulation and identify some best practices that we are missing and the flow."

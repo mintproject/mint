@@ -1050,7 +1050,7 @@ interface MintRunsProps {
   ) => Promise<void>;
   currentUsername?: string;
   workflowCancelling?: Record<string, boolean>;
-  onContinue: () => void;
+  onContinue?: () => void;
   onFetchRuns: (modelId: string, page: number, pageSize: number) => void;
   onSubmitRuns: (
     modelId: string,
@@ -2070,7 +2070,7 @@ export function MintRuns({
       </ul>
 
       {/* Continue button */}
-      {allDone && (
+      {allDone && onContinue && (
         <div className="mt-4 flex justify-end">
           <button
             type="button"

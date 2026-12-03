@@ -560,8 +560,8 @@ export function ModelsStep({
 
   return (
     <StepShell
-      title="Models"
-      description="Choose one or more calibrated models. Each card shows what it produces and which inputs can become drivers and datasets."
+      title="Build the run"
+      description="Choose the models, then link outputs to inputs on the Run map. Nothing runs from this step: the run starts on Review & run."
       canContinue={canContinue}
       continueHint={
         incompatibleSelectedRows.length > 0

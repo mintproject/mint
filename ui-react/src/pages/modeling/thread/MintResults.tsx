@@ -136,7 +136,7 @@ interface MintResultsProps {
     localex?: { datadir?: string; dataurl?: string };
     wings?: { datadir?: string; dataurl?: string };
   };
-  onContinue: () => void;
+  onContinue?: () => void;
   onFetchRuns: (modelId: string, page: number, pageSize: number) => void;
   onIngestResults?: (modelId: string) => void;
   onPublishResults?: (modelId: string) => Promise<void>;
@@ -691,16 +691,18 @@ export function MintResults({
       )}
 
       {/* Footer continue button */}
-      <div className="mt-4 flex justify-end">
-        <button
-          type="button"
-          data-testid="results-continue-btn"
-          onClick={onContinue}
-          className="rounded bg-blue-600 px-4 py-2 text-sm text-white hover:bg-blue-700"
-        >
-          Continue
-        </button>
-      </div>
+      {onContinue && (
+        <div className="mt-4 flex justify-end">
+          <button
+            type="button"
+            data-testid="results-continue-btn"
+            onClick={onContinue}
+            className="rounded bg-blue-600 px-4 py-2 text-sm text-white hover:bg-blue-700"
+          >
+            Continue
+          </button>
+        </div>
+      )}
     </div>
   );
 }

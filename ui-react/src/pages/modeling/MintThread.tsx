@@ -76,7 +76,6 @@ import { cn } from '@/lib/utils';
 
 import { FlowSettingsDialog, type FlowRunGate } from './thread/FlowSettingsDialog';
 import { FlowSettingsMissingError, missingFlowSettings } from '@/lib/flow-errors';
-import { MintSummary } from './thread/MintSummary';
 import { MintParameters } from './thread/MintParameters';
 import type { PublishRequest } from '@/lib/publish-outputs';
 import type { SpatialSelection } from './thread/SpatialScopeMap';
@@ -89,7 +88,7 @@ import { WizardRail, type ThreadStepNav } from './thread/wizard/WizardRail';
 import { deriveStepStates } from './thread/wizard/deriveStepStates';
 import { WIZARD_STEPS, type WizardStepId } from './thread/wizard/types';
 import { FramingStep } from './thread/wizard/FramingStep';
-import { VariablesStep } from './thread/wizard/VariablesStep';
+import { StepShell } from './thread/wizard/StepShell';
 import { ModelsStep } from './thread/wizard/ModelsStep';
 import { DatasetsStep } from './thread/wizard/DatasetsStep';
 import { ReviewRunStep } from './thread/wizard/ReviewRunStep';
@@ -1252,6 +1251,10 @@ export function MintThread({
       ),
   });
 
+  // Results and runs share one step: a result's "open runs" scrolls to them.
+  const scrollToRuns = () =>
+    document.getElementById('monitor-runs')?.scrollIntoView({ behavior: 'smooth' });
+
   function renderStep() {
     switch (currentSection) {
       case 'framing':
@@ -1262,16 +1265,8 @@ export function MintThread({
             onContinue={goNext}
             spatialSelection={spatialSelection}
             onSpatialSelectionChange={setSpatialSelection}
-          />
-        );
-      case 'variables':
-        return (
-          <VariablesStep
-            thread={thread!}
             taskName={taskName}
-            onUpdated={() => void handleThreadUpdated()}
-            onContinue={goNext}
-            onBack={goBack}
+            hasPlainModel={Object.values(execData.models).some((model) => !model.isFlow)}
           />
         );
       case 'models':
@@ -1281,7 +1276,7 @@ export function MintThread({
             onUpdated={() => void handleThreadUpdated()}
             onContinue={goNext}
             onBack={goBack}
-            onEditIndicator={() => setCurrentSection('variables')}
+            onEditIndicator={() => setCurrentSection('framing')}
             regionGeometry={regionGeometry}
           />
         );
@@ -1303,18 +1298,24 @@ export function MintThread({
         );
       case 'parameters':
         return (
-          <MintParameters
-            threadData={execData}
-            canWrite={perm.write}
-            canExecute={perm.write}
-            onSave={handleSaveParameters}
-            onContinue={goNext}
-            adapterPlanError={adapterPlanError}
-            adapterPlanLoading={adapterPlansLoading}
-            spatialScopeName={thread?.region?.name ?? spatialScopeId}
-            spatialScopeId={spatialScopeId}
-            spatialSelection={spatialSelection}
-          />
+          <StepShell
+            title="Settings"
+            description="Set each model's values. Defaults are a valid starting point."
+            onBack={goBack}
+          >
+            <MintParameters
+              threadData={execData}
+              canWrite={perm.write}
+              canExecute={perm.write}
+              onSave={handleSaveParameters}
+              onContinue={goNext}
+              adapterPlanError={adapterPlanError}
+              adapterPlanLoading={adapterPlansLoading}
+              spatialScopeName={thread?.region?.name ?? spatialScopeId}
+              spatialScopeId={spatialScopeId}
+              spatialSelection={spatialSelection}
+            />
+          </StepShell>
         );
       case 'review':
         return (
@@ -1359,55 +1360,58 @@ export function MintThread({
         );
       case 'runs':
         return (
-          <MintRuns
-            mode="monitor"
-            graphModelIds={(threadGraph?.nodes ?? []).map((node) => node.model_id)}
-            onOpenReview={() => setCurrentSection('review')}
-            threadId={threadId}
-            threadData={execData}
-            executions={modelExecutions}
-            canWrite={perm.write}
-            canExecute={perm.write}
-            ensembleManagerApi={window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? ''}
-            unifiedRuns={unifiedRuns}
-            onContinue={goNext}
-            onFetchRuns={handleFetchRuns}
-            onSubmitRuns={handleSubmitRuns}
-            onRestartRuns={perm.write ? handleRestartRuns : undefined}
-            restartingModels={restartingModels}
-            onOpenFlowRun={handleOpenFlowRun}
-            onRefreshWorkflow={handleRefreshWorkflow}
-            workflowRefreshErrors={unifiedRunErrors}
-            workflowRefreshing={unifiedRunRefreshing}
-            onCancelWorkflow={handleCancelWorkflow}
-            workflowCancelling={unifiedRunCancelling}
-            onResumeWorkflow={handleResumeWorkflow}
-            currentUsername={user?.username ?? ''}
-            onPublishExecution={handlePublishExecution}
-            onOutputsChanged={handleOutputsChanged}
-            adapterPlansLoading={adapterPlansLoading}
-            adapterPlanError={adapterPlanError}
-          />
+          <StepShell
+            title="Monitor & results"
+            description="Follow the runs, then open, compare and publish what they produced."
+            onBack={goBack}
+          >
+            <div id="monitor-runs">
+              <MintRuns
+                mode="monitor"
+                graphModelIds={(threadGraph?.nodes ?? []).map((node) => node.model_id)}
+                onOpenReview={() => setCurrentSection('review')}
+                threadId={threadId}
+                threadData={execData}
+                executions={modelExecutions}
+                canWrite={perm.write}
+                canExecute={perm.write}
+                ensembleManagerApi={window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? ''}
+                unifiedRuns={unifiedRuns}
+                onFetchRuns={handleFetchRuns}
+                onSubmitRuns={handleSubmitRuns}
+                onRestartRuns={perm.write ? handleRestartRuns : undefined}
+                restartingModels={restartingModels}
+                onOpenFlowRun={handleOpenFlowRun}
+                onRefreshWorkflow={handleRefreshWorkflow}
+                workflowRefreshErrors={unifiedRunErrors}
+                workflowRefreshing={unifiedRunRefreshing}
+                onCancelWorkflow={handleCancelWorkflow}
+                workflowCancelling={unifiedRunCancelling}
+                onResumeWorkflow={handleResumeWorkflow}
+                currentUsername={user?.username ?? ''}
+                onPublishExecution={handlePublishExecution}
+                onOutputsChanged={handleOutputsChanged}
+                adapterPlansLoading={adapterPlansLoading}
+                adapterPlanError={adapterPlanError}
+              />
+            </div>
+            <div className="mt-6 border-t pt-4" data-testid="monitor-results">
+              <MintResults
+                threadData={execData}
+                executions={modelExecutions}
+                unifiedRuns={unifiedRuns}
+                canWrite={perm.write}
+                ingestionApiAvailable={false}
+                onFetchRuns={handleFetchRuns}
+                onPublishResults={handlePublishResults}
+                onPromoteOutputs={scrollToRuns}
+                onOpenRuns={scrollToRuns}
+                onRestartRuns={perm.write ? handleRestartRuns : undefined}
+                restartingModels={restartingModels}
+              />
+            </div>
+          </StepShell>
         );
-      case 'results':
-        return (
-          <MintResults
-            threadData={execData}
-            executions={modelExecutions}
-            unifiedRuns={unifiedRuns}
-            canWrite={perm.write}
-            ingestionApiAvailable={false}
-            onContinue={goNext}
-            onFetchRuns={handleFetchRuns}
-            onPublishResults={handlePublishResults}
-            onPromoteOutputs={() => setCurrentSection('runs')}
-            onOpenRuns={() => setCurrentSection('runs')}
-            onRestartRuns={perm.write ? handleRestartRuns : undefined}
-            restartingModels={restartingModels}
-          />
-        );
-      case 'summary':
-        return <MintSummary thread={thread!} />;
     }
   }
 

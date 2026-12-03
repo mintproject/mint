@@ -1121,7 +1121,7 @@ export function DatasetsStep({
 
   if (modelIds.length === 0) {
     return (
-      <StepShell title="Datasets" description="Assign a dataset to every model input.">
+      <StepShell title="Inputs" description="Assign a dataset to every model input.">
         <p className="text-sm text-orange-600">Please select model(s) first.</p>
       </StepShell>
     );
@@ -1164,7 +1164,7 @@ export function DatasetsStep({
 
   return (
     <StepShell
-      title="Datasets"
+      title="Inputs"
       description="Assign a dataset to every input, per model. Each model's assignments are independent."
       canContinue={allAssigned && !saving && perm.write}
       continueHint={continueHint}

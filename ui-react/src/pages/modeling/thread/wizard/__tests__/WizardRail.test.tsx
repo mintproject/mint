@@ -6,14 +6,11 @@ import type { StepStateMap } from '../deriveStepStates';
 
 const states: StepStateMap = {
   framing: { status: 'done', locked: false, summary: 'Flood extent · Texas Gulf' },
-  variables: { status: 'upcoming', locked: false, summary: 'No indicator' },
   models: { status: 'upcoming', locked: false, summary: 'None' },
-  datasets: { status: 'locked', locked: true, summary: 'Pending' },
-  parameters: { status: 'locked', locked: true, summary: 'Pending' },
-  review: { status: 'locked', locked: true, summary: 'Check and start' },
-  runs: { status: 'locked', locked: true, summary: 'Pending' },
-  results: { status: 'locked', locked: true, summary: 'Pending' },
-  summary: { status: 'upcoming', locked: false, summary: 'Review' },
+  datasets: { status: 'locked', locked: true, summary: 'Add a model first' },
+  parameters: { status: 'locked', locked: true, summary: 'Add a model first' },
+  review: { status: 'locked', locked: true, summary: 'Add a model first' },
+  runs: { status: 'locked', locked: true, summary: 'Start a run in Review & run' },
 };
 
 describe('WizardRail', () => {
@@ -21,7 +18,27 @@ describe('WizardRail', () => {
     render(<WizardRail states={states} currentStep="models" onSelect={vi.fn()} />);
     expect(screen.getByText('Framing')).toBeInTheDocument();
     expect(screen.getByText('Flood extent · Texas Gulf')).toBeInTheDocument();
-    expect(screen.getByText('Datasets')).toBeInTheDocument();
+    expect(screen.getByText('Inputs')).toBeInTheDocument();
+  });
+
+  it('reads the new step order', () => {
+    render(<WizardRail states={states} currentStep="models" onSelect={vi.fn()} />);
+    const labels = screen
+      .getAllByTestId(/^rail-step-/)
+      .map((row) => row.querySelector('.font-medium')?.textContent);
+    expect(labels).toEqual([
+      'Framing',
+      'Build the run',
+      'Inputs',
+      'Settings',
+      'Review & run',
+      'Monitor & results',
+    ]);
+  });
+
+  it('says why a locked step is locked', () => {
+    render(<WizardRail states={states} currentStep="models" onSelect={vi.fn()} />);
+    expect(screen.getByTestId('rail-step-runs')).toHaveTextContent('Start a run in Review & run');
   });
 
   it('marks the current step with aria-current', () => {
@@ -32,8 +49,8 @@ describe('WizardRail', () => {
   it('calls onSelect for an unlocked step', async () => {
     const onSelect = vi.fn();
     render(<WizardRail states={states} currentStep="models" onSelect={onSelect} />);
-    await userEvent.click(screen.getByTestId('rail-step-variables'));
-    expect(onSelect).toHaveBeenCalledWith('variables');
+    await userEvent.click(screen.getByTestId('rail-step-framing'));
+    expect(onSelect).toHaveBeenCalledWith('framing');
   });
 
   it('does not call onSelect for a locked step and disables it', async () => {
