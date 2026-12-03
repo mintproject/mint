@@ -57,7 +57,7 @@ if not logging.getLogger().handlers:
 
 log = logging.getLogger(__name__)
 
-from . import flow_graph, flow_propose, flow_run, flow_segments, flow_settings, gather_fetch, input_plan, ntgam, piece_authoring, publication, qaqc, run_state, run_tokens, stac, step_secrets, stored_source, tapis
+from . import app_approval, flow_graph, flow_propose, flow_run, flow_segments, flow_settings, gather_fetch, input_plan, ntgam, piece_authoring, publication, qaqc, run_state, run_tokens, stac, step_secrets, stored_source, tapis
 from . import secrets as secrets_store
 from .config import settings
 from .hasura import (
@@ -99,6 +99,7 @@ from .models import (
     ReadinessStatus,
     RegisterOutputIn,
     ResumeRunIn,
+    SpecAppApprovalIn,
     SpecApprovalIn,
     SubmitWorkflowIn,
     TransformSpecIn,
@@ -1542,6 +1543,51 @@ async def set_transform_spec_approval(body: SpecApprovalIn):
     return {"spec_id": body.spec_id, "approved": body.approved, "approved_source_sha256": sha}
 
 
+@app.put("/admin/transform-spec-app-approval", tags=["Integrations"])
+async def set_transform_spec_app_approval(body: SpecAppApprovalIn):
+    """Approve, or withdraw approval of, a Tapis app piece so that anyone may run it.
+
+    Approving names the app id and app version the admin reviewed; both must equal what the
+    piece names now (409 otherwise), and the piece must pin a version (400). The approval holds
+    only while the piece keeps that app and version. Withdrawing clears it. Either writes a
+    ``transform_spec_app_approval_set`` event.
+    """
+    from .hasura import GET_SPEC_FOR_APPROVAL_QUERY, SET_SPEC_APP_APPROVAL_MUTATION
+
+    h = get_client(None)
+    spec = (await h.execute(GET_SPEC_FOR_APPROVAL_QUERY, {"id": body.spec_id}))[
+        "adapter_transform_spec_by_pk"]
+    if not spec:
+        raise HTTPException(404, "transform spec not found")
+    app_id, version = (spec.get("tapis_app_id") if body.approved else None), None
+    if body.approved:
+        version = app_approval.app_version(spec)
+        if not app_id:
+            raise HTTPException(400, detail={
+                "code": "NO_TAPIS_APP", "message": "this piece runs no Tapis app, so it has none to approve"})
+        if not version:
+            raise HTTPException(400, detail={
+                "code": "APP_VERSION_REQUIRED",
+                "message": "this piece pins no app version; set app_version before approving it"})
+        if (body.tapis_app_id, body.app_version) != (app_id, version):
+            raise HTTPException(409, detail={
+                "code": "APP_APPROVAL_MISMATCH", "tapis_app_id": app_id, "app_version": version,
+                "message": "send the app id and version the piece names now; it may have changed"})
+    elif not spec.get("approved_app_id"):
+        return {"spec_id": body.spec_id, "approved": False, "approved_app_id": None,
+                "approved_app_version": None}
+    await h.execute(SET_SPEC_APP_APPROVAL_MUTATION, {"id": body.spec_id, "app_id": app_id, "app_version": version})
+    await h.execute(INSERT_PROVENANCE, {"obj": {
+        "event_type": "transform_spec_app_approval_set",
+        "payload_json": {
+            "transform_spec_id": body.spec_id, "owner_username": spec.get("owner_username"),
+            "approved_app_id": app_id, "approved_app_version": version,
+            "action": "approved" if body.approved else "withdrawn"},
+    }})
+    return {"spec_id": body.spec_id, "approved": body.approved,
+            "approved_app_id": app_id, "approved_app_version": version}
+
+
 # ---------------------------------------------------------------------------
 # Pieces from a repository commit, and approval from the web app
 # (design 2026-11-20-flow-authoring-in-the-ui.md, parts D1 and D2)
@@ -2846,6 +2892,8 @@ def _resolved_pieces(rows: list[dict[str, Any]], specs: list[dict[str, Any] | No
             "tapis_app_id": spec.get("tapis_app_id"), "app_version": spec.get("app_version"),
             "container_image": spec.get("container_image"),
             "approved_source_sha256": spec.get("approved_source_sha256"),
+            "approved_app_id": spec.get("approved_app_id"),
+            "approved_app_version": spec.get("approved_app_version"),
         }
         resolved.append({key: value for key, value in item.items() if value is not None})
     return resolved
@@ -4499,15 +4547,17 @@ def _step_untrusted(step: dict[str, Any], spec: dict[str, Any] | None, username:
     """Whether a step is something other than built-in code, an approved piece, or
     the runner's own piece. Every step holds the runner's Tapis token (an app step
     receives it as TAPIS_TOKEN and its env arguments as well), so an app piece is held
-    to the same rule: it counts only when it is the runner's own, or a seeded piece
-    with no owner and no catalog author."""
+    to the same rule: it counts only when it is the runner's own, a seeded piece with no
+    owner and no catalog author, or one an admin approved for exactly the app and version
+    the step runs (app/app_approval.py)."""
     if step.get("python_source"):
         return spec is None or stored_source.decision(spec, username, ()) not in _SECRET_TRUSTED
     if step.get("tapis_app_id"):
         if spec is None:
             return True
         owner = spec.get("owner_username")
-        return not ((owner and owner == username) or (not owner and not spec.get("mint_etl_process_id")))
+        return not ((owner and owner == username) or (not owner and not spec.get("mint_etl_process_id"))
+                    or app_approval.is_approved(spec, step))
     return False
 
 

@@ -148,6 +148,7 @@ query TransformRegistry {
     stage env_from_args file_inputs
     mint_model_config_id mint_synced_at
     owner_username visibility mint_etl_process_id approved_source_sha256
+    approved_app_id approved_app_version
     contracts {
       id role standard_variable_uri format unit dimensionality
       spatial_type crs_requirement temporal_resolution schema_requirement_json
@@ -211,7 +212,19 @@ GET_SPEC_FOR_APPROVAL_QUERY = """
 query GetSpecForApproval($id: String!) {
   adapter_transform_spec_by_pk(id: $id) {
     id name owner_username visibility parameters_schema_json env_from_args approved_source_sha256
+    tapis_app_id app_version approved_app_id approved_app_version
   }
+}
+"""
+
+# The app an admin approved a Tapis app piece to run, written only by the admin route and
+# never part of a sync upsert, so a change of app or version made by a sync lapses it.
+SET_SPEC_APP_APPROVAL_MUTATION = """
+mutation SetSpecAppApproval($id: String!, $app_id: String, $app_version: String) {
+  update_adapter_transform_spec_by_pk(
+    pk_columns: { id: $id }
+    _set: { approved_app_id: $app_id, approved_app_version: $app_version }
+  ) { id approved_app_id approved_app_version }
 }
 """
 

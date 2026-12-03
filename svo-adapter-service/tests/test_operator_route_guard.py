@@ -54,6 +54,7 @@ def test_registry_writes_are_operator_routes_and_reads_are_not():
     ("POST", "/admin/recompute-edges"),
     ("POST", "/admin/poll"),
     ("POST", "/admin/validate-tapis"),
+    ("PUT", "/admin/transform-spec-app-approval"),
     ("POST", "/admin/seed-gma-dfc"),
     ("POST", "/admin/reset"),
     ("GET", "/admin/sync-status"),
