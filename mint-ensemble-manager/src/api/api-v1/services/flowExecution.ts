@@ -552,16 +552,22 @@ export async function planFlow(
         );
     }
     const parameters: UnifiedParameterDefinition[] = planned.plan_json?.parameters || [];
+    const values = threadValues(context);
     return {
         flow: { adapter_plan_id: planned.plan_id, planned_by: context.caller } as FlowPlan,
         parameters,
-        parameter_values: threadValues(context),
+        parameter_values: values,
         // What the flow's author chose for pieces that run with the runner's token.
-        // The runner sees these before running, and says so at submit.
+        // The runner sees these before running, and says so at submit. A setting the
+        // thread has its own value for is sent at submit and replaces the author's
+        // default, so it is not listed: the adapter asks acceptance only for the rest.
         flow_settings: {
             defaults: Object.fromEntries(
                 parameters
-                    .filter((parameter) => parameter.default_source === "flow")
+                    .filter(
+                        (parameter) =>
+                            parameter.default_source === "flow" && !(parameter.name in values)
+                    )
                     .map((parameter) => [parameter.name, parameter.default])
             ),
             links: planned.plan_json?.flow?.linked_settings || []
