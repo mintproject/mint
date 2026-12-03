@@ -5247,11 +5247,11 @@
   select_permissions:
   - role: anonymous
     permission:
-      columns: [id, name, version, description, transform_type, is_lossy, method, tapis_app_id, app_version, container_image, parameters_schema_json, stage, env_from_args, file_inputs, mint_model_config_id, mint_synced_at, owner_username, visibility, mint_etl_process_id, approved_source_sha256, approved_app_id, approved_app_version]
+      columns: [id, name, version, description, transform_type, is_lossy, method, tapis_app_id, app_version, container_image, parameters_schema_json, stage, env_from_args, file_inputs, mint_model_config_id, mint_synced_at, owner_username, visibility, mint_etl_process_id, approved_source_sha256, approved_app_id, approved_app_version, approved_app_owner, approved_app_image, approved_app_digest, approved_spec_sha256]
       filter: {visibility: {_eq: public}}
   - role: user
     permission:
-      columns: [id, name, version, description, transform_type, is_lossy, method, tapis_app_id, app_version, container_image, parameters_schema_json, stage, env_from_args, file_inputs, mint_model_config_id, mint_synced_at, owner_username, visibility, mint_etl_process_id, approved_source_sha256, approved_app_id, approved_app_version]
+      columns: [id, name, version, description, transform_type, is_lossy, method, tapis_app_id, app_version, container_image, parameters_schema_json, stage, env_from_args, file_inputs, mint_model_config_id, mint_synced_at, owner_username, visibility, mint_etl_process_id, approved_source_sha256, approved_app_id, approved_app_version, approved_app_owner, approved_app_image, approved_app_digest, approved_spec_sha256]
       filter: {_or: [{visibility: {_eq: public}}, {visibility: {_eq: shared}}, {owner_username: {_eq: X-Hasura-User-Id}}]}
 - table:
     name: transform_contract

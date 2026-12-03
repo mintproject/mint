@@ -1,25 +1,64 @@
 {
-  "_about": "The Transcribe only flow: a POST /flows body for model-catalog-api (design: docs/design/2026-12-02-transcription-flow-step.md, Phase 3). The recordings input takes a collection, so a gather step runs before transcribe. Its byte limit is 20 GiB. etl_process_id is the transcribe-recordings piece (examples/transcribe_recordings_piece.json). Positions are 0-based, as the catalog stores a piece's contracts. The standard variable names are UNCONFIRMED (see the piece).",
-  "software": {"label": "Transcription"},
-  "version": {"label": "0.2.2", "version_id": "0.2.2"},
+  "_about": "The Transcribe only flow: a POST /flows body for model-catalog-api (design: docs/design/2026-12-02-transcription-flow-step.md, Phase 3). The recordings input takes a collection, so a gather step runs before transcribe. Its byte limit is 20 GiB, and the transcribe step's max_minutes is 720 (time_budget_min 660 leaves the job room to write report.json). etl_process_id is the transcribe-recordings piece (examples/transcribe_recordings_piece.json). configuration.id is fixed so that registering twice is safe: the registration script looks the flow up by that id first. Positions are 0-based, as the catalog stores a piece's contracts. The standard variable names are UNCONFIRMED (see the piece).",
+  "software": {
+    "label": "Transcription"
+  },
+  "version": {
+    "label": "0.2.2",
+    "version_id": "0.2.2"
+  },
   "configuration": {
+    "id": "https://w3id.org/okn/i/mint/transcribe-only",
     "label": "Transcribe only",
     "description": "Transcribe a collection of audio or video recordings. The result is a folder of transcripts and a quality report. Nothing is analysed afterwards."
   },
   "inputs": [
-    {"key": "recordings", "label": "Recordings", "format": "folder",
-     "standard_variable": "https://www.geoscienceontology.org/svo/svl/variable/recording_collection__audio"}
+    {
+      "key": "recordings",
+      "label": "Recordings",
+      "format": "folder",
+      "standard_variable": "https://www.geoscienceontology.org/svo/svl/variable/recording_collection__audio"
+    }
   ],
   "steps": [
-    {"position": 1, "etl_process_id": "https://w3id.org/okn/i/mint/etl/transcribe-recordings", "settings": {},
-     "wires": [{"to": {"input": 0}, "from": {"flow_input": "recordings"}}]}
+    {
+      "position": 1,
+      "etl_process_id": "https://w3id.org/okn/i/mint/etl/transcribe-recordings",
+      "settings": {
+        "max_minutes": 720
+      },
+      "wires": [
+        {
+          "to": {
+            "input": 0
+          },
+          "from": {
+            "flow_input": "recordings"
+          }
+        }
+      ]
+    }
   ],
   "outputs": [
-    {"step": 1, "output": 0, "label": "Transcripts"},
-    {"step": 1, "output": 1, "label": "Transcription report"}
+    {
+      "step": 1,
+      "output": 0,
+      "label": "Transcripts"
+    },
+    {
+      "step": 1,
+      "output": 1,
+      "label": "Transcription report"
+    }
   ],
   "thread_bindings": {
-    "collections": ["recordings"],
-    "collection_limits": {"recordings": {"max_bytes": 21474836480}}
+    "collections": [
+      "recordings"
+    ],
+    "collection_limits": {
+      "recordings": {
+        "max_bytes": 21474836480
+      }
+    }
   }
 }

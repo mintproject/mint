@@ -419,11 +419,10 @@ class InMemoryHasura:
     def _op_SetSpecAppApproval(self, v):
         row = STORE.transform_spec.get(v["id"])
         if row is not None:
-            row["approved_app_id"] = v.get("app_id")
-            row["approved_app_version"] = v.get("app_version")
-        return {"update_adapter_transform_spec_by_pk": row and {
-            "id": row["id"], "approved_app_id": row.get("approved_app_id"),
-            "approved_app_version": row.get("approved_app_version")}}
+            row.update(v["set"])
+        STORE.provenance.append({**v["event"], "id": _new_id()})
+        return {"update_adapter_transform_spec_by_pk": row and {"id": row["id"]},
+                "insert_adapter_provenance_event_one": {"id": "event"}}
 
     def _op_GetApprovalSpec(self, v):
         return {"adapter_transform_spec_by_pk": STORE.transform_spec.get(v["id"])}
@@ -439,7 +438,7 @@ class InMemoryHasura:
         # The real upsert leaves approved_source_sha256 out of its update columns.
         previous = STORE.transform_spec.get(v["obj"].get("id")) or {}
         row = _insert(STORE.transform_spec, v["obj"], nested_key="contracts")
-        for key in ("approved_source_sha256", "approved_app_id", "approved_app_version"):
+        for key in [k for k in previous if k.startswith("approved_")]:
             if previous.get(key):
                 row[key] = previous[key]
         return {"insert_adapter_transform_spec_one": {"id": row["id"]}}

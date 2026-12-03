@@ -1,5 +1,5 @@
 {
-  "_about": "The transcribe-recordings app piece (design: docs/design/2026-12-02-transcription-flow-step.md, Phase 3). Registered by scripts/register_transcription_flow.py, which is a dry run unless --live. Its filename does not end in _transforms.json, so scripts/register_existing_etl_pieces.py does not pick it up: this piece is not public-and-trusted, it runs for other people only after an admin approves its exact app and version (PUT /admin/transform-spec-app-approval). UNCONFIRMED: recording_collection__audio and recording_collection__transcription_report are proposed standard variable names, not checked against the catalog. app_version 0.2.2 is the version to be built from the whisper repo's commit 4e9c946 and registered in Tapis; it does not exist until then. The allocation is not declared here: the run supplies ALLOCATION. Output positions (0-based, as the catalog stores them): output 0 is the transcripts folder, output 1 is report.json.",
+  "_about": "The transcribe-recordings app piece (design: docs/design/2026-12-02-transcription-flow-step.md, Phase 3). Registered by scripts/register_transcription_flow.py, which is a dry run unless --live. Its filename does not end in _transforms.json, so scripts/register_existing_etl_pieces.py does not pick it up: this piece is not public-and-trusted, it runs for other people only after a catalog administrator approves it (PUT /transform-specs/{id}/app-approval), which pins the Tapis app's owner, container image and the image's registry digest. The Tapis app whisper-transcription-folder 0.2.2 is registered (owner wmobley, containerImage docker://ghcr.io/in-for-disaster-analytics/whipser-container:sha-36de5ff, built from the whisper repo's commit 4e9c946). UNCONFIRMED: recording_collection__audio and recording_collection__transcription_report are proposed standard variable names, not checked against the catalog. The allocation is not declared here: the run supplies ALLOCATION. Settings batch_size, time_budget_min and language map to the app's appArgs by name; max_minutes maps to the job's maxMinutes (the flow sets 720; the service caps it). The app's optional 'previous' file input and its excluded/ output are not used in v1. Output positions (0-based, as the catalog stores them): output 0 is the transcripts folder, output 1 is report.json.",
   "transform_specs": [
     {
       "id": "https://w3id.org/okn/i/mint/etl/transcribe-recordings",
@@ -14,18 +14,69 @@
       "stage": "transcribe",
       "env_from_args": {},
       "file_inputs": [
-        {"name": "recordings", "from_arg": "source_uri", "target_path": "recordings"}
+        {
+          "name": "recordings",
+          "from_arg": "source_uri",
+          "target_path": "recordings"
+        }
       ],
-      "parameters_schema_json": {"properties": {}},
+      "parameters_schema_json": {
+        "properties": {
+          "batch_size": {
+            "type": "integer",
+            "default": 8,
+            "minimum": 1,
+            "description": "Whisper batch size (lower it if the GPU runs out of memory)."
+          },
+          "time_budget_min": {
+            "type": "integer",
+            "default": 660,
+            "minimum": 0,
+            "description": "Stop starting new recordings after this many minutes; 0 = no budget. Keep it below max_minutes so report.json is complete."
+          },
+          "language": {
+            "type": "string",
+            "default": "en",
+            "description": "Language code, or 'auto' to detect."
+          },
+          "max_minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2880,
+            "description": "The job's wall-clock limit in minutes (the app's own limit is 2880)."
+          }
+        },
+        "tapis": {
+          "app_args": {
+            "batch_size": "batch_size",
+            "time_budget_min": "time_budget_min",
+            "language": "language"
+          },
+          "max_minutes_arg": "max_minutes"
+        }
+      },
       "contracts": [
-        {"role": "input", "format": "folder",
-         "standard_variable_uri": "https://www.geoscienceontology.org/svo/svl/variable/recording_collection__audio"},
-        {"role": "output", "format": "folder",
-         "standard_variable_uri": "https://www.geoscienceontology.org/svo/svl/variable/document_collection__text",
-         "schema_requirement_json": {"archived_directory": "transcripts"}},
-        {"role": "output", "format": "json",
-         "standard_variable_uri": "https://www.geoscienceontology.org/svo/svl/variable/recording_collection__transcription_report",
-         "schema_requirement_json": {"archived_file": "report.json"}}
+        {
+          "role": "input",
+          "format": "folder",
+          "standard_variable_uri": "https://www.geoscienceontology.org/svo/svl/variable/recording_collection__audio"
+        },
+        {
+          "role": "output",
+          "format": "folder",
+          "standard_variable_uri": "https://www.geoscienceontology.org/svo/svl/variable/document_collection__text",
+          "schema_requirement_json": {
+            "archived_directory": "transcripts"
+          }
+        },
+        {
+          "role": "output",
+          "format": "json",
+          "standard_variable_uri": "https://www.geoscienceontology.org/svo/svl/variable/recording_collection__transcription_report",
+          "schema_requirement_json": {
+            "archived_file": "report.json"
+          }
+        }
       ]
     }
   ]

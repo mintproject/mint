@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     # A run's files and bytes, over all its collections (the sum of each collection's
     # byte limit is what is counted, since a gather stops at it). A run above either is
     # refused when it is planned and again when it is submitted: it needs approval. 0 = no cap.
+    # A Tapis app step's per-run ``maxMinutes`` (a piece that maps one of its settings to it) may not
+    # exceed this; the app's own limit still applies on top.
+    app_piece_max_minutes_cap: int = 2880
     flow_run_max_files: int = 500
     flow_run_max_bytes: int = 20 * 1024 ** 3
     # Hold each collection to the dataset the thread bound to it: the plan names the

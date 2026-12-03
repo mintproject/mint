@@ -139,8 +139,34 @@ _job = {
     "execSystemId": _SPEC["exec_system"], "nodeCount": 1, "archiveOnAppError": True,
     "fileInputs": _files, "parameterSet": {"envVariables": _env},
 }
+# Settings the piece maps to the app's own arguments (appArgs), by the app's argument name.
+_app_args = [{"name": _a["name"], "arg": _in(_a["task_input"])}
+             for _a in _SPEC.get("app_args") or [] if _in(_a["task_input"]) != ""]
+if _app_args:
+    _job["parameterSet"]["appArgs"] = _app_args
+if _SPEC.get("max_minutes_input") and _in(_SPEC["max_minutes_input"]) != "":
+    try:
+        _minutes = int(_in(_SPEC["max_minutes_input"]))
+    except ValueError:
+        _minutes = 0
+    if not 1 <= _minutes <= int(_SPEC["max_minutes_cap"]):
+        _die("APP_PIECE_MAX_MINUTES_INVALID",
+             "max_minutes must be a whole number from 1 to %s" % _SPEC["max_minutes_cap"])
+    _job["maxMinutes"] = _minutes
 if _in("ALLOCATION"):
     _job["parameterSet"]["schedulerOptions"] = [{"name": "TACC Allocation", "arg": "-A " + _in("ALLOCATION")}]
+
+if _SPEC.get("approved_app"):
+    # This step runs for someone else's token only because an admin approved the app as it was:
+    # read it again now, with the runner's token, and refuse if its owner or image changed.
+    _pin = _SPEC["approved_app"]
+    try:
+        _app = (_request("/v3/apps/%s/%s" % (_up.quote(_SPEC["app_id"], safe=""),
+                                             _up.quote(_SPEC["app_version"], safe=""))) or {}).get("result") or {}
+    except _Transient:
+        _die("APP_PIECE_APP_UNREADABLE", "Tapis could not be asked for the app, so it was not checked")
+    if str(_app.get("owner")) != _pin["owner"] or str(_app.get("containerImage")) != _pin["container_image"]:
+        _die("APP_CHANGED_SINCE_APPROVAL", "the Tapis app's owner or container image is not what was approved")
 
 try:
     # Not retried: Tapis may have accepted the job before an error came back, and

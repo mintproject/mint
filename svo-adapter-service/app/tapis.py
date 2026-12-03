@@ -841,6 +841,7 @@ def flow_output_ids(step: dict[str, Any]) -> dict[str, dict[str, str]] | None:
 _APP_PIECE_KEEPER_INPUTS = {
     "TOKEN_URL": "token_url", "TOKEN_FETCH_TOKEN": "token_fetch_token",
     "TOKEN_FETCH_EXPIRES": "token_fetch_expires"}
+_APP_ARG_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 _APP_PIECE_OWN_INPUTS = frozenset({"TAPIS_BASE_URL", "TAPIS_TOKEN", "ALLOCATION", *_APP_PIECE_KEEPER_INPUTS})
 
 
@@ -901,6 +902,19 @@ def _app_piece_task(
         file_inputs.append({"name": str(declared["name"]), "target_path": declared.get("target_path"),
                             "task_input": task_input})
 
+    # Settings the piece maps to the app's own arguments, and to a per-run time limit.
+    app_args = []
+    for index, (name, arg) in enumerate(sorted((step.get("app_args") or {}).items())):
+        if not _APP_ARG_NAME.match(str(name)) or str(arg) in _INPUT_SECRET_PARAMS:
+            raise ValueError(f"an app piece may not map {arg!r} to the app argument {name!r}")
+        inputs[f"APPARG_{index}"] = {"type": "string", "value_from": {"args": str(arg)}}
+        app_args.append({"name": str(name), "task_input": f"APPARG_{index}"})
+    minutes_arg = step.get("max_minutes_arg")
+    if minutes_arg:
+        if str(minutes_arg) in _INPUT_SECRET_PARAMS:
+            raise ValueError(f"an app piece may not bind: {minutes_arg}")
+        inputs["MAX_MINUTES"] = {"type": "string", "value_from": {"args": str(minutes_arg)}}
+
     ids = flow_output_ids(step) or {"outputs": {}, "values": {}}
     files = (step.get("flow_outputs") or {}).get("files") or {}
     directories = (step.get("flow_outputs") or {}).get("directories") or {}
@@ -928,6 +942,10 @@ def _app_piece_task(
         "env_keys": sorted(env for env, arg in env_map.items()
                            if env in inputs and env not in _APP_PIECE_OWN_INPUTS and not _carries_secret(arg)),
         "file_inputs": file_inputs,
+        "app_args": app_args,
+        "max_minutes_input": "MAX_MINUTES" if minutes_arg else None,
+        "max_minutes_cap": max(1, int(settings.app_piece_max_minutes_cap)),
+        "approved_app": step.get("approved_app"),
         "outputs": outputs,
         "job_uuid_output": ids["values"].get("job_uuid"),
         "outage_seconds": max(0, int(settings.model_poll_outage_seconds)),

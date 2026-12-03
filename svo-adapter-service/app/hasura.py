@@ -148,7 +148,8 @@ query TransformRegistry {
     stage env_from_args file_inputs
     mint_model_config_id mint_synced_at
     owner_username visibility mint_etl_process_id approved_source_sha256
-    approved_app_id approved_app_version
+    approved_app_id approved_app_version approved_app_owner approved_app_image
+    approved_app_digest approved_spec_sha256
     contracts {
       id role standard_variable_uri format unit dimensionality
       spatial_type crs_requirement temporal_resolution schema_requirement_json
@@ -212,19 +213,7 @@ GET_SPEC_FOR_APPROVAL_QUERY = """
 query GetSpecForApproval($id: String!) {
   adapter_transform_spec_by_pk(id: $id) {
     id name owner_username visibility parameters_schema_json env_from_args approved_source_sha256
-    tapis_app_id app_version approved_app_id approved_app_version
   }
-}
-"""
-
-# The app an admin approved a Tapis app piece to run, written only by the admin route and
-# never part of a sync upsert, so a change of app or version made by a sync lapses it.
-SET_SPEC_APP_APPROVAL_MUTATION = """
-mutation SetSpecAppApproval($id: String!, $app_id: String, $app_version: String) {
-  update_adapter_transform_spec_by_pk(
-    pk_columns: { id: $id }
-    _set: { approved_app_id: $app_id, approved_app_version: $app_version }
-  ) { id approved_app_id approved_app_version }
 }
 """
 
@@ -237,6 +226,21 @@ mutation SetSpecApproval($id: String!, $sha: String) {
 }
 """
 
+# The approval of a Tapis app piece and its audit event, in one request (one transaction), so
+# neither is ever written without the other. Written only by the approval route and never part
+# of a sync upsert, so a change of app or version made by a sync lapses it.
+SET_SPEC_APP_APPROVAL_MUTATION = """
+mutation SetSpecAppApproval(
+  $id: String!, $set: adapter_transform_spec_set_input!,
+  $event: adapter_provenance_event_insert_input!
+) {
+  update_adapter_transform_spec_by_pk(pk_columns: { id: $id }, _set: $set) {
+    id approved_app_id approved_app_version
+  }
+  insert_adapter_provenance_event_one(object: $event) { id }
+}
+"""
+
 # The piece an approval is about: everything the approval hash covers, plus what
 # the approval page shows. One query serves the page and the route that records it.
 GET_APPROVAL_SPEC_QUERY = """
@@ -244,7 +248,10 @@ query GetApprovalSpec($id: String!) {
   adapter_transform_spec_by_pk(id: $id) {
     id name version description owner_username visibility mint_etl_process_id
     parameters_schema_json env_from_args approved_source_sha256
-    contracts { role standard_variable_uri unit format }
+    tapis_app_id app_version container_image stage file_inputs
+    approved_app_id approved_app_version approved_app_owner approved_app_image
+    approved_app_digest approved_spec_sha256
+    contracts { role standard_variable_uri unit format schema_requirement_json metadata_json }
   }
 }
 """

@@ -1,15 +1,19 @@
 """Register the transcribe-recordings app piece and the "Transcribe only" flow.
 
 Dry run by default: validates the definitions with the adapter's own checks and prints
-the payloads. Nothing is sent. ``--live`` sends them, in this order, each with its own
-credential from the environment (all three are required before anything is sent):
+the payloads. Nothing is sent. ``--live`` sends them, only after ``--yes`` and with every
+credential in the environment, in this order (it stops at the first failure):
 
-1. the piece, upserted into the catalog through Hasura   (MINT_HASURA_ADMIN_SECRET)
-2. the adapter registry synced from the catalog, then the piece's app approved for its
-   exact app id and version through the admin route       (SVO_ADAPTER_ADMIN_ROUTE_SECRET)
-3. the flow, posted to the catalog API as the registering user (TAPIS_TOKEN)
+1. the Tapis app must exist (read with TAPIS_TOKEN)
+2. the piece, upserted into the catalog through Hasura   (MINT_HASURA_ADMIN_SECRET)
+3. the adapter registry synced from the catalog           (SVO_ADAPTER_ADMIN_ROUTE_SECRET).
+   NOTE: /admin/sync-from-mint is a FULL registry sync, not a sync of this piece alone.
+4. the piece's app approved as the signed-in catalog administrator (TAPIS_TOKEN), which pins
+   the app's owner, container image and image digest
+5. the flow, posted to the catalog API as that user (TAPIS_TOKEN), unless a flow with the same
+   configuration id is already there. Registering twice is safe.
 
-Design: docs/design/2026-12-02-transcription-flow-step.md, Phase 3.
+URLs must be https (localhost excepted). Design: docs/design/2026-12-02-transcription-flow-step.md, Phase 3.
 """
 from __future__ import annotations
 
@@ -17,6 +21,8 @@ import argparse
 import json
 import os
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -53,7 +59,7 @@ def problems(spec: dict, flow: dict) -> list[str]:
     for contract in spec["contracts"]:
         contracts.append({**contract, "position": seen.get(contract["role"], 0)})
         seen[contract["role"]] = seen.get(contract["role"], 0) + 1
-    piece = {"contracts": contracts}
+    piece = {"contracts": contracts, "parameters_schema_json": spec.get("parameters_schema_json")}
     inputs = {i["key"]: i for i in flow["inputs"]}
     checked = flow_graph.check({
         "inputs": [{"id": key, "contract": {"standard_variable_uri": i.get("standard_variable"),
@@ -69,38 +75,91 @@ def problems(spec: dict, flow: dict) -> list[str]:
     return found
 
 
+class SendError(Exception):
+    """A request failed. ``body`` is the response body (never the headers); ``status`` is None
+    when nothing answered."""
+
+    def __init__(self, status: int | None, body: str) -> None:
+        super().__init__(f"HTTP {status}: {body}" if status else body)
+        self.status, self.body = status, body
+
+
 def _send(url: str, method: str, body: dict | None, headers: dict) -> dict:
     request = urllib.request.Request(
         url, json.dumps(body).encode() if body is not None else None,
         {"Content-Type": "application/json", **headers}, method=method)
-    with urllib.request.urlopen(request) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            text = response.read().decode()
+    except urllib.error.HTTPError as error:
+        raise SendError(error.code, error.read().decode(errors="replace")[:1000]) from error
+    except (urllib.error.URLError, OSError) as error:
+        raise SendError(None, f"could not reach {urllib.parse.urlsplit(url).hostname}: {error.reason if hasattr(error, 'reason') else error}") from error
+    return json.loads(text) if text else {}
+
+
+def _https(name: str, url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" and not (parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1")):
+        sys.exit(f"{name} must be an https URL (http only for localhost): {url!r}. Nothing was sent.")
+    return url.rstrip("/")
 
 
 def live(spec: dict, flow: dict, args: argparse.Namespace) -> None:
     missing = [name for name in CREDENTIALS if not os.environ.get(name)]
     urls = {"--hasura-endpoint": args.hasura_endpoint, "--adapter-url": args.adapter_url,
-            "--catalog-api-url": args.catalog_api_url}
+            "--catalog-api-url": args.catalog_api_url, "--tapis-url": args.tapis_url}
     missing += [name for name, value in urls.items() if not value]
     if missing:
         sys.exit(f"--live needs: {', '.join(missing)}. Nothing was sent.")
+    hasura, adapter, catalog, tapis = (_https(n, v) for n, v in urls.items())
+    print("Targets:\n" + "\n".join(
+        f"  {name}: {urllib.parse.urlsplit(url).hostname}" for name, url in urls.items()))
+    print("WARNING: /admin/sync-from-mint is a full registry sync, not a sync of this piece alone.")
+    if not args.yes:
+        sys.exit("Nothing was sent. Check the targets above and run again with --yes.")
+
     row = to_object(spec)
-    result = _send(args.hasura_endpoint, "POST", {"query": MUTATION, "variables": {"object": row}},
-                   {"x-hasura-admin-secret": os.environ["MINT_HASURA_ADMIN_SECRET"]})
-    if result.get("errors"):
-        raise RuntimeError(result["errors"])
-    print(f"REGISTERED piece {row['id']}")
-    admin = {"X-Admin-Secret": os.environ["SVO_ADAPTER_ADMIN_ROUTE_SECRET"]}
-    base = args.adapter_url.rstrip("/")
-    _send(f"{base}/admin/sync-from-mint", "POST", None, admin)
-    print("SYNCED adapter registry")
-    approval = _send(f"{base}/admin/transform-spec-app-approval", "PUT", {
-        "spec_id": row["id"], "approved": True,
-        "tapis_app_id": spec["tapis_app_id"], "app_version": spec["app_version"]}, admin)
-    print(f"APPROVED {approval['approved_app_id']} {approval['approved_app_version']}")
-    created = _send(f"{args.catalog_api_url.rstrip('/')}/flows", "POST", flow,
-                    {"Authorization": f"Bearer {os.environ['TAPIS_TOKEN']}"})
-    print(f"REGISTERED flow {json.dumps(created)[:300]}")
+    tapis_token = {"Authorization": f"Bearer {os.environ['TAPIS_TOKEN']}"}
+    quoted = urllib.parse.quote
+    try:
+        found = _send(f"{tapis}/v3/apps/{quoted(spec['tapis_app_id'], safe='')}/{quoted(spec['app_version'], safe='')}",
+                      "GET", None, {"X-Tapis-Token": os.environ["TAPIS_TOKEN"]}).get("result") or {}
+        print(f"FOUND Tapis app {spec['tapis_app_id']} {spec['app_version']} "
+              f"(owner {found.get('owner')}, image {found.get('containerImage')})")
+        result = _send(hasura, "POST", {"query": MUTATION, "variables": {"object": row}},
+                       {"x-hasura-admin-secret": os.environ["MINT_HASURA_ADMIN_SECRET"]})
+        if result.get("errors"):
+            raise SendError(None, json.dumps(result["errors"])[:1000])
+        print(f"REGISTERED piece {row['id']}")
+        synced = _send(f"{adapter}/admin/sync-from-mint", "POST", None,
+                       {"X-Admin-Secret": os.environ["SVO_ADAPTER_ADMIN_ROUTE_SECRET"]})
+        if any(row["id"] in str(w) for w in synced.get("warnings") or []) or not (
+                (synced.get("created") or 0) + (synced.get("updated") or 0)):
+            raise SendError(None, "the sync did not create or update the piece; warnings: "
+                                  + json.dumps(synced.get("warnings"))[:500])
+        print(f"SYNCED adapter registry (created {synced.get('created')}, updated {synced.get('updated')})")
+        approval = _send(f"{adapter}/transform-specs/{quoted(row['id'], safe='/:')}/app-approval", "PUT", {
+            "approved": True, "tapis_app_id": spec["tapis_app_id"], "app_version": spec["app_version"],
+            "reason": args.reason}, tapis_token)
+        print(f"APPROVED {approval['approved_app_id']} {approval['approved_app_version']} "
+              f"by {approval['approved_by']} (image digest {approval['approved_app_digest']})")
+    except SendError as error:
+        sys.exit(f"STOPPED: {error}\nNothing after this step was sent. Re-running is safe.")
+    flow_url = f"{catalog}/flows/{quoted(flow['configuration']['id'], safe='')}"
+    try:
+        try:
+            _send(f"{flow_url}/settings", "GET", None, tapis_token)
+            print(f"SKIPPED flow {flow['configuration']['id']}: already registered")
+            return
+        except SendError as error:
+            if error.status != 404:
+                raise
+        created = _send(f"{catalog}/flows", "POST", flow, tapis_token)
+        print(f"REGISTERED flow {json.dumps(created)[:300]}")
+    except SendError as error:
+        sys.exit(f"STOPPED: the piece is registered and approved, but the flow is not: {error}\n"
+                 "Re-running is safe: it skips what exists.")
 
 
 def main() -> None:
@@ -111,6 +170,9 @@ def main() -> None:
     parser.add_argument("--hasura-endpoint", help="the catalog's GraphQL endpoint")
     parser.add_argument("--adapter-url", help="the SVO adapter's base URL")
     parser.add_argument("--catalog-api-url", help="the model catalog API's base URL")
+    parser.add_argument("--tapis-url", help="the Tapis base URL, to check that the app exists")
+    parser.add_argument("--yes", action="store_true", help="with --live: go ahead after reading the targets")
+    parser.add_argument("--reason", default="transcribe-recordings reviewed", help="kept with the approval's audit event")
     args = parser.parse_args()
     spec, flow = load()
     found = problems(spec, flow)
