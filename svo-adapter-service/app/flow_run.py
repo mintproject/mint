@@ -32,13 +32,14 @@ _STATUS = {
 
 def task_id(step: dict[str, Any]) -> str:
     """The pipeline task a plan step became (see tapis.generate_tapis_workflow)."""
-    return f"step-{step['step']}-{(step.get('transform_type') or 'transform')}"
+    return tapis.step_task_id(step)
 
 
-def reported_outputs(stdout: Any) -> dict[str, Any]:
-    """The outputs a flow step reported on its last report line, or {}."""
+def report(stdout: Any) -> dict[str, Any] | None:
+    """The outputs a flow step reported on its last report line, or None when it
+    printed none: a task that has not finished, or one that failed, prints no report."""
     if not isinstance(stdout, str):
-        return {}
+        return None
     for line in reversed(stdout.splitlines()):
         line = line.strip()
         if not line.startswith("{") or REPORT_KEY not in line or len(line) > _MAX_REPORT_LINE:
@@ -49,7 +50,12 @@ def reported_outputs(stdout: Any) -> dict[str, Any]:
             continue
         if isinstance(payload, dict) and isinstance(payload.get(REPORT_KEY), dict):
             return payload[REPORT_KEY]
-    return {}
+    return None
+
+
+def reported_outputs(stdout: Any) -> dict[str, Any]:
+    """The outputs a flow step reported on its last report line, or {}."""
+    return report(stdout) or {}
 
 
 def location(value: Any) -> str | None:

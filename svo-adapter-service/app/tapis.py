@@ -818,6 +818,13 @@ def _function_code(step: dict[str, Any], inputs: dict[str, Any]) -> str:
                          secret_step=int(step["step"]) if step.get("secrets") else None)
 
 
+def step_task_id(step: dict[str, Any]) -> str:
+    """The pipeline task a plan step becomes. A step of a graph plan carries its node's
+    key, which names the task so that two nodes' steps never share an id."""
+    base = f"step-{step['step']}-{(step.get('transform_type') or 'transform')}"
+    return f"n{step['node_key']}__{base}" if step.get("node_key") else base
+
+
 def flow_output_ids(step: dict[str, Any]) -> dict[str, dict[str, str]] | None:
     """Task output ids for a flow step's outputs, or None for a step that is not
     part of a flow.
@@ -1334,7 +1341,7 @@ def generate_tapis_workflow(
     for collection in (plan_json.get("flow") or {}).get("collections") or []:
         tasks.append(_gather_task(collection))
     for s in steps:
-        task_id = f"step-{s['step']}-{(s.get('transform_type') or 'transform')}"
+        task_id = step_task_id(s)
         app_id = s.get("tapis_app_id")
         if s.get("secrets"):
             step_secrets.check_supported(s, in_flow=isinstance(plan_json.get("flow"), dict))

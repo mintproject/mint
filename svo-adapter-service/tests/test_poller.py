@@ -78,6 +78,8 @@ class _FakeHasura:
     async def execute(self, query, variables=None):
         if "ListActiveRuns" in query:
             return {"adapter_workflow_run": self.runs}
+        if query.lstrip().startswith("query"):
+            return {}  # any other read: nothing found
         self.writes.append((query, variables))
         return {}
 

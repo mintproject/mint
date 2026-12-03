@@ -35,6 +35,7 @@ class _Tables:
         self.catalog_configuration: dict[str, dict] = {}  # model-catalog configurations (secret declarations)
         self.secret: dict[str, dict] = {}
         self.secret_event: list[dict] = []
+        self.graph_run_node: dict[tuple[str, str], dict] = {}  # (run id, node key) -> row
 
 
 STORE = _Tables()
@@ -114,6 +115,16 @@ class InMemoryHasura:
 
     def _op_GetRun(self, v):
         return {"adapter_workflow_run_by_pk": STORE.run.get(v["id"])}
+
+    def _op_ListGraphRuns(self, v):
+        found = sorted({run_id for run_id, _ in STORE.graph_run_node if run_id in v["ids"]})
+        return {"adapter_graph_run_node": [{"run_id": run_id} for run_id in found]}
+
+    def _op_UpsertGraphRunNodes(self, v):
+        for obj in v["objs"]:
+            row = STORE.graph_run_node.setdefault((obj["run_id"], obj["node_key"]), {})
+            row.update(obj)
+        return {"insert_adapter_graph_run_node": {"affected_rows": len(v["objs"])}}
 
     def _op_GetRunSegment(self, v):
         return {"adapter_workflow_run_by_pk": STORE.run.get(v["id"])}

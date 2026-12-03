@@ -473,6 +473,106 @@ a credential in a setting.
   A piece declares the values it returns in its runtime metadata as `value_outputs`.
   A value name is a plain identifier of at most 64 characters.
 
+### A graph of flows
+
+**`POST /plans/graph`** plans several flows as ONE plan, which runs as one Tapis Workflows
+pipeline. Each node is a flow, planned exactly as `POST /plans/flow` plans it; a link makes
+an input of one node read an output of another.
+
+```json
+{"thread_id": "optional, recorded only",
+ "check_only": false,
+ "nodes": [{"key": "a", "kind": "flow", "flow_id": "<configuration id>",
+            "inputs": {}, "collections": {}, "collection_datasets": {},
+            "region": null, "allow_unapproved_piece_ids": []}],
+ "links": [{"from": {"node": "a", "output": 0}, "to": {"node": "b", "input": "<flow input id>"}}]}
+```
+
+- A node's `key` matches `^[a-z][a-z0-9]{0,15}$`. `kind` is `flow`; another kind is refused
+  (`GRAPH_NODE_KIND_UNSUPPORTED`). The other fields are those of `POST /plans/flow`. At most 16
+  nodes and 64 links.
+- `from.output` is the index of an entry of the source flow's declared `outputs`. Only a data
+  output links, not a value or a published record. `to.input` is a flow input id of the target
+  flow. A linked input is not bound to a data object (binding one too is
+  `GRAPH_INPUT_TWO_SOURCES`) and declares no argument.
+- A link is checked with the comparison a flow's own link gets: the contract of the source
+  piece's output against the contract of each piece input the flow input feeds.
+- Nodes are planned in an order they can run in. Steps are numbered across the graph (the first
+  node's 1..n, the next node's n+1..); each step keeps its `node_key` and `node_step` (its
+  number in its own flow), and its Tapis task is `n<key>__step-<n>-<type>`. A node's gather tasks
+  are `n<key>__gather-<i>`.
+- Every pipeline argument of a node is named `n<key>__<name>`, so two nodes never share one,
+  except the arguments that belong to the whole run: the standard and publish arguments, the
+  ones the adapter fills in, `flow_staging_uri` and the credentials. A flow input's argument is
+  `n<key>__source_uri_<i>` (from 1). A node's `output_uri` setting, when its flow gives none,
+  defaults to `<run folder>/n<key>/outputs`, filled in at submit. A graph always has a run
+  folder.
+
+The response is `{"status": "ok", "plan_id", "plan_json", "graph"}`. `graph` is
+`{"digest", "nodes", "links", "problems": []}`: each node is `{"key", "flow_id", "row_sha256",
+"step_range": [first, last], "settings": {"defaults": {<argument>: <value>}, "links": [...]},
+"inputs", "pieces"}` (`settings` is what the flow's author chose, which the submitter accepts
+by node), and each link `{"from": {"node", "output", "step", "output_position"}, "to": {"node",
+"input"}}`. `plan_json` holds the same under `graph`, and a merged `flow` record
+(`configuration_id: null`, `pause_after: []`, `outputs`, `collections`, `inputs`, `linked_settings`
+and `pieces` each tagged with their `node`), so what reads `plan_json["flow"]` also reads a
+graph. With `check_only`, nothing is stored and `plan_id` is null.
+
+Everything wrong is reported together: `422 {"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems":
+[{"code", "message", "node"?, "link"?}]}`. The codes: `GRAPH_DUPLICATE_NODE_KEY`,
+`GRAPH_NODE_KIND_UNSUPPORTED`, `FLOW_NOT_FOUND`, `GRAPH_NODE_PAUSES` (a flow that pauses, while
+pausing is enabled), `GRAPH_TOO_LARGE` (more steps than `SVO_ADAPTER_GRAPH_MAX_STEPS`, default
+48), `GRAPH_LINK_UNKNOWN` (a node, an output or an input that is not there),
+`GRAPH_LINK_INCOMPATIBLE` (with the reason), `GRAPH_INPUT_TWO_SOURCES`, `GRAPH_HAS_LOOP`,
+`GRAPH_DOES_NOT_BUILD`. A refusal made while planning one node (for example
+`FLOW_INPUT_NOT_BOUND`) is reported with its own code, the `node`, and the rest of it under
+`detail`.
+
+**Submitting a graph plan** (`POST /workflows/submit`) takes two more fields:
+
+- `graph_digest`: the digest the plan returned. A different one is `409 GRAPH_DIGEST_MISMATCH`.
+  The digest is a SHA-256 over the canonical JSON of the nodes (flow id, the flow row's hash,
+  the data object ids and resource URIs, the collection files, the region), the links and the
+  settings defaults.
+- `accepted_nodes`: the keys of the nodes whose flow author's defaults and linked settings the
+  submitter accepts. A node with defaults the submitter does not replace by sending a value, or
+  with linked settings, that is not listed is `409 GRAPH_SETTINGS_NOT_ACCEPTED`, with
+  `nodes: {<key>: {"defaults", "links"}}`.
+
+Submit also reads each node's flow again and refuses a flow whose row differs from the plan's
+(`409 GRAPH_CHANGED_SINCE_PLAN`, `nodes: [...]`). `accept_flow_settings` is refused for a graph
+(`422 GRAPH_ACCEPTANCE_REQUIRED`); a composite `model_task` is refused
+(`GRAPH_MODEL_TASK_UNSUPPORTED`). The fixed, hidden and managed argument checks apply to the
+prefixed names. `accepted_nodes` and `graph_digest` are recorded in the
+`workflow_submit_requested` provenance event.
+
+**The run.** `POST /runs/{run_id}/poll` returns `graph` beside `flow`: `{"digest", "nodes",
+"links"}`, where each node is `{"key", "flow_id", "status", "steps", "outputs", "message"?}`.
+`status` is `pending`, `running`, `completed`, `failed`, `cancelled` or `skipped` (a node that never
+ran because a node linked into it did not finish). `steps` are the node's own steps and gathers,
+as in `flow`, plus `inferred: true` on a step taken as completed (below). `outputs` are the node's
+declared outputs with `value` and `location`.
+
+Tapis records a task's status unreliably, so a node's status is read from what its tasks reported
+(the `svo_flow_outputs` line each step prints last) before the status Tapis recorded:
+
+- a step that reported is completed, whatever Tapis says;
+- a step that did not report, but that a completed step of the node depends on, is completed
+  (`inferred`);
+- once the run is over (its Tapis status is terminal), a step Tapis still has active that never
+  reported is failed with the message `task status lost`; a run Tapis reports completed with such
+  a node is closed as `failed`, with that message.
+
+`adapter.graph_run_node` has one row per node of a graph run: `run_id` (cascades from
+`adapter.workflow_run`), `node_key`, `node_kind` (`flow`), `configuration_id` (the node's flow),
+`status`, `identity_hash`, `reused_from_run_id`, `reused_from_node_key` (the last three are not
+written yet), `outputs_json` and `updated_at`; the key is `(run_id, node_key)`. Submit inserts the
+rows with status `queued`. The poller reads the task detail of every active graph run on each
+pass, and writes each node's status and outputs. When every node of a run has ended (completed,
+failed, cancelled or skipped) but Tapis has not closed the run, the poller closes it after
+`SVO_ADAPTER_GRAPH_FINISH_GRACE_SECONDS` (default 300) of seeing it so: `completed`, or `failed`
+naming the nodes that failed. The wait is kept in memory, so a restart starts it again.
+
 ### A flow that pauses for an edit
 
 Design: `docs/design/2026-11-20-flow-pause-for-edit.md`. Off unless
@@ -689,6 +789,7 @@ plans through the existing adapter workflow tables.
 |---|---|---|
 | POST | `/readiness/check` | Check a source data object against a model-input requirement. |
 | POST | `/plans` | Find and persist an ETL plan that closes compatibility gaps. With `piece_ids`, plan exactly the named chain instead of searching (see "Naming the pieces of a plan"). |
+| POST | `/plans/graph` | Plan a graph of flows, linked output to input, as one plan and one pipeline (see "A graph of flows"). |
 | POST | `/plans/deferred` | Create a server-owned adapter plan whose source contract will be supplied by a later model output. |
 | POST | `/plans/deferred/{plan_id}/bind` | Bind one Ensemble Manager-owned model-output data object to a deferred plan and return an opaque bound plan token. |
 | GET | `/plans/{plan_id}` | Retrieve a stored plan. |
