@@ -11,6 +11,8 @@ import { getThreadGraph, type ThreadGraph } from '@/lib/ensemble-manager';
  */
 export function useThreadGraph(threadId: string | undefined): {
   graph: ThreadGraph | null;
+  /** The current read has answered (a failed read counts, as an empty one). */
+  loaded: boolean;
   refetch: () => void;
 } {
   const [state, setState] = useState<{ key: string; graph: ThreadGraph | null } | null>(null);
@@ -34,5 +36,6 @@ export function useThreadGraph(threadId: string | undefined): {
   }, [api, key, threadId]);
 
   const refetch = useCallback(() => setRevision((value) => value + 1), []);
-  return { graph: key !== null && state?.key === key ? state.graph : null, refetch };
+  const loaded = key !== null && state?.key === key;
+  return { graph: loaded ? state.graph : null, loaded, refetch };
 }

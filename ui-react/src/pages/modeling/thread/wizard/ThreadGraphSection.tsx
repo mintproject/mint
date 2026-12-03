@@ -1,18 +1,24 @@
 /**
- * ThreadGraphSection — the thread's model graph, read-only, with a "Run graph" action.
+ * ThreadGraphSection — the thread's Run map, with a "Run graph" action.
  *
- * Links are made through the Ensemble Manager API, not here. This draws the
- * snapshot (one node per model, one labelled edge per link) in the same canvas
- * as the Model map, and runs it: plan the whole graph, ask the user to accept
- * each node's author settings one node at a time, then submit. Renders nothing
- * when the thread has no graph.
+ * Draws every model on the thread (see `RunMap`) and saves what the user changes through the
+ * Ensemble Manager's graph route: one snapshot in state, replaced by each save's response, and one
+ * save at a time. Running plans the whole graph, asks the user to accept each node's author
+ * settings one node at a time, then submits. Renders nothing when the thread has no models and no
+ * graph.
  */
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
-import { FlowBadge } from '@/components/common/FlowBadge';
-import { WorkflowCanvas } from '@/components/modeling/WorkflowCanvas';
+import {
+  RunMap,
+  RunMapDetails,
+  RunMapLegend,
+  type PendingOutput,
+  type TargetPick,
+} from '@/components/modeling/RunMap';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { useFlowSettings } from '@/hooks/useFlowSettings';
 import { useThreadGraph } from '@/hooks/useThreadGraph';
 import { getEnsembleManagerApiUrl } from '@/lib/config';
 import {
@@ -20,7 +26,6 @@ import {
   planThreadGraph,
   putThreadGraph,
   submitThreadGraph,
-  threadGraphLinkTarget,
   type ThreadGraph,
   type ThreadGraphEdit,
   type ThreadGraphNode,
@@ -29,7 +34,23 @@ import {
   type ThreadGraphPlanNode,
   type UnifiedRunSnapshot,
 } from '@/lib/ensemble-manager';
-import { FLOW_LAYOUT_OPTIONS, flowCanvasHeight, layoutFlowGraph } from '@/lib/flow-graph-layout';
+import type { AdapterTransform } from '@/lib/model-map';
+import {
+  addLinkBody,
+  addNodeBody,
+  addRefusal,
+  buildRunMapView,
+  graphBody,
+  removeLinkBody,
+  removeNodeBody,
+  settingPorts,
+  summaryText,
+  type GraphBody,
+  type RunMapModel,
+  type RunMapNodeView,
+  type RunMapLinkView,
+  type RunMapSuggestionView,
+} from '@/lib/run-map';
 import {
   ageText,
   editFor,
@@ -37,27 +58,11 @@ import {
   reuseDefaultText,
   unprefixedSettings,
 } from '@/lib/thread-graph';
-import { cn } from '@/lib/utils';
 import { FlowSettingsDialog, type FlowRunGate } from '../FlowSettingsDialog';
 import { ThreadGraphRunPanel } from '../ThreadGraphRunPanel';
 
 /** What the section needs to know about a thread model. */
-export interface GraphModelRow {
-  id: string;
-  name: string;
-  isFlow: boolean;
-  /** One label per declared output, in declaration order. */
-  outputLabels: string[];
-}
-
-interface GraphViewNode {
-  id: string;
-  name: string;
-  isFlow: boolean;
-  /** A plain model: only a link source, no acceptance dialog. */
-  isModel: boolean;
-  missing: boolean;
-}
+export type GraphModelRow = RunMapModel;
 
 /** Whether the node has anything the runner must accept: settings, outside sends, others' edits. */
 function hasSettings(node: ThreadGraphPlanNode): boolean {
@@ -70,46 +75,6 @@ function hasSettings(node: ThreadGraphPlanNode): boolean {
     (node.settings?.links ?? []).length > 0 ||
     outside
   );
-}
-
-function GraphNodeCard({ node }: { node: GraphViewNode }) {
-  return (
-    <div
-      className={cn(
-        'h-[104px] w-full min-w-0 overflow-hidden rounded border px-3 py-2 text-left text-xs',
-        node.missing ? 'border-amber-300 bg-amber-50' : 'border-gray-200 bg-white',
-      )}
-      data-testid={`thread-graph-node-${node.id}`}
-    >
-      <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">
-        {node.missing ? 'Missing model' : 'Model'}
-      </div>
-      <div className="mt-1 flex flex-wrap items-center gap-1 break-words font-medium text-gray-900">
-        {node.name}
-        {node.isFlow && !node.isModel && <FlowBadge />}
-        {node.isModel && (
-          <span
-            className="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-normal text-sky-800"
-            data-testid={`thread-graph-model-badge-${node.id}`}
-          >
-            Model
-          </span>
-        )}
-      </div>
-      {node.missing && (
-        <div className="mt-1 text-[11px] text-amber-800">This model is not part of the thread.</div>
-      )}
-    </div>
-  );
-}
-
-function linkLabels(graph: ThreadGraph, rows: Map<string, GraphModelRow>): string[] {
-  const byKey = new Map(graph.nodes.map((node) => [node.key, node]));
-  return graph.links.map((link) => {
-    const source = byKey.get(link.from.node);
-    const label = source ? rows.get(source.model_id)?.outputLabels[link.from.output] : undefined;
-    return label || `output ${link.from.output + 1} → ${threadGraphLinkTarget(link)}`;
-  });
 }
 
 interface Problem {
@@ -201,6 +166,25 @@ function problemFor(error: unknown): Problem {
   };
 }
 
+const SAVE_CODES_FROM_RUN = new Set([
+  'GRAPH_TOO_MANY_MODELS',
+  'GRAPH_MODEL_LINK_TARGET',
+  'GRAPH_MODEL_ONE_OUTPUT',
+]);
+
+/** What a refused or failed save says. */
+function saveProblemFor(error: unknown): Problem {
+  if (error instanceof EnsembleManagerError && error.code && SAVE_CODES_FROM_RUN.has(error.code)) {
+    return problemFor(error);
+  }
+  return (
+    graphCodeMessage(error) ?? {
+      title: 'The graph could not be saved',
+      lines: [error instanceof Error ? error.message : String(error)],
+    }
+  );
+}
+
 /** The run options a model node offers, named `n<key>__<option>` in the plan. */
 const MODEL_OPTIONS = [
   { option: 'max_minutes', label: 'Maximum run time (minutes)', numeric: true },
@@ -258,19 +242,6 @@ function withReusePolicy(
   ) as unknown as ThreadGraphNode;
 }
 
-/** The graph body as a PUT sends it, from the snapshot with its edits and nodes changed. */
-function graphBody(
-  graph: ThreadGraph,
-  change: { nodes?: ThreadGraph['nodes']; edits?: ThreadGraphEdit[] },
-) {
-  return {
-    nodes: change.nodes ?? graph.nodes,
-    links: graph.links,
-    edits: change.edits ?? graph.edits ?? [],
-    ...(graph.updated_at ? { base_updated_at: graph.updated_at } : {}),
-  };
-}
-
 export function ThreadGraphSection({
   threadId,
   rows,
@@ -278,6 +249,9 @@ export function ThreadGraphSection({
   username = '',
   hasGraphRun = false,
   onRunStarted,
+  transforms = [],
+  outcome = null,
+  outcomeLabel = null,
 }: {
   threadId: string;
   rows: GraphModelRow[];
@@ -288,8 +262,13 @@ export function ThreadGraphSection({
   hasGraphRun?: boolean;
   /** Called with the new run so the Runs step can show it too. */
   onRunStarted?: (run: UnifiedRunSnapshot) => void;
+  /** Adapter conversions, shown as hints for a model outside the run. */
+  transforms?: AdapterTransform[];
+  /** The thread's desired outcome (a standard-variable id), and its label. */
+  outcome?: string | null;
+  outcomeLabel?: string | null;
 }) {
-  const { graph, refetch } = useThreadGraph(threadId);
+  const { graph: fetched, loaded, refetch } = useThreadGraph(threadId);
   const api = getEnsembleManagerApiUrl();
   const [busy, setBusy] = useState(false);
   const [acceptance, setAcceptance] = useState<Acceptance | null>(null);
@@ -304,34 +283,40 @@ export function ThreadGraphSection({
   // The latest plan, for the reasons behind each node's default reuse choice.
   const [lastPlan, setLastPlan] = useState<ThreadGraphPlan | null>(null);
   const [saving, setSaving] = useState(false);
+  // One save at a time: each carries the latest snapshot's time as its base.
+  const savingRef = useRef(false);
+  // The last saved snapshot. Each save's response replaces it; a reload replaces it too.
+  const [snapshot, setSnapshot] = useState<{ graph: ThreadGraph | null } | null>(null);
+  useEffect(() => {
+    if (loaded) setSnapshot({ graph: fetched });
+  }, [loaded, fetched]);
+  // Keys removed during this session are not handed out again.
+  const retiredKeys = useRef(new Set<string>());
+  const [pending, setPending] = useState<PendingOutput | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const canRunAgain = hasGraphRun || offerRunAgain;
+  const graph = snapshot?.graph ?? null;
 
   const rowById = useMemo(() => new Map(rows.map((row) => [row.id, row])), [rows]);
   const names = useMemo(() => Object.fromEntries(rows.map((row) => [row.id, row.name])), [rows]);
+  const flowIds = useMemo(() => rows.filter((row) => row.isFlow).map((row) => row.id), [rows]);
+  const flowSettings = useFlowSettings(flowIds);
+  const portsByModel = useMemo(
+    () => Object.fromEntries(flowIds.map((id) => [id, settingPorts(flowSettings[id])])),
+    [flowIds, flowSettings],
+  );
 
-  const view = useMemo(() => {
-    if (!graph) return null;
-    const nodes: GraphViewNode[] = graph.nodes.map((node) => {
-      const row = rowById.get(node.model_id);
-      return {
-        id: node.key,
-        name: row?.name ?? node.model_id,
-        isFlow: row?.isFlow ?? false,
-        isModel: node.kind === 'model',
-        missing: !row,
-      };
-    });
-    const labels = linkLabels(graph, rowById);
-    const layout = layoutFlowGraph(
-      nodes,
-      graph.links.map((link, index) => ({
-        from: link.from.node,
-        to: link.to.node,
-        label: labels[index],
-      })),
-    );
-    return { nodes, labels, layout };
-  }, [graph, rowById]);
+  const view = useMemo(
+    () =>
+      buildRunMapView({
+        graph,
+        models: rows,
+        settingPortsByModel: portsByModel,
+        transforms,
+        outcome,
+      }),
+    [graph, rows, portsByModel, transforms, outcome],
+  );
 
   const current = acceptance?.queue[0];
   const gate = useMemo<FlowRunGate | null>(
@@ -346,10 +331,17 @@ export function ThreadGraphSection({
     [current],
   );
 
-  if (!graph || !view) return null;
+  if (!api || snapshot === null || (rows.length === 0 && (graph?.nodes.length ?? 0) === 0)) {
+    return null;
+  }
   const missing = view.nodes.filter((node) => node.missing);
+  const summary = summaryText(graph, rows);
+  const emptyGraph = (graph?.nodes.length ?? 0) === 0;
+  const locked = !canRun || saving || busy || !loaded || acceptance !== null;
 
-  const modelKeys = graph.nodes.filter((node) => node.kind === 'model').map((node) => node.key);
+  const modelKeys = (graph?.nodes ?? [])
+    .filter((node) => node.kind === 'model')
+    .map((node) => node.key);
   const parameterValues = modelParameterValues(modelKeys, runOptions);
 
   async function submit(plan: ThreadGraphPlan, accepted: string[]) {
@@ -395,26 +387,109 @@ export function ThreadGraphSection({
     }
   }
 
-  /** Save a changed snapshot (a reuse choice, or an edit taken off); then reload it. */
-  async function saveGraph(
-    base: ThreadGraph,
-    change: { nodes?: ThreadGraph['nodes']; edits?: ThreadGraphEdit[] },
-  ) {
+  /** Save a changed body; the response becomes the snapshot. A refusal leaves the map as saved. */
+  async function commit(next: GraphBody) {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setProblem(null);
     setSaving(true);
     try {
-      await putThreadGraph(api, threadId, graphBody(base, change));
-      refetch();
+      const saved = await putThreadGraph(api, threadId, next);
+      setSnapshot({ graph: saved.graph });
+      setPending(null);
     } catch (error) {
-      setProblem(
-        graphCodeMessage(error) ?? {
-          title: 'The graph could not be saved',
-          lines: [error instanceof Error ? error.message : String(error)],
-        },
-      );
+      if (error instanceof EnsembleManagerError && error.code === 'GRAPH_STALE') {
+        setProblem({
+          title: 'The graph changed elsewhere',
+          lines: ['Someone else saved the graph. It was reloaded; make your change again.'],
+        });
+        setPending(null);
+        refetch();
+      } else {
+        setProblem(saveProblemFor(error));
+      }
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
+  }
+
+  /** Save a changed snapshot (a reuse choice, or an edit taken off). */
+  function saveGraph(change: { nodes?: ThreadGraph['nodes']; edits?: ThreadGraphEdit[] }) {
+    return commit(graphBody(graph, change));
+  }
+
+  function refuse(title: string, reason: string) {
+    setProblem({ title, lines: [reason] });
+  }
+
+  function modelOf(node: RunMapNodeView): GraphModelRow | undefined {
+    return rowById.get(node.modelId);
+  }
+
+  function addToRun(node: RunMapNodeView) {
+    const model = modelOf(node);
+    if (!model) return;
+    const change = addNodeBody(graph, model, rows, retiredKeys.current);
+    if ('refusal' in change) refuse(`${node.name} cannot join the run`, change.refusal);
+    else void commit(change.body);
+  }
+
+  function pickOutput(node: RunMapNodeView, output: number) {
+    setProblem(null);
+    if (pending?.nodeId === node.id && pending.output === output) {
+      setPending(null);
+      return;
+    }
+    const model = modelOf(node);
+    const stopped = model ? addRefusal(graph, model, rows) : null;
+    if (stopped) {
+      refuse(`${node.name} cannot join the run`, stopped);
+      return;
+    }
+    setPending({ nodeId: node.id, output });
+  }
+
+  function pickTarget(node: RunMapNodeView, pick: TargetPick) {
+    const source = view.nodes.find((candidate) => candidate.id === pending?.nodeId);
+    if (!pending || !source) return;
+    const change = addLinkBody(
+      graph,
+      rows,
+      { modelId: source.modelId, output: pending.output },
+      { modelId: node.modelId, ...pick },
+      retiredKeys.current,
+    );
+    if ('refusal' in change) refuse('That link cannot be made', change.refusal);
+    else void commit(change.body);
+  }
+
+  function acceptSuggestion(item: RunMapSuggestionView) {
+    const change = addLinkBody(
+      graph,
+      rows,
+      item.suggestion.from,
+      item.suggestion.to,
+      retiredKeys.current,
+    );
+    if ('refusal' in change) refuse('That link cannot be made', change.refusal);
+    else void commit(change.body);
+  }
+
+  function removeLink(link: RunMapLinkView) {
+    if (graph) void commit(removeLinkBody(graph, link.index));
+  }
+
+  function removeNode(node: RunMapNodeView) {
+    if (!graph || !node.key) return;
+    const change = removeNodeBody(graph, node.key);
+    if ('refusal' in change) {
+      refuse('That model cannot be removed', change.refusal);
+      return;
+    }
+    retiredKeys.current.add(node.key);
+    setSelectedId((id) => (id === node.id ? null : id));
+    void commit(change.body);
   }
 
   async function runGraph() {
@@ -462,20 +537,36 @@ export function ThreadGraphSection({
     >
       <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h3 className="text-sm font-semibold text-gray-900">Thread graph</h3>
+          <h3 className="text-sm font-semibold text-gray-900">Run map</h3>
           <p className="text-xs text-gray-600">
-            These models feed each other and run together as one run. Links are set through the API.
+            Every model on this thread. What is drawn solid is what Run graph runs; link models by
+            choosing an output, then an input.
+          </p>
+          <p className="mt-1 text-xs font-medium text-gray-800" data-testid="run-map-summary">
+            {summary.run}
+            {summary.notInRun && (
+              <>
+                {' '}
+                <span className="font-normal">{summary.notInRun}</span>
+              </>
+            )}
           </p>
         </div>
         <Button
           size="sm"
           onClick={() => void runGraph()}
-          disabled={busy || !canRun || missing.length > 0 || acceptance !== null}
+          disabled={busy || !canRun || missing.length > 0 || acceptance !== null || emptyGraph}
           data-testid="run-graph"
         >
           {busy ? 'Working…' : 'Run graph'}
         </Button>
       </div>
+      {emptyGraph && (
+        <p className="mb-2 text-xs text-gray-600" data-testid="run-graph-reason">
+          Nothing is in the run yet. Add a model to the run, or link two models, to enable Run
+          graph.
+        </p>
+      )}
       {canRunAgain && (
         <label className="mb-2 flex items-center gap-2 text-xs text-gray-700">
           <input
@@ -502,7 +593,7 @@ export function ThreadGraphSection({
                     min={numeric ? 1 : undefined}
                     step={numeric ? 1 : undefined}
                     placeholder="default"
-                    aria-label={`${label} for ${rowById.get(graph.nodes.find((n) => n.key === key)?.model_id ?? '')?.name ?? key}`}
+                    aria-label={`${label} for ${rowById.get(graph?.nodes.find((n) => n.key === key)?.model_id ?? '')?.name ?? key}`}
                     data-testid={`run-option-${name}`}
                     value={runOptions[name] ?? ''}
                     onChange={(event) =>
@@ -522,25 +613,42 @@ export function ThreadGraphSection({
           from the thread, so the graph cannot run.
         </p>
       )}
-      <div className="rounded border border-gray-200 bg-white p-2">
-        <WorkflowCanvas
-          positions={view.layout.positions}
-          edges={view.layout.edges}
-          renderNode={(node) => <GraphNodeCard node={node} />}
-          height={flowCanvasHeight(view.layout.positions)}
-          layoutOptions={FLOW_LAYOUT_OPTIONS}
-          markerId="thread-graph-arrow"
-          testId="thread-graph-canvas"
-        />
-      </div>
-      {graph.links.length > 0 && (
+      {pending && (
+        <p className="mb-2 text-xs text-blue-900" role="status" data-testid="run-map-pending">
+          Choose an input or setting to link{' '}
+          {view.nodes.find((node) => node.id === pending.nodeId)?.outputs[pending.output]?.label ??
+            'this output'}{' '}
+          to, or press Escape to cancel.
+        </p>
+      )}
+      <RunMap
+        view={view}
+        pending={pending}
+        locked={locked}
+        outcomeLabel={outcomeLabel}
+        selectedId={selectedId}
+        onPickOutput={pickOutput}
+        onPickTarget={pickTarget}
+        onAdd={addToRun}
+        onRemoveNode={removeNode}
+        onRemoveLink={removeLink}
+        onAcceptSuggestion={acceptSuggestion}
+        onSelect={(id) => setSelectedId((current) => (current === id ? null : id))}
+        onCancel={() => setPending(null)}
+      />
+      <RunMapLegend />
+      {selectedId && view.nodes.find((node) => node.id === selectedId) && (
+        <RunMapDetails node={view.nodes.find((node) => node.id === selectedId) as RunMapNodeView} />
+      )}
+      {graph && graph.links.length > 0 && (
         <ul className="mt-2 space-y-0.5 text-xs text-gray-700" data-testid="thread-graph-links">
           {graph.links.map((link, index) => {
             const edit = editFor(graph.edits, link.from.node, link.from.output);
             return (
               <li key={index}>
                 {link.from.node} → {link.to.node}
-                {'setting' in link.to ? ` (setting ${link.to.setting})` : ''}: {view.labels[index]}
+                {'setting' in link.to ? ` (setting ${link.to.setting})` : ''}:{' '}
+                {view.links[index]?.label}
                 {edit && (
                   <span
                     className="ml-2 rounded bg-amber-50 px-1.5 py-0.5 text-amber-900"
@@ -552,9 +660,9 @@ export function ThreadGraphSection({
                     <button
                       type="button"
                       className="ml-2 underline disabled:opacity-50"
-                      disabled={!canRun || saving || busy}
+                      disabled={locked}
                       onClick={() =>
-                        void saveGraph(graph, {
+                        void saveGraph({
                           edits: (graph.edits ?? []).filter((e) => e !== edit),
                         })
                       }
@@ -570,7 +678,7 @@ export function ThreadGraphSection({
         </ul>
       )}
       <ul className="mt-2 space-y-1 text-xs text-gray-700" data-testid="thread-graph-reuse">
-        {graph.nodes.map((node) => {
+        {(graph?.nodes ?? []).map((node) => {
           const planNode = lastPlan?.nodes.find((n) => n.key === node.key);
           const secret = (planNode?.reuse?.reasons ?? []).includes('secret');
           return (
@@ -580,12 +688,12 @@ export function ThreadGraphSection({
                 <select
                   className="h-7 rounded border border-gray-300 bg-white px-1"
                   value={node.reuse_policy ?? ''}
-                  disabled={!canRun || saving || busy || acceptance !== null}
+                  disabled={locked}
                   data-testid={`thread-graph-reuse-${node.key}`}
                   onChange={(event) => {
                     const policy = event.target.value as '' | ThreadGraphReusePolicy;
-                    void saveGraph(graph, {
-                      nodes: graph.nodes.map((n) =>
+                    void saveGraph({
+                      nodes: (graph?.nodes ?? []).map((n) =>
                         n.key === node.key ? withReusePolicy(n, policy) : n,
                       ),
                     });

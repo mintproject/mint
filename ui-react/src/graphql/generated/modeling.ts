@@ -1428,7 +1428,11 @@ export type ModelConfigInfo = {
   id: string;
   label?: string | null;
   /** Non-null only when the configuration is a flow. */
-  flow?: { configuration_id: string; thread_bindings_json?: unknown } | null;
+  flow?: {
+    configuration_id: string;
+    thread_bindings_json?: unknown;
+    steps?: Array<{ pause_after?: boolean | null }>;
+  } | null;
   regions: ConfigRegionRef[];
   inputs: ConfigInputRef[];
   outputs: ConfigOutputRef[];
@@ -1515,7 +1519,7 @@ export const GetModelTreeWithRegionsDocument = gql`
         ) {
           id
           label
-          flow { configuration_id thread_bindings_json }
+          flow { configuration_id thread_bindings_json steps { pause_after } }
           regions { configuration_id region_id region { id label } }
           inputs {
             configuration_id

@@ -203,6 +203,14 @@ const GRAPH_CODE_MESSAGES: Record<string, GraphMessage> = {
     title: 'The edited file cannot be read',
     line: 'The edited file could not be read. Check that it still exists and that you can read it.',
   },
+  GRAPH_NODE_PAUSES: {
+    title: 'This flow pauses',
+    line: 'A flow that pauses for review cannot be a node of a graph.',
+  },
+  GRAPH_INPUT_TWO_SOURCES: {
+    title: 'An input has two sources',
+    line: 'An input or setting takes one link. Remove the existing link first.',
+  },
   GRAPH_LINK_INVALID: { title: 'The link is not valid', line: 'The link could not be saved.' },
   GRAPH_LINK_SETTING_UNKNOWN: {
     title: 'Unknown setting',

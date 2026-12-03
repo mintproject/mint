@@ -83,6 +83,24 @@ describe('fetchFlowSettings', () => {
     expect((init as RequestInit).headers).toEqual({ Authorization: 'Bearer tok' });
   });
 
+  it('reads settings keyed by name, each taking its name from the key', async () => {
+    answers({
+      settings: {
+        lexicon_uri: { type: 'string', fixed: null, visibility: 'shown', value: null },
+        top_n: { type: 'integer', visibility: 'hidden' },
+        broken: 'x',
+      },
+      thread_bound: [],
+    });
+    const found = await fetchFlowSettings('flowX', 'tok');
+    expect(
+      found?.settings.map((setting) => [setting.name, setting.type, setting.visibility]),
+    ).toEqual([
+      ['lexicon_uri', 'string', 'shown'],
+      ['top_n', 'integer', 'hidden'],
+    ]);
+  });
+
   it.each([
     ['no token', null, { settings: [] }, true],
     ['a refusal', 'tok', { settings: [] }, false],

@@ -2,7 +2,7 @@
 
 ## Status
 
-Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1 (1a, 1b, review fixes, 1c) is built offline on branch `feat/thread-model-graphs-p1` (four commits, not pushed, not deployed); merged as PR #499 and deployed to dev; the dev check found three defects, fixed on PR #500, which also carries Phase 2a (built offline, one model node per graph). Phase 2b (edit-and-rerun, setting links, reuse policy, E6) is building on `feat/thread-model-graphs-p2b`; its plan is the last Decisions entry. Deviations are under Decisions.
+Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1 (1a, 1b, review fixes, 1c) is built offline on branch `feat/thread-model-graphs-p1` (four commits, not pushed, not deployed); merged as PR #499 and deployed to dev; the dev check found three defects, fixed on PR #500, which also carries Phase 2a (built offline, one model node per graph). Phase 2b (edit-and-rerun, setting links, reuse policy, E6) merged as PR #501 and deployed to dev. Phase 3 (the Run map, UI only) is built on `feat/thread-model-graphs-p3`. Deviations are under Decisions.
 Built on `develop` of mintproject/monorepo, in worktree `thread-model-graphs` (branch
 `docs/thread-model-graphs`). Code references are to the worktree as checked on 2026-12-03. Items
 marked **UNVERIFIED** were not confirmed in code or live, or could not be checked in this session.
@@ -1434,6 +1434,13 @@ Dated 2026-12-03. Source of each change is named.
   the original were switched to the pair with the UI's own save, then the original (`73b5d93b-…`) was deleted; its three
   runs of 2026-11-20 keep their rows without a model. **Equivalence test J is dropped** by this decision (nothing left
   to compare against). Outside a graph, Formulation is now draft, edit, finish as separate runs.
+
+- 2026-12-03, Phase 3 built (UI only; ui-react 1887 tests pass, types, lint and format clean). Deviations: drag-to-link
+  is not built (click-click and keyboard only, as the spec allowed); the UI also refuses a self-link and a link that would
+  make a loop; the `409 GRAPH_STALE` text is the section's own ("changed elsewhere … reloaded"); a plain model is any
+  non-flow configuration. **Bug fixed on the way:** `fetchFlowSettings` expected `settings` as an array, but dev's catalog
+  route returns an object keyed by setting name, so it returned nothing for every flow; it now reads both shapes. Not
+  checked in a browser yet: edge and handle alignment (xyflow measures nodes at runtime); the dev check covers it.
 
 ## User feedback / decisions
 
