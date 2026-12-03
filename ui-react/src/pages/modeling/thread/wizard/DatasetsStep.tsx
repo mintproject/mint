@@ -38,6 +38,7 @@ import { COLLECTION_EXPLANATION, CollectionFiles } from './CollectionFiles';
 import { UploadFiles } from './UploadFiles';
 import type { UploadedDataset } from '@/lib/ckan-upload';
 import { FilteredByBanner } from './FilteredByBanner';
+import { isLinkedInput, type LinkedInputs } from '@/lib/thread-graph';
 
 interface RequestedRange {
   start: Date;
@@ -272,6 +273,8 @@ interface DatasetsStepProps {
   spatialScopeName?: string | null;
   /** Dataset ids confirmed by guided setup and offered as initial choices. */
   initialDatasetIds?: string[];
+  /** Inputs a saved graph link feeds. They take no dataset: the run reads the source's output. */
+  linkedInputs?: LinkedInputs;
   onUpdated: () => void | Promise<void>;
   onContinue: () => void;
   onBack?: () => void;
@@ -753,6 +756,36 @@ function InputPicker({
   );
 }
 
+const NO_LINKED_INPUTS: LinkedInputs = {};
+
+/** An input another model's output feeds in the saved graph: nothing to assign here. */
+function LinkedInputCard({
+  inputName,
+  source,
+  models,
+}: {
+  inputName: string;
+  source: { modelId: string; output: number };
+  models: Record<string, ThreadModel>;
+}) {
+  const sourceModel = models[source.modelId];
+  const sourceName = sourceModel?.name ?? source.modelId;
+  const outputName = sourceModel?.output_files[source.output]?.name;
+  return (
+    <li className="rounded border border-dashed bg-slate-50 p-3" data-testid="linked-input">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium text-gray-700">{inputName}</span>
+        <span className="rounded bg-green-100 px-1.5 py-0.5 text-xs text-green-800">Linked</span>
+      </div>
+      <p className="mt-1 text-xs text-gray-600">
+        Comes from {sourceName}
+        {outputName ? ` (${outputName})` : ''}. The run uses that model&apos;s output, so no dataset
+        is needed. To use a dataset instead, remove the link in the Models step.
+      </p>
+    </li>
+  );
+}
+
 export function DatasetsStep({
   thread,
   models,
@@ -761,6 +794,7 @@ export function DatasetsStep({
   regionGeometry,
   spatialScopeName,
   initialDatasetIds = [],
+  linkedInputs = NO_LINKED_INPUTS,
   onUpdated,
   onContinue,
   onBack,
@@ -805,11 +839,13 @@ export function DatasetsStep({
 
   const assignmentFor = useCallback(
     (modelId: string, inputId: string): Assignment | null => {
+      // A linked input reads another model's output; a dataset bound before the link is ignored.
+      if (isLinkedInput(linkedInputs, modelId, inputId)) return null;
       const override = overrides[modelId]?.[inputId];
       if (override !== undefined) return override;
       return persisted[modelId]?.[inputId] ?? null;
     },
-    [overrides, persisted],
+    [overrides, persisted, linkedInputs],
   );
 
   const reportKnownDatasetMetadata = useCallback((dataset: DataCatalogDataset) => {
@@ -843,21 +879,32 @@ export function DatasetsStep({
     return { start, end };
   }, [thread.start_date, thread.end_date]);
 
-  const requiredInputCount = useMemo(
-    () =>
-      modelIds.reduce(
-        (acc, mid) => acc + (models[mid]?.input_files.filter((i) => !i.isOptional).length ?? 0),
-        0,
-      ),
-    [modelIds, models],
+  /** The required inputs that need a dataset: a linked input is fed by another model. */
+  const inputsNeedingData = useCallback(
+    (modelId: string) =>
+      models[modelId]?.input_files.filter(
+        (i) => !i.isOptional && !isLinkedInput(linkedInputs, modelId, i.id),
+      ) ?? [],
+    [models, linkedInputs],
   );
 
-  const assignedCount = modelIds.reduce((acc, mid) => {
-    const reqInputs = models[mid]?.input_files.filter((i) => !i.isOptional) ?? [];
-    return acc + reqInputs.filter((i) => assignmentFor(mid, i.id)).length;
-  }, 0);
+  const requiredInputCount = modelIds.reduce((acc, mid) => acc + inputsNeedingData(mid).length, 0);
 
-  const allAssigned = requiredInputCount > 0 && assignedCount === requiredInputCount;
+  const linkedInputCount = modelIds.reduce(
+    (acc, mid) =>
+      acc +
+      (models[mid]?.input_files.filter((i) => isLinkedInput(linkedInputs, mid, i.id)).length ?? 0),
+    0,
+  );
+
+  const assignedCount = modelIds.reduce(
+    (acc, mid) => acc + inputsNeedingData(mid).filter((i) => assignmentFor(mid, i.id)).length,
+    0,
+  );
+
+  // Same rule as datasetsComplete: every input that needs data has some. When links
+  // feed every required input there is nothing to assign, and Continue saves no data.
+  const allAssigned = modelIds.length > 0 && assignedCount === requiredInputCount;
 
   const selectedArchivePeriods = useMemo(() => {
     const periods: Array<DataCatalogTimePeriod | null> = [];
@@ -1078,6 +1125,11 @@ export function DatasetsStep({
   const regionHasExtent = Array.isArray(regionGeometry)
     ? regionGeometry.length > 0
     : Boolean(regionGeometry);
+  const continueHint =
+    linkedInputCount > 0
+      ? `${assignedCount} of ${requiredInputCount} inputs assigned · ${linkedInputCount} fed by linked models`
+      : `${assignedCount} of ${requiredInputCount} inputs assigned`;
+
   const chips = [
     { icon: '📦', label: 'Input', value: 'per model input' },
     ...(thread.region_id || spatialScopeName
@@ -1108,7 +1160,7 @@ export function DatasetsStep({
       title="Datasets"
       description="Assign a dataset to every input, per model. Each model's assignments are independent."
       canContinue={allAssigned && !saving && perm.write}
-      continueHint={`${assignedCount} of ${requiredInputCount} inputs assigned`}
+      continueHint={continueHint}
       continueLabel={saving ? 'Saving…' : 'Continue'}
       onContinue={handleContinue}
       onBack={onBack}
@@ -1144,7 +1196,7 @@ export function DatasetsStep({
         {modelIds.map((modelId) => {
           const model = models[modelId]!;
           const sortedInputs = sortModelInputs(model.input_files);
-          const reqInputs = model.input_files.filter((i) => !i.isOptional);
+          const reqInputs = inputsNeedingData(modelId);
           const doneForModel = reqInputs.filter((i) => assignmentFor(modelId, i.id)).length;
           return (
             <div key={modelId} className="rounded border p-3 text-sm">
@@ -1159,6 +1211,17 @@ export function DatasetsStep({
               </div>
               <ul className="space-y-2">
                 {sortedInputs.map((input) => {
+                  const source = linkedInputs[modelId]?.[input.id];
+                  if (source) {
+                    return (
+                      <LinkedInputCard
+                        key={input.id}
+                        inputName={input.name}
+                        source={source}
+                        models={models}
+                      />
+                    );
+                  }
                   const current = assignmentFor(modelId, input.id);
                   const cov = dateCoverage(requested, toPeriod(current?.timePeriod));
                   const key = inputCardKey(modelId, input.id);

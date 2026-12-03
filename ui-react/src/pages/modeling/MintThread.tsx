@@ -81,7 +81,8 @@ import { MintParameters } from './thread/MintParameters';
 import type { PublishRequest } from '@/lib/publish-outputs';
 import type { SpatialSelection } from './thread/SpatialScopeMap';
 import { MintRuns } from './thread/MintRuns';
-import { GRAPH_RUN_KEY, findGraphRun } from '@/lib/thread-graph';
+import { GRAPH_RUN_KEY, findGraphRun, linkedInputs, type LinkedInputs } from '@/lib/thread-graph';
+import { useThreadGraph } from '@/hooks/useThreadGraph';
 import type { RestartOptions } from './thread/RestartRun';
 import { MintResults } from './thread/MintResults';
 import { WizardRail, type ThreadStepNav } from './thread/wizard/WizardRail';
@@ -157,6 +158,23 @@ export function MintThread({
   const apollo = useApolloClient();
   const [maximized, setMaximized] = useState(false);
   const [currentSection, setCurrentSection] = useState<WizardStepId>('framing');
+
+  // The saved graph decides which inputs take data: an input a link feeds reads
+  // another model's output. The Models step edits the graph, so it is read again on
+  // entering Datasets. The last answer is kept while a reread is in flight, so the
+  // rail does not flicker; a failed read leaves every input needing data.
+  const {
+    graph: threadGraph,
+    loaded: threadGraphLoaded,
+    refetch: refetchThreadGraph,
+  } = useThreadGraph(threadId);
+  const [linked, setLinked] = useState<LinkedInputs>({});
+  useEffect(() => {
+    if (threadGraphLoaded) setLinked(linkedInputs(threadGraph));
+  }, [threadGraph, threadGraphLoaded]);
+  useEffect(() => {
+    if (currentSection === 'datasets') refetchThreadGraph();
+  }, [currentSection, refetchThreadGraph]);
 
   const goNext = useCallback(() => {
     setCurrentSection(
@@ -763,7 +781,7 @@ export function MintThread({
       !adapterPlanningEnabled ||
       !adapterPlansLoaded ||
       !baseThreadExecutionData ||
-      !datasetsComplete(baseThreadExecutionData) ||
+      !datasetsComplete(baseThreadExecutionData, linked) ||
       !adapterSourceFingerprint ||
       savedAdapterPlansMatchSources ||
       discoveredAdapterSources.current === adapterSourceFingerprint
@@ -782,6 +800,7 @@ export function MintThread({
     baseThreadExecutionData,
     currentSection,
     discoverAdapterPlans,
+    linked,
     savedAdapterPlansMatchSources,
   ]);
 
@@ -1212,7 +1231,7 @@ export function MintThread({
   };
 
   const stepStates = deriveStepStates(thread, {
-    datasetsComplete: datasetsComplete(threadExecutionData),
+    datasetsComplete: datasetsComplete(threadExecutionData, linked),
     parametersComplete:
       !adapterPlansLoading && !adapterPlanError && parametersComplete(threadExecutionData),
     runsComplete: runsComplete(threadExecutionData),
@@ -1265,6 +1284,7 @@ export function MintThread({
             regionGeometry={regionGeometry}
             spatialScopeName={spatialSelection?.feature?.label ?? thread?.region?.name ?? null}
             initialDatasetIds={initialDatasetIds}
+            linkedInputs={linked}
             onUpdated={handleThreadUpdated}
             onContinue={goNext}
             onBack={goBack}
