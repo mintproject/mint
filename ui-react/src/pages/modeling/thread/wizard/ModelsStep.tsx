@@ -22,6 +22,7 @@ import {
   useSetThreadModelsMutation,
 } from '@/graphql/generated/modeling';
 import { useAuth } from '@/lib/auth/useAuth';
+import type { UnifiedRunSnapshot } from '@/lib/ensemble-manager';
 import { collectionInputsFromFlow } from '@/lib/thread-execution';
 import { diffThreadModels } from '@/lib/thread-models';
 import { slugFromUri } from '@/lib/uri';
@@ -39,6 +40,7 @@ import {
 } from '@/lib/modeling/outcome-driver-inference';
 import { StepShell } from './StepShell';
 import { FilteredByBanner } from './FilteredByBanner';
+import { ThreadGraphSection } from './ThreadGraphSection';
 
 interface ModelRow {
   id: string;
@@ -49,6 +51,8 @@ interface ModelRow {
   producesIds: string[];
   producesLabels: string[];
   outputContracts: { id: string; label?: string | null; format?: string | null }[];
+  /** One label per declared output, in declaration order. */
+  outputLabels: string[];
   needs: { name: string; varIds: string[]; varLabels: string[]; optional: boolean }[];
   /** The configuration is a flow (a graph of pieces), not a single model. */
   isFlow: boolean;
@@ -97,6 +101,8 @@ interface ModelsStepProps {
   onEditIndicator?: () => void;
   /** Geometry selected in Problem Framing, used for data-feasibility filtering. */
   regionGeometry?: unknown;
+  /** Called with a graph run once it starts, so the Runs step can show it. */
+  onGraphRunStarted?: (run: UnifiedRunSnapshot) => void;
 }
 
 function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConfigInfo): ModelRow {
@@ -111,6 +117,7 @@ function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConf
     region: regions.map((r) => r.region.label ?? r.region.id).join(', '),
     producesIds: io.producesVariableIds,
     producesLabels: io.outputs.flatMap((o) => o.variableLabels),
+    outputLabels: io.outputs.map((output) => output.variableLabels[0] ?? output.name),
     outputContracts: io.outputs.flatMap((output) => {
       const ids = output.variableIds.length > 0 ? output.variableIds : [''];
       return ids.map((id, index) => ({
@@ -656,6 +663,7 @@ export function ModelsStep({
   onBack,
   onEditIndicator,
   regionGeometry,
+  onGraphRunStarted,
 }: ModelsStepProps) {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -682,6 +690,15 @@ export function ModelsStep({
   const [setThreadModels] = useSetThreadModelsMutation();
 
   const allRows = useMemo(() => flattenToRows(data), [data]);
+  // The models saved on the thread: what a graph's nodes must refer to.
+  const threadRows = useMemo(() => {
+    const saved = new Set(
+      (thread.thread_models ?? []).flatMap((tm: ThreadModel) =>
+        tm.modelcatalog_configuration_id ? [tm.modelcatalog_configuration_id] : [],
+      ),
+    );
+    return allRows.filter((row) => saved.has(row.id));
+  }, [allRows, thread.thread_models]);
   const totalCount = allRows.length;
   const candidateVariableNames = useMemo(
     () => [
@@ -961,6 +978,15 @@ export function ModelsStep({
         onEdit={indicator ? onEditIndicator : undefined}
         editLabel="edit outcome"
       />
+
+      {!loading && (
+        <ThreadGraphSection
+          threadId={thread.id}
+          rows={threadRows}
+          canRun={perm.write}
+          onRunStarted={onGraphRunStarted}
+        />
+      )}
 
       <ModelMap
         rows={allRows.filter((row) => selectedIds.has(row.id))}

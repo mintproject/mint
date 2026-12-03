@@ -1,0 +1,5 @@
+BEGIN;
+
+ALTER TABLE public.thread DROP COLUMN IF EXISTS graph_json;
+
+COMMIT;

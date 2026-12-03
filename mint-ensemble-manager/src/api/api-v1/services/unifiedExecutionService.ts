@@ -26,6 +26,21 @@ import {
     resumeFlow,
     submitFlow
 } from "./flowExecution";
+import {
+    failNodeExecutions,
+    getGraph,
+    GRAPH_MODEL_ID,
+    GraphDeps,
+    GraphPlan,
+    GraphSubmitBody,
+    graphRunNodes,
+    graphStages,
+    planGraph,
+    reconcileGraph,
+    saveGraph,
+    submitGraph,
+    ThreadGraphStore
+} from "./graphExecution";
 
 export type UnifiedExecutor = "ensemble_manager" | "svo_adapter";
 
@@ -113,6 +128,9 @@ interface LegacyPlan {
     // Set when the thread's model is a flow of ETL pieces: the adapter's plan for
     // it. A flow has no model job, so none of the model fields above apply.
     flow?: FlowPlan;
+    // Set when the plan is a thread's graph of flows: the adapter's one plan for it.
+    // Beside `flow`, never with it.
+    graph?: GraphPlan;
 }
 
 interface ConsideredInput {
@@ -658,6 +676,7 @@ function modelStageStatus(record: UnifiedExecutionRecord, plan: LegacyPlan): str
 function workflowStages(record: UnifiedExecutionRecord, plan: LegacyPlan): UnifiedWorkflowStage[] {
     // A flow is its steps: one stage each, and no model stage.
     if (plan.flow) return flowStages(record);
+    if (plan.graph) return graphStages(record);
     const stages: UnifiedWorkflowStage[] = [];
     const adapterChildren = (record.adapter_run_ids || []) as AdapterChildRun[];
     const adapterStageType = plan.post_model_adapter ? "adapter_output" : "adapter_input";
@@ -793,15 +812,17 @@ export type ParentRunResponse = ReturnType<typeof parentResponse>;
 function parentResponse(record: UnifiedExecutionRecord) {
     const plan = decodePlan(record.plan_id);
     const hasWorkflowStage = Boolean(
-        plan.flow || plan.post_model_adapter || record.adapter_steps?.length
+        plan.flow || plan.graph || plan.post_model_adapter || record.adapter_steps?.length
     );
     const adapterStage = plan.flow
         ? "flow"
-        : plan.post_model_adapter
-          ? "post_model"
-          : record.adapter_steps?.length
-            ? "pre_model"
-            : "none";
+        : plan.graph
+          ? "graph"
+          : plan.post_model_adapter
+            ? "post_model"
+            : record.adapter_steps?.length
+              ? "pre_model"
+              : "none";
     const modelJobId = modelProviderJobId(record.model_result) || record.model_child_id || null;
     return {
         run_id: parentRunId(record.id),
@@ -821,7 +842,8 @@ function parentResponse(record: UnifiedExecutionRecord) {
         failure_code: record.failure_code || null,
         model_result: record.model_result || null,
         error_message: record.error_message || null,
-        ...(plan.flow ? { started_by: plan.flow.planned_by, ...flowPauseFields(record) } : {})
+        ...(plan.flow ? { started_by: plan.flow.planned_by, ...flowPauseFields(record) } : {}),
+        ...(plan.graph ? { started_by: plan.graph.planned_by } : {})
     };
 }
 
@@ -985,7 +1007,11 @@ export function createUnifiedExecutionService(
             ) => Promise<void>;
         };
     },
-    dependencies: { store?: UnifiedExecutionStore; flows?: FlowThreadService } = {}
+    dependencies: {
+        store?: UnifiedExecutionStore;
+        flows?: FlowThreadService;
+        graphs?: ThreadGraphStore;
+    } = {}
 ) {
     const store = dependencies.store || createHasuraUnifiedExecutionStore();
     // The thread's side of running a flow. Without it a flow is planned like a
@@ -994,6 +1020,29 @@ export function createUnifiedExecutionService(
         dependencies.flows
             ? { store, adapterRequest, parentRunId, flows: dependencies.flows }
             : null;
+
+    // The graph of a thread's flows: flows, plus where the graph is kept.
+    const graphDeps = (): GraphDeps => {
+        if (!dependencies.flows || !dependencies.graphs) {
+            throw new UnifiedExecutionError(
+                503,
+                "this service is not set up to run graphs",
+                "GRAPHS_UNAVAILABLE"
+            );
+        }
+        return {
+            store,
+            adapterRequest,
+            parentRunId,
+            flows: dependencies.flows,
+            graphs: dependencies.graphs
+        };
+    };
+
+    const reconcileGraphRun = async (record: UnifiedExecutionRecord, authorization?: string) => {
+        if (!authorization) return parentResponse(record);
+        return parentResponse(await reconcileGraph(graphDeps(), record, authorization));
+    };
 
     const reconcileFlowRun = async (record: UnifiedExecutionRecord, authorization?: string) => {
         const deps = flowDeps();
@@ -2574,6 +2623,83 @@ export function createUnifiedExecutionService(
             };
         },
 
+        /** The thread's saved graph of flows, or null. */
+        async getThreadGraph(threadId: string, authorization?: string) {
+            await assertThreadReadable(threadId, authorization);
+            return getGraph(graphDeps(), threadId, authorization);
+        },
+
+        /** Save the thread's graph after the adapter has checked its links. */
+        async saveThreadGraph(threadId: string, body: unknown, authorization?: string) {
+            return saveGraph(graphDeps(), threadId, body, authorization);
+        },
+
+        /** Plan the thread's saved graph as one pipeline. */
+        async createGraphPlan(threadId: string, authorization?: string) {
+            const planned = await planGraph(graphDeps(), threadId, authorization);
+            const { graph, ...shown } = planned;
+            const graphPlan: LegacyPlan = {
+                executor: "ensemble_manager",
+                thread_id: threadId,
+                model_id: GRAPH_MODEL_ID,
+                execution_engine: "tapis",
+                graph,
+                nonce: planNonce()
+            };
+            return {
+                plan_id: encodePlan(graphPlan),
+                plan_hash: planHash(graphPlan),
+                adapter_plan_id: graph.adapter_plan_id,
+                graph_digest: graph.graph_digest,
+                status: "graph_ready",
+                execution_mode: "workflow_pipeline",
+                adapter_stage: "graph",
+                ...shown
+            };
+        },
+
+        /** Run a planned graph of the thread. */
+        async submitGraphPlan(
+            threadId: string,
+            body: GraphSubmitBody & { plan_id?: unknown },
+            authorization?: string
+        ) {
+            if (typeof body?.plan_id !== "string") {
+                throw new UnifiedExecutionError(400, "plan_id is required", "PLAN_ID_REQUIRED");
+            }
+            const plan = decodePlan(body.plan_id);
+            if (!plan.graph || plan.thread_id !== threadId) {
+                throw new UnifiedExecutionError(
+                    404,
+                    "graph plan not found for this thread",
+                    "PLAN_NOT_FOUND"
+                );
+            }
+            const record = await submitGraph(
+                graphDeps(),
+                { ...plan, graph: plan.graph },
+                body.plan_id,
+                planHash(plan),
+                body,
+                authorization
+            );
+            await persistWorkflowStages(record);
+            return parentResponse(record);
+        },
+
+        /** A graph run of the thread, with a row per node from the adapter's graph view. */
+        async getGraphRun(threadId: string, runId: string, authorization?: string) {
+            const record = runId.startsWith("ue_") ? await store.getById(runId.slice(3)) : null;
+            if (!record || record.thread_id !== threadId || record.model_id !== GRAPH_MODEL_ID) {
+                throw new UnifiedExecutionError(404, "execution run not found", "RUN_NOT_FOUND");
+            }
+            await assertThreadReadable(record.thread_id, authorization);
+            const run = await reconcileGraphRun(record, authorization);
+            const latest = (await store.getById(record.id)) || record;
+            await persistWorkflowStages(latest);
+            return { run, nodes: graphRunNodes(latest) };
+        },
+
         async getPlan(planId: string, authorization?: string) {
             if (planId.startsWith("svo_")) {
                 const result = await adapterRequest(
@@ -2617,9 +2743,11 @@ export function createUnifiedExecutionService(
                 const decoded = decodePlan(record.plan_id);
                 const response = decoded.flow
                     ? reconcileFlowRun(record, authorization)
-                    : decoded.post_model_adapter
-                      ? reconcilePostModel(record, authorization)
-                      : reconcileParent(record, authorization);
+                    : decoded.graph
+                      ? reconcileGraphRun(record, authorization)
+                      : decoded.post_model_adapter
+                        ? reconcilePostModel(record, authorization)
+                        : reconcileParent(record, authorization);
                 const result = await response;
                 const latest = await store.getById(runId.slice(3));
                 if (latest) await persistWorkflowStages(latest);
@@ -2712,6 +2840,10 @@ export function createUnifiedExecutionService(
                     )
                     .catch(() => undefined);
             }
+            if (decodePlan(record.plan_id).graph && dependencies.flows) {
+                // Each node of a graph has its own execution on its own thread model.
+                await failNodeExecutions({ flows: dependencies.flows }, latest);
+            }
             await persistWorkflowStages(latest);
             return parentResponse(latest);
         },
@@ -2782,6 +2914,18 @@ export function createUnifiedExecutionService(
             }
 
             const plan = decodePlan(body.plan_id);
+            if (plan.graph) {
+                const graphRecord = await submitGraph(
+                    graphDeps(),
+                    { ...plan, graph: plan.graph },
+                    body.plan_id,
+                    planHash(plan),
+                    body,
+                    authorization
+                );
+                await persistWorkflowStages(graphRecord);
+                return parentResponse(graphRecord);
+            }
             if (plan.flow) {
                 const deps = flowDeps();
                 if (!deps) {

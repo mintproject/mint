@@ -242,12 +242,12 @@ interface FlowChild {
     settings?: Record<string, string>;
 }
 
-const TERMINAL = new Set(["completed", "failed"]);
+export const TERMINAL = new Set(["completed", "failed"]);
 /** How long a submission may sit with no pipeline before it is taken as interrupted. */
 const DISPATCH_GRACE_MS = 60 * 1000;
-const ABANDONED_MS = 10 * 60 * 1000;
+export const ABANDONED_MS = 10 * 60 * 1000;
 
-const RUN_STATUS: Record<string, string> = {
+export const RUN_STATUS: Record<string, string> = {
     completed: "completed",
     finished: "completed",
     normal_completion: "completed",
@@ -266,7 +266,7 @@ const TAPIS_LOCATION = /^tapis:\/\/[A-Za-z0-9][A-Za-z0-9._-]*\/[^\s\u0000-\u001f
  * Tapis location is taken: nothing a browser would run, and no climbing out of
  * a folder.
  */
-function isResultLocation(value: unknown): value is string {
+export function isResultLocation(value: unknown): value is string {
     return (
         typeof value === "string" &&
         value.length <= 2000 &&
@@ -276,7 +276,7 @@ function isResultLocation(value: unknown): value is string {
 }
 
 /** Where the adapter says an output is; an adapter from before it said so gives only the value. */
-function whereItIs(output: AdapterFlowOutput | null | undefined): unknown {
+export function whereItIs(output: AdapterFlowOutput | null | undefined): unknown {
     return typeof output?.location === "string" ? output.location : output?.value;
 }
 
@@ -323,18 +323,39 @@ function readReplacement(input: unknown): FlowReplacement | null {
     };
 }
 
-function ageMs(record: UnifiedExecutionRecord): number {
+export function ageMs(record: UnifiedExecutionRecord): number {
     const stamp = Date.parse(String(record.updated_at || record.created_at || ""));
     return Number.isNaN(stamp) ? 0 : Date.now() - stamp;
 }
 
 /** A submission that was recorded but whose pipeline was never started. */
-function neverStarted(record: UnifiedExecutionRecord): boolean {
+export function neverStarted(record: UnifiedExecutionRecord): boolean {
     return record.status === "adapter_dispatching" && !(record.adapter_run_ids || []).length;
 }
 
+/** The model id a graph run's record carries in place of a thread model. */
+export const GRAPH_RUN_MODEL_ID = "graph";
+
+/** Whether a record still holds its thread's lock: not finished, and not a submission abandoned. */
+export function isOpenRun(other: UnifiedExecutionRecord, planId: string): boolean {
+    return (
+        other.plan_id !== planId &&
+        !TERMINAL.has(other.status) &&
+        !(neverStarted(other) && ageMs(other) > ABANDONED_MS)
+    );
+}
+
+/** The thread models that are nodes of a graph run (kept in the record's `output_handoff`). */
+export function graphRunModelIds(record: UnifiedExecutionRecord): string[] {
+    const nodes = (record.output_handoff as { graph?: { nodes?: unknown } } | null | undefined)
+        ?.graph?.nodes;
+    return (Array.isArray(nodes) ? nodes : [])
+        .map((node: { model_id?: unknown } | null) => node?.model_id)
+        .filter((id): id is string => typeof id === "string");
+}
+
 /** Settings the thread itself fills in: its own values, then its dates where the flow asks. */
-function threadValues(context: FlowThreadContext): Record<string, unknown> {
+export function threadValues(context: FlowThreadContext): Record<string, unknown> {
     const values: Record<string, unknown> = {};
     const nameOf = new Map(context.parameters.map((parameter) => [parameter.id, parameter.name]));
     for (const parameter of context.parameters) {
@@ -394,7 +415,7 @@ interface PlanSendsJson {
  * The secrets a flow plan asks for, as the adapter planned them. The adapter holds
  * the runner's secrets; this passes on what is needed and whether it is stored.
  */
-function readSecrets(planJson: AdapterPlanJson | null | undefined): {
+export function readSecrets(planJson: AdapterPlanJson | null | undefined): {
     required_secrets: FlowRequiredSecret[];
     secrets_ready: boolean;
     sends_data_to: FlowSendsData[];
@@ -430,38 +451,38 @@ function readSecrets(planJson: AdapterPlanJson | null | undefined): {
     };
 }
 
-/**
- * Plan a flow for a thread, or return null when the thread's model is not a flow.
- *
- * Each dataset the thread bound to a flow input is registered with the adapter,
- * which then plans the flow's own graph. Nothing is searched for. An input the flow
- * marks as taking a collection is sent with all its resources instead, as one input.
- */
-export async function planFlow(
-    deps: FlowDeps,
-    threadmodel: { thread_id: string; model_id: string },
-    authorization: string | undefined
-) {
-    if (!authorization) return null;
-    const context = await deps.flows.flowContext(threadmodel, authorization);
-    if (!context.is_flow) return null;
-    if (!context.caller) {
-        throw new UnifiedExecutionError(
-            401,
-            "a Tapis token is required to plan a flow",
-            "AUTH_REQUIRED"
-        );
-    }
+/** Inputs that take a collection, as the adapter's flow plan wants them. */
+export type FlowCollections = Record<
+    string,
+    { label: string; resources: { name: string; url: string }[] }
+>;
 
+/**
+ * What a thread binds to a flow's inputs, in the form the adapter plans from. Each
+ * bound dataset is registered with the adapter as a data object; an input that takes
+ * a collection is sent with all its resources; the region input is filled from the
+ * thread's region. `skip` names inputs to leave out (a graph link feeds them), and
+ * `lenient` leaves a required input with no dataset out instead of refusing, for a
+ * check that saves a graph before every dataset is bound.
+ */
+export async function bindFlowInputs(
+    deps: FlowDeps,
+    context: FlowThreadContext,
+    authorization: string,
+    options: { skip?: Set<string>; lenient?: boolean } = {}
+): Promise<{
+    inputs: Record<string, string>;
+    collections: FlowCollections;
+    region?: { input: string; source: InputSource };
+}> {
     const inputs: Record<string, string> = {};
-    const collections: Record<
-        string,
-        { label: string; resources: { name: string; url: string }[] }
-    > = {};
+    const collections: FlowCollections = {};
     const takesCollection = new Set(context.thread_bindings.collections || []);
     const regionInput = context.thread_bindings.region?.input;
     let region: { input: string; source: InputSource } | undefined;
     for (const input of context.inputs) {
+        // An input a link feeds is not bound to a data object.
+        if (options.skip?.has(input.model_io_id)) continue;
         if (takesCollection.has(input.model_io_id) && input.resources.length) {
             // Every resource is one input made of many files, in the order the
             // thread holds them. Nothing is registered here: the adapter gathers
@@ -496,7 +517,7 @@ export async function planFlow(
             continue;
         }
         if (!resource) {
-            if (input.optional) continue;
+            if (input.optional || options.lenient) continue;
             throw new UnifiedExecutionError(
                 422,
                 `the flow input ${input.name} has no dataset bound`,
@@ -529,6 +550,33 @@ export async function planFlow(
         }
         inputs[input.model_io_id] = registered.id;
     }
+    return { inputs, collections, region };
+}
+
+/**
+ * Plan a flow for a thread, or return null when the thread's model is not a flow.
+ *
+ * Each dataset the thread bound to a flow input is registered with the adapter,
+ * which then plans the flow's own graph. Nothing is searched for. An input the flow
+ * marks as taking a collection is sent with all its resources instead, as one input.
+ */
+export async function planFlow(
+    deps: FlowDeps,
+    threadmodel: { thread_id: string; model_id: string },
+    authorization: string | undefined
+) {
+    if (!authorization) return null;
+    const context = await deps.flows.flowContext(threadmodel, authorization);
+    if (!context.is_flow) return null;
+    if (!context.caller) {
+        throw new UnifiedExecutionError(
+            401,
+            "a Tapis token is required to plan a flow",
+            "AUTH_REQUIRED"
+        );
+    }
+
+    const { inputs, collections, region } = await bindFlowInputs(deps, context, authorization);
 
     const planned = await deps.adapterRequest(
         "/plans/flow",
@@ -673,11 +721,8 @@ export async function submitFlow(
     if (!existing && deps.store.listByThread) {
         // One open run of a flow per thread: starting a run resets the thread's
         // counts, and an earlier run finishing later would be counted on them.
-        const open = (await deps.store.listByThread(plan.thread_id, plan.model_id)).find(
-            (other) =>
-                other.plan_id !== planId &&
-                !TERMINAL.has(other.status) &&
-                !(neverStarted(other) && ageMs(other) > ABANDONED_MS)
+        const open = (await deps.store.listByThread(plan.thread_id, plan.model_id)).find((other) =>
+            isOpenRun(other, planId)
         );
         if (open) {
             throw new UnifiedExecutionError(
@@ -685,6 +730,19 @@ export async function submitFlow(
                 "this thread already has a run of this flow in progress; wait for it or cancel it",
                 "FLOW_ALREADY_RUNNING",
                 { run_id: deps.parentRunId(open.id) }
+            );
+        }
+        // The graph lock is two-way: an open run of the thread's graph that has this
+        // flow as a node holds it too.
+        const openGraph = (await deps.store.listByThread(plan.thread_id, GRAPH_RUN_MODEL_ID)).find(
+            (other) => isOpenRun(other, planId) && graphRunModelIds(other).includes(plan.model_id)
+        );
+        if (openGraph) {
+            throw new UnifiedExecutionError(
+                409,
+                "this thread's graph, which includes this flow, has a run in progress; wait for it or cancel it",
+                "FLOW_ALREADY_RUNNING",
+                { run_id: deps.parentRunId(openGraph.id), graph: true }
             );
         }
     }

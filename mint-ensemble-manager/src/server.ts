@@ -51,6 +51,8 @@ import executionsTapisService from "@/api/api-v1/services/executionsTapisService
 import { getConfiguration } from "./classes/mint/mint-functions";
 import { modelBindingsRouter } from "./api/api-v1/paths/modelBindings";
 import executionsFlowService from "@/api/api-v1/services/executionsFlowService";
+import { createHasuraThreadGraphStore } from "@/api/api-v1/services/threadGraphStore";
+import threadGraphRouter from "@/api/api-v1/paths/threads/graph";
 import { createUnifiedExecutionService } from "@/api/api-v1/services/unifiedExecutionService";
 import runHistoryService from "@/api/api-v1/services/runHistoryService";
 import * as OpenApiValidator from "express-openapi-validator";
@@ -130,8 +132,13 @@ const unifiedExecutionService = createUnifiedExecutionService(
         wings: v1ExecutionsService,
         tapis: executionsTapisService
     },
-    { store: unifiedExecutionStore, flows: executionsFlowService }
+    {
+        store: unifiedExecutionStore,
+        flows: executionsFlowService,
+        graphs: createHasuraThreadGraphStore()
+    }
 );
+app.use(`/${version}/threads`, threadGraphRouter(unifiedExecutionService));
 app.use(
     `/${version}/plans`,
     unifiedExecutionRouter(

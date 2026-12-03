@@ -424,7 +424,7 @@ export interface RunHistoryResponse {
 async function unifiedRequest<T>(
   ensembleManagerApi: string,
   path: string,
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'PUT',
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<T> {
@@ -576,6 +576,127 @@ export function resumeUnifiedRun(
     `/plans/runs/${encodeURIComponent(runId)}/resume`,
     'POST',
     { replacements: { [outputKey]: edit } },
+    signal,
+  );
+}
+
+/** One model in a thread's graph: `key` names it within the graph. */
+export interface ThreadGraphNode {
+  key: string;
+  /** The thread model's configuration id. */
+  model_id: string;
+}
+
+/** An edge: the source flow's declared output (by index) feeds a target flow input. */
+export interface ThreadGraphLink {
+  from: { node: string; output: number };
+  to: { node: string; input: string };
+}
+
+export interface ThreadGraph {
+  nodes: ThreadGraphNode[];
+  links: ThreadGraphLink[];
+  updated_by?: string;
+  updated_at?: string;
+}
+
+/** What one node of a planned graph carries for the user to accept. */
+export interface ThreadGraphPlanNode {
+  key: string;
+  model_id: string;
+  name?: string;
+  /** Setting names carry an `n<key>__` prefix. */
+  settings?: { defaults?: Record<string, unknown>; links?: unknown[] };
+}
+
+export interface ThreadGraphPlan {
+  plan_id: string;
+  plan_hash?: string;
+  adapter_plan_id?: string;
+  graph_digest: string;
+  nodes: ThreadGraphPlanNode[];
+  parameters?: unknown[];
+}
+
+export type ThreadGraphNodeStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'skipped';
+
+export interface ThreadGraphRunNode {
+  key: string;
+  model_id: string;
+  execution_id?: string | null;
+  status: ThreadGraphNodeStatus | string;
+  steps?: Array<{ step: string | number; name?: string; status?: string; message?: string }>;
+  outputs?: unknown[];
+}
+
+export interface ThreadGraphRun {
+  run: UnifiedRunSnapshot;
+  nodes: ThreadGraphRunNode[];
+}
+
+/** The configured base already ends in `/v1`, as for every other route here. */
+function threadGraphPath(threadId: string, suffix = ''): string {
+  return `/threads/${encodeURIComponent(threadId)}/graph${suffix}`;
+}
+
+/** The thread's graph, or `{graph: null}` when it has none. */
+export function getThreadGraph(
+  ensembleManagerApi: string,
+  threadId: string,
+  signal?: AbortSignal,
+): Promise<{ graph: ThreadGraph | null }> {
+  return unifiedRequest(ensembleManagerApi, threadGraphPath(threadId), 'GET', undefined, signal);
+}
+
+/** Replace the thread's graph (Phase 1: done through the API, not the UI). */
+export function putThreadGraph(
+  ensembleManagerApi: string,
+  threadId: string,
+  body: { nodes: ThreadGraphNode[]; links: ThreadGraphLink[] },
+): Promise<{ graph: ThreadGraph }> {
+  return unifiedRequest(ensembleManagerApi, threadGraphPath(threadId), 'PUT', body);
+}
+
+/** Plan the whole graph as one run; the plan lists what each node asks the user to accept. */
+export function planThreadGraph(
+  ensembleManagerApi: string,
+  threadId: string,
+): Promise<ThreadGraphPlan> {
+  return unifiedRequest(ensembleManagerApi, threadGraphPath(threadId, '/plan'), 'POST', {});
+}
+
+/** Submit a planned graph with the nodes whose settings the user accepted. */
+export function submitThreadGraph(
+  ensembleManagerApi: string,
+  threadId: string,
+  body: {
+    plan_id: string;
+    graph_digest: string;
+    accepted_nodes: string[];
+    parameter_values?: Record<string, unknown>;
+  },
+): Promise<UnifiedRunSnapshot> {
+  return unifiedRequest(ensembleManagerApi, threadGraphPath(threadId, '/submit'), 'POST', body);
+}
+
+/** A graph run: the run record plus one row per node. */
+export function getThreadGraphRun(
+  ensembleManagerApi: string,
+  threadId: string,
+  runId: string,
+  signal?: AbortSignal,
+): Promise<ThreadGraphRun> {
+  return unifiedRequest(
+    ensembleManagerApi,
+    threadGraphPath(threadId, `/runs/${encodeURIComponent(runId)}`),
+    'GET',
+    undefined,
     signal,
   );
 }

@@ -1,0 +1,6 @@
+query get_thread_graph($id: String!) {
+    thread_by_pk(id: $id) {
+        id
+        graph_json
+    }
+}
