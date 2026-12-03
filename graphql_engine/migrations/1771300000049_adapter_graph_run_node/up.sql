@@ -2,9 +2,10 @@ BEGIN;
 
 -- One row for each node of a graph run (a graph plan runs as one pipeline). The adapter
 -- inserts the rows when the run is submitted (status 'queued') and the poller keeps
--- status and outputs_json up to date from the run's task detail. identity_hash and the
--- reused_from_* columns are for reusing a completed node in a later run; nothing writes
--- them yet.
+-- status and outputs_json up to date from the run's task detail. identity_hash is the
+-- node's identity computed at submit; a later run of the same thread graph by the same
+-- user reuses a completed node with an equal identity and records where its outputs
+-- came from in the reused_from_* columns.
 CREATE TABLE adapter.graph_run_node (
     run_id               TEXT        NOT NULL REFERENCES adapter.workflow_run(id) ON DELETE CASCADE,
     node_key             TEXT        NOT NULL,

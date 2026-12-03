@@ -224,7 +224,7 @@ export default function (service: GraphRoutes) {
      *       `model_id` `graph` and one execution per node. The run's `output_handoff.graph` holds the digest and,
      *       per node, its key, thread model, execution id and last seen status. 409 GRAPH_ALREADY_RUNNING when the
      *       thread's graph or any node's flow has a run open; GRAPH_DIGEST_MISMATCH, GRAPH_CHANGED_SINCE_PLAN or
-     *       GRAPH_SETTINGS_NOT_ACCEPTED (details `nodes`) from the adapter. 409 GRAPH_NOTHING_TO_RUN (details `nodes`, `reused_from`) when every node would be reused.
+     *       GRAPH_SETTINGS_NOT_ACCEPTED (details `nodes`) from the adapter. 409 GRAPH_NOTHING_TO_RUN (details `reused_from`, node key to the run its outputs would come from) when every node would be reused.
      *     operationId: submitThreadGraph
      *     tags: [Threads]
      *     security:

@@ -119,10 +119,13 @@ function problemFor(error: unknown): Problem {
           lines: ['The graph or a flow changed since it was planned. Plan again to run it.'],
         };
       case 'GRAPH_NOTHING_TO_RUN': {
+        // The adapter names the earlier run by id; a relay may wrap it as { run_id }.
         const earlier = Object.values(
-          (details.reused_from as Record<string, { run_id?: unknown }> | undefined) ?? {},
+          (details.reused_from as Record<string, unknown> | undefined) ?? {},
         )
-          .map((from) => from?.run_id)
+          .map((from) =>
+            typeof from === 'string' ? from : (from as { run_id?: unknown } | null)?.run_id,
+          )
           .find((id): id is string => typeof id === 'string');
         return {
           title: 'Nothing has changed',

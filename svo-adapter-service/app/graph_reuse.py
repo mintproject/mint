@@ -6,7 +6,7 @@ unchanged, and whose outputs still exist, is not run again. Its earlier outputs 
 pipeline as declared arguments instead.
 
 A node's identity is the hash of a canonical record of everything that decides what it makes:
-its flow row and pieces, each bound dataset (id, link and a fingerprint of its content), the
+its flow row and pieces, each bound dataset (its link and a fingerprint of its content), the
 region, the settings it will run with, and the identities of the nodes linked into it. It is
 written by the server at submit and never read from a client. Anything that cannot be known
 makes the identity ``incomplete:<hash>``, and such a node is always run (fail closed).
@@ -51,11 +51,11 @@ _CKAN_RESOURCE = re.compile(r"/dataset/[^/]+/resource/([0-9A-Za-z-]{8,64})(?:/|$
 _TAPIS_LOCATION = re.compile(r"^tapis://([A-Za-z0-9][A-Za-z0-9._-]*)/([^\s\x00-\x1f?#]+)$")
 
 GRAPH_REUSE_CANDIDATES = """
-query GraphReuseCandidates($thread: String!, $caller: String!, $node: String!, $identity: String!) {
+query GraphReuseCandidates($contains: jsonb!, $node: String!, $identity: String!) {
   adapter_graph_run_node(
     where: {node_key: {_eq: $node}, identity_hash: {_eq: $identity}, status: {_eq: "completed"},
             workflow_run: {status: {_in: ["completed", "failed", "cancelled"]},
-                           workflow_plan: {plan_json: {_contains: {planned_by: $caller, graph: {thread_id: $thread}}}}}}
+                           workflow_plan: {plan_json: {_contains: $contains}}}}
     order_by: {updated_at: desc}, limit: 5
   ) {
     run_id node_key identity_hash status outputs_json updated_at
@@ -116,8 +116,12 @@ def _catalog_host() -> str:
 def catalog_fingerprint(url: str, token: str | None) -> str | None:
     """A fingerprint of a resource on the catalog host, or None when it cannot be vouched for."""
     host = _catalog_host()
-    parts = urllib.parse.urlsplit(url)
-    if not host or parts.scheme != "https" or (parts.hostname or "").lower() != host or parts.port not in (None, 443) \
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if not host or parts.scheme != "https" or (parts.hostname or "").lower() != host or port not in (None, 443) \
             or parts.username or parts.password:
         return None
     timeout = settings.request_timeout_seconds
@@ -131,7 +135,7 @@ def catalog_fingerprint(url: str, token: str | None) -> str | None:
                 return "ckan:" + json.dumps({key: meta.get(key) for key in ("id", "last_modified", "size", "hash")},
                                             sort_keys=True, separators=(",", ":"))
         head = httpx.head(url, headers=_headers(token), timeout=timeout, follow_redirects=False)
-    except (httpx.HTTPError, ValueError, AttributeError):
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, AttributeError):
         return None
     etag = head.headers.get("ETag") if head.status_code == 200 else None
     return f"etag:{etag}" if etag and not etag.startswith("W/") else None
@@ -148,7 +152,7 @@ def stat_location(token: str | None, location: str) -> list[dict[str, Any]] | No
            f"/{urllib.parse.quote(found.group(2), safe='/')}")
     try:
         response = requests.get(url, params={"limit": 1}, headers={"X-Tapis-Token": token, "Accept": "application/json"},
-                                timeout=settings.request_timeout_seconds)
+                                timeout=settings.request_timeout_seconds, allow_redirects=False)
         result = (response.json() or {}).get("result") if response.status_code == 200 else None
     except (requests.RequestException, ValueError):
         return None
@@ -170,7 +174,10 @@ def tapis_fingerprint(url: str, token: str | None) -> str | None:
 
 
 def fingerprint(url: Any, token: str | None) -> str | None:
-    scheme = urllib.parse.urlsplit(str(url or "")).scheme
+    try:
+        scheme = urllib.parse.urlsplit(str(url or "")).scheme
+    except ValueError:
+        return None
     if scheme == "tapis":
         return tapis_fingerprint(str(url), token)
     if scheme == "https":
@@ -253,12 +260,20 @@ def node_identities(
                 source = identities[link["from"]["node"]]
                 complete = complete and not source.startswith(INCOMPLETE)
                 upstream.append({"input": link["to"]["input"], "output": link["from"]["output"], "identity": source})
+        # An app step with no pinned version runs whatever the latest is at run time.
+        complete = complete and not any(
+            step.get("tapis_app_id") and not step.get("app_version") and not any(
+                piece.get("approved_app_digest") for piece in node["pieces"] if isinstance(piece, dict)
+                and piece.get("tapis_app_id") == step["tapis_app_id"])
+            for step in steps)
         # Used with a secret, or publishing: neither is captured by what is hashed here.
         complete = complete and not any(
             step.get("secrets") or str(step.get("transform_type") or "").lower() == tapis.PUBLISH_STEP_TYPE
             for step in steps)
         digest = _hash({
             "flow": node["row_sha256"], "pieces": node["pieces"], "inputs": sorted(inputs, key=lambda i: i["input_id"]),
+            "sources": [hashlib.sha256(str(step["python_source"]).encode()).hexdigest()
+                        for step in steps if step.get("python_source")],
             "settings": _node_settings(plan_json, key, steps, resolved),
             "upstream": sorted(upstream, key=lambda u: (u["input"], u["output"], u["identity"]))})
         identities[key] = digest if complete else INCOMPLETE + digest
@@ -277,7 +292,10 @@ def usable_outputs(plan_json: dict[str, Any], key: str, earlier: Any) -> list[di
         return None
     usable = []
     for want, found in zip(declared, earlier):
-        if "output" in want and _TAPIS_LOCATION.match(str(found.get("location") or "")):
+        # A fresh consumer reads the reported value; a reused one gets the location. They are the
+        # same only when the value is the plain location (not, say, a JSON summary of it).
+        if "output" in want and _TAPIS_LOCATION.match(str(found.get("location") or "")) \
+                and found.get("value") == found["location"]:
             usable.append({"kind": "output", "location": found["location"], "value": found.get("value")})
         elif "value" in want and "output" not in want and isinstance(found.get("value"), str):
             usable.append({"kind": "value", "location": None, "value": found["value"]})
@@ -333,7 +351,7 @@ async def decide(
         if key in force_fresh or not identity or identity.startswith(INCOMPLETE) or not sources <= set(reused):
             continue
         found = (await h.execute(GRAPH_REUSE_CANDIDATES, {
-            "thread": thread, "caller": caller, "node": key, "identity": identity}))["adapter_graph_run_node"]
+            "contains": {"planned_by": caller, "graph": {"thread_id": thread}}, "node": key, "identity": identity}))["adapter_graph_run_node"]
         for row in found:
             run = row.get("workflow_run") or {}
             earlier = run.get("workflow_plan") or {}

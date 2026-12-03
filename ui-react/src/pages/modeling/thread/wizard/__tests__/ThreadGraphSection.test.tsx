@@ -219,7 +219,7 @@ describe('ThreadGraphSection', () => {
         HttpResponse.json(
           {
             code: 'GRAPH_NOTHING_TO_RUN',
-            details: { nodes: ['1'], reused_from: { '1': { run_id: 'ue_prev' } } },
+            details: { reused_from: { '1': 'ue_prev' } },
           },
           { status: 409 },
         ),

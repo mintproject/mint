@@ -2,7 +2,7 @@
 
 ## Status
 
-Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1 (1a, 1b, review fixes, 1c) is built offline on branch `feat/thread-model-graphs-p1` (four commits, not pushed, not deployed); the final QA pass and the draft PR are next, then a dev check before Phase 2a. Deviations are under Decisions.
+Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1 (1a, 1b, review fixes, 1c) is built offline on branch `feat/thread-model-graphs-p1` (four commits, not pushed, not deployed); QA pass done; the PR to `develop` (which deploys dev) is the dev check before Phase 2a. Deviations are under Decisions.
 Built on `develop` of mintproject/monorepo, in worktree `thread-model-graphs` (branch
 `docs/thread-model-graphs`). Code references are to the worktree as checked on 2026-12-03. Items
 marked **UNVERIFIED** were not confirmed in code or live, or could not be checked in this session.
@@ -1004,6 +1004,27 @@ Dated 2026-12-03. Source of each change is named.
     and Tapis fingerprint fields, and the app-piece and gather outcome code (compiled only). Test counts after 1c:
     adapter 1829 passed (same 9 pre-existing failures), Ensemble Manager 687, UI 1787; lint, format and type checks
     clean.
+
+- 2026-12-03, Phase 1c QA pass — **four fixes before the PR, the rest recorded as follow-ups.** Fixed: (1) a reused
+  `output` is accepted only when its reported value is its location (a JSON-summary value would hand the consumer a
+  bare URI where a fresh run hands the value), otherwise the node runs; (2) an app step with no `app_version` and no
+  approved app digest makes the identity `incomplete:` (an unpinned app resolves to the latest version at run time),
+  and the sha256 of each stored-source step's `python_source` is part of the code identity; (3) the candidate query
+  sends one `$contains: jsonb!` variable (the form the adapter already uses elsewhere), any error while deciding reuse
+  is logged and degrades to "every node runs" instead of failing the submit, malformed URIs give an unknown
+  fingerprint, and the Tapis stat does not follow redirects; (4) in outcome mode an entrypoint piece's source runs
+  inside the wrapper's try, so an import-time error or a `sys.exit(n)` is reported as `outcome: error` with exit 0.
+  Also fixed: the UI reads `reused_from` values as run ids (the adapter's shape). Recorded, not fixed: URI-valued
+  settings such as `aoi_geojson_uri` enter the identity as strings, not fingerprints; a lost final report line reads
+  as completed but can never be reused (no located outputs); the whole-run `flow` view shows a reused step as
+  pending (the UI uses `graph`); a `GRAPH_NOTHING_TO_RUN` refusal leaves failed node executions on the thread; no
+  index on `graph_run_node(node_key, identity_hash)`; the candidate query and the `plan_json(path:)` alias still
+  need the live Hasura check that the dev deploy gives.
+- 2026-12-03, user: "ok lets do the dev check after phase 1" and "make sure to merge into the other pr first then
+  deploy" — **one PR for code and spec, merged to develop, is the dev check.** The dev pods deploy only from
+  `develop` (`deploy-mint-dev-pods.yml` gates on that branch and always uses the `:develop` tags), so a branch
+  deploy is not available; the spec branch `docs/thread-model-graphs` is merged into `feat/thread-model-graphs-p1`
+  and that branch is the PR. Phase 2a and 2b wait for the dev check.
 
 ## User feedback / decisions
 

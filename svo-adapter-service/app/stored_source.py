@@ -239,7 +239,10 @@ _FETCH_FAILED = '''    print(_svo_json.dumps({"status": "error", "code": "STEP_S
 _FETCH_FAILED_OUTCOME = '''    _svo_finish("error", {"code": "STEP_SECRET_FETCH_FAILED", "http_status": _status,
                           "message": "the step's secrets could not be fetched"}, {})
 '''
-_OUTCOME_FAILED = '''except Exception as _svo_exc:
+_OUTCOME_FAILED = '''except SystemExit as _svo_exit:
+    if _svo_exit.code not in (None, 0):
+        _svo_finish("error", {"message": "the piece exited with %r" % (_svo_exit.code,)}, {})
+except Exception as _svo_exc:
     _svo_finish("error", {"message": _svo_message(_svo_exc)}, {})
 _svo_finish("ok", {}, _svo_sets)
 '''
@@ -306,9 +309,12 @@ def runnable_code(
         body = marker.lstrip("\n") + tail[:-len(_SET_ONE_OUTPUT)]
         compute = _COMPUTE_FLOW_OUTPUTS.lstrip("\n").replace(
             "__OUTPUT_IDS__", json.dumps(output_ids or {"outputs": {}, "values": {}}, sort_keys=True))
-        return (source.rstrip("\n") + head + _OUTCOME_HEAD
-                + fetch.replace(_FETCH_FAILED, _FETCH_FAILED_OUTCOME)
-                + "\ntry:\n" + textwrap.indent(body + compute, "    ") + _OUTCOME_FAILED)
+        # The piece's source runs inside the try, in this module's namespace, so an error at
+        # import time (or a sys.exit there) is reported like one in the entrypoint.
+        load = "exec(compile(%r, \"piece.py\", \"exec\"), globals())\n" % (source,)
+        return (head + _OUTCOME_HEAD + fetch.replace(_FETCH_FAILED, _FETCH_FAILED_OUTCOME)
+                + "\n_svo_sets = {}  # still defined if the piece exits 0 before its entrypoint is called\ntry:\n"
+                + textwrap.indent(load + body + compute, "    ") + _OUTCOME_FAILED)
     call = head + fetch + marker + tail
     if output_ids:
         assert call.endswith(_SET_ONE_OUTPUT)

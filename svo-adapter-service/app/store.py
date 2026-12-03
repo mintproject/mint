@@ -128,7 +128,8 @@ class InMemoryHasura:
             plan = (STORE.plan.get(run.get("workflow_plan_id")) or {}).get("plan_json") or {}
             if node_key == v["node"] and row.get("identity_hash") == v["identity"] and row.get("status") == "completed" \
                     and run.get("status") in ("completed", "failed", "cancelled") \
-                    and plan.get("planned_by") == v["caller"] and (plan.get("graph") or {}).get("thread_id") == v["thread"]:
+                    and plan.get("planned_by") == v["contains"]["planned_by"] \
+                    and (plan.get("graph") or {}).get("thread_id") == v["contains"]["graph"]["thread_id"]:
                 found.append({**row, "workflow_run": {
                     "id": run_id, "status": run.get("status"), "completed_at": run.get("completed_at"),
                     "workflow_plan": {"planned_by": plan.get("planned_by"), "thread_id": plan["graph"]["thread_id"]}}})

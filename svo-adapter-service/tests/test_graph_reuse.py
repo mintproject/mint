@@ -38,7 +38,7 @@ def world(monkeypatch, pieces):
     w.flows, w.pieces, w.sent, w.counter = flows, pieces, [], [0]
     w.prints = {"tapis://sys/docs": "etag-1", "tapis://sys/lexicon.csv": "etag-2"}
     w.there = {OUT_A}
-    # The same data objects every time: a data object's id is part of a node's identity.
+    # The same data objects every time (a node's identity does not include their ids, but this keeps plans comparable).
     NODES.extend(two_nodes())
     monkeypatch.setattr(graph_reuse, "fingerprint", lambda url, token: w.prints.get(url))
     monkeypatch.setattr(graph_reuse, "stat_location", lambda token, location: [{}] if location in w.there else None)
@@ -267,6 +267,76 @@ def test_reuse_can_be_turned_off(after_failure, monkeypatch):
     assert "identity_hash" not in STORE.graph_run_node[(sent.json()["run_id"], "a")]
 
 
+def identities_of(nodes, mutate=None):
+    plan_json = graph(nodes=nodes).json()["plan_json"]
+    if mutate:
+        mutate(plan_json)
+    resolved = main_module._validate_plan_args(plan_json, {}, "tok", require_required=False)
+    return graph_reuse.node_identities(plan_json, resolved, "tok", lambda url, token: "fp")
+
+
+def test_the_data_object_id_is_not_part_of_an_identity(world):
+    first, second = identities_of(two_nodes()), identities_of(two_nodes())
+    ids = lambda nodes: [item for n in nodes for item in n["inputs"].values()]  # noqa: E731
+    assert ids(two_nodes()) != ids(two_nodes())  # every plan registers new data objects
+    assert first == second and not any(value.startswith("incomplete:") for value in first.values())
+
+
+def test_an_output_whose_value_is_not_its_location_is_not_reused(after_failure):
+    summary = '{"output_uri": "%s", "rows": 3}' % OUT_A
+    STORE.graph_run_node[(after_failure.first, "a")]["outputs_json"] = [{**a_outputs()[0], "value": summary}]
+    sent, _ = run_graph()
+    assert sent.status_code == 200, sent.text
+    assert task_ids(after_failure) == ["na__step-1-unit_convert", "nb__step-2-unit_convert"]
+    assert not [e for e in STORE.provenance if e.get("event_type") == "graph.node.reused"]
+
+
+def test_an_unpinned_app_step_makes_the_identity_incomplete(world):
+    def unpinned(plan_json):
+        plan_json["steps"][0].update(tapis_app_id="some-app")
+        plan_json["steps"][0].pop("app_version", None)
+
+    def pinned(plan_json):
+        unpinned(plan_json)
+        plan_json["steps"][0]["app_version"] = "1.2.0"
+    assert identities_of(two_nodes(), unpinned)["a"].startswith("incomplete:")
+    assert not identities_of(two_nodes(), pinned)["a"].startswith("incomplete:")
+
+
+def test_a_changed_stored_source_changes_the_identity(world):
+    def source(text):
+        return lambda plan_json: plan_json["steps"][0].update(python_source=text)
+    one, again, other = (identities_of(two_nodes(), source(text)) for text in ("a = 1\n", "a = 1\n", "a = 2\n"))
+    assert one == again and one["a"] != other["a"] and one["b"] != other["b"]
+
+
+def test_a_failure_deciding_reuse_runs_every_node_instead_of_failing_the_submit(after_failure, monkeypatch, caplog):
+    async def broken(*args, **kwargs):
+        raise RuntimeError("hasura is down")
+    monkeypatch.setattr(graph_reuse, "decide", broken)
+    with caplog.at_level("WARNING"):
+        sent, _ = run_graph()
+    assert sent.status_code == 200, sent.text
+    assert task_ids(after_failure) == ["na__step-1-unit_convert", "nb__step-2-unit_convert"]
+    assert "graph reuse could not be decided" in caplog.text
+    assert STORE.graph_run_node[(sent.json()["run_id"], "a")]["status"] == "queued"
+
+
+def test_the_candidate_query_sends_one_contains_variable(after_failure, monkeypatch):
+    seen = []
+    real = InMemoryHasura.execute
+
+    async def spy(self, query, variables=None):
+        if "GraphReuseCandidates" in query:
+            seen.append((query, variables))
+        return await real(self, query, variables)
+    monkeypatch.setattr(InMemoryHasura, "execute", spy)
+    run_graph()
+    query, variables = seen[0]
+    assert "$contains: jsonb!" in query and "_contains: $contains" in query and "$caller" not in query
+    assert variables["contains"] == {"planned_by": "demo", "graph": {"thread_id": THREAD}}
+
+
 # --- the readers ------------------------------------------------------------------------
 
 class Answer:
@@ -320,3 +390,29 @@ def test_a_tapis_file_is_fingerprinted_by_path_size_and_time_and_a_folder_is_not
     assert graph_reuse.tapis_fingerprint("tapis://sys/docs/a.csv", "tok") is None
     monkeypatch.setattr(graph_reuse, "stat_location", lambda token, location: None)
     assert graph_reuse.tapis_fingerprint("tapis://sys/docs/a.csv", "tok") is None
+
+
+@pytest.mark.parametrize("url", ["https://ckan.example:notaport/dataset/p/resource/abcdefgh/a.csv",
+                                 "https://[bad/dataset/p/resource/abcdefgh/a.csv", "tapis://[bad/x"])
+def test_a_malformed_uri_has_an_unknown_fingerprint(catalog, url):
+    assert graph_reuse.fingerprint(url, "tok") is None
+    assert graph_reuse.catalog_fingerprint(url, "tok") is None
+
+
+def test_an_invalid_url_error_from_the_http_client_is_an_unknown_fingerprint(catalog, monkeypatch):
+    def invalid(*a, **k):
+        raise httpx.InvalidURL("bad")
+    monkeypatch.setattr(httpx, "get", invalid)
+    assert graph_reuse.catalog_fingerprint(CKAN_URL, "tok") is None
+
+
+def test_the_tapis_token_is_never_sent_across_a_redirect(monkeypatch):
+    import requests
+    seen = {}
+
+    def get(url, **kwargs):
+        seen.update(kwargs)
+        return Answer(body={"result": []})
+    monkeypatch.setattr(requests, "get", get)
+    assert graph_reuse.stat_location("tok", "tapis://sys/docs/a.csv") == []
+    assert seen["allow_redirects"] is False and seen["headers"]["X-Tapis-Token"] == "tok"

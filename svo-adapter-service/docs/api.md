@@ -581,9 +581,13 @@ exactly the tasks downstream of it (through the node's own steps and through lin
 The last stdout line stays the report line and gains `status`:
 `{"status": "ok"|"error"|"skipped_upstream", "svo_flow_outputs": {...}}`; an error also carries
 `message` (the exception type and message, no traceback, the run's tokens masked) or `code`. A piece
-with no entrypoint, and built-in code, run inside the same wrapper. A bug in the wrapper's own
-generated code, or in an app step outside its declared failure paths, still exits non-zero and so
-stops the pipeline. Single flows and chains are unchanged: none of this applies to a plan without
+with no entrypoint, and built-in code, run inside the same wrapper, and so does an entrypoint piece's
+own source: an error at import time, an exception in the entrypoint, or `sys.exit` with a non-zero
+code is reported as `error` with exit 0 (`sys.exit(0)` before the entrypoint is called is `ok` with
+no outputs). What still exits non-zero, and so stops the pipeline: a bug in the wrapper's own
+generated code, an error before the piece's source is run (the wrapper's imports, or the
+`UPSTREAM_<n>` inputs), a process killed from outside (out of memory, a walltime limit), and an app
+step outside its declared failure paths. Single flows and chains are unchanged: none of this applies to a plan without
 nodes.
 
 Tapis records a task's status unreliably, so a node's status is read from what its tasks reported
@@ -626,8 +630,10 @@ fingerprint; the region text; the node's resolved settings (its `n<key>__` argum
 defaults, and the run-wide framing arguments its steps read: `start_date`, `end_date`,
 `aoi_geojson_uri`, `lat`, `lon`; never credentials, keeper or signal arguments, the run's folder or
 the arguments the adapter fills in); and the identities of the nodes linked into it. The data
-object id is part of it, so a client that wants reuse must register the same dataset under the same
-id each time. It is stored in `graph_run_node.identity_hash` and in the `workflow_submit_requested`
+object id is not part of it (the Ensemble Manager registers a new data object for every plan); the
+resource URI and its fingerprint identify an input. A step's stored source (its SHA-256) is part of
+it, and a node with an app step that pins neither a version nor an approved digest is `incomplete`
+and always runs. It is stored in `graph_run_node.identity_hash` and in the `workflow_submit_requested`
 event (`node_identities`). A client cannot send one: the request has no such field (an extra field is
 ignored).
 

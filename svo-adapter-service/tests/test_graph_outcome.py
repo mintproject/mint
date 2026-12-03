@@ -102,6 +102,21 @@ def test_a_piece_that_raises_reports_the_error_without_a_traceback_and_exits_zer
     assert last == {"status": "error", "message": "ValueError: bad rows at line 3", "svo_flow_outputs": {}}
 
 
+@pytest.mark.parametrize("source", [
+    "import sys\n\n\ndef run(inputs):\n    sys.exit(3)\n",
+    "import a_module_that_does_not_exist\n\n\ndef run(inputs):\n    return 'x'\n",
+    "raise SystemExit('stop')\n\n\ndef run(inputs):\n    return 'x'\n"])
+def test_an_exit_or_an_import_time_error_in_an_entrypoint_piece_is_reported_and_exits_zero(run, source):
+    exit_code, outputs, last = run(code(source), {"UPSTREAM_0": "ok"})
+    assert exit_code == 0 and outputs == {"outcome": "error"}
+    assert last["status"] == "error" and last["svo_flow_outputs"] == {} and last["message"]
+
+
+def test_a_piece_that_exits_zero_in_an_entrypoint_piece_is_not_an_error(run):
+    exit_code, outputs, last = run(code("import sys\nsys.exit(0)\n\n\ndef run(inputs):\n    return 'x'\n"), {"UPSTREAM_0": "ok"})
+    assert exit_code == 0 and last["status"] == "ok" and outputs["outcome"] == "ok"
+
+
 def test_a_task_whose_upstream_did_not_succeed_skips_and_never_calls_the_piece(run):
     called = "def run(inputs):\n    raise AssertionError('must not be called')\n"
     for outcome in ("error", "skipped_upstream", None):

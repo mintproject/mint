@@ -5236,14 +5236,20 @@ async def _reuse_completed_nodes(
     if not settings.graph_reuse_enabled:
         return plan, {}, {}
     resolved = _validate_plan_args(plan_json, dict(body.args), token, require_required=False)
-    identities = await run_in_threadpool(graph_reuse.node_identities, plan_json, resolved, token)
+    identities: dict[str, str] = {}
+    try:
+        identities = await run_in_threadpool(graph_reuse.node_identities, plan_json, resolved, token)
 
-    async def exists(location: str) -> bool:
-        return await run_in_threadpool(graph_reuse.stat_location, token, location) is not None
+        async def exists(location: str) -> bool:
+            return await run_in_threadpool(graph_reuse.stat_location, token, location) is not None
 
-    reused = await graph_reuse.decide(
-        h, plan_json, identities, force_fresh=set(body.force_fresh), caller=str(plan_json.get("planned_by")),
-        verify=exists)
+        reused = await graph_reuse.decide(
+            h, plan_json, identities, force_fresh=set(body.force_fresh), caller=str(plan_json.get("planned_by")),
+            verify=exists)
+    except Exception:  # noqa: BLE001 — reuse is an optimisation: when it cannot be decided every node runs
+        log.warning("graph reuse could not be decided for plan %s; every node will run",
+                    plan.get("id"), exc_info=True)
+        return plan, identities, {}
     if len(reused) == len(plan_json["graph"]["nodes"]):
         raise HTTPException(409, detail={
             "code": "GRAPH_NOTHING_TO_RUN",
