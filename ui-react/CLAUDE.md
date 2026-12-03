@@ -237,6 +237,26 @@ Follow the shadcn/ui pattern:
 - Feature components in `src/components/<feature>/` compose the primitives.
 - `cn()` utility (`src/lib/utils.ts`) merges class names: `cn(clsx(...), tailwind-merge(...))`.
 
+### Visual consistency
+
+From docs/design/2026-12-03-thread-wizard-redesign.md:
+
+- **Colour.** Use theme tokens, not fixed palette colours. Status meanings have their own
+  tokens: `info`, `warning`, `success`, `destructive`, and `suggested`, which is the only thing
+  drawn dashed. The base colour fills tints and borders (`bg-warning/10`, `border-warning/50`).
+  Text and icons use the `-foreground` colour, which is at least 4.5:1 on the tint.
+- **Components.** Use `Alert` for messages, `StatusBadge` for states (an icon plus words, never
+  colour alone), `Tooltip` instead of `title=`, `Checkbox` (always labelled), and the existing
+  `Button`, `Input` and `Select`.
+- **Text.** Helper text is `text-muted-foreground` (4.75:1). Never use `text-gray-300/400` or
+  `slate-400` for text, and nothing smaller than `text-xs`.
+- **Icons.** Lucide only, with `aria-hidden` next to words or an `aria-label` when alone. No emoji
+  in markup.
+- **Focus.** `globals.css` gives every control a visible `:focus-visible` outline. Do not remove
+  it with `outline-none` unless you replace it with a ring.
+- **Lint.** `no-restricted-syntax` in `src/pages/**` warns on raw `<button>`, `<input>` and
+  `<select>`, fixed palette colours, and faint or tiny text.
+
 ### Forms
 
 React Hook Form + Zod. Schema-first: define Zod schemas in `src/schemas/` (currently placeholder), derive TypeScript types with `z.infer<>`, pass schema to `zodResolver()` from `@hookform/resolvers/zod`.

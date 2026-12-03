@@ -780,7 +780,7 @@ function ResultsTable({
               <tr>
                 <td
                   colSpan={outputs.length + inputs.length + params.length + 1}
-                  className="px-2 py-4 text-center text-gray-400"
+                  className="px-2 py-4 text-center text-muted-foreground"
                 >
                   — No results available —
                 </td>
@@ -801,7 +801,7 @@ function ResultsTable({
                     return (
                       <td key={out.id} className="px-2 py-1">
                         {!url ? (
-                          <span className="text-gray-400">{fname || 'No file'}</span>
+                          <span className="text-muted-foreground">{fname || 'No file'}</span>
                         ) : resultScheme(url) === 'tapis' ? (
                           <TapisResult
                             ensembleManagerApi={ensembleManagerApi}

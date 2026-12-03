@@ -505,8 +505,9 @@ export function MintParameters({
       )}
 
       {isDone && canWrite && !editMode && (
-        <p className="mb-4 text-sm text-gray-500">
-          Please click on the <span className="font-mono">✎</span> icon to make changes and run the
+        <p className="mb-4 text-sm text-muted-foreground">
+          Use the edit button (
+          <Edit2 className="inline h-3.5 w-3.5" aria-label="edit" />) to make changes and run the
           model.
         </p>
       )}
@@ -596,7 +597,7 @@ export function MintParameters({
                       </div>
                     )}
                     {(min != null || max != null) && (
-                      <div className="text-gray-400">
+                      <div className="text-muted-foreground">
                         {min != null && max != null
                           ? `Range: ${min} – ${max}.`
                           : min != null
@@ -638,7 +639,7 @@ export function MintParameters({
                                 </option>
                               ))}
                             </select>
-                            <div className="text-gray-400">
+                            <div className="text-muted-foreground">
                               Hold Ctrl or Cmd to pick more than one: each value is a run.
                             </div>
                           </>
@@ -839,12 +840,12 @@ export function MintParameters({
                                     <div className="text-gray-500">{parameter.description}</div>
                                   )}
                                   {parameter.source_transform && (
-                                    <div className="text-gray-400">
+                                    <div className="text-muted-foreground">
                                       Transform: {parameter.source_transform}
                                     </div>
                                   )}
                                   {(parameter.minimum != null || parameter.maximum != null) && (
-                                    <div className="text-gray-400">
+                                    <div className="text-muted-foreground">
                                       {parameter.minimum != null && parameter.maximum != null
                                         ? `Range: ${parameter.minimum} – ${parameter.maximum}`
                                         : parameter.minimum != null

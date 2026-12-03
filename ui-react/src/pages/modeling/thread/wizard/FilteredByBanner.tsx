@@ -1,5 +1,7 @@
+import type { LucideIcon } from 'lucide-react';
+
 export interface FilterChip {
-  icon: string;
+  icon: LucideIcon;
   label: string;
   value: string;
   /** e.g. "from Framing" — rendered muted after the value. */
@@ -18,26 +20,26 @@ export function FilteredByBanner({ chips, onEdit, editLabel = 'edit' }: Filtered
 
   return (
     <div
-      className="mb-4 flex flex-wrap items-center gap-2 rounded border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900"
+      className="mb-4 flex flex-wrap items-center gap-2 rounded-md border border-info/40 bg-info/10 px-3 py-2 text-xs text-info-foreground"
       data-testid="filtered-by-banner"
     >
-      <span className="font-medium text-blue-700">Filtered by:</span>
+      <span className="font-medium">Filtered by:</span>
       {chips.map((chip) => (
         <span
           key={`${chip.label}-${chip.value}`}
-          className="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 ring-1 ring-blue-200"
+          className="inline-flex items-center gap-1 rounded bg-background px-2 py-0.5 text-foreground ring-1 ring-info/40"
         >
-          <span aria-hidden>{chip.icon}</span>
+          <chip.icon className="h-3.5 w-3.5 shrink-0 text-info-foreground" aria-hidden="true" />
           <span className="font-medium">{chip.label}:</span>
           <span>{chip.value}</span>
-          {chip.source && <span className="text-blue-400">{chip.source}</span>}
+          {chip.source && <span className="text-muted-foreground">{chip.source}</span>}
         </span>
       ))}
       {onEdit && (
         <button
           type="button"
           onClick={onEdit}
-          className="ml-auto text-blue-600 underline hover:text-blue-800"
+          className="ml-auto font-medium underline hover:no-underline"
         >
           {editLabel}
         </button>

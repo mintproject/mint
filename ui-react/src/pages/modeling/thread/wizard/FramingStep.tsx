@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { CalendarRange, MapPin } from 'lucide-react';
 
 import {
   Thread,
@@ -147,7 +148,9 @@ export function FramingStep({
               />
               Spatial boundary{' '}
               {!regionOn && (
-                <span className="text-xs font-normal text-gray-400">off · any boundary</span>
+                <span className="text-xs font-normal text-muted-foreground">
+                  off · any boundary
+                </span>
               )}
             </label>
             <div className="space-y-1 pl-6">
@@ -172,8 +175,9 @@ export function FramingStep({
                   });
                 }}
               />
-              <p className="text-xs text-blue-600">
-                ⌖ Datasets and adapter transforms will use the selected spatial boundary
+              <p className="flex items-center gap-1 text-xs text-info-foreground">
+                <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                Datasets and adapter transforms will use the selected spatial boundary
               </p>
             </div>
           </div>
@@ -190,7 +194,7 @@ export function FramingStep({
               />
               Time period{' '}
               {!datesOn && (
-                <span className="text-xs font-normal text-gray-400">off · any period</span>
+                <span className="text-xs font-normal text-muted-foreground">off · any period</span>
               )}
             </label>
             {datesOn && (
@@ -204,7 +208,7 @@ export function FramingStep({
                     onChange={(e) => setStartDate(e.target.value)}
                     className="rounded border border-gray-300 px-2 py-1.5"
                   />
-                  <span className="text-gray-400">to</span>
+                  <span className="text-muted-foreground">to</span>
                   <input
                     type="date"
                     aria-label="End date"
@@ -217,8 +221,9 @@ export function FramingStep({
                 {!datesValid && (
                   <p className="text-xs text-red-500">Start date must be before end date.</p>
                 )}
-                <p className="text-xs text-blue-600">
-                  🗓 Datasets will be filtered to those overlapping this window
+                <p className="flex items-center gap-1 text-xs text-info-foreground">
+                  <CalendarRange className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  Datasets will be filtered to those overlapping this window
                 </p>
               </div>
             )}

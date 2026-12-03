@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { StatusBadge } from '@/components/ui/status-badge';
+import { CalendarRange, Circle, CircleDot, MapPin, Package } from 'lucide-react';
 import { Search } from 'lucide-react';
 
 import {
@@ -446,7 +448,7 @@ function DatasetCoverageTimeline({
           </p>
         </div>
         <div
-          className="flex flex-wrap gap-1.5 text-[11px] text-slate-600"
+          className="flex flex-wrap gap-1.5 text-xs text-slate-600"
           aria-label="Coverage summary"
         >
           <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-800 ring-1 ring-emerald-200">
@@ -462,7 +464,7 @@ function DatasetCoverageTimeline({
       </div>
 
       <div className="min-w-[42rem]">
-        <div className="relative ml-48 h-8 border-b border-slate-300 text-[11px] text-slate-500">
+        <div className="relative ml-48 h-8 border-b border-slate-300 text-xs text-slate-500">
           {targetLeft !== null && targetRight !== null && (
             <span
               className="absolute inset-y-0 bg-blue-100/80"
@@ -513,9 +515,14 @@ function DatasetCoverageTimeline({
                 )}
               >
                 <span className="min-w-0 truncate text-xs font-medium text-slate-800">
-                  <span className="mr-1 text-slate-400" aria-hidden>
-                    {selected ? '●' : '○'}
-                  </span>
+                  {selected ? (
+                    <CircleDot className="mr-1 inline h-3 w-3 text-foreground" aria-hidden="true" />
+                  ) : (
+                    <Circle
+                      className="mr-1 inline h-3 w-3 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                  )}
                   {dataset.name}
                   {dataset.region_match === 'unknown' && (
                     <span className="font-normal text-slate-500"> · ! no location</span>
@@ -548,12 +555,12 @@ function DatasetCoverageTimeline({
                     />
                   )}
                   {!hasBar && (
-                    <span className="absolute inset-y-0 left-2 flex items-center text-[11px] text-slate-500">
+                    <span className="absolute inset-y-0 left-2 flex items-center text-xs text-slate-500">
                       No temporal extent declared
                     </span>
                   )}
                 </span>
-                <span className="text-[11px] text-slate-600">
+                <span className="text-xs text-slate-600">
                   <span className="block font-medium">{coverageLabel(coverage)}</span>
                   <span className="block text-slate-500">{periodLabel(dataset.time_period)}</span>
                 </span>
@@ -679,12 +686,12 @@ function InputPicker({
   );
 
   if (loading) {
-    return <span className="text-xs text-gray-400">Loading datasets…</span>;
+    return <span className="text-xs text-muted-foreground">Loading datasets…</span>;
   }
   if (candidates.length === 0) {
     return (
       <div className="space-y-2">
-        <span className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
+        <span className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           No matching datasets in this region.
           {outsideToggle}
         </span>
@@ -699,7 +706,7 @@ function InputPicker({
       <div className="flex flex-wrap items-center gap-2">
         <label className="relative min-w-[16rem] flex-1">
           <Search
-            className="pointer-events-none absolute left-2 top-2 h-4 w-4 text-slate-400"
+            className="pointer-events-none absolute left-2 top-2 h-4 w-4 text-muted-foreground"
             aria-hidden
           />
           <input
@@ -772,12 +779,12 @@ function LinkedInputCard({
   const sourceName = sourceModel?.name ?? source.modelId;
   const outputName = sourceModel?.output_files[source.output]?.name;
   return (
-    <li className="rounded border border-dashed bg-slate-50 p-3" data-testid="linked-input">
+    <li className="rounded border bg-muted/40 p-3" data-testid="linked-input">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="font-medium text-gray-700">{inputName}</span>
-        <span className="rounded bg-green-100 px-1.5 py-0.5 text-xs text-green-800">Linked</span>
+        <span className="font-medium text-foreground">{inputName}</span>
+        <StatusBadge tone="linked">Linked</StatusBadge>
       </div>
-      <p className="mt-1 text-xs text-gray-600">
+      <p className="mt-1 text-xs text-muted-foreground">
         Comes from {sourceName}
         {outputName ? ` (${outputName})` : ''}. The run uses that model&apos;s output, so no dataset
         is needed. To use a dataset instead, remove the link in the Models step.
@@ -1131,11 +1138,11 @@ export function DatasetsStep({
       : `${assignedCount} of ${requiredInputCount} inputs assigned`;
 
   const chips = [
-    { icon: '📦', label: 'Input', value: 'per model input' },
+    { icon: Package, label: 'Input', value: 'per model input' },
     ...(thread.region_id || spatialScopeName
       ? [
           {
-            icon: '⌖',
+            icon: MapPin,
             label: spatialScopeName ? 'Boundary' : 'Region',
             value:
               spatialScopeName ?? thread.region?.name ?? thread.region_id ?? 'Selected boundary',
@@ -1146,7 +1153,7 @@ export function DatasetsStep({
     ...(requested
       ? [
           {
-            icon: '🗓',
+            icon: CalendarRange,
             label: 'Dates',
             value: `${thread.start_date} – ${thread.end_date}`,
             source: 'from Framing',
@@ -1202,7 +1209,7 @@ export function DatasetsStep({
             <div key={modelId} className="rounded border p-3 text-sm">
               <div className="mb-2 flex items-center justify-between">
                 <span className="font-medium">
-                  <span className="text-xs font-normal text-gray-400">MODEL · </span>
+                  <span className="text-xs font-normal text-muted-foreground">MODEL · </span>
                   {model.name}
                 </span>
                 <span className="text-xs text-gray-500">
@@ -1234,14 +1241,14 @@ export function DatasetsStep({
                         <span className="font-medium text-gray-700">
                           {input.name}
                           {input.isOptional && (
-                            <span className="ml-1 text-xs font-normal text-gray-400">
+                            <span className="ml-1 text-xs font-normal text-muted-foreground">
                               (optional)
                             </span>
                           )}
                         </span>
                         <span className="flex flex-wrap items-center gap-2 text-xs">
                           {!current && !input.isOptional && (
-                            <span className="text-amber-600">⚠ no dataset assigned</span>
+                            <StatusBadge tone="warning">no dataset assigned</StatusBadge>
                           )}
                           {current && cov !== 'none' && (
                             <span
@@ -1254,7 +1261,8 @@ export function DatasetsStep({
                                     : 'bg-slate-100 text-slate-700',
                               )}
                             >
-                              🗓 {coverageLabel(cov)}
+                              <CalendarRange className="mr-1 inline h-3 w-3" aria-hidden="true" />
+                              {coverageLabel(cov)}
                             </span>
                           )}
                           <button

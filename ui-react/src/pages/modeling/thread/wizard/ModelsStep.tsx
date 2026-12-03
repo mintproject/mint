@@ -1,4 +1,5 @@
 import { Search } from 'lucide-react';
+import { Target } from 'lucide-react';
 import { gql, useQuery } from '@apollo/client';
 import { useCallback, useMemo, useState } from 'react';
 
@@ -535,7 +536,7 @@ export function ModelsStep({
     ? {
         chips: [
           {
-            icon: '🎯',
+            icon: Target,
             label: 'Desired outcome',
             value:
               dataFilteredRows.length === totalCount
@@ -550,7 +551,7 @@ export function ModelsStep({
     : {
         chips: [
           {
-            icon: '🎯',
+            icon: Target,
             label: 'Desired outcome',
             value:
               dataFilteredRows.length === totalCount
@@ -662,7 +663,7 @@ export function ModelsStep({
       )}
 
       <div className="relative mb-3">
-        <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+        <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
         <input
           type="text"
           placeholder="Filter models by name, region or description…"
@@ -686,7 +687,7 @@ export function ModelsStep({
       {!loading && !error && (
         <div className="space-y-2">
           {displayedRows.length === 0 ? (
-            <div className="py-6 text-center text-sm text-gray-400">
+            <div className="py-6 text-center text-sm text-muted-foreground">
               {searchText ? (
                 'No models match your search.'
               ) : indicator && indicatorRows.length === 0 ? (

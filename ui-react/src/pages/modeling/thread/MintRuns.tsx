@@ -8,6 +8,7 @@
  * Legacy: ui/src/screens/modeling/thread/mint-runs.ts
  */
 import { ExternalLink, FolderOpen, RefreshCw, X } from 'lucide-react';
+import { Alert } from '@/components/ui/alert';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 
@@ -384,12 +385,12 @@ function WorkflowGraphNodeView({
       aria-current={node.state === 'running' ? 'step' : undefined}
       aria-label={`${kindLabel}: ${node.label}`}
     >
-      <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10px] font-semibold uppercase tracking-wide opacity-70">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs font-semibold uppercase tracking-wide opacity-70">
         <span>{kindLabel}</span>
         <span>{workflowStageLabel(node.state)}</span>
       </div>
       <div className="break-words font-semibold">{node.label}</div>
-      <div className="mt-1 break-words text-[11px] opacity-80">{node.detail}</div>
+      <div className="mt-1 break-words text-xs opacity-80">{node.detail}</div>
     </button>
   );
 }
@@ -412,7 +413,7 @@ function WorkflowGraphDetails({ node }: { node: WorkflowGraphNode }) {
           {node.contract && (
             <div>
               <div className="font-medium">SVO contract</div>
-              <code className="break-all text-[11px]">{node.contract}</code>
+              <code className="break-all text-xs">{node.contract}</code>
             </div>
           )}
         </div>
@@ -622,11 +623,11 @@ function WorkflowGraph({
       <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
         <div>
           <div className="font-semibold text-blue-950">Execution graph</div>
-          <div className="text-[11px] text-blue-700">
+          <div className="text-xs text-blue-700">
             SVO contracts label the arrows between the model, handoff, and ETL stages.
           </div>
         </div>
-        <div className="text-[11px] text-blue-800">
+        <div className="text-xs text-blue-800">
           Current step:{' '}
           <span className="font-semibold">
             {currentNode
@@ -655,7 +656,7 @@ function WorkflowGraph({
         {selectedNode && <WorkflowGraphDetails node={selectedNode} />}
       </div>
       {sourceContract || targetContract ? (
-        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-dashed border-blue-200 pt-2 text-[11px] text-blue-800">
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-dashed border-blue-200 pt-2 text-xs text-blue-800">
           <span className="font-semibold">SVO contract path</span>
           {sourceContract && (
             <code className="rounded bg-blue-50 px-1.5 py-1">
@@ -1193,7 +1194,7 @@ function RunsTable({
               <tr>
                 <td
                   colSpan={fixedColumns + inputs.length + params.length}
-                  className="px-2 py-4 text-center text-gray-400"
+                  className="px-2 py-4 text-center text-muted-foreground"
                 >
                   {isFlow ? (
                     <span data-testid={`no-run-records-${modelId}`}>
@@ -1241,7 +1242,7 @@ function RunsTable({
                     </button>
                   </td>
                   {inputs.length + params.length === 0 && (
-                    <td className="px-2 py-1 text-gray-400">No inputs or parameters</td>
+                    <td className="px-2 py-1 text-muted-foreground">No inputs or parameters</td>
                   )}
                   {inputs.map((input) => {
                     const res = execution.bindings[input.id] as {
@@ -1749,9 +1750,9 @@ export function MintRuns({
                 }
               >
                 {!summary.total_runs ? (
-                  <div className="text-sm text-orange-600">
-                    🚨 No runs configured. Please go back to the Data and Parameters steps.
-                  </div>
+                  <Alert variant="warning" title="No runs configured">
+                    Go back to the Datasets and Parameters steps.
+                  </Alert>
                 ) : !submitted ? (
                   <div className="space-y-2">
                     <p className="text-sm text-gray-600">
