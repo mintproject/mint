@@ -714,6 +714,15 @@ Dated 2026-12-03. Source of each change is named.
   (10) an admin may run another user's graph only with that user's own acceptance.
   (2) branch failure stays open until Phase 0 gate (b) reports.
 
+- 2026-12-03, Phase 0 gate (c) size — **PASS.** Read from the dev catalog: Dictionary 4 steps, Formulation 5
+  (pause after step 2), Narrative 4, Transcribe only 1; 14 flow steps in all. The driving graph
+  (recordings → Transcribe only → the three sensemaking flows) is 14 step tasks plus one gather task = 15 before
+  any sharing, under the proposed pass mark of 16. All three sensemaking flows start with the same piece
+  (`sensemaking-ingest-corpus-6f586c7-r3`) on the same input, so within-graph sharing brings it to 13; they also
+  share `score-lexicon`, `map-and-project` and `render-report` revisions, but those take different upstream inputs
+  and stay separate tasks. The 24-step checker limit still needs parameterising (finding C), since a graph of
+  larger flows would cross it.
+
 ## User feedback / decisions
 
 - 2026-12-03, first review:
