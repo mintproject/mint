@@ -247,6 +247,12 @@ describe('datasetsComplete', () => {
     ).toBe(true);
   });
 
+  it('needs no dataset for an input a graph link feeds', () => {
+    const linked = { cfgA: { inA: { modelId: 'cfgB', output: 0 } } };
+    expect(datasetsComplete(execData())).toBe(false);
+    expect(datasetsComplete(execData(), linked)).toBe(true);
+  });
+
   it('is false with no models, not vacuously true', () => {
     expect(datasetsComplete(execData({ models: {} }))).toBe(false);
     expect(datasetsComplete(null)).toBe(false);

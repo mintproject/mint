@@ -5,10 +5,44 @@
 import type { FlowRunGate } from '@/pages/modeling/thread/FlowSettingsDialog';
 import {
   EnsembleManagerError,
+  type ThreadGraph,
   type ThreadGraphEdit,
   type ThreadGraphPlanNode,
   type ThreadGraphReusedFrom,
 } from './ensemble-manager';
+
+/** Where a linked input's data comes from: the source node's model and its output index. */
+export interface LinkedInputSource {
+  modelId: string;
+  output: number;
+}
+
+/** Model id -> input id -> source, for every input a saved graph link feeds. */
+export type LinkedInputs = Record<string, Record<string, LinkedInputSource>>;
+
+/**
+ * The inputs another model's output feeds in the saved graph. They take no dataset:
+ * the run reads the source's output, and the server refuses data plus a link on one input.
+ * Links into settings are left out; they never had a dataset.
+ */
+export function linkedInputs(graph: ThreadGraph | null): LinkedInputs {
+  const out: LinkedInputs = {};
+  if (!graph) return out;
+  const modelOf = new Map(graph.nodes.map((node) => [node.key, node.model_id]));
+  for (const link of graph.links) {
+    if (!('input' in link.to)) continue;
+    const target = modelOf.get(link.to.node);
+    const source = modelOf.get(link.from.node);
+    if (!target || !source) continue;
+    (out[target] ??= {})[link.to.input] = { modelId: source, output: link.from.output };
+  }
+  return out;
+}
+
+/** The input is fed by a link in the saved graph. */
+export function isLinkedInput(linked: LinkedInputs, modelId: string, inputId: string): boolean {
+  return linked[modelId]?.[inputId] !== undefined;
+}
 
 /** `n1__top_n` as `top_n`: the graph prefixes each node's setting names. */
 export function stripNodePrefix(name: string, key: string): string {

@@ -26,6 +26,7 @@ import type {
 } from '@/graphql/generated/thread-execution';
 import { adapterParametersComplete } from './adapter-execution';
 import { userParameters } from './secret-parameters';
+import type { LinkedInputs } from './thread-graph';
 
 /** A model-catalog parameter row as the adjustable/fixed parameter the UI edits. */
 export function parameterFromGQL(p: ParameterRow): ModelParameter {
@@ -304,16 +305,22 @@ export function inputResourceCount(model: ThreadModel, bindings: Record<string, 
 // the rail can never disagree with the panel it links to. Each answers the same
 // question: has this step's write landed in the database?
 
-/** Every required input of every selected model has at least one dataslice bound. */
-export function datasetsComplete(threadData: ThreadExecutionData | null): boolean {
+/**
+ * Every required input of every selected model has at least one dataslice bound,
+ * except inputs a saved graph link feeds: those read another model's output.
+ */
+export function datasetsComplete(
+  threadData: ThreadExecutionData | null,
+  linked: LinkedInputs = {},
+): boolean {
   if (!threadData) return false;
   const modelIds = Object.keys(threadData.models ?? {});
   if (modelIds.length === 0) return false;
   return modelIds.every((mid) => {
     const bindings = threadData.model_ensembles[mid]?.bindings ?? {};
-    return threadData.models[mid]!.input_files.filter((f) => !f.isOptional).every(
-      (f) => (bindings[f.id] ?? []).length > 0,
-    );
+    return threadData.models[mid]!.input_files.filter(
+      (f) => !f.isOptional && linked[mid]?.[f.id] === undefined,
+    ).every((f) => (bindings[f.id] ?? []).length > 0);
   });
 }
 
