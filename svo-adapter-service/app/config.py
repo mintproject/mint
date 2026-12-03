@@ -113,6 +113,8 @@ class Settings(BaseSettings):
     # and how long a run whose nodes have all finished may stay "running" before the poller closes it.
     graph_max_steps: int = 48
     graph_finish_grace_seconds: int = 300
+    # Tapis systems a node of a graph run may report an output location on (comma list; empty: any).
+    graph_output_tapis_systems: str = ""
     # The largest edited file a resume accepts, in bytes. The gather step that
     # fetches it holds to this, and counts the bytes itself.
     flow_edit_max_bytes: int = 5 * 1024 * 1024

@@ -165,12 +165,35 @@ def link(plan: dict[str, Any], input_id: str, source_step: int, output_position:
             step["depends_on"] = sorted({*(step.get("depends_on") or []), source_step})
 
 
-def settings_of(plan_json: dict[str, Any], key: str) -> dict[str, Any]:
-    """What a node's flow author chose for it, under the names it has in the graph."""
+def shared_defaults(node_plan: dict[str, Any]) -> dict[str, Any]:
+    """The run-wide arguments a node's flow gives a default for (in its plan, before it is
+    namespaced). They keep their plain names in the graph, so they are recorded per node."""
+    shared = shared_arguments()
+    return {parameter["name"]: parameter.get("default") for parameter in node_plan.get("parameters") or []
+            if parameter.get("default_source") == "flow" and parameter["name"] in shared}
+
+
+def shared_conflicts(by_node: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
+    """Run-wide arguments that two nodes' flows give different defaults, by name: the nodes."""
+    nodes: dict[str, list[str]] = {}
+    values: dict[str, list[Any]] = {}
+    for key, defaults in by_node.items():
+        for name, value in defaults.items():
+            nodes.setdefault(name, []).append(key)
+            values.setdefault(name, []).append(value)
+    return {name: keys for name, keys in nodes.items()
+            if any(other != values[name][0] for other in values[name][1:])}
+
+
+def settings_of(plan_json: dict[str, Any], key: str, shared: dict[str, Any] | None = None) -> dict[str, Any]:
+    """What a node's flow author chose for it, under the names it has in the graph.
+    ``shared`` is what its flow gave run-wide arguments (see :func:`shared_defaults`)."""
     prefix = prefix_of(key)
     return {
-        "defaults": {parameter["name"]: parameter.get("default") for parameter in plan_json.get("parameters") or []
-                     if parameter.get("default_source") == "flow" and str(parameter["name"]).startswith(prefix)},
+        "defaults": {**{parameter["name"]: parameter.get("default")
+                        for parameter in plan_json.get("parameters") or []
+                        if parameter.get("default_source") == "flow" and str(parameter["name"]).startswith(prefix)},
+                     **(shared or {})},
         "links": [item for item in plan_json["flow"].get("linked_settings") or [] if item.get("node") == key],
     }
 

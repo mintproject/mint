@@ -1413,8 +1413,12 @@ def generate_tapis_workflow(
             if s.get("python_source"):
                 # The piece's author chose this mapping, so stored code may only
                 # be handed the args it is allowed to see.
-                refused = sorted(set(map(str, env_map.values()))
-                                 - allowed_args(s, _INPUT_SECRET_PARAMS))
+                allowed = allowed_args(s, _INPUT_SECRET_PARAMS)
+                if s.get("node_key"):
+                    # A graph names a node's declared settings for the node (graph_plan.namespace).
+                    allowed |= {f"n{s['node_key']}__{name}"
+                                for name in (s.get("parameters_schema_json") or {}).get("properties") or {}}
+                refused = sorted(set(map(str, env_map.values())) - allowed)
                 if refused:
                     raise ValueError(
                         f"stored-source pieces may not bind: {', '.join(refused)}")

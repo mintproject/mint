@@ -108,7 +108,7 @@ def test_submit_refuses_a_wrong_or_missing_digest(monkeypatch, pieces):
     _, body = planned(monkeypatch, pieces)
     refusal(submit(body["plan_id"], accepted_nodes=["b"]), 409, "GRAPH_DIGEST_MISMATCH")
     detail = refusal(submit(body["plan_id"], graph_digest="0" * 64, accepted_nodes=["b"]), 409, "GRAPH_DIGEST_MISMATCH")
-    assert detail["digest"] == body["graph"]["digest"]
+    assert body["graph"]["digest"] not in str(detail)  # the right digest is not handed to someone who guessed
 
 
 def test_submit_refuses_a_flow_that_changed_since_the_plan(monkeypatch, pieces):

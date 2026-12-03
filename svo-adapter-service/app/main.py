@@ -2727,11 +2727,12 @@ def _unaccepted_flow_settings(plan_json: dict[str, Any], args: dict[str, Any]) -
     A piece runs with the submitter's token, and approval covers a piece's code,
     not the arguments it is given. So a flow's defaults and the settings it links
     from earlier steps take effect only when the submitter accepts them. A value
-    the submitter sends replaces the flow's default and needs no acceptance.
+    the submitter sends replaces the flow's default and needs no acceptance; an
+    empty one does not (the plan's default is substituted for it), so it counts as not sent.
     """
     if not isinstance(plan_json.get("flow"), dict):
         return {"defaults": {}, "links": []}
-    sent = set(accepted_aliases(str(name) for name in (args or {})))
+    sent = set(accepted_aliases(str(name) for name in (args or {}) if _arg_given(args, str(name))))
     defaults = {
         str(parameter["name"]): parameter.get("default")
         for parameter in plan_json.get("parameters") or []
@@ -3902,6 +3903,17 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
     if problems:
         raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": problems})
 
+    # A run-wide argument keeps its plain name, so what each flow gave one is kept per node,
+    # and two flows may not give it different defaults (the merge would keep one silently).
+    shared_given = {key: graph_plan.shared_defaults(planned[key].plan_json) for key in ordered}
+    for name, keys in graph_plan.shared_conflicts(shared_given).items():
+        problems.append(_graph_problem(
+            "GRAPH_SHARED_SETTING_CONFLICT",
+            f"nodes {', '.join(keys)} give the run-wide argument {name} different defaults",
+            name=name, nodes=keys))
+    if problems:
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": problems})
+
     # Join the nodes: their arguments named for them, their steps numbered across the graph.
     parts: list[dict[str, Any]] = []
     numbers: dict[str, dict[int, int]] = {}
@@ -3934,7 +3946,7 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
     defaults: dict[str, Any] = {}
     for key in ordered:
         node_flow = planned[key].plan_json["flow"]
-        node_settings = graph_plan.settings_of(plan_json, key)
+        node_settings = graph_plan.settings_of(plan_json, key, shared_given[key])
         defaults.update(node_settings["defaults"])
         inputs = [{**item, **({"resource_uri": planned[key].bound[item["input_id"]].get("resource_uri")}
                               if item["input_id"] in planned[key].bound else {})}
@@ -3942,8 +3954,10 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
         inputs += [{"input_id": link["to"]["input"], "linked": link["from"]}
                    for link in links if link["to"]["node"] == key]
         records.append({
-            "key": key, "flow_id": nodes[key].flow_id, "row_sha256": node_flow["row_sha256"],
-            "step_range": [min(numbers[key].values()), max(numbers[key].values())],
+            "key": key, "flow_id": nodes[key].flow_id,
+            **({"name": flows[key].get("name") or flows[key].get("label")}
+               if flows[key].get("name") or flows[key].get("label") else {}),
+            "row_sha256": node_flow["row_sha256"], "step_range": [min(numbers[key].values()), max(numbers[key].values())],
             "settings": node_settings, "inputs": inputs, "pieces": node_flow["pieces"]})
         identity.append({
             "key": key, "flow_id": nodes[key].flow_id, "row_sha256": node_flow["row_sha256"],
@@ -3954,6 +3968,7 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
             "region": nodes[key].region})
     plan_json["graph"] = {
         "digest": graph_plan.digest(identity, links, defaults), "nodes": records, "links": links,
+        "shared_arguments": sorted(graph_plan.shared_arguments()),
         **({"thread_id": body.thread_id} if body.thread_id else {})}
     plan_json["planned_by"] = caller
     plan_json.update(await _flow_secret_plan(plan_json["steps"], caller))
@@ -5133,12 +5148,13 @@ def _pause_for_submit(plan_json: dict[str, Any], body: SubmitWorkflowIn) -> int 
     return pause
 
 
-async def _check_graph_submit(h, body: SubmitWorkflowIn, plan_json: dict[str, Any]) -> None:
+async def _check_graph_submit(h, body: SubmitWorkflowIn, plan_json: dict[str, Any], token: str | None) -> None:
     """The checks a submit of a graph plan makes, each of which is a 4xx naming what to do.
 
-    What the submitter was shown must be what runs: the digest of the plan, and every node's
-    flow row as it was when planned. The submitter accepts the flows' authors' settings node
-    by node, never as a whole, and sees which nodes have any.
+    What the submitter was shown must be what runs: the plan is the submitter's own, its digest
+    is named, and every node's flow row and pieces are as they were when planned. The submitter
+    accepts the flows' authors' settings node by node, never as a whole, and sees which nodes
+    have any.
     """
     graph = plan_json["graph"]
     if body.accept_flow_settings:
@@ -5148,27 +5164,48 @@ async def _check_graph_submit(h, body: SubmitWorkflowIn, plan_json: dict[str, An
     if body.model_task is not None:
         raise HTTPException(422, detail={
             "code": "GRAPH_MODEL_TASK_UNSUPPORTED", "message": "a graph plan cannot carry a composite model task"})
+    # The planner saw every node, piece and setting; a graph is run by the one who planned it.
+    submitter = await _caller_or_none(token)
+    if plan_json.get("planned_by") != submitter:
+        raise HTTPException(403, detail={
+            "code": "GRAPH_PLAN_NOT_YOURS",
+            "message": "a graph plan can be run only by the person who planned it; plan the graph yourself"})
     if body.graph_digest != graph["digest"]:
         raise HTTPException(409, detail={
-            "code": "GRAPH_DIGEST_MISMATCH", "digest": graph["digest"],
+            "code": "GRAPH_DIGEST_MISMATCH",
             "message": "the plan is not the one that was shown: send its digest, or plan the graph again"})
+    _, by_id = await _registry_and_visible_by_id(h, str(submitter))
     changed = []
     for node in graph["nodes"]:
         flow = await _load_flow(h, node["flow_id"])
         if flow is None or _flow_row_sha256(flow, node["pieces"]) != node["row_sha256"]:
             changed.append(node["key"])
+            continue
+        # The pieces as they are now (code, approval, pin), not only the row that names them.
+        rows = _flow_steps(flow)
+        if _resolved_pieces(rows, [by_id.get(str(step.get("etl_process_id") or "")) for step in rows]) \
+                != node["pieces"]:
+            changed.append(node["key"])
     if changed:
         raise HTTPException(409, detail={
             "code": "GRAPH_CHANGED_SINCE_PLAN", "nodes": changed,
-            "message": "the flow of these nodes was changed after the graph was planned; plan it again"})
+            "message": "the flow or pieces of these nodes were changed after the graph was planned; "
+                       "plan it again"})
     if body.dry_run:
         return
     unaccepted = _unaccepted_flow_settings(plan_json, body.args)
     keys = [node["key"] for node in graph["nodes"]]
+    # A run-wide argument has no node in its name: the nodes whose flows gave it a default (recorded
+    # at plan time) own it. One no node recorded is every node's, so nothing is accepted by accident.
+    owners: dict[str, list[str]] = {}
+    for node in graph["nodes"]:
+        for name in (node.get("settings") or {}).get("defaults") or {}:
+            owners.setdefault(name, []).append(node["key"])
     needed: dict[str, dict[str, Any]] = {}
     for name, value in unaccepted["defaults"].items():
-        needed.setdefault(str(graph_plan.node_of_argument(name, keys)), {"defaults": {}, "links": []})[
-            "defaults"][name] = value
+        named = graph_plan.node_of_argument(name, keys)
+        for key in owners.get(name) or ([named] if named else keys):
+            needed.setdefault(key, {"defaults": {}, "links": []})["defaults"][name] = value
     for item in unaccepted["links"]:
         needed.setdefault(str(item.get("node")), {"defaults": {}, "links": []})["links"].append(item)
     missing = {key: found for key, found in needed.items() if key not in body.accepted_nodes}
@@ -5244,7 +5281,7 @@ async def submit_workflow(
                        "remove them from the run"})
     graph_record = (plan.get("plan_json") or {}).get("graph")
     if isinstance(graph_record, dict):
-        await _check_graph_submit(h, body, plan.get("plan_json") or {})
+        await _check_graph_submit(h, body, plan.get("plan_json") or {}, token)
     unaccepted = _unaccepted_flow_settings(plan.get("plan_json") or {}, body.args)
     if (unaccepted["defaults"] or unaccepted["links"]) and not body.accept_flow_settings and not body.dry_run \
             and not isinstance(graph_record, dict):

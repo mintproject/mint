@@ -503,16 +503,22 @@ an input of one node read an output of another.
   are `n<key>__gather-<i>`.
 - Every pipeline argument of a node is named `n<key>__<name>`, so two nodes never share one,
   except the arguments that belong to the whole run: the standard and publish arguments, the
-  ones the adapter fills in, `flow_staging_uri` and the credentials. A flow input's argument is
+  ones the adapter fills in, `flow_staging_uri` and the credentials (the response lists them as
+  `graph.shared_arguments`, so a caller leaves a value for one of those names unprefixed). A flow
+  author's default on one of them belongs to the node whose flow gave it; two nodes giving
+  different defaults for the same name is refused (`GRAPH_SHARED_SETTING_CONFLICT`). A flow input's argument is
   `n<key>__source_uri_<i>` (from 1). A node's `output_uri` setting, when its flow gives none,
   defaults to `<run folder>/n<key>/outputs`, filled in at submit. A graph always has a run
   folder.
 
 The response is `{"status": "ok", "plan_id", "plan_json", "graph"}`. `graph` is
-`{"digest", "nodes", "links", "problems": []}`: each node is `{"key", "flow_id", "row_sha256",
+`{"digest", "nodes", "links", "shared_arguments", "problems": []}` (`shared_arguments` is the sorted
+list of run-wide argument names above; `plan_json.graph` carries it too): each node is `{"key",
+"flow_id", "name"?, "row_sha256",
 "step_range": [first, last], "settings": {"defaults": {<argument>: <value>}, "links": [...]},
-"inputs", "pieces"}` (`settings` is what the flow's author chose, which the submitter accepts
-by node), and each link `{"from": {"node", "output", "step", "output_position"}, "to": {"node",
+"inputs", "pieces"}` (`name` is the flow's name or label when its configuration has one;
+`settings` is what the flow's author chose, including its defaults for run-wide arguments, which
+the submitter accepts by node), and each link `{"from": {"node", "output", "step", "output_position"}, "to": {"node",
 "input"}}`. `plan_json` holds the same under `graph`, and a merged `flow` record
 (`configuration_id: null`, `pause_after: []`, `outputs`, `collections`, `inputs`, `linked_settings`
 and `pieces` each tagged with their `node`), so what reads `plan_json["flow"]` also reads a
@@ -524,13 +530,14 @@ Everything wrong is reported together: `422 {"code": "GRAPH_DOES_NOT_CHECK_OUT",
 pausing is enabled), `GRAPH_TOO_LARGE` (more steps than `SVO_ADAPTER_GRAPH_MAX_STEPS`, default
 48), `GRAPH_LINK_UNKNOWN` (a node, an output or an input that is not there),
 `GRAPH_LINK_INCOMPATIBLE` (with the reason), `GRAPH_INPUT_TWO_SOURCES`, `GRAPH_HAS_LOOP`,
-`GRAPH_DOES_NOT_BUILD`. A refusal made while planning one node (for example
+`GRAPH_SHARED_SETTING_CONFLICT` (`name`, `nodes`), `GRAPH_DOES_NOT_BUILD`. A refusal made while planning one node (for example
 `FLOW_INPUT_NOT_BOUND`) is reported with its own code, the `node`, and the rest of it under
 `detail`.
 
 **Submitting a graph plan** (`POST /workflows/submit`) takes two more fields:
 
-- `graph_digest`: the digest the plan returned. A different one is `409 GRAPH_DIGEST_MISMATCH`.
+- `graph_digest`: the digest the plan returned. A different one is `409 GRAPH_DIGEST_MISMATCH`
+  (which does not say what the right one is).
   The digest is a SHA-256 over the canonical JSON of the nodes (flow id, the flow row's hash,
   the data object ids and resource URIs, the collection files, the region), the links and the
   settings defaults.
@@ -539,8 +546,11 @@ pausing is enabled), `GRAPH_TOO_LARGE` (more steps than `SVO_ADAPTER_GRAPH_MAX_S
   with linked settings, that is not listed is `409 GRAPH_SETTINGS_NOT_ACCEPTED`, with
   `nodes: {<key>: {"defaults", "links"}}`.
 
-Submit also reads each node's flow again and refuses a flow whose row differs from the plan's
-(`409 GRAPH_CHANGED_SINCE_PLAN`, `nodes: [...]`). `accept_flow_settings` is refused for a graph
+A graph plan is run only by the person who planned it (`403 GRAPH_PLAN_NOT_YOURS` otherwise).
+Submit also reads each node's flow again, and resolves its pieces again from the registry, and
+refuses a node whose flow row or pieces (code, approval, pin, version) differ from the plan's
+(`409 GRAPH_CHANGED_SINCE_PLAN`, `nodes: [...]`). A value sent as `""` or `null` counts as not
+sent: the default still has to be accepted (this holds for a single flow's submit too). `accept_flow_settings` is refused for a graph
 (`422 GRAPH_ACCEPTANCE_REQUIRED`); a composite `model_task` is refused
 (`GRAPH_MODEL_TASK_UNSUPPORTED`). The fixed, hidden and managed argument checks apply to the
 prefixed names. `accepted_nodes` and `graph_digest` are recorded in the
@@ -551,14 +561,19 @@ prefixed names. `accepted_nodes` and `graph_digest` are recorded in the
 `status` is `pending`, `running`, `completed`, `failed`, `cancelled` or `skipped` (a node that never
 ran because a node linked into it did not finish). `steps` are the node's own steps and gathers,
 as in `flow`, plus `inferred: true` on a step taken as completed (below). `outputs` are the node's
-declared outputs with `value` and `location`.
+declared outputs with `value` and `location`. A reported location is taken only when it is a
+`tapis://<system>/...` URI (no `..`), on one of the systems in `SVO_ADAPTER_GRAPH_OUTPUT_TAPIS_SYSTEMS`
+(comma list; empty, the default, means any system); otherwise `location` and `value` are null.
+Confining a location to the node's own folder is not possible for an app piece, whose outputs live
+in the Tapis job archive, so whatever reuses an output later verifies it with the runner's token.
 
 Tapis records a task's status unreliably, so a node's status is read from what its tasks reported
 (the `svo_flow_outputs` line each step prints last) before the status Tapis recorded:
 
-- a step that reported is completed, whatever Tapis says;
-- a step that did not report, but that a completed step of the node depends on, is completed
-  (`inferred`);
+- a step that reported is completed, unless Tapis recorded it failed or cancelled (a report never
+  turns those into success; it does override active, pending and a task Tapis has no record of);
+- a step that did not report, but that a completed step depends on, in its node or through a
+  link in another node, is completed (`inferred`);
 - once the run is over (its Tapis status is terminal), a step Tapis still has active that never
   reported is failed with the message `task status lost`; a run Tapis reports completed with such
   a node is closed as `failed`, with that message.

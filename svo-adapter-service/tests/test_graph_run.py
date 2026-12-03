@@ -54,15 +54,17 @@ def test_nodes_are_read_from_their_own_tasks(plan_json):
 
 
 def test_a_node_that_reported_is_completed_though_tapis_says_active(plan_json):
-    shown = graph_run.view(plan_json, {"tasks": [task(A, "COMPLETED", reported()), task(B, "ACTIVE", reported("x://b"))]})
+    shown = graph_run.view(plan_json, {"tasks": [task(A, "COMPLETED", reported()), task(B, "ACTIVE", reported("tapis://sys/b"))]})
     assert statuses(shown) == {"a": "completed", "b": "completed"}
-    assert shown["nodes"][1]["outputs"][0]["location"] == "x://b"
+    assert shown["nodes"][1]["outputs"][0]["location"] == "tapis://sys/b"
 
 
 def test_a_step_a_later_step_ran_past_is_completed(plan_json):
     # the first task is still recorded active, with no output; the one that reads it finished
     shown = graph_run.view(plan_json, {"tasks": [task(A, "ACTIVE"), task(B, "COMPLETED", reported())]})
-    assert statuses(shown) == {"a": "running", "b": "completed"}  # b does not depend on a's task in its node
+    # b reads a's output through the link, so a's step ran past: completed, inferred (across nodes)
+    assert statuses(shown) == {"a": "completed", "b": "completed"}
+    assert shown["nodes"][0]["steps"][0]["inferred"] is True
     # within one node: a step another step of the node depends on
     plan = {**plan_json, "steps": [dict(plan_json["steps"][0]),
                                    {**plan_json["steps"][1], "node_key": "a", "node_step": 2, "depends_on": [1]}]}
@@ -73,6 +75,52 @@ def test_a_step_a_later_step_ran_past_is_completed(plan_json):
     first, second = shown["nodes"][0]["steps"]
     assert (first["status"], first.get("inferred"), second["status"]) == ("completed", True, "completed")
     assert statuses(shown) == {"a": "completed"}
+
+
+def test_a_report_never_turns_a_failed_or_cancelled_task_into_success(plan_json):
+    for tapis_status, expected in (("FAILED", "failed"), ("TERMINATED", "cancelled")):
+        shown = graph_run.view(plan_json, {"tasks": [task(A, tapis_status, reported()), task(B, "PENDING")]})
+        assert statuses(shown)["a"] == expected
+        assert shown["nodes"][0]["steps"][0]["status"] == expected
+    # but a report still overrides active, pending and a task Tapis has no record of
+    for recorded in ("ACTIVE", "PENDING"):
+        shown = graph_run.view(plan_json, {"tasks": [task(A, recorded, reported())]})
+        assert statuses(shown)["a"] == "completed"
+    assert statuses(graph_run.view(plan_json, {"tasks": []}))["a"] == "pending"
+
+
+def test_a_failed_step_with_a_report_fails_its_node_and_the_run(plan_json):
+    detail = {"tasks": [task(A, "FAILED", reported(), message="boom")]}
+    shown = graph_run.view(plan_json, detail, run_finished=True)
+    assert statuses(shown) == {"a": "failed", "b": "skipped"}
+    adapter_status, _ = poller.graph_terminal(plan_json, "COMPLETED", detail)
+    assert adapter_status == "failed"
+
+
+@pytest.mark.parametrize("where", [
+    "https://evil.example/x", "file:///etc/passwd", "javascript:alert(1)", "/local/path",
+    "tapis://sys/a/../../b", "tapis://sys/with space"])
+def test_only_a_tapis_location_is_taken_from_a_report(plan_json, where):
+    shown = graph_run.view(plan_json, {"tasks": [task(A, "COMPLETED", reported(where))]})
+    assert shown["nodes"][0]["outputs"][0]["location"] is None
+    assert shown["nodes"][0]["outputs"][0]["value"] is None
+
+
+def test_the_systems_a_location_may_be_on_can_be_limited(plan_json, monkeypatch):
+    detail = {"tasks": [task(A, "COMPLETED", reported("tapis://other-sys/out"))]}
+    assert graph_run.view(plan_json, detail)["nodes"][0]["outputs"][0]["location"] == "tapis://other-sys/out"
+    monkeypatch.setattr(graph_run.settings, "graph_output_tapis_systems", "sys-a, sys-b")
+    assert graph_run.view(plan_json, detail)["nodes"][0]["outputs"][0]["location"] is None
+    ok = {"tasks": [task(A, "COMPLETED", reported("tapis://sys-b/out"))]}
+    assert graph_run.view(plan_json, ok)["nodes"][0]["outputs"][0]["location"] == "tapis://sys-b/out"
+
+
+def test_a_source_nodes_last_step_that_fed_a_completed_consumer_is_not_lost(plan_json):
+    # a's task is still recorded active and never reported, b ran and reported: a is inferred completed
+    detail = {"tasks": [task(A, "ACTIVE"), task(B, "COMPLETED", reported())]}
+    shown = graph_run.view(plan_json, detail, run_finished=True)
+    assert statuses(shown) == {"a": "completed", "b": "completed"}
+    assert graph_run.failures(shown) == []
 
 
 def test_when_the_run_is_over_an_active_task_that_never_reported_is_lost(plan_json):

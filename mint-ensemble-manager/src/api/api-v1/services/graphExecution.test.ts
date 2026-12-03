@@ -4,6 +4,7 @@ import {
     GraphDeps,
     GraphPlan,
     GraphSnapshot,
+    graphRunNodes,
     planGraph,
     reconcileGraph,
     saveGraph,
@@ -31,7 +32,7 @@ function context(over: Partial<FlowThreadContext> = {}): FlowThreadContext {
     };
 }
 
-const CONTEXTS: Record<string, FlowThreadContext> = {
+const BASE_CONTEXTS: Record<string, FlowThreadContext> = {
     "cfg-ingest": context({
         inputs: [
             {
@@ -61,6 +62,9 @@ const CONTEXTS: Record<string, FlowThreadContext> = {
     })
 };
 
+// Tests that need other thread values replace entries; each test starts from the base.
+let CONTEXTS: Record<string, FlowThreadContext> = BASE_CONTEXTS;
+
 const PLAN_PARAMETERS = [
     { name: "na__top_n", default: "25", default_source: "flow" },
     { name: "na__style", default: "plain", default_source: "flow" },
@@ -78,6 +82,7 @@ function adapterPlanJson() {
         ],
         flow: { linked_settings: [{ node: "b", setting: "x" }] },
         graph: {
+            shared_arguments: ["start_date", "end_date"],
             nodes: [
                 { key: "a", settings: ["na__top_n", "na__style"] },
                 { key: "b", settings: ["nb__top_n", "nb__title"] }
@@ -133,6 +138,7 @@ describe("a thread's graph of flows", () => {
 
     beforeEach(() => {
         records = new Map();
+        CONTEXTS = { ...BASE_CONTEXTS };
         saved = null;
         flowContext = jest.fn(async (threadmodel) => CONTEXTS[threadmodel.model_id]);
         startFlowExecution = jest.fn(async (_t, modelId) => `exec-${modelId}`);
@@ -269,6 +275,89 @@ describe("a thread's graph of flows", () => {
             });
         });
 
+        it("sends a shared setting unprefixed, once, and keeps it out of the defaults", async () => {
+            const dated = (id: string, date: string) => ({
+                parameters: [
+                    ...CONTEXTS[id === "a" ? "cfg-ingest" : "cfg-report"].parameters,
+                    { id: `p-${id}`, name: "start_date", value: date }
+                ]
+            });
+            CONTEXTS["cfg-ingest"] = context({ ...CONTEXTS["cfg-ingest"], ...dated("a", "2020") });
+            CONTEXTS["cfg-report"] = context({ ...CONTEXTS["cfg-report"], ...dated("b", "2020") });
+            const base = adapterPlanJson();
+            const withDate = {
+                ...base,
+                parameters: [
+                    ...base.parameters,
+                    { name: "start_date", default: "1999", default_source: "flow" }
+                ],
+                graph: {
+                    ...base.graph,
+                    nodes: [
+                        { key: "a", settings: ["na__top_n", "na__style", "start_date"] },
+                        { key: "b", settings: ["nb__top_n", "nb__title"] }
+                    ]
+                }
+            };
+            adapterRequest.mockImplementation(async (path: string) =>
+                path === "/data-objects"
+                    ? { id: "do" }
+                    : {
+                          plan_id: "adapter-plan-1",
+                          plan_json: withDate,
+                          graph: { digest: "digest-1", nodes: [] }
+                      }
+            );
+            const planned = await planGraph(deps, THREAD, AUTH);
+
+            expect(planned.parameter_values).toMatchObject({
+                start_date: "2020",
+                nb__top_n: "3"
+            });
+            expect(planned.parameter_values).not.toHaveProperty("na__start_date");
+            expect(planned.parameter_values).not.toHaveProperty("nb__start_date");
+            // The thread has a value for start_date, so it is not offered as a default.
+            expect(planned.nodes[0].settings.defaults).toEqual({ na__style: "plain" });
+            expect(planned.graph.shared_arguments).toEqual(["start_date", "end_date"]);
+            expect(planned.graph.links).toEqual(LINKS);
+        });
+
+        it("falls back to the dates as shared when an older adapter lists none", async () => {
+            CONTEXTS["cfg-ingest"] = context({
+                ...CONTEXTS["cfg-ingest"],
+                parameters: [{ id: "p-d", name: "end_date", value: "2021" }]
+            });
+            const base = adapterPlanJson();
+            adapterRequest.mockImplementation(async (path: string) =>
+                path === "/data-objects"
+                    ? { id: "do" }
+                    : {
+                          plan_id: "adapter-plan-1",
+                          plan_json: { ...base, graph: { nodes: base.graph.nodes } },
+                          graph: { digest: "digest-1", nodes: [] }
+                      }
+            );
+            const planned = await planGraph(deps, THREAD, AUTH);
+            expect(planned.parameter_values).toMatchObject({ end_date: "2021" });
+            expect(planned.graph.shared_arguments).toEqual(["start_date", "end_date"]);
+        });
+
+        it("refuses a saved graph that is malformed", async () => {
+            saved = {
+                nodes: [{ key: "A!", model_id: "x" }],
+                links: []
+            } as unknown as GraphSnapshot;
+            await expect(planGraph(deps, THREAD, AUTH)).rejects.toMatchObject({
+                statusCode: 422,
+                code: "GRAPH_INVALID"
+            });
+            saved = { nodes: "nope", links: [] } as unknown as GraphSnapshot;
+            await expect(planGraph(deps, THREAD, AUTH)).rejects.toMatchObject({
+                code: "GRAPH_INVALID"
+            });
+            expect(adapterRequest).not.toHaveBeenCalled();
+        });
+
         it("refuses a thread with no saved graph", async () => {
             saved = null;
             await expect(planGraph(deps, THREAD, AUTH)).rejects.toMatchObject({
@@ -286,8 +375,13 @@ describe("a thread's graph of flows", () => {
                 graph_digest: "digest-1",
                 planned_by: "alice",
                 nodes: NODES,
+                links: LINKS,
+                shared_arguments: ["start_date", "end_date"],
                 ...over
             }
+        });
+        beforeEach(() => {
+            saved = { nodes: NODES, links: LINKS, updated_by: "alice", updated_at: "now" };
         });
         const body = { graph_digest: "digest-1", accepted_nodes: ["a", "b"] };
         const submit = (over = {}, planId = "em_plan") =>
@@ -382,6 +476,154 @@ describe("a thread's graph of flows", () => {
                 ["cfg-ingest", "failed"],
                 ["cfg-report", "failed"]
             ]);
+        });
+    });
+
+    describe("submitting a graph that changed or was refused", () => {
+        const plan = {
+            thread_id: THREAD,
+            execution_engine: "tapis",
+            graph: {
+                adapter_plan_id: "adapter-plan-1",
+                graph_digest: "digest-1",
+                planned_by: "alice",
+                nodes: NODES,
+                links: LINKS,
+                shared_arguments: ["start_date", "end_date"]
+            }
+        };
+        const body = { graph_digest: "digest-1", accepted_nodes: ["a", "b"] };
+        const submit = (over: Record<string, unknown> = {}) =>
+            submitGraph(deps, plan, "em_plan", "hash", { ...body, ...over }, AUTH);
+        beforeEach(() => {
+            saved = { nodes: NODES, links: LINKS, updated_by: "alice", updated_at: "now" };
+        });
+
+        it("refuses when the saved graph was changed after the plan, and runs nothing", async () => {
+            saved = {
+                ...saved,
+                nodes: [...NODES, { key: "c", model_id: "cfg-extra" }]
+            } as GraphSnapshot;
+            await expect(submit()).rejects.toMatchObject({
+                statusCode: 409,
+                code: "GRAPH_CHANGED_SINCE_PLAN",
+                details: { nodes: { current: ["a=cfg-ingest", "b=cfg-report", "c=cfg-extra"] } }
+            });
+            saved = { ...saved, nodes: NODES, links: [] } as GraphSnapshot;
+            await expect(submit()).rejects.toMatchObject({
+                code: "GRAPH_CHANGED_SINCE_PLAN",
+                details: { links: { current: [] } }
+            });
+            expect(adapterRequest).not.toHaveBeenCalled();
+            expect(startFlowExecution).not.toHaveBeenCalled();
+        });
+
+        it("runs when the saved graph is the one planned, whatever the order", async () => {
+            saved = { ...saved, nodes: [...NODES].reverse() } as GraphSnapshot;
+            await expect(submit()).resolves.toMatchObject({ status: "adapter_running" });
+        });
+
+        it("refuses a saved graph that is malformed", async () => {
+            saved = {
+                nodes: [{ key: "A!", model_id: "x" }],
+                links: []
+            } as unknown as GraphSnapshot;
+            await expect(submit()).rejects.toMatchObject({
+                statusCode: 422,
+                code: "GRAPH_INVALID"
+            });
+        });
+
+        it("leaves the plan resubmittable after the adapter refuses it before dispatch", async () => {
+            adapterRequest.mockRejectedValueOnce(
+                new UnifiedExecutionError(409, "accept", "GRAPH_SETTINGS_NOT_ACCEPTED")
+            );
+            await expect(submit({ accepted_nodes: [] })).rejects.toMatchObject({
+                code: "GRAPH_SETTINGS_NOT_ACCEPTED"
+            });
+            expect([...records.values()][0].status).toBe("failed");
+            startFlowExecution.mockClear();
+
+            const second = await submit();
+
+            expect(calls("/workflows/submit")).toHaveLength(2);
+            expect(calls("/workflows/submit")[1][1].body.accepted_nodes).toEqual(["a", "b"]);
+            expect(records.size).toBe(1);
+            expect(second).toMatchObject({
+                status: "adapter_running",
+                failure_code: null,
+                error_message: null
+            });
+            // Fresh node executions: the refused attempt's were closed as failed.
+            expect(startFlowExecution).toHaveBeenCalledTimes(2);
+            expect(second.output_handoff).toMatchObject({
+                graph: {
+                    nodes: [
+                        { execution_id: "exec-cfg-ingest" },
+                        { execution_id: "exec-cfg-report" }
+                    ]
+                }
+            });
+        });
+
+        it("hands back the record when another retry claimed it first", async () => {
+            adapterRequest.mockRejectedValueOnce(new UnifiedExecutionError(422, "no", "X"));
+            await expect(submit()).rejects.toBeDefined();
+            const record = [...records.values()][0];
+            jest.spyOn(deps.store, "compareAndSet").mockResolvedValueOnce(null);
+            adapterRequest.mockClear();
+
+            await expect(submit()).resolves.toMatchObject({ id: record.id });
+            expect(adapterRequest).not.toHaveBeenCalled();
+        });
+
+        it("does not reopen a refused plan while another run holds the thread", async () => {
+            adapterRequest.mockRejectedValueOnce(new UnifiedExecutionError(422, "no", "X"));
+            await expect(submit()).rejects.toBeDefined();
+            records.set("other", {
+                id: "other",
+                plan_id: "em_other",
+                thread_id: THREAD,
+                model_id: "graph",
+                status: "adapter_running"
+            } as UnifiedExecutionRecord);
+            await expect(submit()).rejects.toMatchObject({ code: "GRAPH_ALREADY_RUNNING" });
+        });
+
+        describe("shared settings", () => {
+            const dated = (name: string, value: string) =>
+                context({ parameters: [{ id: `p-${name}`, name, value }] });
+            const submitted = () => calls("/workflows/submit")[0][1].body.args;
+
+            it("sends start_date unprefixed once, and a non-shared setting prefixed", async () => {
+                CONTEXTS["cfg-ingest"] = context({
+                    parameters: [
+                        { id: "p1", name: "start_date", value: "2020" },
+                        { id: "p2", name: "top_n", value: "9" }
+                    ]
+                });
+                CONTEXTS["cfg-report"] = dated("start_date", "2020");
+                await submit();
+                expect(submitted()).toEqual({ start_date: "2020", na__top_n: "9" });
+            });
+
+            it("refuses different values for one shared setting, naming it and the nodes", async () => {
+                CONTEXTS["cfg-ingest"] = dated("start_date", "2020");
+                CONTEXTS["cfg-report"] = dated("start_date", "2021");
+                await expect(submit()).rejects.toMatchObject({
+                    statusCode: 422,
+                    code: "GRAPH_SHARED_VALUE_CONFLICT",
+                    details: { setting: "start_date", nodes: ["a", "b"] }
+                });
+                expect(adapterRequest).not.toHaveBeenCalled();
+            });
+
+            it("lets the caller's own value settle a conflict", async () => {
+                CONTEXTS["cfg-ingest"] = dated("start_date", "2020");
+                CONTEXTS["cfg-report"] = dated("start_date", "2021");
+                await submit({ parameter_values: { start_date: "2022" } });
+                expect(submitted()).toEqual({ start_date: "2022" });
+            });
         });
     });
 
@@ -510,14 +752,64 @@ describe("a thread's graph of flows", () => {
             ]);
         });
 
-        it("does not close a node whose run says completed while its node is still running", async () => {
+        it("does not close a node while the run is still going", async () => {
             const record = await running();
-            poll("completed", [nodeView("a", "running"), nodeView("b", "running")]);
+            poll("running", [nodeView("a", "running"), nodeView("b", "running")]);
 
             const open = await reconcileGraph(deps, record, AUTH);
 
             expect(finishFlowExecution).not.toHaveBeenCalled();
             expect(open.status).toBe("adapter_running");
+        });
+
+        it("settles the run as failed when a node failed and its dependant was skipped", async () => {
+            const record = await running();
+            poll("failed", [
+                { ...nodeView("a", "failed"), message: "step 2 exited 1" },
+                { ...nodeView("b", "skipped"), message: "ignored" }
+            ]);
+
+            const done = await reconcileGraph(deps, record, AUTH);
+
+            expect(filed().map((f) => [f.execution, f.status, f.outputs])).toEqual([
+                ["exec-a", "failed", []],
+                ["exec-b", "failed", []]
+            ]);
+            expect(done).toMatchObject({
+                status: "failed",
+                failure_code: "GRAPH_NODE_FAILED",
+                error_message: "a: step 2 exited 1; b: upstream node failed"
+            });
+            expect(graphRunNodes(done).map((n) => [n.status, n.error_message])).toEqual([
+                ["failed", "step 2 exited 1"],
+                ["failed", "upstream node failed"]
+            ]);
+        });
+
+        it("closes a node still pending when the adapter run itself is over", async () => {
+            const record = await running();
+            poll("failed", [nodeView("a", "completed", "out-a"), nodeView("b", "pending")]);
+
+            const done = await reconcileGraph(deps, record, AUTH);
+
+            expect(filed().map((f) => [f.execution, f.status])).toEqual([
+                ["exec-a", "completed"],
+                ["exec-b", "failed"]
+            ]);
+            expect(done).toMatchObject({
+                status: "failed",
+                error_message: "b: run ended before this node finished"
+            });
+        });
+
+        it("closes the nodes of a finished run the adapter reports no graph view for", async () => {
+            const record = await running();
+            poll("cancelled", []);
+
+            const done = await reconcileGraph(deps, record, AUTH);
+
+            expect(filed().map((f) => f.status)).toEqual(["failed", "failed"]);
+            expect(done.status).toBe("failed");
         });
 
         it("fails a completed node that did not say where its outputs are", async () => {

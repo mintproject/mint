@@ -69,6 +69,13 @@ export interface GraphPlan {
     /** Who planned it. The plan holds that user's datasets, so only they may run it. */
     planned_by: string;
     nodes: GraphNode[];
+    /** The links as planned, to refuse a submit after the saved graph has changed. */
+    links: GraphLink[];
+    /**
+     * The setting names the adapter keeps run-wide, unprefixed (start_date, publish
+     * parameters, ...). The adapter's own list, so submit sends values by the same rule.
+     */
+    shared_arguments: string[];
 }
 
 /** Where a thread's graph is kept. Both calls act as the caller, so the thread's own permissions decide. */
@@ -130,6 +137,8 @@ interface AdapterGraphNodeView {
     status?: unknown;
     steps?: unknown;
     outputs?: unknown;
+    /** Why the node failed or was skipped. The adapter sends `message`. */
+    message?: unknown;
     error_message?: unknown;
 }
 
@@ -368,11 +377,80 @@ function nodeSettingNames(
     return names;
 }
 
-/** A node's thread values under the names the merged plan gives them: `n<key>__<name>`. */
-function prefixedValues(key: string, context: FlowThreadContext): Record<string, unknown> {
+/**
+ * Run-wide names an adapter from before it listed `shared_arguments` leaves unprefixed.
+ * Only a fallback for such an adapter: the dates are the settings a thread always binds.
+ */
+const FALLBACK_SHARED_ARGUMENTS = ["start_date", "end_date"];
+
+/** The adapter's list of unprefixed names from its plan response, else the fallback. */
+function readSharedArguments(planned: AdapterResponse): string[] {
+    const listed = [
+        (planned?.plan_json?.graph as { shared_arguments?: unknown } | undefined)?.shared_arguments,
+        (planned?.graph as { shared_arguments?: unknown } | undefined)?.shared_arguments
+    ].find(Array.isArray) as unknown[] | undefined;
+    return listed
+        ? listed.filter((name): name is string => typeof name === "string")
+        : FALLBACK_SHARED_ARGUMENTS;
+}
+
+/**
+ * A node's thread values under the names the merged plan gives them: `n<key>__<name>`,
+ * except a run-wide (shared) name, which the adapter takes as it is.
+ */
+function nodeValues(
+    key: string,
+    context: FlowThreadContext,
+    shared: ReadonlySet<string>
+): Record<string, unknown> {
     return Object.fromEntries(
-        Object.entries(threadValues(context)).map(([name, value]) => [`n${key}__${name}`, value])
+        Object.entries(threadValues(context)).map(([name, value]) => [
+            shared.has(name) ? name : `n${key}__${name}`,
+            value
+        ])
     );
+}
+
+/**
+ * Every node's values in one map. A shared name several nodes give the same value is
+ * sent once; different values for it have no right answer. Those are refused when
+ * `strict`, and left out otherwise (the caller has to give one).
+ */
+function mergedValues(
+    entries: { node: GraphNode; context: FlowThreadContext }[],
+    shared: ReadonlySet<string>,
+    strict: boolean,
+    overridden: ReadonlySet<string> = new Set()
+): Record<string, unknown> {
+    const values: Record<string, unknown> = {};
+    const owners = new Map<string, string[]>();
+    const conflicts = new Set<string>();
+    for (const { node, context } of entries) {
+        for (const [name, value] of Object.entries(nodeValues(node.key, context, shared))) {
+            if (!shared.has(name)) {
+                values[name] = value;
+                continue;
+            }
+            owners.set(name, [...(owners.get(name) || []), node.key]);
+            if (name in values && JSON.stringify(values[name]) !== JSON.stringify(value)) {
+                conflicts.add(name);
+            }
+            values[name] = name in values ? values[name] : value;
+        }
+    }
+    for (const name of conflicts) {
+        if (overridden.has(name)) continue;
+        if (strict) {
+            throw problem(
+                422,
+                `nodes give different values for the shared setting ${name}; give one value`,
+                "GRAPH_SHARED_VALUE_CONFLICT",
+                { setting: name, nodes: owners.get(name) }
+            );
+        }
+        delete values[name];
+    }
+    return values;
 }
 
 interface AdapterGraphPlanNode {
@@ -396,11 +474,13 @@ export async function planGraph(
 ) {
     const token = requireAuthorization(authorization, "plan a graph");
     const saved = await deps.graphs.read(threadId, token);
-    if (!saved?.nodes?.length) {
+    if (!saved || (Array.isArray(saved.nodes) && !saved.nodes.length)) {
         throw problem(404, "this thread has no graph; save one first", "GRAPH_NOT_FOUND");
     }
-    const read = await readNodes(deps, threadId, saved.nodes, token, "read");
-    const bound = await bindNodes(deps, read, saved.links, token, false);
+    // A thread writer can write the column directly: check its shape as a PUT does.
+    const { nodes: savedNodes, links: savedLinks } = readGraphBody(saved);
+    const read = await readNodes(deps, threadId, savedNodes, token, "read");
+    const bound = await bindNodes(deps, read, savedLinks, token, false);
     const planned = await deps.adapterRequest(
         "/plans/graph",
         {
@@ -409,7 +489,7 @@ export async function planGraph(
             body: {
                 thread_id: threadId,
                 nodes: bound.map((entry) => entry.request),
-                links: saved.links
+                links: savedLinks
             }
         },
         token
@@ -430,10 +510,11 @@ export async function planGraph(
         ? (planJson.flow.linked_settings as { node?: unknown }[])
         : [];
 
-    const values: Record<string, unknown> = {};
+    const sharedArguments = readSharedArguments(planned);
+    const shared = new Set(sharedArguments);
+    const values = mergedValues(bound, shared, false);
     const nodes = bound.map(({ node, context }) => {
-        const own = prefixedValues(node.key, context);
-        Object.assign(values, own);
+        const own = nodeValues(node.key, context, shared);
         const adapterNode = adapterNodes.find((item) => item.key === node.key);
         const names = nodeSettingNames(node.key, parameters, adapterNode?.settings);
         return {
@@ -467,7 +548,9 @@ export async function planGraph(
         adapter_plan_id: planned.plan_id,
         graph_digest: digest,
         planned_by: bound[0].context.caller as string,
-        nodes: saved.nodes
+        nodes: savedNodes,
+        links: savedLinks,
+        shared_arguments: sharedArguments
     };
     return {
         graph: plan,
@@ -483,7 +566,13 @@ export async function planGraph(
     };
 }
 
-/** Records of this thread that keep a new graph run waiting: the graph's or any node's flow. */
+/**
+ * Records of this thread that keep a new graph run waiting: the graph's or any node's flow.
+ *
+ * Best effort: the callers check here and then insert, with nothing to make the two one
+ * step, so two submits at the same moment can both pass. A partial unique index on the
+ * open runs of a thread is the follow-up that closes that.
+ */
 async function openRun(
     deps: GraphDeps,
     threadId: string,
@@ -515,6 +604,52 @@ export async function failNodeExecutions(
         await deps.flows
             .finishFlowExecution(record.thread_id, node.model_id, node.execution_id, "failed", [])
             .catch(() => undefined);
+    }
+}
+
+/** A graph submission the adapter refused before it made a run: failed, with no adapter run. */
+function refusedBeforeDispatch(record: UnifiedExecutionRecord): boolean {
+    return (
+        record.status === "failed" &&
+        record.failure_code !== "CANCELLED_BY_USER" &&
+        !(record.adapter_run_ids || []).length
+    );
+}
+
+const linkId = (link: GraphLink) =>
+    `${link.from.node}.${link.from.output}>${link.to.node}.${link.to.input}`;
+
+/**
+ * Refuse to run the plan's frozen nodes when the thread's graph is no longer the one
+ * that was planned: someone saved another graph in between.
+ */
+async function assertGraphUnchanged(
+    deps: GraphDeps,
+    plan: { thread_id: string; graph: GraphPlan },
+    token: string
+): Promise<void> {
+    const saved = await deps.graphs.read(plan.thread_id, token);
+    const current = saved ? readGraphBody(saved) : { nodes: [], links: [] };
+    const nodeId = (node: GraphNode) => `${node.key}=${node.model_id}`;
+    const sameSet = (a: string[], b: string[]) =>
+        a.length === b.length && [...a].sort().join("\n") === [...b].sort().join("\n");
+    const planned = {
+        nodes: plan.graph.nodes.map(nodeId),
+        links: (plan.graph.links || []).map(linkId)
+    };
+    const now = { nodes: current.nodes.map(nodeId), links: current.links.map(linkId) };
+    const differs = (["nodes", "links"] as const).filter(
+        (part) => !sameSet(planned[part], now[part])
+    );
+    if (differs.length) {
+        throw problem(
+            409,
+            "the thread's graph was changed after this plan was made; plan it again",
+            "GRAPH_CHANGED_SINCE_PLAN",
+            Object.fromEntries(
+                differs.map((part) => [part, { planned: planned[part], current: now[part] }])
+            )
+        );
     }
 }
 
@@ -562,9 +697,17 @@ export async function submitGraph(
         );
     }
     const existing = await deps.store.getByPlanId(planId);
-    const resume = existing && neverStarted(existing) && ageMs(existing) > DISPATCH_GRACE_MS;
+    // A refusal before dispatch (the adapter said no, so no run was made) leaves the plan
+    // resubmittable: the UI's "accept and retry" sends the same plan id again. The record
+    // is kept and claimed again, rather than deleted, so that two retries at once are
+    // told apart by its revision: one wins the claim and the other gets the record back.
+    const refused = Boolean(existing && refusedBeforeDispatch(existing));
+    const resume =
+        existing && (refused || (neverStarted(existing) && ageMs(existing) > DISPATCH_GRACE_MS));
     if (existing && !resume) return existing;
-    if (!existing) {
+    const shared = new Set(plan.graph.shared_arguments || FALLBACK_SHARED_ARGUMENTS);
+    if (!existing || refused) {
+        await assertGraphUnchanged(deps, plan, token);
         const open = await openRun(
             deps,
             plan.thread_id,
@@ -581,45 +724,59 @@ export async function submitGraph(
         }
     }
     // The caller's values win over what the thread holds.
-    const values = existing
-        ? ((existing.parameter_values || {}) as Record<string, unknown>)
-        : {
-              ...Object.assign(
-                  {},
-                  ...bound.map((entry) => prefixedValues(entry.node.key, entry.context))
-              ),
-              ...(body.parameter_values || {})
-          };
+    const given = body.parameter_values || {};
+    const values =
+        existing && !refused
+            ? ((existing.parameter_values || {}) as Record<string, unknown>)
+            : {
+                  ...mergedValues(bound, shared, true, new Set(Object.keys(given))),
+                  ...given
+              };
+    const fresh = {
+        graph: {
+            digest: plan.graph.graph_digest,
+            nodes: bound.map(({ node, context }): GraphRunNode => ({
+                key: node.key,
+                model_id: node.model_id,
+                execution_id: null,
+                declared_outputs: context.outputs,
+                status: "queued",
+                steps: [],
+                outputs: [],
+                filed: false
+            }))
+        }
+    };
 
-    const parent =
-        existing ||
-        (await deps.store.insert({
-            plan_id: planId,
-            thread_id: plan.thread_id,
-            model_id: GRAPH_MODEL_ID,
-            execution_engine: plan.execution_engine,
+    let parent: UnifiedExecutionRecord;
+    if (existing && refused) {
+        const claimed = await deps.store.compareAndSet(existing.id, existing.state_revision ?? 0, {
             status: "adapter_dispatching",
-            idempotency_key: body.idempotency_key || planId,
-            plan_hash: planHash,
-            adapter_steps: [],
-            adapter_run_ids: [],
+            failure_code: null,
+            error_message: null,
             parameter_values: values,
-            output_handoff: {
-                graph: {
-                    digest: plan.graph.graph_digest,
-                    nodes: bound.map(({ node, context }): GraphRunNode => ({
-                        key: node.key,
-                        model_id: node.model_id,
-                        execution_id: null,
-                        declared_outputs: context.outputs,
-                        status: "queued",
-                        steps: [],
-                        outputs: [],
-                        filed: false
-                    }))
-                }
-            }
-        }));
+            output_handoff: fresh
+        });
+        // Someone else claimed it first: theirs is the submission.
+        if (!claimed) return (await deps.store.getById(existing.id)) || existing;
+        parent = claimed;
+    } else {
+        parent =
+            existing ||
+            (await deps.store.insert({
+                plan_id: planId,
+                thread_id: plan.thread_id,
+                model_id: GRAPH_MODEL_ID,
+                execution_engine: plan.execution_engine,
+                status: "adapter_dispatching",
+                idempotency_key: body.idempotency_key || planId,
+                plan_hash: planHash,
+                adapter_steps: [],
+                adapter_run_ids: [],
+                parameter_values: values,
+                output_handoff: fresh
+            }));
+    }
     const runId = deps.parentRunId(parent.id);
     const handoff = handoffOf(parent) as GraphRunHandoff;
     try {
@@ -708,11 +865,13 @@ function filableOutputs(node: GraphRunNode, reported: unknown) {
 /**
  * Ask the adapter how the graph run is doing and bring each node's records up to date.
  *
- * A node's status is read only from the adapter's graph view (`nodes[].status`): the
- * adapter run's own status and Tapis's task status are not relied on, as the engine's
- * bookkeeping can be wrong. A node that is completed has its outputs filed at once,
- * while other nodes still run; one that failed closes its execution as failed. The
- * run is closed when every node is: completed if all are, failed otherwise.
+ * A node's status is read from the adapter's graph view (`nodes[].status`). A node that
+ * is completed has its outputs filed at once, while other nodes still run; one that
+ * failed, or was skipped because one it depends on failed, closes its execution as
+ * failed. The adapter run's own status counts only when it is over (completed, failed
+ * or cancelled): any node still open is then closed as failed, so the run cannot stay
+ * open for good. The run is closed when every node is: completed if all are, failed
+ * otherwise.
  */
 export async function reconcileGraph(
     deps: GraphDeps,
@@ -736,6 +895,7 @@ export async function reconcileGraph(
         return record;
     }
     let view = polled?.graph as { nodes?: AdapterGraphNodeView[] } | undefined;
+    let runStatus = polled?.status;
     if (!Array.isArray(view?.nodes)) {
         try {
             const read = await deps.adapterRequest(
@@ -744,41 +904,66 @@ export async function reconcileGraph(
                 authorization
             );
             view = read?.graph as { nodes?: AdapterGraphNodeView[] } | undefined;
+            runStatus = runStatus || read?.status;
         } catch {
             return record;
         }
     }
     const viewed = Array.isArray(view?.nodes) ? (view.nodes as AdapterGraphNodeView[]) : [];
-    if (!viewed.length) return record;
+    // The adapter run being over settles every node that is still open, so a run whose
+    // nodes never all report cannot hold the thread's lock for good.
+    const runEnded = ["completed", "failed", "cancelled"].includes(nodeStatus(runStatus));
+    if (!viewed.length && !runEnded) return record;
 
     const nodes: GraphRunNode[] = [];
     for (const node of handoff.graph.nodes) {
-        const seen = viewed.find((item) => item.key === node.key);
-        if (!seen || node.filed) {
+        if (node.filed) {
             nodes.push(node);
             continue;
         }
-        const next: GraphRunNode = {
-            ...node,
-            status: nodeStatus(seen.status),
-            steps: Array.isArray(seen.steps) ? seen.steps : node.steps,
-            outputs: Array.isArray(seen.outputs) ? seen.outputs : node.outputs,
-            error_message: typeof seen.error_message === "string" ? seen.error_message : null
-        };
-        if (next.status === "completed") {
-            const outputs = filableOutputs(next, seen.outputs);
-            if (next.declared_outputs.length && !outputs.length) {
-                // Every step finished, yet none said where an output is. Filing the node
-                // as done with nothing to show would hide that for good.
+        const seen = viewed.find((item) => item.key === node.key);
+        let next: GraphRunNode = node;
+        if (seen) {
+            next = {
+                ...node,
+                status: nodeStatus(seen.status),
+                steps: Array.isArray(seen.steps) ? seen.steps : node.steps,
+                outputs: Array.isArray(seen.outputs) ? seen.outputs : node.outputs,
+                error_message:
+                    typeof seen.message === "string"
+                        ? seen.message
+                        : typeof seen.error_message === "string"
+                          ? seen.error_message
+                          : null
+            };
+            if (next.status === "completed") {
+                const outputs = filableOutputs(next, seen.outputs);
+                if (next.declared_outputs.length && !outputs.length) {
+                    // Every step finished, yet none said where an output is. Filing the node
+                    // as done with nothing to show would hide that for good.
+                    next.status = "failed";
+                    next.error_message =
+                        "the flow finished but its steps did not report where its outputs are";
+                    await closeNode(deps, record, next, "failed", []);
+                } else {
+                    await closeNode(deps, record, next, "completed", outputs);
+                }
+            } else if (next.status === "skipped") {
+                // Never run, because a node it depends on failed: not filed.
                 next.status = "failed";
-                next.error_message =
-                    "the flow finished but its steps did not report where its outputs are";
+                next.error_message = "upstream node failed";
                 await closeNode(deps, record, next, "failed", []);
-            } else {
-                await closeNode(deps, record, next, "completed", outputs);
+            } else if (next.status === "failed" || next.status === "cancelled") {
+                next.status = "failed";
+                await closeNode(deps, record, next, "failed", []);
             }
-        } else if (next.status === "failed" || next.status === "cancelled") {
-            next.status = "failed";
+        }
+        if (!next.filed && runEnded) {
+            next = {
+                ...next,
+                status: "failed",
+                error_message: "run ended before this node finished"
+            };
             await closeNode(deps, record, next, "failed", []);
         }
         nodes.push(next);
