@@ -35,6 +35,7 @@ import {
     GraphSubmitBody,
     graphRunNodes,
     graphStages,
+    openGraphHolding,
     planGraph,
     reconcileGraph,
     saveGraph,
@@ -1035,7 +1036,16 @@ export function createUnifiedExecutionService(
             adapterRequest,
             parentRunId,
             flows: dependencies.flows,
-            graphs: dependencies.graphs
+            graphs: dependencies.graphs,
+            // A graph's plain model runs as the composite path's model task.
+            buildModelTask: legacyServices.tapis.buildCompositeWorkflowModelTask
+                ? (body, workflowPath, authorization) =>
+                      legacyServices.tapis.buildCompositeWorkflowModelTask!(
+                          body,
+                          workflowPath,
+                          authorization
+                      )
+                : undefined
         };
     };
 
@@ -2950,6 +2960,21 @@ export function createUnifiedExecutionService(
                 const adapter = plan.post_model_adapter;
                 const existing = await store.getByPlanId(body.plan_id);
                 if (existing) return parentResponse(existing);
+                // The graph lock is two-way: an open graph run with this model as its node holds it.
+                const openGraph = await openGraphHolding(
+                    store,
+                    plan.thread_id,
+                    plan.model_id,
+                    body.plan_id
+                );
+                if (openGraph) {
+                    throw new UnifiedExecutionError(
+                        409,
+                        "this thread's graph, which includes this model, has a run in progress; wait for it or cancel it",
+                        "GRAPH_ALREADY_RUNNING",
+                        { run_id: parentRunId(openGraph.id), graph: true }
+                    );
+                }
                 const adapterValues = adapterParameterValues(plan, body);
                 const parent = await store.insert({
                     plan_id: body.plan_id,

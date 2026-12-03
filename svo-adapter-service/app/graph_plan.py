@@ -10,7 +10,9 @@ turns those plans into one:
   carrying its ``node_key`` and the ``node_step`` it had in its flow, and a task
   is named ``n<key>__step-<n>-<type>`` (``tapis.step_task_id``);
 * a link rewrites the target node's reads of a flow input into reads of the source
-  node's output, and makes the consuming step wait for the source step.
+  node's output, and makes the consuming step wait for the source step;
+* a model node is no steps at all: it is the run's one model task (``tapis``), and a link
+  from it rewrites the read into ``{"model": <key>}`` (``link_model``).
 
 A graph plan keeps a merged ``flow`` record in its plan_json, so the code that reads
 ``plan_json["flow"]`` works on it, and a ``graph`` record that says which node is which.
@@ -163,6 +165,16 @@ def link(plan: dict[str, Any], input_id: str, source_step: int, output_position:
                 wired = True
         if wired:
             step["depends_on"] = sorted({*(step.get("depends_on") or []), source_step})
+
+
+def link_model(plan: dict[str, Any], input_id: str, node_key: str) -> None:
+    """Make the steps of ``plan`` that read flow input ``input_id`` read the output the graph's
+    model node files, in place. The pipeline builder makes them wait for the model task, so no
+    step dependency is recorded (the model is a task of the run, not a step of a node)."""
+    for step in plan["steps"]:
+        for wire in step.get("wires") or []:
+            if wire["from"].get("flow_input") == input_id:
+                wire["from"] = {"model": node_key}
 
 
 def shared_defaults(node_plan: dict[str, Any]) -> dict[str, Any]:

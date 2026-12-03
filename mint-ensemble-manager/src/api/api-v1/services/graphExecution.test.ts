@@ -5,6 +5,7 @@ import {
     GraphPlan,
     GraphSnapshot,
     graphRunNodes,
+    openGraphHolding,
     planGraph,
     reconcileGraph,
     saveGraph,
@@ -65,6 +66,13 @@ const BASE_CONTEXTS: Record<string, FlowThreadContext> = {
 // Tests that need other thread values replace entries; each test starts from the base.
 let CONTEXTS: Record<string, FlowThreadContext> = BASE_CONTEXTS;
 
+const MODEL_OUTPUTS = [
+    { model_io_id: "out-log", name: "Log" },
+    { model_io_id: "out-grid", name: "Grid" }
+];
+const MODEL_NODE = { key: "m", model_id: "cfg-model", kind: "model" as const };
+const MODEL_LINKS = [{ from: { node: "m", output: 1 }, to: { node: "b", input: "in-text" } }];
+
 const PLAN_PARAMETERS = [
     { name: "na__top_n", default: "25", default_source: "flow" },
     { name: "na__style", default: "plain", default_source: "flow" },
@@ -97,6 +105,8 @@ describe("a thread's graph of flows", () => {
     let flowContext: jest.Mock;
     let startFlowExecution: jest.Mock;
     let finishFlowExecution: jest.Mock;
+    let modelContext: jest.Mock;
+    let buildModelTask: jest.Mock;
     let adapterRequest: jest.Mock;
     let deps: GraphDeps;
 
@@ -143,6 +153,16 @@ describe("a thread's graph of flows", () => {
         flowContext = jest.fn(async (threadmodel) => CONTEXTS[threadmodel.model_id]);
         startFlowExecution = jest.fn(async (_t, modelId) => `exec-${modelId}`);
         finishFlowExecution = jest.fn().mockResolvedValue(undefined);
+        modelContext = jest.fn(async () => ({ caller: "alice", outputs: MODEL_OUTPUTS }));
+        buildModelTask = jest.fn(async (body) => ({
+            execution_id: "exec-model",
+            configuration_id: body.model_id,
+            required_secrets: [{ name: "key", env: "KEY", source: "user" }],
+            output_uri: `tapis://sys/mint-workflow-output/run/model/${body.output_name}`,
+            output_name: body.output_name,
+            output_format: "directory",
+            job_definition: { name: "mint-workflow-model-exec-model" }
+        }));
         let objects = 0;
         adapterRequest = jest.fn(async (path: string) => {
             if (path === "/data-objects") return { id: `do-${++objects}` };
@@ -165,8 +185,10 @@ describe("a thread's graph of flows", () => {
                 flowContext,
                 startFlowExecution,
                 finishFlowExecution,
-                recordFlowEdit: jest.fn()
+                recordFlowEdit: jest.fn(),
+                modelContext
             },
+            buildModelTask,
             graphs: {
                 read: jest.fn(async () => saved),
                 write: jest.fn(async (_t, snapshot) => {
@@ -180,7 +202,7 @@ describe("a thread's graph of flows", () => {
         it("refuses a node that is not a flow", async () => {
             flowContext.mockResolvedValueOnce(context({ is_flow: false }));
             await expect(
-                saveGraph(deps, THREAD, { nodes: [NODES[0]], links: [] }, AUTH)
+                saveGraph(deps, THREAD, { nodes: [{ ...NODES[0], kind: "flow" }], links: [] }, AUTH)
             ).rejects.toMatchObject({ statusCode: 422, code: "GRAPH_NODE_NOT_A_FLOW" });
             expect(deps.graphs.write).not.toHaveBeenCalled();
         });
@@ -889,6 +911,478 @@ describe("a thread's graph of flows", () => {
                 { model: "cfg-a", execution: "exec-a", status: "failed", outputs: [] }
             ]);
             expect(done.status).toBe("failed");
+        });
+    });
+
+    describe("a plain model node", () => {
+        const NODES_WITH_MODEL = [MODEL_NODE, NODES[1]];
+
+        beforeEach(() => {
+            CONTEXTS["cfg-model"] = context({ is_flow: false });
+            CONTEXTS["cfg-model2"] = context({ is_flow: false });
+        });
+
+        describe("saving", () => {
+            it("keeps a model node, stores each node's kind, and has the adapter check it", async () => {
+                const { graph } = await saveGraph(
+                    deps,
+                    THREAD,
+                    { nodes: NODES_WITH_MODEL, links: MODEL_LINKS },
+                    AUTH
+                );
+
+                expect(graph.nodes).toEqual([
+                    MODEL_NODE,
+                    { key: "b", model_id: "cfg-report", kind: "flow" }
+                ]);
+                expect(modelContext.mock.calls[0]).toEqual([
+                    { thread_id: THREAD, model_id: "cfg-model" },
+                    AUTH,
+                    "write"
+                ]);
+                const [, init] = calls("/plans/graph")[0];
+                expect(init.body.check_only).toBe(true);
+                expect(init.body.nodes[0]).toEqual({
+                    key: "m",
+                    kind: "model",
+                    configuration_id: "cfg-model"
+                });
+                expect(saved).toEqual(graph);
+            });
+
+            it("takes an undeclared non-flow node as a model", async () => {
+                const { graph } = await saveGraph(
+                    deps,
+                    THREAD,
+                    { nodes: [{ key: "m", model_id: "cfg-model" }], links: [] },
+                    AUTH
+                );
+                expect(graph.nodes).toEqual([MODEL_NODE]);
+            });
+
+            it("refuses a model node that is not a model of the thread", async () => {
+                modelContext.mockRejectedValueOnce(new NotFoundError("Thread model not found"));
+                await expect(
+                    saveGraph(deps, THREAD, { nodes: [MODEL_NODE], links: [] }, AUTH)
+                ).rejects.toMatchObject({ statusCode: 422, code: "GRAPH_NODE_NOT_IN_THREAD" });
+            });
+
+            it("refuses a flow declared a model", async () => {
+                await expect(
+                    saveGraph(
+                        deps,
+                        THREAD,
+                        { nodes: [{ key: "a", model_id: "cfg-ingest", kind: "model" }], links: [] },
+                        AUTH
+                    )
+                ).rejects.toMatchObject({ statusCode: 422, code: "GRAPH_INVALID" });
+            });
+
+            it("refuses two model nodes before the adapter is asked", async () => {
+                await expect(
+                    saveGraph(
+                        deps,
+                        THREAD,
+                        {
+                            nodes: [MODEL_NODE, { key: "n", model_id: "cfg-model2" }],
+                            links: []
+                        },
+                        AUTH
+                    )
+                ).rejects.toMatchObject({ statusCode: 422, code: "GRAPH_TOO_MANY_MODELS" });
+                expect(adapterRequest).not.toHaveBeenCalledWith(
+                    "/plans/graph",
+                    expect.anything(),
+                    expect.anything()
+                );
+                expect(deps.graphs.write).not.toHaveBeenCalled();
+            });
+
+            it("refuses a link into a model node", async () => {
+                await expect(
+                    saveGraph(
+                        deps,
+                        THREAD,
+                        {
+                            nodes: [NODES[0], MODEL_NODE],
+                            links: [
+                                { from: { node: "a", output: 0 }, to: { node: "m", input: "in" } }
+                            ]
+                        },
+                        AUTH
+                    )
+                ).rejects.toMatchObject({ statusCode: 422, code: "GRAPH_MODEL_LINK_TARGET" });
+            });
+
+            it("refuses links from two outputs of the model", async () => {
+                await expect(
+                    saveGraph(
+                        deps,
+                        THREAD,
+                        {
+                            nodes: [MODEL_NODE, NODES[1], { key: "c", model_id: "cfg-ingest" }],
+                            links: [
+                                ...MODEL_LINKS,
+                                {
+                                    from: { node: "m", output: 0 },
+                                    to: { node: "c", input: "in-docs" }
+                                }
+                            ]
+                        },
+                        AUTH
+                    )
+                ).rejects.toMatchObject({ statusCode: 422, code: "GRAPH_MODEL_ONE_OUTPUT" });
+            });
+        });
+
+        describe("planning", () => {
+            beforeEach(() => {
+                saved = {
+                    nodes: NODES_WITH_MODEL,
+                    links: MODEL_LINKS,
+                    updated_by: "alice",
+                    updated_at: "now"
+                };
+                const base = adapterPlanJson();
+                adapterRequest.mockImplementation(async (path: string) =>
+                    path === "/data-objects"
+                        ? { id: "do" }
+                        : {
+                              plan_id: "adapter-plan-1",
+                              plan_json: {
+                                  ...base,
+                                  graph: {
+                                      ...base.graph,
+                                      nodes: [
+                                          {
+                                              key: "m",
+                                              kind: "model",
+                                              configuration_id: "cfg-model",
+                                              output_index: 1,
+                                              outputs: [
+                                                  { id: "out-log", label: "Log" },
+                                                  { id: "out-grid", label: "Grid" }
+                                              ],
+                                              task_id: "model"
+                                          },
+                                          { key: "b", settings: ["nb__top_n", "nb__title"] }
+                                      ]
+                                  }
+                              },
+                              graph: { digest: "digest-1", nodes: [] }
+                          }
+                );
+            });
+
+            it("sends the model as {key, kind, configuration_id} with no flow binding", async () => {
+                await planGraph(deps, THREAD, AUTH);
+
+                const [, init] = calls("/plans/graph")[0];
+                expect(init.body.nodes[0]).toEqual({
+                    key: "m",
+                    kind: "model",
+                    configuration_id: "cfg-model"
+                });
+                expect(init.body.nodes[1]).toMatchObject({ key: "b", kind: "flow" });
+                expect(init.body.links).toEqual(MODEL_LINKS);
+            });
+
+            it("gives the model no acceptance, offers its run options, and keeps the output it feeds", async () => {
+                const planned = await planGraph(deps, THREAD, AUTH);
+
+                expect(planned.nodes[0]).toMatchObject({
+                    key: "m",
+                    kind: "model",
+                    settings: { defaults: {}, links: [] }
+                });
+                const names = planned.parameters.map((parameter) => parameter.name);
+                expect(names).toEqual(
+                    expect.arrayContaining(["nm__max_minutes", "nm__queue", "nb__top_n"])
+                );
+                expect(planned.graph.model).toEqual({ key: "m", output_name: "Grid" });
+                expect(planned.graph.nodes[0]).toEqual(MODEL_NODE);
+            });
+
+            it("falls back to the model's own declared output when the adapter lists none", async () => {
+                const base = adapterPlanJson();
+                adapterRequest.mockImplementation(async (path: string) =>
+                    path === "/data-objects"
+                        ? { id: "do" }
+                        : {
+                              plan_id: "adapter-plan-1",
+                              plan_json: base,
+                              graph: { digest: "digest-1", nodes: [] }
+                          }
+                );
+                const planned = await planGraph(deps, THREAD, AUTH);
+                expect(planned.graph.model).toEqual({ key: "m", output_name: "Grid" });
+            });
+        });
+
+        describe("submitting", () => {
+            const plan = (over: Partial<GraphPlan> = {}) => ({
+                thread_id: THREAD,
+                execution_engine: "tapis",
+                graph: {
+                    adapter_plan_id: "adapter-plan-1",
+                    graph_digest: "digest-1",
+                    planned_by: "alice",
+                    nodes: NODES_WITH_MODEL,
+                    links: MODEL_LINKS,
+                    shared_arguments: ["start_date", "end_date"],
+                    model: { key: "m", output_name: "Grid" },
+                    ...over
+                }
+            });
+            beforeEach(() => {
+                saved = {
+                    nodes: NODES_WITH_MODEL,
+                    links: MODEL_LINKS,
+                    updated_by: "alice",
+                    updated_at: "now"
+                };
+            });
+            const body = { graph_digest: "digest-1", accepted_nodes: ["b"] };
+            const submit = (extra = {}, over: Partial<GraphPlan> = {}, planId = "em_plan") =>
+                submitGraph(deps, plan(over), planId, "hash", { ...body, ...extra }, AUTH);
+
+            it("builds the composite descriptor for the declared output and sends it with the execution id", async () => {
+                const record = await submit({
+                    parameter_values: { nm__max_minutes: "90", nm__queue: "vm-small" }
+                });
+
+                expect(buildModelTask).toHaveBeenCalledWith(
+                    {
+                        thread_id: THREAD,
+                        model_id: "cfg-model",
+                        output_name: "Grid",
+                        max_minutes: 90,
+                        queue: "vm-small"
+                    },
+                    `ue_${record.id}`,
+                    AUTH
+                );
+                // The builder records the model's execution; only the flow node is started here.
+                expect(startFlowExecution.mock.calls.map((c) => c[1])).toEqual(["cfg-report"]);
+                const [, init] = calls("/workflows/submit")[0];
+                expect(init.body.execution_id).toBe("exec-model");
+                expect(init.body.model_task).toMatchObject({
+                    node: "m",
+                    stage_id: "model",
+                    configuration_id: "cfg-model",
+                    output_name: "Grid",
+                    output_format: "directory",
+                    max_minutes: 90,
+                    required_secrets: [{ name: "key", env: "KEY", source: "user" }],
+                    job_definition: { name: "mint-workflow-model-exec-model" }
+                });
+                // The adapter knows no run-option settings.
+                expect(init.body.args).not.toHaveProperty("nm__max_minutes");
+                expect(init.body.args).not.toHaveProperty("nm__queue");
+                expect(record.output_handoff).toMatchObject({
+                    graph: {
+                        nodes: [
+                            { key: "m", kind: "model", execution_id: "exec-model" },
+                            { key: "b", kind: "flow", execution_id: "exec-cfg-report" }
+                        ]
+                    }
+                });
+            });
+
+            it("leaves max_minutes and queue out when the runner names none", async () => {
+                await submit();
+                expect(buildModelTask.mock.calls[0][0]).toEqual({
+                    thread_id: THREAD,
+                    model_id: "cfg-model",
+                    output_name: "Grid"
+                });
+            });
+
+            it("refuses a bad run option before anything is recorded", async () => {
+                await expect(
+                    submit({ parameter_values: { nm__max_minutes: "soon" } })
+                ).rejects.toMatchObject({ statusCode: 422, code: "INVALID_MAX_MINUTES" });
+                await expect(
+                    submit({ parameter_values: { nm__queue: "no spaces" } })
+                ).rejects.toMatchObject({ statusCode: 422, code: "INVALID_QUEUE" });
+                expect(records.size).toBe(0);
+                expect(buildModelTask).not.toHaveBeenCalled();
+            });
+
+            it("asks for a new plan when the plan carries no model output", async () => {
+                await expect(submit({}, { model: undefined })).rejects.toMatchObject({
+                    statusCode: 409,
+                    code: "GRAPH_CHANGED_SINCE_PLAN"
+                });
+            });
+
+            it("closes the model's execution failed when the adapter refuses", async () => {
+                adapterRequest.mockRejectedValueOnce(
+                    new UnifiedExecutionError(422, "no", "GRAPH_MODEL_TASK_MISSING")
+                );
+                await expect(submit()).rejects.toMatchObject({ code: "GRAPH_MODEL_TASK_MISSING" });
+                expect(finishFlowExecution.mock.calls.map((c) => [c[1], c[2], c[3]])).toEqual([
+                    ["cfg-model", "exec-model", "failed"],
+                    ["cfg-report", "exec-cfg-report", "failed"]
+                ]);
+            });
+
+            it("is unavailable without a model task builder", async () => {
+                delete deps.buildModelTask;
+                await expect(submit()).rejects.toMatchObject({
+                    statusCode: 503,
+                    code: "COMPOSITE_WORKFLOW_UNAVAILABLE"
+                });
+            });
+
+            it("holds the model's thread model: an open plain run of it refuses the graph", async () => {
+                records.set("old", {
+                    id: "old",
+                    plan_id: "em_old",
+                    thread_id: THREAD,
+                    model_id: "cfg-model",
+                    status: "model_running"
+                } as UnifiedExecutionRecord);
+                await expect(submit()).rejects.toMatchObject({
+                    statusCode: 409,
+                    code: "GRAPH_ALREADY_RUNNING"
+                });
+                expect(buildModelTask).not.toHaveBeenCalled();
+            });
+
+            it("is held in turn: an open graph run with the model refuses a plain run of it", async () => {
+                const record = await submit();
+                await expect(
+                    openGraphHolding(deps.store, THREAD, "cfg-model", "em_other")
+                ).resolves.toMatchObject({ id: record.id });
+                await expect(
+                    openGraphHolding(deps.store, THREAD, "cfg-elsewhere", "em_other")
+                ).resolves.toBeUndefined();
+            });
+        });
+
+        describe("following a run", () => {
+            const location = "tapis://sys/mint-workflow-output/run/model/Grid";
+
+            async function running() {
+                const nodes = [
+                    {
+                        key: "m",
+                        model_id: "cfg-model",
+                        kind: "model",
+                        execution_id: "exec-model",
+                        declared_outputs: MODEL_OUTPUTS,
+                        status: "running",
+                        steps: [],
+                        outputs: [],
+                        filed: false
+                    }
+                ];
+                return deps.store.insert({
+                    plan_id: "em_plan",
+                    thread_id: THREAD,
+                    model_id: "graph",
+                    execution_engine: "tapis",
+                    status: "adapter_running",
+                    idempotency_key: "k",
+                    plan_hash: "h",
+                    adapter_steps: [],
+                    adapter_run_ids: [{ run_id: "run-x", status: "running" }],
+                    parameter_values: {},
+                    output_handoff: { graph: { digest: "digest-1", nodes } }
+                });
+            }
+            const poll = (run: string, node: Record<string, unknown>) =>
+                adapterRequest.mockImplementation(async () => ({
+                    status: run,
+                    graph: { digest: "digest-1", nodes: [{ key: "m", kind: "model", ...node }] }
+                }));
+            const filed = () =>
+                finishFlowExecution.mock.calls.map((c) => ({
+                    model: c[1],
+                    execution: c[2],
+                    status: c[3],
+                    outputs: c[4]
+                }));
+
+            it("closes a completed model on its own execution with the filed output", async () => {
+                const record = await running();
+                poll("completed", {
+                    status: "completed",
+                    job: { uuid: "job-1", verified: true, health: "ok" },
+                    outputs: { "out-grid": location }
+                });
+
+                const done = await reconcileGraph(deps, record, AUTH);
+
+                expect(filed()).toEqual([
+                    {
+                        model: "cfg-model",
+                        execution: "exec-model",
+                        status: "completed",
+                        outputs: [{ model_io_id: "out-grid", name: "Grid", url: location }]
+                    }
+                ]);
+                expect(done.status).toBe("completed");
+                expect(graphRunNodes(done)[0]).toMatchObject({
+                    key: "m",
+                    kind: "model",
+                    job: { uuid: "job-1", verified: true, health: "ok" }
+                });
+            });
+
+            it("files a reused model like a completed one and keeps where it came from", async () => {
+                const record = await running();
+                const from = {
+                    run_id: "run-old",
+                    node_key: "m",
+                    completed_at: "2026-12-03T10:00:00Z"
+                };
+                poll("completed", {
+                    status: "reused",
+                    reused_from: from,
+                    outputs: { "out-grid": { location } }
+                });
+
+                const done = await reconcileGraph(deps, record, AUTH);
+
+                expect(filed()).toEqual([
+                    {
+                        model: "cfg-model",
+                        execution: "exec-model",
+                        status: "completed",
+                        outputs: [{ model_io_id: "out-grid", name: "Grid", url: location }]
+                    }
+                ]);
+                expect(graphRunNodes(done)[0]).toMatchObject({
+                    status: "reused",
+                    reused_from: from
+                });
+                expect(done.model_result).toMatchObject({ reused_from: { m: from } });
+            });
+
+            it("fails a completed model that reported no output location", async () => {
+                const record = await running();
+                poll("completed", { status: "completed", outputs: {} });
+
+                const done = await reconcileGraph(deps, record, AUTH);
+
+                expect(filed()).toEqual([
+                    { model: "cfg-model", execution: "exec-model", status: "failed", outputs: [] }
+                ]);
+                expect(done).toMatchObject({ status: "failed" });
+                expect(done.error_message).toContain("did not report where its output is");
+            });
+
+            it("closes a failed model as failed", async () => {
+                const record = await running();
+                poll("failed", { status: "failed", message: "job failed" });
+
+                const done = await reconcileGraph(deps, record, AUTH);
+
+                expect(filed().map((f) => f.status)).toEqual(["failed"]);
+                expect(done).toMatchObject({ status: "failed" });
+            });
         });
     });
 });

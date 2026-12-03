@@ -86,6 +86,7 @@ describe("running a flow from a thread", () => {
         flowContext: jest.fn(),
         startFlowExecution: jest.fn(),
         recordFlowEdit: jest.fn(),
+        modelContext: jest.fn(),
         finishFlowExecution: jest.fn()
     };
     let records: Map<string, UnifiedExecutionRecord>;

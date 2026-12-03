@@ -46,12 +46,55 @@ function stepsDone(node: ThreadGraphRunNode): { done: number; total: number } {
   };
 }
 
+/** A node's outputs as lines; a model node keys them by declared output id. */
+function outputLines(node: ThreadGraphRunNode, labels: Record<string, string>): string[] {
+  const outputs = node.outputs;
+  if (!outputs) return [];
+  if (Array.isArray(outputs)) return outputs.map(graphOutputText);
+  return Object.entries(outputs).map(([id, value]) => {
+    const where =
+      value && typeof value === 'object'
+        ? graphOutputText({
+            uri: (value as { location?: unknown }).location ?? (value as { uri?: unknown }).uri,
+          })
+        : graphOutputText(value);
+    return `${labels[id] ?? id}: ${where}`;
+  });
+}
+
+/** A model node's Tapis job as one line while it runs: short uuid, verified, health. */
+function ModelJob({ node }: { node: ThreadGraphRunNode }) {
+  const job = node.job;
+  if (!job || (!job.uuid && job.verified === undefined && !job.health)) return null;
+  const stalled = job.health === 'stalled';
+  return (
+    <div
+      className="mt-1 flex flex-wrap items-center gap-2 text-gray-600"
+      data-testid={`graph-run-job-${node.key}`}
+    >
+      {job.uuid && (
+        <span>
+          Job <code>{job.uuid.slice(0, 8)}</code>
+        </span>
+      )}
+      {job.verified !== undefined && <span>{job.verified ? 'verified' : 'not yet verified'}</span>}
+      {job.health && (
+        <span className={stalled ? 'rounded bg-amber-100 px-1.5 py-0.5 text-amber-800' : undefined}>
+          {job.health}
+        </span>
+      )}
+    </div>
+  );
+}
+
 export interface ThreadGraphRunPanelProps {
   ensembleManagerApi: string;
   threadId: string;
   runId: string;
   /** Model names by configuration id, for the node rows. */
   names?: Record<string, string>;
+  /** Declared output labels by output id, for a model node's outputs. */
+  outputLabels?: Record<string, string>;
 }
 
 export function ThreadGraphRunPanel({
@@ -59,6 +102,7 @@ export function ThreadGraphRunPanel({
   threadId,
   runId,
   names = {},
+  outputLabels = {},
 }: ThreadGraphRunPanelProps) {
   const [result, setResult] = useState<{ runId: string; run: ThreadGraphRun } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -108,7 +152,8 @@ export function ThreadGraphRunPanel({
             const state = reused ? 'reused' : flowStepState(node.status);
             const age = ageText(node.reused_from?.completed_at);
             const { done, total } = stepsDone(node);
-            const outputs = node.outputs ?? [];
+            const outputs = outputLines(node, outputLabels);
+            const isModel = node.kind === 'model';
             return (
               <li
                 key={node.key}
@@ -118,11 +163,21 @@ export function ThreadGraphRunPanel({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium text-gray-900">
                     {names[node.model_id] ?? node.model_id}
+                    {isModel && (
+                      <span
+                        className="ml-2 rounded bg-sky-100 px-1.5 py-0.5 font-normal text-sky-800"
+                        data-testid={`graph-run-model-${node.key}`}
+                      >
+                        Model
+                      </span>
+                    )}
                   </span>
                   <span className="flex items-center gap-2">
-                    <span className="text-gray-600" data-testid={`graph-run-steps-${node.key}`}>
-                      {done}/{total} steps
-                    </span>
+                    {!isModel && (
+                      <span className="text-gray-600" data-testid={`graph-run-steps-${node.key}`}>
+                        {done}/{total} steps
+                      </span>
+                    )}
                     <span
                       className={`rounded px-2 py-0.5 ${STATUS_CLASS[state]}`}
                       data-testid={`graph-run-status-${node.key}`}
@@ -131,6 +186,7 @@ export function ThreadGraphRunPanel({
                     </span>
                   </span>
                 </div>
+                {isModel && state === 'running' && <ModelJob node={node} />}
                 {reused && (
                   <div className="mt-1 text-gray-600" data-testid={`graph-run-reused-${node.key}`}>
                     {node.reused_from?.run_id
@@ -144,9 +200,9 @@ export function ThreadGraphRunPanel({
                     className="mt-1 space-y-0.5 text-gray-700"
                     data-testid={`graph-run-outputs-${node.key}`}
                   >
-                    {outputs.map((output, index) => (
+                    {outputs.map((line, index) => (
                       <li key={index} className="break-all">
-                        {graphOutputText(output)}
+                        {line}
                       </li>
                     ))}
                   </ul>

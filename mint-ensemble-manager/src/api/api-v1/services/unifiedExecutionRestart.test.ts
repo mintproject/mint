@@ -45,6 +45,7 @@ describe("running a model again after a failed run", () => {
         flowContext: jest.fn(),
         startFlowExecution: jest.fn(),
         recordFlowEdit: jest.fn(),
+        modelContext: jest.fn(),
         finishFlowExecution: jest.fn()
     };
     let records: Map<string, UnifiedExecutionRecord>;

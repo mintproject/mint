@@ -111,6 +111,16 @@ export interface FlowThreadService {
         access?: "read" | "write"
     ): Promise<FlowThreadContext>;
     /**
+     * A plain (non-flow) model of the thread, read as the caller: who they are and the
+     * outputs the model declares. Throws NotFoundError when the thread has no such model.
+     * `write` also requires that the caller may change the thread.
+     */
+    modelContext(
+        threadmodel: { thread_id: string; model_id: string },
+        authorization: string,
+        access?: "read" | "write"
+    ): Promise<{ caller: string; outputs: { model_io_id: string; name: string }[] }>;
+    /**
      * Record a run that is about to start, for a caller who may change the thread, with
      * what it reads and the settings it uses. Returns the execution's id.
      */

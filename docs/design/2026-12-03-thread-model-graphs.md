@@ -2,7 +2,7 @@
 
 ## Status
 
-Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1 (1a, 1b, review fixes, 1c) is built offline on branch `feat/thread-model-graphs-p1` (four commits, not pushed, not deployed); QA pass done; the PR to `develop` (which deploys dev) is the dev check before Phase 2a. Deviations are under Decisions.
+Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1 (1a, 1b, review fixes, 1c) is built offline on branch `feat/thread-model-graphs-p1` (four commits, not pushed, not deployed); merged as PR #499 and deployed to dev; the dev check found three defects, fixed on PR #500, which also carries Phase 2a (built offline, one model node per graph). Phase 2b remains. Deviations are under Decisions.
 Built on `develop` of mintproject/monorepo, in worktree `thread-model-graphs` (branch
 `docs/thread-model-graphs`). Code references are to the worktree as checked on 2026-12-03. Items
 marked **UNVERIFIED** were not confirmed in code or live, or could not be checked in this session.
@@ -1040,6 +1040,40 @@ Dated 2026-12-03. Source of each change is named.
   runs routes now declare every status they send. Verified on dev before the fixes: migrations 0049 and 0050
   applied with consistent metadata; a one-node graph saved, planned (adapter plan, digest, prefixed settings) and
   refused on a wrong digest as designed. The two-node run waits for the fixes to deploy.
+
+- 2026-12-03, user: "start 2 and add it to the pr" — **Phase 2a built offline on the open PR #500 branch
+  (`fix/format-alias-folder-directory`), per spike S1's choice (b): one plain model node per graph.** Deviations
+  and choices:
+  - **Adapter.** A graph node of kind `model` names a `configuration_id` and no flow fields. At most one per graph
+    (`GRAPH_TOO_MANY_MODELS`); it is a link source only (`GRAPH_MODEL_LINK_TARGET`, gate (d)); all its links use one
+    output (`GRAPH_MODEL_ONE_OUTPUT`). Its outputs are listed from the catalog configuration in position order
+    (`{index, id, name, label, contract}`), so the UI's labels, the Ensemble Manager's `output_name` and the adapter's
+    link check index the same list. The model stays the run's singular `model_task` (task id `model`, run row,
+    signals, keeper, cancel unchanged); a linked flow input reads the model's `result` through a `{"model": key}`
+    wire; in a graph the model task follows the outcome protocol (`outcome` output, exit 0 on handled failures, so
+    the engine no longer retries it on transient provider errors). Submit requires `model_task.node` to be the
+    model node (`GRAPH_MODEL_TASK_MISSING`, `GRAPH_MODEL_TASK_UNSUPPORTED`, `GRAPH_MODEL_TASK_MISMATCH`);
+    `_RESERVED_INPUT_ARGS` covers node-suffixed names. Identity for a model node: configuration, app id and version
+    (and approved digest when the descriptor carries one), file inputs with fingerprints, parameters minus credential
+    and managed names, output name; `incomplete:` when the descriptor or the catalog declares a secret. A reused model
+    node builds no model task, drops the descriptor and arms nothing; its result enters as `n<key>__reused_0`. The
+    composite pipeline is pinned byte-identical by a golden.
+  - **Ensemble Manager.** A saved node carries `kind` (`flow` or `model`; an older snapshot without it is a flow).
+    Save and plan refuse the three model problems before the adapter is asked. The model node has no acceptance;
+    `n<key>__max_minutes` and `n<key>__queue` are offered as run options and validated with the composite codes. At
+    submit the composite descriptor is built with `buildCompositeWorkflowModelTask` for the linked output's name,
+    the model's own execution id is sent as `execution_id` (the composite path sends the parent record id; both are
+    execution ids the adapter files against — to confirm on dev), and `model_task.node` is set. No input plan is sent
+    for the model node (its datasets are static file inputs). A plain composite run of a model held by an open
+    graph is refused `GRAPH_ALREADY_RUNNING`; the legacy plain-model path keeps no record and cannot be locked. A
+    completed or reused model node closes through the flow finish path with the view's output URI; the adapter's
+    auto-bind files the data binding.
+  - **UI.** Model nodes show a Model badge, open no settings dialog, and the Run graph form offers the two run
+    options blank (the server default applies). The run panel shows job uuid, verified and health (stalled in
+    amber) while running, and outputs by declared label. The Runs step still shows raw output ids for a graph run.
+  - **Not verified live:** Tapis accepting the extra `outcome` output on the model task and an empty `token` output on
+    failure; which execution id the auto-bind should file against; the whole two-node and model-node runs. These join
+    the dev check once #500 deploys. Phase 2b remains.
 
 ## User feedback / decisions
 

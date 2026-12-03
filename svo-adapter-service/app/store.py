@@ -344,6 +344,9 @@ class InMemoryHasura:
     def _op_GetSecretConfiguration(self, v):
         return {"modelcatalog_configuration_by_pk": STORE.catalog_configuration.get(v["id"])}
 
+    def _op_GetModelOutputs(self, v):
+        return {"modelcatalog_configuration_by_pk": STORE.catalog_configuration.get(v["id"])}
+
     def _op_FindSecret(self, v):
         rows = [r for r in STORE.secret.values()
                 if r["scope"] == v["scope"] and r["owner_username"] == v["owner"]

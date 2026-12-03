@@ -216,7 +216,7 @@ def test_a_graph_over_the_step_limit_is_refused(pieces, monkeypatch):
 
 def test_keys_kinds_and_flows_are_checked_together(pieces, monkeypatch):
     graph_flows(pieces, monkeypatch)
-    nodes = [node("a", "cfg-a"), node("a", "cfg-b"), node("c", "cfg-a", kind="model"), node("d", "no-such-flow")]
+    nodes = [node("a", "cfg-a"), node("a", "cfg-b"), node("c", "cfg-a", kind="dataset"), node("d", "no-such-flow")]
     assert sorted(codes(graph(nodes=nodes, links=[]))) == [
         "FLOW_NOT_FOUND", "GRAPH_DUPLICATE_NODE_KEY", "GRAPH_NODE_KIND_UNSUPPORTED"]
     assert client.post("/plans/graph", headers=AUTH, json={

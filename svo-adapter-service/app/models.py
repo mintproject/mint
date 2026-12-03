@@ -169,10 +169,15 @@ GRAPH_MAX_LINKS = 64
 
 
 class GraphNodeIn(FlowPlanIn):
-    """One node of a graph plan: a flow, planned as a ``FlowPlanIn`` is. ``kind`` is
-    "flow"; the field is there so other kinds can be named and refused by name."""
+    """One node of a graph plan. A "flow" node is planned as a ``FlowPlanIn`` is. A "model" node
+    names a model configuration (``configuration_id``) and takes none of the flow fields: its job
+    arrives at submit, as ``model_task``. Other kinds are named and refused by name."""
     key: str = Field(pattern=GRAPH_NODE_KEY)
     kind: str = "flow"
+    # Required for a flow node and refused on a model node (a graph problem, so it is reported
+    # with the rest), hence optional here.
+    flow_id: str | None = Field(default=None, min_length=1, max_length=500)
+    configuration_id: str | None = Field(default=None, min_length=1, max_length=500)
 
 
 class GraphLinkEndIn(BaseModel):

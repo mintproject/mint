@@ -12,6 +12,7 @@ import { useMemo, useState } from 'react';
 import { FlowBadge } from '@/components/common/FlowBadge';
 import { WorkflowCanvas } from '@/components/modeling/WorkflowCanvas';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { useThreadGraph } from '@/hooks/useThreadGraph';
 import { getEnsembleManagerApiUrl } from '@/lib/config';
 import {
@@ -42,10 +43,13 @@ interface GraphViewNode {
   id: string;
   name: string;
   isFlow: boolean;
+  /** A plain model: only a link source, no acceptance dialog. */
+  isModel: boolean;
   missing: boolean;
 }
 
 function hasSettings(node: ThreadGraphPlanNode): boolean {
+  if (node.kind === 'model') return false;
   return (
     Object.keys(node.settings?.defaults ?? {}).length > 0 || (node.settings?.links ?? []).length > 0
   );
@@ -65,7 +69,15 @@ function GraphNodeCard({ node }: { node: GraphViewNode }) {
       </div>
       <div className="mt-1 flex flex-wrap items-center gap-1 break-words font-medium text-gray-900">
         {node.name}
-        {node.isFlow && <FlowBadge />}
+        {node.isFlow && !node.isModel && <FlowBadge />}
+        {node.isModel && (
+          <span
+            className="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-normal text-sky-800"
+            data-testid={`thread-graph-model-badge-${node.id}`}
+          >
+            Model
+          </span>
+        )}
       </div>
       {node.missing && (
         <div className="mt-1 text-[11px] text-amber-800">This model is not part of the thread.</div>
@@ -135,6 +147,26 @@ function problemFor(error: unknown): Problem {
           nothingToRun: true,
         };
       }
+      case 'GRAPH_TOO_MANY_MODELS':
+        return {
+          title: 'Too many models',
+          lines: ['A graph can hold only one plain model, next to its flows. Remove the others.'],
+        };
+      case 'GRAPH_MODEL_LINK_TARGET':
+        return {
+          title: 'A model cannot take a link',
+          lines: ['A plain model can only feed flows; no link may point into it.'],
+        };
+      case 'GRAPH_MODEL_ONE_OUTPUT':
+        return {
+          title: 'A model feeds on one output',
+          lines: ['All links from a plain model must use the same output of that model.'],
+        };
+      case 'GRAPH_MODEL_TASK_MISSING':
+        return {
+          title: 'The model cannot run here',
+          lines: ['This model has no runnable task, so the graph cannot run it.'],
+        };
       case 'GRAPH_SETTINGS_NOT_ACCEPTED':
         return {
           title: 'Settings were not accepted',
@@ -147,6 +179,42 @@ function problemFor(error: unknown): Problem {
     title: 'The graph could not be run',
     lines: [error instanceof Error ? error.message : String(error)],
   };
+}
+
+/** The run options a model node offers, named `n<key>__<option>` in the plan. */
+const MODEL_OPTIONS = [
+  { option: 'max_minutes', label: 'Maximum run time (minutes)', numeric: true },
+  { option: 'queue', label: 'Queue', numeric: false },
+] as const;
+
+/** The options the user filled in, as the plan's parameter values. */
+function modelParameterValues(
+  keys: string[],
+  entered: Record<string, string>,
+): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  for (const key of keys) {
+    for (const { option, numeric } of MODEL_OPTIONS) {
+      const text = (entered[`n${key}__${option}`] ?? '').trim();
+      if (!text) continue;
+      values[`n${key}__${option}`] = numeric ? Number(text) : text;
+    }
+  }
+  return values;
+}
+
+/** Output label by declared output id, from the plan's model node. */
+function declaredLabels(plan: ThreadGraphPlan): Record<string, string> {
+  const labels: Record<string, string> = {};
+  for (const node of plan.nodes) {
+    if (node.kind !== 'model') continue;
+    for (const output of node.outputs ?? []) {
+      if (typeof output === 'string') continue;
+      const id = output.id ?? output.name;
+      if (id) labels[id] = output.label ?? id;
+    }
+  }
+  return labels;
 }
 
 interface Acceptance {
@@ -179,6 +247,9 @@ export function ThreadGraphSection({
   // Offered once there is an earlier run whose results could be reused.
   const [runAgain, setRunAgain] = useState(false);
   const [offerRunAgain, setOfferRunAgain] = useState(false);
+  // A model node's run options, typed as text: blank means the plan's default.
+  const [runOptions, setRunOptions] = useState<Record<string, string>>({});
+  const [outputLabels, setOutputLabels] = useState<Record<string, string>>({});
   const canRunAgain = hasGraphRun || offerRunAgain;
 
   const rowById = useMemo(() => new Map(rows.map((row) => [row.id, row])), [rows]);
@@ -192,6 +263,7 @@ export function ThreadGraphSection({
         id: node.key,
         name: row?.name ?? node.model_id,
         isFlow: row?.isFlow ?? false,
+        isModel: node.kind === 'model',
         missing: !row,
       };
     });
@@ -216,6 +288,9 @@ export function ThreadGraphSection({
   if (!graph || !view) return null;
   const missing = view.nodes.filter((node) => node.missing);
 
+  const modelKeys = graph.nodes.filter((node) => node.kind === 'model').map((node) => node.key);
+  const parameterValues = modelParameterValues(modelKeys, runOptions);
+
   async function submit(plan: ThreadGraphPlan, accepted: string[]) {
     setBusy(true);
     try {
@@ -224,7 +299,9 @@ export function ThreadGraphSection({
         graph_digest: plan.graph_digest,
         accepted_nodes: accepted,
         ...(runAgain ? { force_fresh: plan.nodes.map((node) => node.key) } : {}),
+        ...(Object.keys(parameterValues).length > 0 ? { parameter_values: parameterValues } : {}),
       });
+      setOutputLabels(declaredLabels(plan));
       setRunId(run.run_id ?? null);
       setOfferRunAgain(true);
       onRunStarted?.(run);
@@ -327,6 +404,34 @@ export function ThreadGraphSection({
           {RUN_AGAIN_LABEL}
         </label>
       )}
+      {modelKeys.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-end gap-3" data-testid="thread-graph-run-options">
+          {modelKeys.flatMap((key) =>
+            MODEL_OPTIONS.map(({ option, label, numeric }) => {
+              const name = `n${key}__${option}`;
+              return (
+                <label key={name} className="flex flex-col gap-1 text-xs text-gray-700">
+                  <span>{label} (optional)</span>
+                  <Input
+                    className="h-8 w-40"
+                    type={numeric ? 'number' : 'text'}
+                    min={numeric ? 1 : undefined}
+                    step={numeric ? 1 : undefined}
+                    placeholder="default"
+                    aria-label={`${label} for ${rowById.get(graph.nodes.find((n) => n.key === key)?.model_id ?? '')?.name ?? key}`}
+                    data-testid={`run-option-${name}`}
+                    value={runOptions[name] ?? ''}
+                    onChange={(event) =>
+                      setRunOptions((values) => ({ ...values, [name]: event.target.value }))
+                    }
+                    disabled={busy || acceptance !== null}
+                  />
+                </label>
+              );
+            }),
+          )}
+        </div>
+      )}
       {missing.length > 0 && (
         <p className="mb-2 text-xs text-amber-800" data-testid="thread-graph-missing">
           {missing.length === 1 ? 'A model in this graph is' : 'Models in this graph are'} missing
@@ -372,6 +477,7 @@ export function ThreadGraphSection({
             threadId={threadId}
             runId={runId}
             names={names}
+            outputLabels={outputLabels}
           />
         </div>
       )}

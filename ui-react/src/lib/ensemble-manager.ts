@@ -585,6 +585,8 @@ export interface ThreadGraphNode {
   key: string;
   /** The thread model's configuration id. */
   model_id: string;
+  /** A flow, or a plain model (a link source only; at most one per graph). */
+  kind?: 'flow' | 'model';
 }
 
 /** An edge: the source flow's declared output (by index) feeds a target flow input. */
@@ -605,6 +607,11 @@ export interface ThreadGraphPlanNode {
   key: string;
   model_id: string;
   name?: string;
+  kind?: 'flow' | 'model';
+  /** A model node: its configuration, the declared output its links use, and all its outputs. */
+  configuration_id?: string;
+  output_index?: number;
+  outputs?: Array<{ id?: string; label?: string; name?: string } | string>;
   /** Setting names carry an `n<key>__` prefix. */
   settings?: { defaults?: Record<string, unknown>; links?: unknown[] };
 }
@@ -615,7 +622,8 @@ export interface ThreadGraphPlan {
   adapter_plan_id?: string;
   graph_digest: string;
   nodes: ThreadGraphPlanNode[];
-  parameters?: unknown[];
+  /** Includes `n<key>__max_minutes` and `n<key>__queue` for a model node's run options. */
+  parameters?: Array<{ name?: string; default?: unknown; [key: string]: unknown }>;
 }
 
 export type ThreadGraphNodeStatus =
@@ -634,13 +642,23 @@ export interface ThreadGraphReusedFrom {
   completed_at?: string;
 }
 
+export interface ThreadGraphNodeJob {
+  uuid?: string;
+  verified?: boolean;
+  health?: 'stalled' | string;
+}
+
 export interface ThreadGraphRunNode {
   key: string;
   model_id: string;
   execution_id?: string | null;
   status: ThreadGraphNodeStatus | string;
   steps?: Array<{ step: string | number; name?: string; status?: string; message?: string }>;
-  outputs?: unknown[];
+  /** A flow node lists its outputs; a model node keys them by declared output id. */
+  outputs?: unknown[] | Record<string, unknown>;
+  kind?: 'flow' | 'model';
+  /** A model node's Tapis job. */
+  job?: ThreadGraphNodeJob;
   /** Set when the node was not run again: its outputs are those of an earlier run. */
   reused_from?: ThreadGraphReusedFrom;
 }

@@ -162,6 +162,21 @@ const executionsFlowService: FlowThreadService = {
         };
     },
 
+    async modelContext(threadmodel, authorization, access = "read") {
+        const { thread, caller } = await loadThreadAs(threadmodel.thread_id, authorization, access);
+        const model = thread.models?.[threadmodel.model_id];
+        if (!model || !thread.model_ensembles?.[threadmodel.model_id]) {
+            throw new NotFoundError("Thread model not found");
+        }
+        return {
+            caller,
+            outputs: model.output_files.map((output) => ({
+                model_io_id: output.id,
+                name: output.name
+            }))
+        };
+    },
+
     async startFlowExecution(threadId, modelId, runId, authorization, provenance): Promise<string> {
         const { thread } = await loadThreadAs(threadId, authorization, "write");
         const threadModelId = thread.model_ensembles?.[modelId]?.id;
