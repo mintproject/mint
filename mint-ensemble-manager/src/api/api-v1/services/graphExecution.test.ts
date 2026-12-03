@@ -1,10 +1,13 @@
 import { ForbiddenError, NotFoundError, UnifiedExecutionError } from "@/classes/common/errors";
 import { FlowThreadContext } from "./flowExecution";
 import {
+    getGraph,
     GraphDeps,
+    GraphEdit,
     GraphPlan,
     GraphSnapshot,
     graphRunNodes,
+    graphStages,
     openGraphHolding,
     planGraph,
     reconcileGraph,
@@ -1402,6 +1405,584 @@ describe("a thread's graph of flows", () => {
 
                 expect(filed().map((f) => f.status)).toEqual(["failed"]);
                 expect(done).toMatchObject({ status: "failed" });
+            });
+        });
+    });
+
+    describe("edits, setting links and reuse policy", () => {
+        const EDIT = {
+            node: "a",
+            output: 0,
+            output_id: "out-text",
+            url: "https://ckan.example/dataset/ds1/resource/r9/download/lexicon.json",
+            dataset_id: "ds1",
+            resource_id: "r9",
+            from_run_id: "ue_run-1"
+        };
+        const SETTING_LINK = {
+            from: { node: "a", output: 0 },
+            to: { node: "b", setting: "lexicon_uri" }
+        };
+        const put = (extra: Record<string, unknown> = {}, links: unknown[] = LINKS) =>
+            saveGraph(deps, THREAD, { nodes: NODES, links, ...extra }, AUTH);
+
+        describe("saving", () => {
+            it("refuses an edit that is malformed, with GRAPH_EDIT_INVALID", async () => {
+                const bad: unknown[] = [
+                    "nope",
+                    { ...EDIT, node: "zzz" },
+                    { ...EDIT, output: -1 },
+                    { ...EDIT, output: 0.5 },
+                    { ...EDIT, output_id: "" },
+                    { ...EDIT, url: undefined },
+                    { ...EDIT, dataset_id: 3 },
+                    { ...EDIT, resource_id: undefined },
+                    { ...EDIT, from_run_id: 4 }
+                ];
+                for (const edit of bad) {
+                    await expect(put({ edits: [edit] })).rejects.toMatchObject({
+                        statusCode: 422,
+                        code: "GRAPH_EDIT_INVALID"
+                    });
+                }
+                await expect(put({ edits: "x" })).rejects.toMatchObject({
+                    code: "GRAPH_EDIT_INVALID"
+                });
+                expect(adapterRequest).not.toHaveBeenCalled();
+                expect(deps.graphs.write).not.toHaveBeenCalled();
+            });
+
+            it("holds at most 8 edits and one per (node, output)", async () => {
+                const many = Array.from({ length: 9 }, (_, output) => ({ ...EDIT, output }));
+                await expect(put({ edits: many })).rejects.toMatchObject({
+                    code: "GRAPH_EDIT_INVALID",
+                    details: { max: 8 }
+                });
+                await expect(put({ edits: many.slice(0, 8) })).resolves.toBeDefined();
+                await expect(
+                    put({ edits: [EDIT, { ...EDIT, url: "https://x/y" }] })
+                ).rejects.toMatchObject({
+                    code: "GRAPH_EDIT_INVALID",
+                    details: { node: "a", output: 0 }
+                });
+            });
+
+            it("refuses a body over 64 KB", async () => {
+                await expect(put({ pad: "x".repeat(70 * 1024) })).rejects.toMatchObject({
+                    statusCode: 413,
+                    code: "GRAPH_TOO_LARGE"
+                });
+                expect(adapterRequest).not.toHaveBeenCalled();
+            });
+
+            it("refuses a link that is not input or setting, exactly one, with GRAPH_LINK_INVALID", async () => {
+                const to = (extra: object) => [
+                    { from: LINKS[0].from, to: { node: "b", ...extra } }
+                ];
+                for (const links of [
+                    to({}),
+                    to({ input: "in-text", setting: "lexicon_uri" }),
+                    to({ input: "" }),
+                    to({ setting: 4 }),
+                    [{ from: { node: "a" }, to: { node: "b", input: "in-text" } }]
+                ]) {
+                    await expect(put({}, links)).rejects.toMatchObject({
+                        statusCode: 422,
+                        code: "GRAPH_LINK_INVALID"
+                    });
+                }
+            });
+
+            it("refuses a reuse policy that is neither value, with GRAPH_REUSE_POLICY_INVALID", async () => {
+                await expect(
+                    saveGraph(
+                        deps,
+                        THREAD,
+                        {
+                            nodes: [{ ...NODES[0], reuse_policy: "sometimes" }, NODES[1]],
+                            links: []
+                        },
+                        AUTH
+                    )
+                ).rejects.toMatchObject({ statusCode: 422, code: "GRAPH_REUSE_POLICY_INVALID" });
+            });
+
+            it("saves a setting link, a reuse policy and an edit, and sends them to the adapter", async () => {
+                const nodes = [{ ...NODES[0], reuse_policy: "always_rerun" }, NODES[1]];
+                const { graph } = await saveGraph(
+                    deps,
+                    THREAD,
+                    { nodes, links: [SETTING_LINK], edits: [EDIT] },
+                    AUTH
+                );
+
+                const [, init] = calls("/plans/graph")[0];
+                expect(init.body.links).toEqual([SETTING_LINK]);
+                expect(init.body.nodes[0]).toMatchObject({ reuse_policy: "always_rerun" });
+                expect(init.body.nodes[1]).not.toHaveProperty("reuse_policy");
+                // A linked setting is no dataset: the input stays bound.
+                expect(init.body.nodes[1].inputs).toEqual({ "in-text": "do-2" });
+                expect(init.body.edits).toEqual(graph.edits);
+                expect(graph.nodes[0]).toMatchObject({ reuse_policy: "always_rerun" });
+                expect(saved).toEqual(graph);
+            });
+
+            it("stamps a new edit from the caller and ignores the client's stamps", async () => {
+                const { graph } = await put({
+                    edits: [
+                        { ...EDIT, recorded_by: "mallory", recorded_at: "1999-01-01T00:00:00Z" }
+                    ]
+                });
+                expect(graph.edits).toHaveLength(1);
+                expect(graph.edits![0].recorded_by).toBe("alice");
+                expect(graph.edits![0].recorded_at).not.toBe("1999-01-01T00:00:00Z");
+                expect(Number.isNaN(Date.parse(graph.edits![0].recorded_at as string))).toBe(false);
+            });
+
+            it("keeps the stamps of an unchanged edit and restamps a changed one", async () => {
+                const first = (await put({ edits: [EDIT] })).graph;
+                const stamped = first.edits![0];
+                // Another caller saves the same edit (with forged stamps) and a second one.
+                CONTEXTS["cfg-ingest"] = context({ ...CONTEXTS["cfg-ingest"], caller: "bob" });
+                CONTEXTS["cfg-report"] = context({ ...CONTEXTS["cfg-report"], caller: "bob" });
+                const second = (
+                    await put({
+                        edits: [
+                            { ...EDIT, recorded_by: "bob", recorded_at: "2000-01-01T00:00:00Z" },
+                            { ...EDIT, node: "b", output: 0, output_id: "out-report" }
+                        ]
+                    })
+                ).graph;
+                expect(second.edits![0]).toMatchObject({
+                    recorded_by: "alice",
+                    recorded_at: stamped.recorded_at
+                });
+                expect(second.edits![1]).toMatchObject({ node: "b", recorded_by: "bob" });
+
+                // A changed file is stamped from the caller again; dataset_id alone is not a change.
+                const third = (
+                    await put({
+                        edits: [
+                            {
+                                ...EDIT,
+                                url: "https://ckan.example/dataset/ds1/resource/r10/x.json"
+                            },
+                            { ...EDIT, node: "b", output_id: "out-report", dataset_id: "ds2" }
+                        ]
+                    })
+                ).graph;
+                expect(third.edits![0].recorded_by).toBe("bob");
+                expect(third.edits![1].recorded_at).toBe(second.edits![1].recorded_at);
+            });
+
+            it("needs write access: a reader is refused 403 and nothing is checked or saved", async () => {
+                flowContext.mockRejectedValueOnce(new ForbiddenError("no write"));
+                await expect(put({ edits: [EDIT] })).rejects.toMatchObject({ statusCode: 403 });
+                expect(flowContext.mock.calls[0][2]).toBe("write");
+                expect(adapterRequest).not.toHaveBeenCalled();
+                expect(deps.graphs.write).not.toHaveBeenCalled();
+            });
+
+            it("answers 409 GRAPH_STALE when the saved graph is newer than base_updated_at", async () => {
+                saved = {
+                    nodes: NODES,
+                    links: LINKS,
+                    edits: [],
+                    updated_by: "bob",
+                    updated_at: "2026-12-03T10:00:00.000Z"
+                };
+                await expect(
+                    put({ base_updated_at: "2026-12-03T09:00:00.000Z" })
+                ).rejects.toMatchObject({
+                    statusCode: 409,
+                    code: "GRAPH_STALE",
+                    details: { updated_by: "bob" }
+                });
+                expect(adapterRequest).not.toHaveBeenCalled();
+                expect(deps.graphs.write).not.toHaveBeenCalled();
+
+                // The same stamp, or none, is not stale.
+                await expect(
+                    put({ base_updated_at: "2026-12-03T10:00:00.000Z" })
+                ).resolves.toBeDefined();
+                await expect(put()).resolves.toBeDefined();
+                await expect(put({ base_updated_at: "yesterday" })).rejects.toMatchObject({
+                    code: "GRAPH_INVALID"
+                });
+            });
+
+            it("gives a snapshot saved before edits existed an empty list on read, and saved edits their stamps", async () => {
+                saved = { nodes: NODES, links: LINKS, updated_by: "alice", updated_at: "now" };
+                expect((await getGraph(deps, THREAD, AUTH)).graph?.edits).toEqual([]);
+                const stamped = {
+                    ...EDIT,
+                    recorded_by: "alice",
+                    recorded_at: "2026-12-03T00:00:00Z"
+                };
+                saved = { ...saved, edits: [stamped] };
+                expect((await getGraph(deps, THREAD, AUTH)).graph?.edits).toEqual([stamped]);
+                saved = null;
+                expect((await getGraph(deps, THREAD, AUTH)).graph).toBeNull();
+            });
+        });
+
+        describe("planning, submitting and following", () => {
+            const STAMPED = { ...EDIT, recorded_by: "bob", recorded_at: "2026-12-03T00:00:00Z" };
+            const ADAPTER_EDIT = {
+                node: "a",
+                output: 0,
+                output_id: "out-text",
+                url: EDIT.url,
+                dataset_id: "ds1",
+                resource_id: "r9",
+                recorded_by: "bob",
+                recorded_at: "2026-12-03T00:00:00Z",
+                check: "lexicon",
+                fingerprint_known: true,
+                stale: true,
+                original: { run_id: "ue_run-1", location: "tapis://sys/run/a" }
+            };
+            const SENDS = { node: "b", service: "OpenAI", what: "the report text", step: 2 };
+            const snapshot = (over: Partial<GraphSnapshot> = {}): GraphSnapshot => ({
+                nodes: [{ ...NODES[0], reuse_policy: "always_rerun" }, NODES[1]],
+                links: [LINKS[0], SETTING_LINK],
+                edits: [STAMPED],
+                updated_by: "alice",
+                updated_at: "now",
+                ...over
+            });
+            const adapterPlan = (graph: Record<string, unknown> = {}) => ({
+                plan_id: "adapter-plan-1",
+                plan_json: adapterPlanJson(),
+                graph: {
+                    digest: "digest-1",
+                    nodes: [
+                        {
+                            key: "a",
+                            reuse: { policy: "always_rerun", default: "if_identical", reasons: [] }
+                        },
+                        {
+                            key: "b",
+                            reuse: {
+                                policy: "if_identical",
+                                default: "always_rerun",
+                                reasons: ["secret"]
+                            },
+                            unaccepted: {
+                                sends_data: [{ service: SENDS.service, what: SENDS.what, step: 2 }],
+                                edits: []
+                            }
+                        }
+                    ],
+                    edits: [ADAPTER_EDIT],
+                    sends_data: [SENDS],
+                    ...graph
+                }
+            });
+            beforeEach(() => {
+                saved = snapshot();
+                adapterRequest.mockImplementation(async (path: string) => {
+                    if (path === "/data-objects") return { id: "do" };
+                    if (path === "/plans/graph") return adapterPlan();
+                    if (path === "/workflows/submit") return { run_id: "run-x", status: "running" };
+                    throw new Error(`unexpected adapter call ${path}`);
+                });
+            });
+
+            it("sends edits with their stamps, reuse policies and setting links to the adapter", async () => {
+                await planGraph(deps, THREAD, AUTH);
+                const [, init] = calls("/plans/graph")[0];
+                expect(init.body.edits).toEqual([STAMPED]);
+                expect(init.body.links).toEqual([LINKS[0], SETTING_LINK]);
+                expect(init.body.nodes[0].reuse_policy).toBe("always_rerun");
+                expect(init.body.nodes[1]).not.toHaveProperty("reuse_policy");
+            });
+
+            it("sends no edits key when there are none", async () => {
+                saved = snapshot({ edits: undefined });
+                await planGraph(deps, THREAD, AUTH);
+                expect(calls("/plans/graph")[0][1].body).not.toHaveProperty("edits");
+            });
+
+            it("returns the adapter's edits, sends_data and per-node reuse, and the acceptance extras", async () => {
+                const planned = await planGraph(deps, THREAD, AUTH);
+
+                expect(planned.edits).toEqual([ADAPTER_EDIT]);
+                expect(planned.sends_data).toEqual([SENDS]);
+                expect(planned.nodes[0].reuse).toEqual({
+                    policy: "always_rerun",
+                    default: "if_identical",
+                    reasons: []
+                });
+                expect(planned.nodes[1].reuse).toEqual({
+                    policy: "if_identical",
+                    default: "always_rerun",
+                    reasons: ["secret"]
+                });
+                // The adapter's per-node unaccepted lists decide what is shown for acceptance.
+                expect(planned.nodes[1].settings).toMatchObject({
+                    defaults: { nb__title: "Report" },
+                    sends_data: [{ service: "OpenAI", what: "the report text", step: 2 }],
+                    edits: []
+                });
+                // Node a is bob's edit, planned by alice: not given by the adapter, so derived.
+                expect(planned.nodes[0].settings.edits).toEqual([
+                    { node: "a", output: 0, recorded_by: "bob" }
+                ]);
+                expect(planned.nodes[0].settings.sends_data).toEqual([]);
+            });
+
+            it("freezes edits and setting links in the plan", async () => {
+                const planned = await planGraph(deps, THREAD, AUTH);
+                expect(planned.graph.edits).toEqual([
+                    {
+                        node: "a",
+                        output: 0,
+                        output_id: "out-text",
+                        url: EDIT.url,
+                        resource_id: "r9"
+                    }
+                ]);
+                expect(planned.graph.links).toEqual([LINKS[0], SETTING_LINK]);
+                expect(planned.graph.nodes[0]).toMatchObject({ reuse_policy: "always_rerun" });
+            });
+
+            describe("a change after the plan", () => {
+                const submit = async () => {
+                    const planned = await planGraph(deps, THREAD, AUTH);
+                    const run = (over: Partial<GraphSnapshot>) => {
+                        saved = snapshot(over);
+                        return submitGraph(
+                            deps,
+                            { thread_id: THREAD, execution_engine: "tapis", graph: planned.graph },
+                            "em_plan",
+                            "hash",
+                            { graph_digest: "digest-1", accepted_nodes: ["a", "b"] },
+                            AUTH
+                        );
+                    };
+                    return run;
+                };
+
+                it("runs when nothing changed (stamps are not part of the plan)", async () => {
+                    const run = await submit();
+                    await expect(
+                        run({ edits: [{ ...STAMPED, recorded_at: "2027-01-01T00:00:00Z" }] })
+                    ).resolves.toMatchObject({ status: "adapter_running" });
+                });
+
+                it("refuses a changed, added or removed edit with GRAPH_CHANGED_SINCE_PLAN", async () => {
+                    for (const [edits, key] of [
+                        [[{ ...STAMPED, url: "https://ckan.example/other" }], "url"],
+                        [[{ ...STAMPED, resource_id: "r10" }], "resource"],
+                        [[], "removed"],
+                        [[STAMPED, { ...STAMPED, output: 1 }], "added"]
+                    ] as [GraphEdit[], string][]) {
+                        records.clear();
+                        const run = await submit();
+                        await expect(run({ edits })).rejects.toMatchObject({
+                            statusCode: 409,
+                            code: "GRAPH_CHANGED_SINCE_PLAN",
+                            details: { edits: { current: expect.any(Array) } }
+                        });
+                        expect(key).toBeTruthy();
+                    }
+                    expect(calls("/workflows/submit")).toHaveLength(0);
+                    expect(startFlowExecution).not.toHaveBeenCalled();
+                });
+
+                it("refuses a changed setting link", async () => {
+                    const run = await submit();
+                    await expect(
+                        run({
+                            links: [
+                                LINKS[0],
+                                { ...SETTING_LINK, to: { node: "b", setting: "taxonomy_uri" } }
+                            ]
+                        })
+                    ).rejects.toMatchObject({
+                        code: "GRAPH_CHANGED_SINCE_PLAN",
+                        details: { links: { current: expect.any(Array) } }
+                    });
+                });
+
+                it("refuses a changed reuse policy", async () => {
+                    const run = await submit();
+                    await expect(
+                        run({ nodes: [{ ...NODES[0], reuse_policy: "if_identical" }, NODES[1]] })
+                    ).rejects.toMatchObject({
+                        code: "GRAPH_CHANGED_SINCE_PLAN",
+                        details: { nodes: { current: expect.any(Array) } }
+                    });
+                });
+
+                it("treats a plan made before edits existed as having none", async () => {
+                    const planned = await planGraph(deps, THREAD, AUTH);
+                    const older: Partial<GraphPlan> = { ...planned.graph };
+                    delete older.edits;
+                    saved = snapshot();
+                    await expect(
+                        submitGraph(
+                            deps,
+                            {
+                                thread_id: THREAD,
+                                execution_engine: "tapis",
+                                graph: older as GraphPlan
+                            },
+                            "em_plan",
+                            "hash",
+                            { graph_digest: "digest-1", accepted_nodes: ["a", "b"] },
+                            AUTH
+                        )
+                    ).rejects.toMatchObject({ code: "GRAPH_CHANGED_SINCE_PLAN" });
+                });
+            });
+
+            it("passes the adapter's GRAPH_EDIT_CHANGED through and sends accepted nodes as asked", async () => {
+                const planned = await planGraph(deps, THREAD, AUTH);
+                adapterRequest.mockRejectedValueOnce(
+                    new UnifiedExecutionError(409, "the edit changed", "GRAPH_EDIT_CHANGED", {
+                        edits: [{ node: "a", output: 0 }]
+                    })
+                );
+                await expect(
+                    submitGraph(
+                        deps,
+                        { thread_id: THREAD, execution_engine: "tapis", graph: planned.graph },
+                        "em_plan",
+                        "hash",
+                        { graph_digest: "digest-1", accepted_nodes: ["a"] },
+                        AUTH
+                    )
+                ).rejects.toMatchObject({
+                    statusCode: 409,
+                    code: "GRAPH_EDIT_CHANGED",
+                    details: { edits: [{ node: "a", output: 0 }] }
+                });
+                expect([...records.values()][0]).toMatchObject({
+                    status: "failed",
+                    failure_code: "GRAPH_EDIT_CHANGED"
+                });
+                expect(calls("/workflows/submit")[0][1].body.accepted_nodes).toEqual(["a"]);
+            });
+
+            describe("the run view", () => {
+                const location = (name: string) => `tapis://sys/run/${name}`;
+                async function running() {
+                    const nodes = ["a", "b"].map((key) => ({
+                        key,
+                        model_id: `cfg-${key}`,
+                        execution_id: `exec-${key}`,
+                        declared_outputs: [{ model_io_id: `out-${key}`, name: `Out ${key}` }],
+                        status: "running",
+                        steps: [],
+                        outputs: [],
+                        filed: false
+                    }));
+                    return deps.store.insert({
+                        plan_id: "em_plan",
+                        thread_id: THREAD,
+                        model_id: "graph",
+                        execution_engine: "tapis",
+                        status: "adapter_running",
+                        idempotency_key: "k",
+                        plan_hash: "h",
+                        adapter_steps: [],
+                        adapter_run_ids: [{ run_id: "run-x", status: "running" }],
+                        parameter_values: {},
+                        output_handoff: { graph: { digest: "digest-1", nodes } }
+                    });
+                }
+
+                it("carries edited on an output, reused_from's reason and age, and the edit step", async () => {
+                    const record = await running();
+                    const edited = {
+                        recorded_by: "bob",
+                        recorded_at: "2026-12-03T00:00:00Z",
+                        dataset_id: "ds1",
+                        resource_id: "r9",
+                        url: EDIT.url,
+                        sha256: "ab12",
+                        internal: "dropped"
+                    };
+                    const from = {
+                        run_id: "run-old",
+                        node_key: "a",
+                        completed_at: "2026-12-03T10:00:00Z",
+                        reason: "policy",
+                        age_seconds: 3600
+                    };
+                    adapterRequest.mockImplementation(async () => ({
+                        status: "running",
+                        graph: {
+                            digest: "digest-1",
+                            nodes: [
+                                {
+                                    key: "a",
+                                    status: "reused",
+                                    reused_from: from,
+                                    steps: [
+                                        {
+                                            step: "edit:0",
+                                            task_id: "t1",
+                                            status: "completed",
+                                            message: ""
+                                        }
+                                    ],
+                                    outputs: [
+                                        { output_id: "out-a", location: location("a"), edited }
+                                    ]
+                                },
+                                { key: "b", status: "running", steps: [], outputs: [] }
+                            ]
+                        }
+                    }));
+
+                    const open = await reconcileGraph(deps, record, AUTH);
+
+                    const [first, second] = graphRunNodes(open);
+                    expect(first.reused_from).toEqual(from);
+                    expect(first.steps).toEqual([
+                        { step: "edit:0", task_id: "t1", status: "completed", message: "" }
+                    ]);
+                    const kept: Record<string, string> = { ...edited };
+                    delete kept.internal;
+                    expect(first.outputs).toEqual([
+                        { output_id: "out-a", location: location("a"), edited: kept }
+                    ]);
+                    expect(second.outputs).toEqual([]);
+                    // The output is still filed on the node's execution, the edit field aside.
+                    expect(finishFlowExecution.mock.calls[0][4]).toEqual([
+                        { model_io_id: "out-a", name: "Out a", url: location("a") }
+                    ]);
+                    expect(graphStages(open)[0]).toMatchObject({
+                        stage_id: "a-step-edit:0",
+                        status: "completed"
+                    });
+                });
+
+                it("leaves reason and age out when the adapter gives none", async () => {
+                    const record = await running();
+                    adapterRequest.mockImplementation(async () => ({
+                        status: "running",
+                        graph: {
+                            nodes: [
+                                {
+                                    key: "a",
+                                    status: "reused",
+                                    reused_from: { run_id: "r", node_key: "a", completed_at: "t" },
+                                    outputs: [{ output_id: "out-a", location: location("a") }]
+                                }
+                            ]
+                        }
+                    }));
+                    const open = await reconcileGraph(deps, record, AUTH);
+                    expect(graphRunNodes(open)[0].reused_from).toEqual({
+                        run_id: "r",
+                        node_key: "a",
+                        completed_at: "t"
+                    });
+                });
             });
         });
     });

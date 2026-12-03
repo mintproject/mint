@@ -26,6 +26,8 @@ export interface FlowRunGate {
   settings?: FlowSettings;
   /** The flow's steps, to name the step a setting belongs to. */
   steps?: FlowStep[];
+  /** Graph only: edits another user recorded that this run fetches with the runner's token. */
+  edits?: Array<{ node: string; output: number | string; recorded_by?: string }>;
   /** Outside services the run sends data to; ticked on every run. */
   sendsDataTo?: SendsDataTo[];
   /** Saved credentials the flow needs; set only when the plan is not ready. */
@@ -55,7 +57,8 @@ export function FlowSettingsDialog({
 
   const defaults = Object.entries(gate?.settings?.defaults ?? {});
   const links = gate?.settings?.links ?? [];
-  const hasSettings = defaults.length > 0 || links.length > 0;
+  const foreignEdits = gate?.edits ?? [];
+  const hasSettings = defaults.length > 0 || links.length > 0 || foreignEdits.length > 0;
   const outside = gate?.sendsDataTo ?? [];
   const secrets = gate?.requiredSecrets ?? [];
   const blocked = gate?.requiredSecrets !== undefined;
@@ -104,6 +107,15 @@ export function FlowSettingsDialog({
               <ul className="space-y-1 text-sm" data-testid="flow-settings-defaults">
                 {defaults.map(([name, value]) => (
                   <li key={name}>{describeFlowDefault(name, value)}</li>
+                ))}
+              </ul>
+            )}
+            {foreignEdits.length > 0 && (
+              <ul className="space-y-1 text-sm" data-testid="flow-settings-edits">
+                {foreignEdits.map((edit, index) => (
+                  <li key={index}>
+                    {`Reads an edited copy of output ${typeof edit.output === 'number' ? edit.output + 1 : edit.output} of node ${edit.node}${edit.recorded_by ? `, recorded by ${edit.recorded_by}` : ''}; it is fetched with your account.`}
+                  </li>
                 ))}
               </ul>
             )}

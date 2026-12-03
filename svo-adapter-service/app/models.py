@@ -4,7 +4,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 # ---------------------------------------------------------------------------
@@ -191,8 +191,16 @@ class GraphLinkFromIn(GraphLinkEndIn):
 
 
 class GraphLinkToIn(GraphLinkEndIn):
-    # A flow input id of the target flow.
-    input: str = Field(min_length=1, max_length=500)
+    # A flow input id of the target flow, or (exactly one of the two) a setting the flow exposes:
+    # the setting is then read from the source's output (a location, as a string).
+    input: str | None = Field(default=None, min_length=1, max_length=500)
+    setting: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def _one_target(self) -> "GraphLinkToIn":
+        if (self.input is None) == (self.setting is None):
+            raise ValueError("a link's target names an input or a setting of the node, not both and not neither")
+        return self
 
 
 class GraphLinkIn(BaseModel):
@@ -200,6 +208,24 @@ class GraphLinkIn(BaseModel):
     # ``from`` is a Python keyword, so the field is aliased.
     source: GraphLinkFromIn = Field(alias="from")
     target: GraphLinkToIn = Field(alias="to")
+
+
+class GraphEditIn(BaseModel):
+    """A file in the data catalog that stands in for one output of a node (an edited copy). Read by the
+    nodes that link to that output. ``recorded_by`` and ``recorded_at`` are what the Ensemble Manager
+    stamped: advisory, shown and asked about, never trusted to decide who may do what."""
+    node: str = Field(max_length=16)
+    # The index of the node's declared ``outputs`` entry (as a link's ``from.output``).
+    output: int = Field(ge=0)
+    # The output's declared id, as the editor saw it: refused when the flow has moved on.
+    output_id: str = Field(min_length=1, max_length=500)
+    url: str = Field(min_length=1, max_length=2000)
+    dataset_id: str | None = Field(default=None, max_length=200)
+    resource_id: str | None = Field(default=None, max_length=200)
+    # A graph run (this thread, planned by the caller) the edited output came from: a hint for ``original``.
+    from_run_id: str | None = Field(default=None, max_length=200)
+    recorded_by: str | None = Field(default=None, max_length=200)
+    recorded_at: str | None = Field(default=None, max_length=64)
 
 
 class GraphPlanIn(BaseModel):
@@ -210,6 +236,8 @@ class GraphPlanIn(BaseModel):
     check_only: bool = False
     nodes: list[GraphNodeIn] = Field(min_length=1, max_length=GRAPH_MAX_NODES)
     links: list[GraphLinkIn] = Field(default_factory=list, max_length=GRAPH_MAX_LINKS)
+    # Edited copies standing in for node outputs. How many is checked in the plan (graph_max_edits).
+    edits: list[GraphEditIn] = Field(default_factory=list, max_length=64)
 
 
 class PlanIn(BaseModel):

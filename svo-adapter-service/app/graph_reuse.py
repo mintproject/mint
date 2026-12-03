@@ -27,8 +27,14 @@ job carries one), each file input's source and fingerprint, the parameters minus
 credential, and the output it files. How much to run (``max_minutes``, queue, allocation) is left out. A
 model that takes a secret, or has inputs the run produces, is ``incomplete:``.
 
+An edited copy standing in for a node's output (``graph.edits`` of the plan) is fingerprinted by
+``edit_fingerprint``, which is stricter: only a content ``hash`` or a strong ETag vouches for it. A
+consumer of an edited output has, in its ``upstream``, ``edit:<fingerprint>`` for that link in place
+of the source node's identity (the consumer no longer depends on what the source made), and is
+``incomplete:`` when the fingerprint is unknown.
+
 The readers are small functions (``catalog_fingerprint``, ``tapis_fingerprint``,
-``stat_location``) so that a test can replace them. None of them reads a body.
+``stat_location``, ``edit_fingerprint``) so that a test can replace them. None of them reads a body.
 """
 from __future__ import annotations
 
@@ -73,6 +79,19 @@ query GraphReuseCandidates($contains: jsonb!, $node: String!, $identity: String!
 }
 """
 
+# What one node of one run holds, and whose run it is and for which thread (for the original of an edit).
+GRAPH_EDIT_ORIGIN = """
+query GraphEditOrigin($run: String!, $node: String!) {
+  adapter_graph_run_node(where: {run_id: {_eq: $run}, node_key: {_eq: $node}}, limit: 1) {
+    run_id node_key identity_hash outputs_json
+    workflow_run {
+      id
+      workflow_plan { planned_by: plan_json(path: "planned_by") thread_id: plan_json(path: "graph.thread_id") }
+    }
+  }
+}
+"""
+
 # The nodes of one run that were taken from earlier runs, and when those runs ended.
 GRAPH_REUSED_NODES = """
 query GraphReusedNodes($run: String!) {
@@ -91,6 +110,12 @@ query GraphReusedFromRuns($ids: [String!]!) {
 def _hash(value: Any) -> str:
     text = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def edited_outputs(plan_json: dict[str, Any]) -> dict[tuple[str, int], dict[str, Any]]:
+    """The plan's edits by (source node key, output index): the outputs whose readers read an
+    edited copy of them."""
+    return {(edit["node"], edit["output"]): edit for edit in (plan_json.get("graph") or {}).get("edits") or []}
 
 
 def is_reused_argument(name: Any) -> bool:
@@ -160,6 +185,53 @@ def catalog_fingerprint(url: str, token: str | None) -> str | None:
         return None
     etag = head.headers.get("ETag") if head.status_code == 200 else None
     return f"etag:{etag}" if etag and not etag.startswith("W/") else None
+
+
+# The reader's answer for an edit's file: how far it could be read, its fingerprint (or None) and the
+# file's sha256 when the catalog's recorded hash is one.
+EDIT_READABLE, EDIT_UNREADABLE = "readable", "unreadable"
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def edit_fingerprint(url: str, token: str | None) -> dict[str, Any]:
+    """What can be said of an edited file at ``url``, read with ``token``: ``{"status", "fingerprint",
+    "sha256"}``. ``status`` is ``unreadable`` when the catalog answers 401, 403 or 404 (no more is
+    said of why), else ``readable``. The ``fingerprint`` is set only for a content ``hash`` the catalog
+    records for the resource, or a strong ETag: a modification time or a weak ETag does not vouch for
+    the bytes, so such a file is readable and unfingerprinted. ``sha256`` is the hash when it is a
+    sha256 (what the edit task then holds the fetched file to)."""
+    host = _catalog_host()
+    unknown = {"status": EDIT_READABLE, "fingerprint": None, "sha256": None}
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return unknown
+    if not host or parts.scheme != "https" or (parts.hostname or "").lower() != host or port not in (None, 443) \
+            or parts.username or parts.password:
+        return unknown
+    timeout = settings.request_timeout_seconds
+    found = _CKAN_RESOURCE.search(parts.path)
+    refused = {"status": EDIT_UNREADABLE, "fingerprint": None, "sha256": None}
+    try:
+        if found:
+            response = httpx.get(f"https://{host}/api/3/action/resource_show", params={"id": found.group(1)},
+                                 headers=_headers(token), timeout=timeout, follow_redirects=False)
+            if response.status_code in (401, 403, 404):
+                return refused
+            meta = (response.json().get("result") or {}) if response.status_code == 200 else {}
+            recorded = str(meta.get("hash") or "").strip()
+            if meta.get("id") == found.group(1) and recorded:
+                return {"status": EDIT_READABLE, "sha256": recorded.lower() if _SHA256.match(recorded.lower()) else None,
+                        "fingerprint": "ckan:" + json.dumps({key: meta.get(key) for key in ("id", "size", "hash")},
+                                                            sort_keys=True, separators=(",", ":"))}
+        head = httpx.head(url, headers=_headers(token), timeout=timeout, follow_redirects=False)
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, AttributeError):
+        return unknown
+    if head.status_code in (401, 403, 404):
+        return refused
+    etag = head.headers.get("ETag") if head.status_code == 200 else None
+    return {**unknown, "fingerprint": f"etag:{etag}"} if etag and not etag.startswith("W/") else unknown
 
 
 def stat_location(token: str | None, location: str) -> list[dict[str, Any]] | None:
@@ -303,6 +375,7 @@ def node_identities(
             seen[url] = read(url, token)
         return seen[url]
 
+    edits = edited_outputs(plan_json)
     identities: dict[str, str] = {}
     for node in graph["nodes"]:
         key = node["key"]
@@ -337,9 +410,19 @@ def node_identities(
         upstream = []
         for link in graph.get("links") or []:
             if link["to"]["node"] == key:
+                # A link ends at an input or at a setting; an entry names which (an input's entry is as it was).
+                target = {"input": link["to"]["input"]} if "input" in link["to"] else {"setting": link["to"]["setting"]}
+                edit = edits.get((link["from"]["node"], link["from"]["output"]))
+                if edit is not None:
+                    # The consumer reads the edited file, not what the source made: it depends on that
+                    # file's fingerprint (and is incomplete when there is none).
+                    complete = complete and bool(edit.get("fingerprint"))
+                    upstream.append({**target, "output": link["from"]["output"],
+                                     "identity": f"edit:{edit.get('fingerprint') or ''}"})
+                    continue
                 source = identities[link["from"]["node"]]
                 complete = complete and not source.startswith(INCOMPLETE)
-                upstream.append({"input": link["to"]["input"], "output": link["from"]["output"], "identity": source})
+                upstream.append({**target, "output": link["from"]["output"], "identity": source})
         # An app step with no pinned version runs whatever the latest is at run time.
         complete = complete and not any(
             step.get("tapis_app_id") and not step.get("app_version") and not any(
@@ -355,7 +438,7 @@ def node_identities(
             "sources": [hashlib.sha256(str(step["python_source"]).encode()).hexdigest()
                         for step in steps if step.get("python_source")],
             "settings": _node_settings(plan_json, key, steps, resolved),
-            "upstream": sorted(upstream, key=lambda u: (u["input"], u["output"], u["identity"]))})
+            "upstream": sorted(upstream, key=lambda u: (u.get("input") or "", u.get("setting") or "", u["output"], u["identity"]))})
         identities[key] = digest if complete else INCOMPLETE + digest
     return identities
 
@@ -429,10 +512,14 @@ async def decide(
     if not thread:
         return {}
     now = now or datetime.now(tz=timezone.utc)
+    edited = edited_outputs(plan_json)
     reused: dict[str, dict[str, Any]] = {}
     for node in graph["nodes"]:
         key, identity = node["key"], identities.get(node["key"]) or ""
-        sources = {link["from"]["node"] for link in graph.get("links") or [] if link["to"]["node"] == key}
+        # A consumer of an edited output no longer depends on the node that made it, so that node need
+        # not be reused: its identity holds the edit's fingerprint instead (node_identities).
+        sources = {link["from"]["node"] for link in graph.get("links") or []
+                   if link["to"]["node"] == key and (link["from"]["node"], link["from"]["output"]) not in edited}
         if key in force_fresh or not identity or identity.startswith(INCOMPLETE) or not sources <= set(reused):
             continue
         found = (await h.execute(GRAPH_REUSE_CANDIDATES, {
@@ -486,8 +573,11 @@ def reduce_plan(plan_json: dict[str, Any], reused: dict[str, dict[str, Any]]) ->
                 wire["from"] = {"arg": names[(source["step"], kind, str(source[kind]))]}
             elif source.get("model") in models:
                 wire["from"] = {"arg": output_argument(source["model"], 0)}
+    # An edit is named for the node whose output it replaces, but its readers are other nodes: it
+    # stays when that node is taken from an earlier run (and goes only when no step reads it).
     plan["parameters"] = [parameter for parameter in plan.get("parameters") or []
-                          if graph_plan.node_of_argument(parameter["name"], keys) not in reused]
+                          if graph_plan.node_of_argument(parameter["name"], keys) not in reused
+                          or parameter.get("managed_source") == "edit"]
     for key, found in reused.items():
         # A model node has the one output, numbered from 0; a flow node's are numbered from 1.
         for index, item in enumerate(found["outputs"], start=0 if key in models else 1):
@@ -497,7 +587,14 @@ def reduce_plan(plan_json: dict[str, Any], reused: dict[str, dict[str, Any]]) ->
                 "description": f"An output of node {key} taken from an earlier run; set by the server"})
     flow = plan["flow"]
     for field in ("collections", "inputs", "linked_settings"):
-        flow[field] = [item for item in flow.get(field) or [] if item.get("node") not in reused]
+        flow[field] = [item for item in flow.get(field) or []
+                       if item.get("node") not in reused or (field == "collections" and item.get("input") == "edit")]
+    read = {gather for step in plan["steps"] for gather in tapis.gather_ids(step)}
+    unread = {item["gather"]: item["url_arg"] for item in flow["collections"]
+              if item.get("input") == "edit" and item["gather"] not in read}
+    if unread:
+        flow["collections"] = [item for item in flow["collections"] if item.get("gather") not in unread]
+        plan["parameters"] = [parameter for parameter in plan["parameters"] if parameter["name"] not in unread.values()]
     return plan
 
 

@@ -3849,6 +3849,109 @@ async def _model_node_problems(h: Any, node: Any, models: dict[str, dict[str, An
     return problems
 
 
+def _flow_setting_link_problem(
+    flow: dict[str, Any], by_id: dict[str, dict[str, Any]], name: str,
+) -> tuple[str, str] | None:
+    """Why a graph link may not end at setting ``name`` of a flow, as ``(code, message)``, or None.
+
+    The setting must be one a piece of the flow declares (``GRAPH_LINK_SETTING_UNKNOWN``). It is
+    linkable (else ``GRAPH_LINK_SETTING_NOT_LINKABLE``) when it is plain text (type ``string`` with
+    no list of choices, in every piece that declares it: a link hands it a location), is not one the
+    adapter fills in or that carries a credential or is shared by the whole run, was not fixed or
+    hidden by the flow's author, is not filled in by the thread (the dates), and is not already linked
+    from a step of the flow itself (a setting has one source). A setting that no step reads through its
+    environment cannot be wired, and is refused when the plan is compiled (graph_plan.link_setting)."""
+    rows = _flow_steps(flow)
+    declared: list[dict[str, Any]] = []
+    for step in rows:
+        spec = by_id.get(str(step.get("etl_process_id") or ""))
+        properties = ((_piece_view(spec).get("parameters_schema_json") or {}).get("properties") or {}) if spec else {}
+        if name in properties:
+            declared.append(properties[name] if isinstance(properties[name], dict) else {})
+    if not declared:
+        return "GRAPH_LINK_SETTING_UNKNOWN", f"the flow exposes no setting named {name}"
+    refused = {item.lower() for item in _refused_flow_settings() | graph_plan.shared_arguments()}
+    if name.lower() in refused or flow_settings.looks_secret(name):
+        return ("GRAPH_LINK_SETTING_NOT_LINKABLE",
+                f"{name} is filled in by the adapter, shared by the whole run, or carries a credential")
+    if any(prop.get("type") != "string" or flow_settings.choices_of(prop) for prop in declared):
+        return "GRAPH_LINK_SETTING_NOT_LINKABLE", f"{name} is not a plain text setting: only text can be linked"
+    rules = flow.get("settings")
+    if flow_settings.is_fixed(rules, name) or flow_settings.visibility_of(rules, name) == "hidden":
+        return "GRAPH_LINK_SETTING_NOT_LINKABLE", f"the flow's author fixed or hid {name}"
+    if flow_settings.comparable([name]) & flow_settings.comparable(flow_settings.thread_bound_names(flow.get("thread_bindings"))):
+        return "GRAPH_LINK_SETTING_NOT_LINKABLE", f"{name} is filled in by the thread"
+    if any((wire.get("to") or {}).get("setting") == name for step in rows for wire in step.get("wires") or []
+           if isinstance(wire, dict)):
+        return "GRAPH_LINK_SETTING_NOT_LINKABLE", f"the flow already links {name} from one of its own steps"
+    return None
+
+
+def _declared_output_id(
+    key: str, index: int, flows: dict[str, dict[str, Any]], models: dict[str, dict[str, Any]],
+) -> str | None:
+    """The id a node's output ``index`` is declared under now: a model's output id, or for a flow the
+    ``output_id``, ``id`` or ``name`` its entry carries, else ``<step>:<output>`` (as a resume names it)."""
+    if key in models:
+        return str(models[key]["outputs"][index]["id"])
+    declared = flows[key]["outputs"][index]
+    for name in ("output_id", "id", "name"):
+        if isinstance(declared.get(name), str) and declared[name]:
+            return declared[name]
+    return f"{declared['step']}:{declared['output']}"
+
+
+def _graph_edit_problems(
+    body: GraphPlanIn, flows: dict[str, dict[str, Any]], models: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """What is wrong with the plan's edits by themselves (no network): the count, duplicates, an output
+    that is not there, one nothing reads, one the flow has since moved, and an address the catalog rules
+    refuse (the rules of a resume's replacement). The source output's format and the file's readability
+    are judged after the nodes are planned."""
+    problems: list[dict[str, Any]] = []
+    if len(body.edits) > settings.graph_max_edits:
+        problems.append(_graph_problem(
+            "GRAPH_TOO_MANY_EDITS", f"a graph may have at most {settings.graph_max_edits} edits; this one has {len(body.edits)}"))
+    read = {(link.source.node, link.source.output) for link in body.links}
+    seen: set[tuple[str, int]] = set()
+    for index, edit in enumerate(body.edits):
+        where = {"node": edit.node, "edit": index}
+        if (edit.node, edit.output) in seen:
+            problems.append(_graph_problem(
+                "GRAPH_EDIT_DUPLICATE", f"output {edit.output} of node {edit.node} has more than one edit", **where))
+            continue
+        seen.add((edit.node, edit.output))
+        if edit.node in models:
+            outputs = models[edit.node]["outputs"]
+            known = edit.output < len(outputs)
+        elif edit.node in flows:
+            outputs = flows[edit.node].get("outputs") or []
+            known = edit.output < len(outputs) and isinstance(outputs[edit.output], dict) \
+                and type(outputs[edit.output].get("step")) is int and type(outputs[edit.output].get("output")) is int
+        else:
+            outputs, known = [], False
+        if not known:
+            problems.append(_graph_problem(
+                "GRAPH_EDIT_UNKNOWN_OUTPUT",
+                f"node {edit.node} is not in the graph or declares no data output number {edit.output}", **where))
+            continue
+        if (edit.node, edit.output) not in read:
+            problems.append(_graph_problem(
+                "GRAPH_EDIT_UNREAD",
+                "no node reads this output; to review an output inside a flow, split the flow at that step", **where))
+            continue
+        if edit.output_id != _declared_output_id(edit.node, edit.output, flows, models):
+            problems.append(_graph_problem(
+                "GRAPH_EDIT_OUTPUT_MOVED",
+                f"the flow no longer declares this output as {edit.output_id}: the edit was made against another version",
+                **where))
+            continue
+        refused = _replacement_url_problem(edit.url, edit.dataset_id, edit.resource_id)
+        if refused:
+            problems.append(_graph_problem("GRAPH_EDIT_REFUSED", refused, **where))
+    return problems
+
+
 async def _graph_static_problems(
     h, body: GraphPlanIn, by_id: dict[str, dict[str, Any]], flows: dict[str, dict[str, Any]],
     models: dict[str, dict[str, Any]] | None = None,
@@ -3942,6 +4045,19 @@ async def _graph_static_problems(
                 problems.append(_graph_problem(
                     "GRAPH_LINK_INCOMPATIBLE", "only a data output links to an input, not a value or a published record",
                     node=origin.node, link=index))
+        if target.setting is not None:
+            refusal = _flow_setting_link_problem(flows[target.node], by_id, target.setting)
+            if refusal:
+                problems.append(_graph_problem(refusal[0], refusal[1], node=target.node, link=index))
+                continue
+            if (target.node, f"setting:{target.setting}") in sources:
+                problems.append(_graph_problem(
+                    "GRAPH_INPUT_TWO_SOURCES",
+                    f"setting {target.setting} of node {target.node} has more than one source",
+                    node=target.node, link=index))
+            sources.setdefault((target.node, f"setting:{target.setting}"), index)
+            edges.add((origin.node, target.node))
+            continue
         if target.input not in _used_flow_inputs(_flow_steps(flows[target.node])):
             problems.append(_graph_problem(
                 "GRAPH_LINK_UNKNOWN", f"node {target.node}'s flow has no input {target.input}", node=target.node, link=index))
@@ -3961,10 +4077,129 @@ async def _graph_static_problems(
                 "GRAPH_MODEL_ONE_OUTPUT",
                 f"a run files one output of a model; the links from node {key} use outputs "
                 f"{', '.join(map(str, sorted(used)))}", node=key))
+    problems.extend(_graph_edit_problems(body, flows, models))
     ordered = graph_plan.order(list(dict.fromkeys(keys)), edges)
     if ordered is None:
         problems.append(_graph_problem("GRAPH_HAS_LOOP", "the links make a loop: a node cannot wait for itself"))
     return problems, ordered
+
+
+async def _fingerprint_edits(urls: list[str], token: str | None) -> dict[str, dict[str, Any]]:
+    """What ``graph_reuse.edit_fingerprint`` says of each address, read together in the thread pool within
+    ``graph_edit_fingerprint_timeout_seconds`` in all. A read that is late or breaks is unknown (readable,
+    no fingerprint): it does not stop the plan, and the readers of that edit are always run."""
+    unknown = {"status": graph_reuse.EDIT_READABLE, "fingerprint": None, "sha256": None}
+    found = {url: dict(unknown) for url in urls}
+    if not urls:
+        return found
+    unique = list(dict.fromkeys(urls))
+    reads = [asyncio.ensure_future(run_in_threadpool(graph_reuse.edit_fingerprint, url, token)) for url in unique]
+    done, _ = await asyncio.wait(reads, timeout=settings.graph_edit_fingerprint_timeout_seconds)
+    for url, read in zip(unique, reads):
+        if read in done and not read.exception():
+            found[url] = read.result()
+        else:
+            read.cancel()
+    return found
+
+
+_EDIT_FORMATS = frozenset({"json", "csv", "text"})
+
+
+async def _graph_edit_records(
+    body: GraphPlanIn, flows: dict[str, dict[str, Any]], models: dict[str, dict[str, Any]],
+    planned: dict[str, "_PlannedFlow"], token: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The plan's edit records, and what is wrong with the edits now that the nodes are planned: the
+    source output must declare an edit check or have a format that is json, csv or text
+    (``GRAPH_EDIT_UNSUPPORTED``), and the file must be readable with the planner's token
+    (``GRAPH_EDIT_UNREADABLE``, one message whether it is missing or forbidden: nothing is said of
+    whether it exists). A file with no content hash or strong ETag is allowed, and unfingerprinted."""
+    problems: list[dict[str, Any]] = []
+    checks: dict[int, str] = {}
+    for index, edit in enumerate(body.edits):
+        where = {"node": edit.node, "edit": index}
+        if edit.node in models:
+            contract_format = (models[edit.node]["outputs"][edit.output].get("contract") or {}).get("format")
+            check = ""
+        else:
+            declared = flows[edit.node]["outputs"][edit.output]
+            contract = planned[edit.node].checked.outputs.get(declared["step"], {}).get(declared["output"])
+            contract_format = contract.format if contract else None
+            editable = declared.get("editable") if isinstance(declared.get("editable"), dict) else {}
+            check = editable["check"] if editable.get("check") in gather_fetch.EDIT_CHECKS else ""
+        normal = normalize_format(contract_format)
+        if not check and normal not in _EDIT_FORMATS:
+            problems.append(_graph_problem(
+                "GRAPH_EDIT_UNSUPPORTED",
+                "this output can be edited only if its flow declares how an edited copy is checked, or it is "
+                f"json, csv or text (it is {contract_format or 'of no declared format'})", **where))
+            continue
+        checks[index] = check or ("json" if normal == "json" else "")
+    prints = await _fingerprint_edits([body.edits[index].url for index in checks], token)
+    records: list[dict[str, Any]] = []
+    for index, check in checks.items():
+        edit = body.edits[index]
+        read = prints[edit.url]
+        if read["status"] == graph_reuse.EDIT_UNREADABLE:
+            problems.append(_graph_problem(
+                "GRAPH_EDIT_UNREADABLE", "the edited copy cannot be read: upload it again, or remove the edit",
+                node=edit.node, edit=index))
+            continue
+        records.append({
+            "node": edit.node, "output": edit.output, "output_id": edit.output_id, "url": edit.url,
+            "dataset_id": edit.dataset_id, "resource_id": edit.resource_id,
+            **({"recorded_by": edit.recorded_by} if edit.recorded_by else {}),
+            **({"recorded_at": edit.recorded_at} if edit.recorded_at else {}),
+            "check": check, "fingerprint_known": bool(read["fingerprint"]), "fingerprint": read["fingerprint"],
+            **({"expected_sha256": read["sha256"]} if read.get("sha256") else {})})
+    return records, problems
+
+
+async def _describe_edit_origins(
+    h, body: GraphPlanIn, plan_json: dict[str, Any], token: str | None, caller: str,
+) -> None:
+    """Fill in ``original`` and ``stale`` on the plan's edits, in place, from what the server itself holds.
+
+    ``from_run_id`` is the editor's hint of the run the output came from, and is believed only when that
+    is a run of this thread, planned by the caller, whose row for the node holds that output. Then
+    ``original`` is ``{run_id, location}`` and ``stale`` is set when the node's identity now differs from
+    the row's (the edit was made against an older result). Nothing the client sends stands in for either."""
+    graph = plan_json["graph"]
+    thread = graph.get("thread_id")
+    hints = {(edit.node, edit.output): edit.from_run_id for edit in body.edits if edit.from_run_id}
+    if not thread or not hints:
+        return
+    identities: dict[str, str] | None = None
+    for edit in graph["edits"]:
+        run_id = hints.get((edit["node"], edit["output"]))
+        if not run_id:
+            continue
+        try:
+            rows = (await h.execute(graph_reuse.GRAPH_EDIT_ORIGIN, {"run": run_id, "node": edit["node"]}))["adapter_graph_run_node"]
+        except Exception:  # noqa: BLE001 — the hint is only a convenience
+            continue
+        row = rows[0] if rows else None
+        earlier = ((row or {}).get("workflow_run") or {}).get("workflow_plan") or {}
+        if not row or earlier.get("planned_by") != caller or earlier.get("thread_id") != thread:
+            continue
+        declared = graph_reuse.declared_outputs(plan_json, edit["node"])
+        found = [item for item in row.get("outputs_json") or [] if isinstance(item, dict)]
+        place = next((i for i, item in enumerate(declared)
+                      if item.get("output") == edit.get("output_position")
+                      and (edit.get("step") is None or item.get("step") == edit["step"])), None)
+        location = found[place].get("location") if place is not None and place < len(found) else None
+        if not isinstance(location, str) or not location:
+            continue
+        edit["original"] = {"run_id": run_id, "location": location}
+        if identities is None:
+            try:
+                resolved = _validate_plan_args(plan_json, {}, token, require_required=False)
+                identities = await run_in_threadpool(graph_reuse.node_identities, plan_json, resolved, token)
+            except Exception:  # noqa: BLE001 — without identities nothing is said of staleness
+                identities = {}
+        if row.get("identity_hash") and edit["node"] in identities and identities[edit["node"]] != row["identity_hash"]:
+            edit["stale"] = True
 
 
 @app.post("/plans/graph", tags=["Core: Planning"])
@@ -4015,6 +4250,8 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
                         node=link.source.node, link=index))
                     blocked = True
                     continue
+            if link.target.setting is not None:
+                continue  # a setting takes the location as text: there is no contract to fit
             misfit = _link_misfit(contract, rows, specs, link.target.input)
             if misfit:
                 problems.append(_graph_problem(
@@ -4030,6 +4267,11 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
                 h, bearer, caller, nodes[key], flow, registry, by_id, linked=linked, graph=True)
         except HTTPException as error:
             problems.append(_wrapped_node_error(key, error))
+    if problems:
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": problems})
+
+    edit_records, edit_problems = await _graph_edit_records(body, flows, models, planned, bearer)
+    problems.extend(edit_problems)
     if problems:
         raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": problems})
 
@@ -4056,21 +4298,48 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
         parts.append({"key": key, "plan": namespaced, "bindings": flows[key]["thread_bindings"]})
     by_key = {part["key"]: part["plan"] for part in parts}
     links: list[dict[str, Any]] = []
-    for link in body.links:
+    edits = {(edit["node"], edit["output"]): edit for edit in edit_records}
+    compile_problems: list[dict[str, Any]] = []
+    for index, link in enumerate(body.links):
+        edit = edits.get((link.source.node, link.source.output))
         if link.source.node in models:
             # A model is no step: its output is read from the run's model task, which is named here.
-            graph_plan.link_model(by_key[link.target.node], link.target.input, link.source.node)
-            links.append({"from": {"node": link.source.node, "output": link.source.output,
-                                   "task_id": tapis.MODEL_NODE_TASK_ID},
-                          "to": {"node": link.target.node, "input": link.target.input}})
+            source: dict[str, Any] = {"model": link.source.node}
+            shown_from = {"node": link.source.node, "output": link.source.output, "task_id": tapis.MODEL_NODE_TASK_ID}
+        else:
+            declared = flows[link.source.node]["outputs"][link.source.output]
+            source_step = numbers[link.source.node][declared["step"]]
+            source = {"step": source_step, "output": declared["output"]}
+            shown_from = {"node": link.source.node, "output": link.source.output,
+                          "step": source_step, "output_position": declared["output"]}
+        if edit is not None:
+            # What this link reads is the edited copy: the node's output is not what it is wired to.
+            edit.update({"step": source.get("step"), "output_position": source.get("output", link.source.output)})
+            source = {"gather": graph_plan.edit_gather_id(edit["node"], edit["output"]), "gather_output": "result"}
+        target_plan = by_key[link.target.node]
+        if link.target.setting is not None:
+            try:
+                graph_plan.link_setting(target_plan, link.target.node, link.target.setting, source)
+            except graph_plan.LinkError as error:
+                compile_problems.append(_graph_problem(
+                    "GRAPH_LINK_SETTING_NOT_LINKABLE", str(error), node=link.target.node, link=index))
+                continue
+            links.append({"from": shown_from, "to": {"node": link.target.node, "setting": link.target.setting}})
             continue
-        declared = flows[link.source.node]["outputs"][link.source.output]
-        source_step = numbers[link.source.node][declared["step"]]
-        graph_plan.link(by_key[link.target.node], link.target.input, source_step, declared["output"])
-        links.append({"from": {"node": link.source.node, "output": link.source.output,
-                               "step": source_step, "output_position": declared["output"]},
-                      "to": {"node": link.target.node, "input": link.target.input}})
+        if "gather" in source:
+            graph_plan.link_edit(target_plan, link.target.input, source["gather"])
+        elif "model" in source:
+            graph_plan.link_model(target_plan, link.target.input, link.source.node)
+        else:
+            graph_plan.link(target_plan, link.target.input, source["step"], source["output"])
+        links.append({"from": shown_from, "to": {"node": link.target.node, "input": link.target.input}})
+    if compile_problems:
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": compile_problems})
     plan_json = graph_plan.merge(parts)
+    for edit in edit_records:
+        # One gather task per edit, its address a managed argument the server fills in at submit.
+        plan_json["flow"]["collections"].append(graph_plan.edit_collection(edit))
+        plan_json["parameters"].append(graph_plan.edit_parameter(edit))
     try:
         # The model's job arrives at submit; a stand-in proves now that the links to it build.
         stand_in = {"model_task": {"node": next(iter(models)), "job_definition": {"appId": "check", "appVersion": "check"}}} \
@@ -4105,7 +4374,7 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
                               if item["input_id"] in planned[key].bound else {})}
                   for item in by_key[key]["flow"]["inputs"]]
         inputs += [{"input_id": link["to"]["input"], "linked": link["from"]}
-                   for link in links if link["to"]["node"] == key]
+                   for link in links if link["to"]["node"] == key and "input" in link["to"]]
         records.append({
             "key": key, "flow_id": nodes[key].flow_id,
             **({"name": flows[key].get("name") or flows[key].get("label")}
@@ -4120,11 +4389,21 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
             "collections": {item["input"]: item["resources"] for item in node_flow.get("collections") or []},
             "region": nodes[key].region})
     plan_json["graph"] = {
-        "digest": graph_plan.digest(identity, links, defaults), "nodes": records, "links": links,
+        "digest": graph_plan.digest(identity, links, defaults, [
+            {name: edit.get(name) for name in ("node", "output", "output_id", "url", "resource_id", "fingerprint")}
+            for edit in sorted(edit_records, key=lambda item: (item["node"], item["output"]))]),
+        "nodes": records, "links": links,
         "shared_arguments": sorted(graph_plan.shared_arguments()),
-        **({"thread_id": body.thread_id} if body.thread_id else {})}
+        **({"thread_id": body.thread_id} if body.thread_id else {}),
+        **({"edits": edit_records,
+            # An edit another person recorded is fetched with this planner's token: they accept it, by node.
+            "unaccepted": {"edits": [{"node": edit["node"], "output": edit["output"], "recorded_by": edit.get("recorded_by")}
+                                     for edit in edit_records if edit.get("recorded_by") != caller]}}
+           if edit_records else {})}
     plan_json["planned_by"] = caller
     plan_json.update(await _flow_secret_plan(plan_json["steps"], caller))
+    if edit_records:
+        await _describe_edit_origins(h, body, plan_json, bearer, caller)
     shown = {**plan_json["graph"], "problems": []}
     if body.check_only:
         return {"status": "ok", "plan_id": None, "plan_json": plan_json, "graph": shown}
@@ -5373,6 +5652,14 @@ async def _check_graph_submit(h, body: SubmitWorkflowIn, plan_json: dict[str, An
             "code": "GRAPH_CHANGED_SINCE_PLAN", "nodes": changed,
             "message": "the flow, pieces or model outputs of these nodes were changed after the graph was planned; "
                        "plan it again"})
+    if graph.get("edits"):
+        # An edited file is read again with the runner's token: one that changed since it was planned (or
+        # that is gone, or that this token can no longer read) is not the file the submitter was shown.
+        moved = await _changed_graph_edits(graph["edits"], token)
+        if moved:
+            raise HTTPException(409, detail={
+                "code": "GRAPH_EDIT_CHANGED", "edits": moved,
+                "message": "an edited copy was changed or removed after the graph was planned; plan it again"})
     if body.dry_run:
         return
     unaccepted = _unaccepted_flow_settings(plan_json, body.args)
@@ -5390,12 +5677,46 @@ async def _check_graph_submit(h, body: SubmitWorkflowIn, plan_json: dict[str, An
             needed.setdefault(key, {"defaults": {}, "links": []})["defaults"][name] = value
     for item in unaccepted["links"]:
         needed.setdefault(str(item.get("node")), {"defaults": {}, "links": []})["links"].append(item)
+    # An edit another person recorded: their file is fetched with the submitter's token, so the submitter accepts it.
+    for item in (graph.get("unaccepted") or {}).get("edits") or []:
+        needed.setdefault(str(item["node"]), {"defaults": {}, "links": []}).setdefault("edits", []).append(item)
     missing = {key: found for key, found in needed.items() if key not in body.accepted_nodes}
     if missing:
         raise HTTPException(409, detail={
             "code": "GRAPH_SETTINGS_NOT_ACCEPTED", "nodes": missing,
-            "message": "these nodes' flows chose settings for pieces that will run with your token; "
+            "message": "these nodes' flows chose settings for pieces that will run with your token, or an edited "
+                       "file another person bound will be fetched with it; "
                        "send the node in accepted_nodes to use them, or send your own values"})
+
+
+async def _changed_graph_edits(edits: list[dict[str, Any]], token: str | None) -> list[dict[str, Any]]:
+    """The plan's edits whose file is not what it was when planned, as ``{node, output}``: its fingerprint
+    differs (the file was replaced), or the resource can no longer be read. A file that had no fingerprint
+    and has none still is unchanged as far as anyone can tell (its readers run fresh, and the edit task
+    holds no hash to check)."""
+    reads = await _fingerprint_edits([edit["url"] for edit in edits], token)
+    return [{"node": edit["node"], "output": edit["output"]} for edit in edits
+            if reads[edit["url"]]["status"] == graph_reuse.EDIT_UNREADABLE
+            or reads[edit["url"]]["fingerprint"] != edit.get("fingerprint")]
+
+
+def _bind_edit_urls(service_args: dict[str, Any], plan_json: dict[str, Any]) -> None:
+    """Set, in ``service_args``, the address of each edited file the run reads, from the plan's record and
+    from nowhere else. Whatever the caller sent under such a name is dropped first, and the address is
+    checked once more (the catalog rules) before it is set, last. The address is an argument of the run,
+    never part of the pipeline that is registered."""
+    for name in [name for name in service_args if graph_plan.is_edit_argument(name)]:
+        del service_args[name]
+    declared = {parameter.get("name") for parameter in plan_json.get("parameters") or []}
+    for edit in (plan_json.get("graph") or {}).get("edits") or []:
+        argument = graph_plan.edit_url_arg(edit["node"], edit["output"])
+        if argument not in declared:
+            continue  # every node that reads this edit was taken from an earlier run
+        refused = _replacement_url_problem(edit["url"], edit.get("dataset_id"), edit.get("resource_id"))
+        if refused:
+            raise HTTPException(422, detail={
+                "code": "GRAPH_EDIT_REFUSED", "node": edit["node"], "output": edit["output"], "message": refused})
+        service_args[argument] = edit["url"]
 
 
 async def _model_takes_secrets(h, task: dict[str, Any], configuration_id: str) -> bool:
@@ -5723,6 +6044,9 @@ async def submit_workflow(
                 # A flow's output_uri; a graph's node names its own folder (see graph_plan).
                 if name == "output_uri" or parameter.get("run_folder_path"):
                     service_args[name] = f"{flow_staging}/{parameter.get('run_folder_path') or 'outputs'}"
+
+    if isinstance(graph_record, dict):
+        _bind_edit_urls(service_args, plan.get("plan_json") or {})
 
     # The model descriptor is server-generated and intentionally request-local:
     # it is part of this composite run, not mutable plan state.  The adapter
@@ -7058,41 +7382,55 @@ async def cancel_run(run_id: str, request: Request, authorization: str | None = 
 _CKAN_DOWNLOAD = re.compile(r"^/dataset/([^/]+)/resource/([^/]+)/download/([^/]+)$")
 
 
-def _check_replacement_url(url: str, replacement: Any) -> None:
-    """The edited file must be exactly a data-catalog resource download: an https
+_CATALOG_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+def _replacement_url_problem(url: str, dataset_id: str | None, resource_id: str | None) -> str | None:
+    """Why an edited file's address is not accepted (the one rule for a resume's replacement and a
+    graph's edit), or None. The file must be exactly a data-catalog resource download: an https
     address on the catalog's own host (the one host the gather step sends the runner's
     token to), ``/dataset/<dataset>/resource/<resource id>/download/<file>``, with the
-    resource id given and the same as the address's. No query, no fragment: a signed
-    link is not accepted. The path is decoded before it is judged, so ``%2e%2e`` and
-    ``%2f`` are what they would be."""
-    refuse = lambda message: HTTPException(422, detail={  # noqa: E731
-        "code": "FLOW_REPLACEMENT_REFUSED", "message": message})
+    resource id given and the same as the address's, and the dataset the same as ``dataset_id``
+    when it is given and both are of one kind (an id, or a name; a name and an id cannot be
+    compared). No query, no fragment: a signed link is not accepted. The path is decoded before
+    it is judged, so ``%2e%2e`` and ``%2f`` are what they would be."""
     catalog = (settings.flow_collection_catalog_host or "").strip().lower()
     try:
         place = gather_fetch.check_url(url)
     except ValueError as error:
-        raise refuse(f"the edited file's address is not allowed: {error}")
+        return f"the edited file's address is not allowed: {error}"
     if place["scheme"] != "https" or not catalog or place["host"] != catalog:
-        raise refuse("the edited file must be uploaded to the data catalog, and given by its catalog address")
+        return "the edited file must be uploaded to the data catalog, and given by its catalog address"
     if "?" in url or "#" in url or "?" in place["target"]:
-        raise refuse("the edited file's address may not carry a query or a fragment")
-    for name in ("dataset_id", "resource_id"):
-        value = getattr(replacement, name)
+        return "the edited file's address may not carry a query or a fragment"
+    for name, value in (("dataset_id", dataset_id), ("resource_id", resource_id)):
         if value is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}", value):
-            raise refuse(f"{name} is not a catalog id")
-    if not replacement.resource_id:
-        raise refuse("resource_id is required: it is the resource at the address")
+            return f"{name} is not a catalog id"
+    if not resource_id:
+        return "resource_id is required: it is the resource at the address"
     if re.search(r"%(2f|5c|2e|00)", place["target"], re.IGNORECASE):
         # An encoded slash, backslash, dot or NUL has no place in a catalog file address.
-        raise refuse("the edited file's address must be a catalog resource download: "
-                     "/dataset/<dataset>/resource/<resource id>/download/<file>")
+        return ("the edited file's address must be a catalog resource download: "
+                "/dataset/<dataset>/resource/<resource id>/download/<file>")
     decoded = urllib.parse.unquote(place["target"])
     found = _CKAN_DOWNLOAD.match(decoded)
     if not found or any(part in (".", "..") for part in found.groups()) or "\\" in decoded:
-        raise refuse("the edited file's address must be a catalog resource download: "
-                     "/dataset/<dataset>/resource/<resource id>/download/<file>")
-    if found.group(2) != replacement.resource_id:
-        raise refuse("resource_id is not the resource at that address")
+        return ("the edited file's address must be a catalog resource download: "
+                "/dataset/<dataset>/resource/<resource id>/download/<file>")
+    if found.group(2) != resource_id:
+        return "resource_id is not the resource at that address"
+    if dataset_id is not None and bool(_CATALOG_UUID.match(dataset_id)) == bool(_CATALOG_UUID.match(found.group(1))) \
+            and found.group(1).lower() != dataset_id.lower():
+        return "dataset_id is not the dataset at that address"
+    return None
+
+
+def _check_replacement_url(url: str, replacement: Any) -> None:
+    """Refuse (``FLOW_REPLACEMENT_REFUSED``) a resume's edited file whose address is not accepted
+    (``_replacement_url_problem``)."""
+    problem = _replacement_url_problem(url, replacement.dataset_id, replacement.resource_id)
+    if problem:
+        raise HTTPException(422, detail={"code": "FLOW_REPLACEMENT_REFUSED", "message": problem})
 
 
 @app.post("/runs/{run_id}/resume", tags=["Core: Runs"])

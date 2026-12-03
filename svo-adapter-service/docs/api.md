@@ -497,7 +497,9 @@ an input of one node read an output of another.
   flow. A linked input is not bound to a data object (binding one too is
   `GRAPH_INPUT_TWO_SOURCES`) and declares no argument.
 - A link is checked with the comparison a flow's own link gets: the contract of the source
-  piece's output against the contract of each piece input the flow input feeds.
+  piece's output against the contract of each piece input the flow input feeds. `to` names an
+  input (`{"node", "input"}`) or, instead, a setting of the target flow (`{"node", "setting"}`; exactly
+  one of the two): see "A link into a setting".
 - Nodes are planned in an order they can run in. Steps are numbered across the graph (the first
   node's 1..n, the next node's n+1..); each step keeps its `node_key` and `node_step` (its
   number in its own flow), and its Tapis task is `n<key>__step-<n>-<type>`. A node's gather tasks
@@ -531,9 +533,33 @@ Everything wrong is reported together: `422 {"code": "GRAPH_DOES_NOT_CHECK_OUT",
 pausing is enabled), `GRAPH_TOO_LARGE` (more steps than `SVO_ADAPTER_GRAPH_MAX_STEPS`, default
 48), `GRAPH_LINK_UNKNOWN` (a node, an output or an input that is not there),
 `GRAPH_LINK_INCOMPATIBLE` (with the reason), `GRAPH_INPUT_TWO_SOURCES`, `GRAPH_HAS_LOOP`,
-`GRAPH_SHARED_SETTING_CONFLICT` (`name`, `nodes`), `GRAPH_DOES_NOT_BUILD`. A refusal made while planning one node (for example
+`GRAPH_SHARED_SETTING_CONFLICT` (`name`, `nodes`), `GRAPH_DOES_NOT_BUILD`, `GRAPH_LINK_SETTING_UNKNOWN` and
+`GRAPH_LINK_SETTING_NOT_LINKABLE` (see "A link into a setting"), and the edit codes (see "Editing an
+output"). A refusal made while planning one node (for example
 `FLOW_INPUT_NOT_BOUND`) is reported with its own code, the `node`, and the rest of it under
 `detail`.
+
+**A link into a setting.** `"to": {"node": "b", "setting": "lexicon_uri"}` makes a setting of the target
+flow read the location of the source's output (the way a flow's own `{"to": {"setting": ...}, "from":
+{"step", "output"}}` link does) instead of a value. The setting must be one a piece of the target flow
+declares in its `parameters_schema_json` (`GRAPH_LINK_SETTING_UNKNOWN`, `422` problem with `node` and `link`)
+and be linkable (`GRAPH_LINK_SETTING_NOT_LINKABLE`). The rule is: plain text (`type: "string"`, no `enum` or
+`oneOf`, in every piece that declares it, since a link hands it a location); not an argument the adapter fills
+in, one shared by the whole run (`graph.shared_arguments`) or one whose name looks like a credential; not
+fixed or hidden by the flow's author; not one the thread fills in (the dates); not already linked from a step
+of the flow itself; and read by at least one step through its task environment (`env_from_args`) and by none
+only as an app argument, a time limit or a file input, which a link cannot replace. The source must be a
+declared data output, as for an input link. A setting has one source (`GRAPH_INPUT_TWO_SOURCES`). The link
+is shown as `{"from": {...}, "to": {"node", "setting"}}`.
+
+At compile, every step of the target node that takes the setting gets a setting wire from the source's
+output (or from the model, or from an edit's gather), and waits for the source step. The setting's
+argument (`n<key>__<setting>`) becomes managed (`managed_source: "graph_link"`, not required, with no
+default), so a submit that sends it is `422 FLOW_ARGUMENT_FIXED`, and each wire is recorded in the
+node's `settings.links` (`{"step", "setting", "from", "node"}`), so the submitter accepts it by node
+(`GRAPH_SETTINGS_NOT_ACCEPTED`) like a flow's own linked settings. The digest covers where a link
+ends. A node's identity holds, for such a link, an `upstream` entry with `setting` in place of `input`.
+When the source is reused, the setting reads the reused argument `n<source>__reused_<i>`.
 
 **A model node** (phase 2a) puts a plain model in the graph as the source of links:
 
@@ -732,6 +758,104 @@ shows the node as `reused` with `reused_from` and its outputs. If every node wou
 `409 GRAPH_NOTHING_TO_RUN` (with `reused_from: {node: run_id}`): look at that run, or name a node in
 `force_fresh`.
 
+### Editing an output
+
+Design: `docs/design/2026-12-03-thread-model-graphs.md`, section 5. An edit is a file in the data catalog
+(an upload) that stands in for one output of one node: every link from that output reads the file, and
+the node that made the output still runs, or is reused, as it did. It is how a person reviews a result
+inside a graph: edit it, then run again, and only what reads the edit is run again.
+
+`POST /plans/graph` takes `edits` beside `nodes` and `links` (at most `SVO_ADAPTER_GRAPH_MAX_EDITS`,
+default 8, one per node and output):
+
+```json
+{"edits": [{"node": "a", "output": 0, "output_id": "draft",
+            "url": "https://<catalog>/dataset/<dataset>/resource/<resource>/download/<file>",
+            "dataset_id": "<dataset>", "resource_id": "<resource>", "from_run_id": "<graph run id>",
+            "recorded_by": "<who>", "recorded_at": "<when>"}]}
+```
+
+`output` is the index of the node's declared output (as in a link's `from.output`) and `output_id` the id
+the flow declares for it now (the entry's `output_id`, `id` or `name`, else `<step>:<output>`; a model
+node's output id). `from_run_id`, `recorded_by` and `recorded_at` are advisory: `recorded_by` and
+`recorded_at` are what the Ensemble Manager stamped and are shown and asked about, never used to decide
+who may do anything; `from_run_id` only looks up `original` (below). Other fields are ignored.
+
+Plan problems (all reported together, each with `node` and `edit`, the index in `edits`):
+
+| Code | When |
+|---|---|
+| `GRAPH_EDIT_UNKNOWN_OUTPUT` | the node is not in the graph, or declares no data output with that index (a value or a published record is not a file) |
+| `GRAPH_EDIT_UNREAD` | no link reads that output: "no node reads this output; to review an output inside a flow, split the flow at that step". A model node's output may be edited only if it is the linked one |
+| `GRAPH_EDIT_DUPLICATE` | a second edit of the same node and output |
+| `GRAPH_TOO_MANY_EDITS` | more than `graph_max_edits` |
+| `GRAPH_EDIT_OUTPUT_MOVED` | `output_id` is not what the flow declares at that index now |
+| `GRAPH_EDIT_REFUSED` | the address fails the catalog rules of a resume's replacement, with the same messages: an https address on the catalog host, `/dataset/<dataset>/resource/<resource>/download/<file>`, no query or fragment, `resource_id` given and the one in the address, and now `dataset_id`, when given, the dataset in the address (compared when both are ids or both are names). The same tightening applies to `POST /runs/{id}/resume` |
+| `GRAPH_EDIT_UNSUPPORTED` | the output declares no `editable.check` and its contract format does not normalise to `json`, `csv` or `text` |
+| `GRAPH_EDIT_UNREADABLE` | the catalog answers 401, 403 or 404 to the planner's token: one message for all, which does not say whether the file exists |
+
+The file is fingerprinted at plan with the planner's token, in the thread pool, all together within
+`SVO_ADAPTER_GRAPH_EDIT_FINGERPRINT_TIMEOUT_SECONDS` (default 20; a late or failed read is unknown, not a
+refusal). Only a content `hash` the catalog records for the resource, or a strong ETag, is a fingerprint
+(a modification time or a weak ETag is not): `fingerprint_known` says which. A file with none is
+allowed, but its readers' identities are `incomplete` (they always run).
+
+`graph.edits` (and `plan_json.graph.edits`) carries, per edit: `{node, output, output_id, url, dataset_id,
+resource_id, recorded_by?, recorded_at?, check, fingerprint_known, fingerprint, expected_sha256?, step,
+output_position, original?, stale?}`. `check` is the edit's own check or `json` for a json output ("" for
+csv or text). `step` and `output_position` say which output of the compiled plan it replaces (`step` is
+null for a model node). `original` is `{run_id, location}`, set only when `from_run_id` is a graph run
+of this thread, planned by the caller, whose row for that node holds a location for that output (the
+server's record; nothing the client sends as `original` is read), and `stale: true` when the node's
+identity now differs from the identity on that row (the edit was made against an older result).
+`graph.unaccepted` is `{"edits": [{node, output, recorded_by}]}`: an edit whose `recorded_by` is not the
+planner (or is missing) is fetched with the planner's token, so the submitter accepts it by node, naming
+the **source** node in `accepted_nodes` (`409 GRAPH_SETTINGS_NOT_ACCEPTED`, the node's entry gaining
+`edits`).
+
+**Compile.** Each edit adds one collection to `plan_json.flow.collections`: `{"input": "edit", "gather":
+"n<key>__edit-<output>", "node": <source key>, "single": true, "max_bytes": SVO_ADAPTER_FLOW_EDIT_MAX_BYTES,
+"check", "url_arg": "n<key>__edit_<output>_url", "expected_sha256"?}`, built into a gather task like a
+resume's edit task, with the node outcome protocol on. Every link from that output, to an input or to a
+setting, reads `{"gather": <id>, "gather_output": "result"}`, so its reader waits for the gather and no
+longer for the source step. The source node's steps are unchanged, and a source whose only readers read
+the edit is still reusable.
+
+**The address is a managed argument.** `n<key>__edit_<output>_url` is declared in `plan_json.parameters`
+(`managed: true`, `managed_source: "edit"`, not required, **no default**): the file's address is never in
+the registered pipeline. A submit that sends it is `422 FLOW_ARGUMENT_FIXED`; before the run's arguments are
+validated the server also drops any value under a name of that form, re-checks the stored address with the
+rules above (`422 GRAPH_EDIT_REFUSED` if it fails), and sets it last from the plan. The address is among the
+run's arguments, which the run's owner can see.
+
+**The edit task** fetches the file with the runner's token (to the catalog host only, as every gather does),
+checks it (`check`), stores it in the run folder and reports `{"result": <location>, "sha256", "bytes"}` on its
+report line. When the plan recorded a content hash that is a sha256, a fetched file with another is refused.
+A failure is an `error` outcome (exit 0, its readers are skipped) whose message is `the edited copy was
+refused: <reason>` and holds no address, file name, dataset, host or token.
+
+**At submit** every edit is fingerprinted again with the submitter's token: a different fingerprint, or a
+resource that can no longer be read, is `409 GRAPH_EDIT_CHANGED` (`{"edits": [{node, output}]}`; plan the
+graph again). The digest covers each edit's node, output, output id, address, resource id and fingerprint
+(not who recorded it), so a changed edit also needs a new plan.
+
+**Identity.** In a reader's identity, the `upstream` entry for a link from an edited output is
+`edit:<fingerprint>` in place of the source node's identity; no fingerprint makes the reader
+`incomplete`. The source's identity is unchanged, so a run after an edit takes the source and every
+sibling from the earlier run and runs only the readers; changing the file changes only their identities,
+and taking the edit away makes a reader's earlier unedited result a match again. "All sources reused" no
+longer applies to an edited link. When every reader of an edit is itself reused, the edit's gather task and
+address argument are left out of the run's pipeline.
+
+**The run view.** A node's `steps` gain, under the **source** node, `{"step": "edit:<output index>",
+"name", "task_id": "n<key>__edit-<i>", "depends_on": [], "status", "message"}` (not counted in the source
+node's own status; the steps that read the edit list `edit:<i>` in `depends_on`; shown for a reused source
+too, unless every reader was reused). The edited output gains `edited: {recorded_by, recorded_at,
+dataset_id, resource_id, url, sha256?, original_location}`: `sha256` is the hash the edit task reported once
+it ran, and `original_location` where this run's own copy of the output is (taken from the run, written to
+the node's row with the other outputs; the earlier run's rows are never touched). A failed edit step fails
+the run, with `node <key>: edit of output <i>: <message>`, since its readers were skipped.
+
 ### A flow that pauses for an edit
 
 Design: `docs/design/2026-11-20-flow-pause-for-edit.md`. Off unless
@@ -774,7 +898,8 @@ organisation they chose). Refusals: 401 no token; 403 `RUN_RESUME_FORBIDDEN` (th
 submitter only, not a cancel admin); 409 `RUN_NOT_AWAITING_EDIT`; 422
 `FLOW_REPLACEMENT_NOT_EDITABLE` (the one key of the paused step, one entry);
 422 `FLOW_REPLACEMENT_REFUSED` (not exactly `https://<catalog host>/dataset/<d>/resource/<resource_id>/download/<file>`;
-`resource_id` is required and must match; no query, fragment, or encoded `/`, `\`, `.`); the
+`resource_id` is required and must match, and so must `dataset_id` when given (when both it and the
+address's dataset are ids, or both names); no query, fragment, or encoded `/`, `\`, `.`); the
 address reaches the gather task as the run argument `resume_edit_url`, never in the pipeline;
 409 `FLOW_RESUME_VALUE_REFUSED` (a value segment 1 printed is not an allowed location or looks
 like a credential); 409 `FLOW_RESUME_ARGUMENT_CLASH`; a flow that pauses may not have a setting

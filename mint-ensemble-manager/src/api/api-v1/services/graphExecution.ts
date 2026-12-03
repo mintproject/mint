@@ -51,26 +51,60 @@ const DEFAULT_MAX_MINUTES = 60;
 
 export type GraphNodeKind = "flow" | "model";
 
+export type ReusePolicy = "if_identical" | "always_rerun";
+
+const REUSE_POLICIES: ReusePolicy[] = ["if_identical", "always_rerun"];
+
 export interface GraphNode {
     key: string;
     /** The thread model's configuration id. */
     model_id: string;
     /** What the node is. A snapshot saved before models could be nodes has none: a flow. */
     kind?: GraphNodeKind;
+    /** Absent: the adapter's default for the node (always_rerun when it calls with a secret). */
+    reuse_policy?: ReusePolicy;
 }
 
+/** A link ends at one of the target flow's inputs or one of its (linkable) settings. */
 export interface GraphLink {
     from: { node: string; output: number };
-    to: { node: string; input: string };
+    to: { node: string; input?: string; setting?: string };
+}
+
+/**
+ * A copy of a node's output the user bound in place of what the node made. The links that
+ * read `(node, output)` read this file instead. `recorded_by` and `recorded_at` are the
+ * server's stamps: whoever saved the edit, and when.
+ */
+export interface GraphEdit {
+    node: string;
+    output: number;
+    output_id: string;
+    url: string;
+    dataset_id: string;
+    resource_id: string;
+    from_run_id?: string;
+    recorded_by?: string;
+    recorded_at?: string;
 }
 
 /** What `thread.graph_json` holds. */
 export interface GraphSnapshot {
     nodes: GraphNode[];
     links: GraphLink[];
+    /** Absent on a snapshot saved before edits existed: none. */
+    edits?: GraphEdit[];
     updated_by: string;
     updated_at: string;
 }
+
+/** The parts of an edit a change after planning must not slip past. */
+export type PlannedEdit = Pick<GraphEdit, "node" | "output" | "output_id" | "url" | "resource_id">;
+
+/** The most edits a graph holds, and the largest a PUT body may be. */
+const MAX_EDITS = 8;
+const MAX_GRAPH_BODY_BYTES = 64 * 1024;
+const MAX_EDIT_FIELD = 2048;
 
 /** What the plan id carries for a graph. Small: the plan id is an indexed column. */
 export interface GraphPlan {
@@ -81,6 +115,8 @@ export interface GraphPlan {
     nodes: GraphNode[];
     /** The links as planned, to refuse a submit after the saved graph has changed. */
     links: GraphLink[];
+    /** The edits as planned, for the same. Absent on a plan made before edits existed: none. */
+    edits?: PlannedEdit[];
     /** The model node and the declared output its links take, when the graph has one. */
     model?: { key: string; output_name: string };
     /**
@@ -145,6 +181,20 @@ export interface ReusedFrom {
     run_id: string;
     node_key: string;
     completed_at: string;
+    /** "identical" or "policy": why the earlier result was taken. */
+    reason?: string;
+    /** How old the earlier result was when the adapter reported it. */
+    age_seconds?: number;
+}
+
+/** What the adapter says about an edited output: whose copy it is and which file. */
+export interface EditedOutput {
+    recorded_by?: string;
+    recorded_at?: string;
+    dataset_id?: string;
+    resource_id?: string;
+    url?: string;
+    sha256?: string;
 }
 
 /** One node of a graph run as the record keeps it. */
@@ -204,9 +254,90 @@ function problem(status: number, message: string, code: string, details?: unknow
     return new UnifiedExecutionError(status, message, code, details);
 }
 
-/** The body of a PUT: nodes and links, checked for shape only. The adapter checks the rest. */
-export function readGraphBody(body: unknown): { nodes: GraphNode[]; links: GraphLink[] } {
-    const value = body as { nodes?: unknown; links?: unknown } | null | undefined;
+const isString = (value: unknown): value is string => typeof value === "string" && value !== "";
+
+/** One link: from {node, output: index} to {node, input} or {node, setting}, exactly one of the two. */
+function readLink(raw: unknown): GraphLink {
+    const link = raw as GraphLink | null;
+    const to = link?.to as { node?: unknown; input?: unknown; setting?: unknown } | undefined;
+    const input = to?.input ?? undefined;
+    const setting = to?.setting ?? undefined;
+    if (
+        typeof link?.from?.node !== "string" ||
+        !Number.isInteger(link.from.output) ||
+        typeof to?.node !== "string" ||
+        (input === undefined) === (setting === undefined) ||
+        (input !== undefined && !isString(input)) ||
+        (setting !== undefined && !isString(setting))
+    ) {
+        throw problem(
+            422,
+            "a link goes from {node, output: index} to {node, input: id} or {node, setting: name}, one of the two",
+            "GRAPH_LINK_INVALID"
+        );
+    }
+    return {
+        from: { node: link.from.node, output: link.from.output },
+        to: {
+            node: to.node,
+            ...(input === undefined ? { setting: setting as string } : { input: input as string })
+        }
+    };
+}
+
+/**
+ * One edit, checked for shape. A stamp is kept only when it is a string: a PUT overwrites
+ * the stamps of every edit it saves, so a client's own never survive; a saved snapshot's are read.
+ */
+function readEdit(raw: unknown, keys: Set<string>): GraphEdit {
+    const edit = raw as Record<string, unknown> | null;
+    const bad = (message: string) =>
+        problem(422, message, "GRAPH_EDIT_INVALID", {
+            node: typeof edit?.node === "string" ? edit.node : null,
+            output: typeof edit?.output === "number" ? edit.output : null
+        });
+    if (!edit || typeof edit !== "object") throw bad("an edit is an object");
+    if (!isString(edit.node) || !keys.has(edit.node)) {
+        throw bad("an edit names a node of the graph");
+    }
+    if (!Number.isInteger(edit.output) || (edit.output as number) < 0) {
+        throw bad("an edit names the output by its index, a non-negative integer");
+    }
+    for (const field of ["output_id", "url", "dataset_id", "resource_id"] as const) {
+        const value = edit[field];
+        if (!isString(value) || value.length > MAX_EDIT_FIELD) {
+            throw bad(`an edit needs ${field}, a non-empty string`);
+        }
+    }
+    if (
+        edit.from_run_id !== undefined &&
+        (!isString(edit.from_run_id) || edit.from_run_id.length > MAX_EDIT_FIELD)
+    ) {
+        throw bad("from_run_id is a run id");
+    }
+    return {
+        node: edit.node,
+        output: edit.output as number,
+        output_id: edit.output_id as string,
+        url: edit.url as string,
+        dataset_id: edit.dataset_id as string,
+        resource_id: edit.resource_id as string,
+        ...(edit.from_run_id === undefined ? {} : { from_run_id: edit.from_run_id as string }),
+        ...(typeof edit.recorded_by === "string" ? { recorded_by: edit.recorded_by } : {}),
+        ...(typeof edit.recorded_at === "string" ? { recorded_at: edit.recorded_at } : {})
+    };
+}
+
+/**
+ * The body of a PUT, or a saved snapshot: nodes, links and edits, checked for shape only.
+ * The adapter checks the rest. A snapshot saved before edits existed has none.
+ */
+export function readGraphBody(body: unknown): {
+    nodes: GraphNode[];
+    links: GraphLink[];
+    edits: GraphEdit[];
+} {
+    const value = body as { nodes?: unknown; links?: unknown; edits?: unknown } | null | undefined;
     if (!value || !Array.isArray(value.nodes) || !value.nodes.length) {
         throw problem(422, "a graph needs at least one node", "GRAPH_INVALID");
     }
@@ -214,7 +345,12 @@ export function readGraphBody(body: unknown): { nodes: GraphNode[]; links: Graph
     const keys = new Set<string>();
     const models = new Set<string>();
     for (const raw of value.nodes) {
-        const node = raw as { key?: unknown; model_id?: unknown; kind?: unknown } | null;
+        const node = raw as {
+            key?: unknown;
+            model_id?: unknown;
+            kind?: unknown;
+            reuse_policy?: unknown;
+        } | null;
         if (typeof node?.key !== "string" || !NODE_KEY.test(node.key)) {
             throw problem(
                 422,
@@ -234,6 +370,17 @@ export function readGraphBody(body: unknown): { nodes: GraphNode[]; links: Graph
                 kind: node.kind
             });
         }
+        if (
+            node.reuse_policy !== undefined &&
+            !REUSE_POLICIES.includes(node.reuse_policy as ReusePolicy)
+        ) {
+            throw problem(
+                422,
+                'a node\'s reuse_policy is "if_identical" or "always_rerun"',
+                "GRAPH_REUSE_POLICY_INVALID",
+                { key: node.key, reuse_policy: node.reuse_policy }
+            );
+        }
         if (keys.has(node.key)) {
             throw problem(422, `node key ${node.key} is used twice`, "GRAPH_INVALID", {
                 key: node.key
@@ -252,30 +399,62 @@ export function readGraphBody(body: unknown): { nodes: GraphNode[]; links: Graph
         nodes.push({
             key: node.key,
             model_id: node.model_id,
-            ...(node.kind ? { kind: node.kind as GraphNodeKind } : {})
+            ...(node.kind ? { kind: node.kind as GraphNodeKind } : {}),
+            ...(node.reuse_policy ? { reuse_policy: node.reuse_policy as ReusePolicy } : {})
         });
     }
-    const links: GraphLink[] = [];
-    for (const raw of Array.isArray(value.links) ? value.links : []) {
-        const link = raw as GraphLink | null;
-        if (
-            typeof link?.from?.node !== "string" ||
-            !Number.isInteger(link.from.output) ||
-            typeof link.to?.node !== "string" ||
-            typeof link.to.input !== "string"
-        ) {
-            throw problem(
-                422,
-                "a link goes from {node, output: index} to {node, input: id}",
-                "GRAPH_INVALID"
-            );
+    const links = (Array.isArray(value.links) ? value.links : []).map(readLink);
+    if (value.edits !== undefined && value.edits !== null && !Array.isArray(value.edits)) {
+        throw problem(422, "edits is a list", "GRAPH_EDIT_INVALID");
+    }
+    const listed = (value.edits as unknown[] | undefined | null) || [];
+    if (listed.length > MAX_EDITS) {
+        throw problem(422, `a graph holds ${MAX_EDITS} edits at most`, "GRAPH_EDIT_INVALID", {
+            max: MAX_EDITS
+        });
+    }
+    const edits = listed.map((raw) => readEdit(raw, keys));
+    const seen = new Set<string>();
+    for (const edit of edits) {
+        const id = `${edit.node}.${edit.output}`;
+        if (seen.has(id)) {
+            throw problem(422, "an output has one edit at most", "GRAPH_EDIT_INVALID", {
+                node: edit.node,
+                output: edit.output
+            });
         }
-        links.push({
-            from: { node: link.from.node, output: link.from.output },
-            to: { node: link.to.node, input: link.to.input }
-        });
+        seen.add(id);
     }
-    return { nodes, links };
+    return { nodes, links, edits };
+}
+
+/**
+ * Stamp each edit of a PUT with who saved it and when. An edit unchanged from the saved
+ * snapshot (same node, output, output id, file) keeps its saved stamps; a new or changed one
+ * is stamped from the caller. Whatever stamps the client sent are ignored.
+ */
+function stampEdits(edits: GraphEdit[], previous: GraphEdit[], caller: string): GraphEdit[] {
+    const now = new Date().toISOString();
+    return edits.map((edit) => {
+        const bare: GraphEdit = { ...edit };
+        delete bare.recorded_by;
+        delete bare.recorded_at;
+        const before = previous.find(
+            (other) => other.node === edit.node && other.output === edit.output
+        );
+        const unchanged =
+            before &&
+            before.output_id === edit.output_id &&
+            before.url === edit.url &&
+            before.resource_id === edit.resource_id &&
+            isString(before.recorded_by) &&
+            isString(before.recorded_at);
+        return {
+            ...bare,
+            recorded_by: unchanged ? (before.recorded_by as string) : caller,
+            recorded_at: unchanged ? (before.recorded_at as string) : now
+        };
+    });
 }
 
 interface NodeContext {
@@ -402,7 +581,7 @@ function checkModelNode(
             422,
             `node ${key} is a plain model; it can only feed other nodes`,
             "GRAPH_MODEL_LINK_TARGET",
-            { node: key, input: fed.to.input }
+            { node: key, input: fed.to.input ?? null, setting: fed.to.setting ?? null }
         );
     }
     const outputs = [
@@ -440,12 +619,20 @@ async function bindNodes(
                 node,
                 kind,
                 context,
-                request: { key: node.key, kind: "model", configuration_id: node.model_id }
+                request: {
+                    key: node.key,
+                    kind: "model",
+                    configuration_id: node.model_id,
+                    ...(node.reuse_policy ? { reuse_policy: node.reuse_policy } : {})
+                }
             });
             continue;
         }
+        // Only a linked input is left out; a linked setting is no dataset.
         const fed = new Set(
-            links.filter((link) => link.to.node === node.key).map((link) => link.to.input)
+            links
+                .filter((link) => link.to.node === node.key && link.to.input !== undefined)
+                .map((link) => link.to.input as string)
         );
         const { inputs, collections, region } = await bindFlowInputs(deps, context, authorization, {
             skip: fed,
@@ -459,6 +646,7 @@ async function bindNodes(
                 key: node.key,
                 kind: "flow",
                 flow_id: node.model_id,
+                ...(node.reuse_policy ? { reuse_policy: node.reuse_policy } : {}),
                 inputs,
                 ...(Object.keys(collections).length ? { collections } : {}),
                 ...(region ? { region } : {})
@@ -466,6 +654,17 @@ async function bindNodes(
         });
     }
     return bound;
+}
+
+/** The parts of an edit a plan freezes. */
+function plannedEdit(edit: GraphEdit): PlannedEdit {
+    return {
+        node: edit.node,
+        output: edit.output,
+        output_id: edit.output_id,
+        url: edit.url,
+        resource_id: edit.resource_id
+    };
 }
 
 function requireAuthorization(authorization: string | undefined, what: string): string {
@@ -481,9 +680,11 @@ export async function getGraph(
     threadId: string,
     authorization: string | undefined
 ): Promise<{ graph: GraphSnapshot | null }> {
-    return {
-        graph: await deps.graphs.read(threadId, requireAuthorization(authorization, "read a graph"))
-    };
+    const graph = await deps.graphs.read(
+        threadId,
+        requireAuthorization(authorization, "read a graph")
+    );
+    return { graph: graph && { ...graph, edits: Array.isArray(graph.edits) ? graph.edits : [] } };
 }
 
 /**
@@ -499,10 +700,37 @@ export async function saveGraph(
     authorization: string | undefined
 ): Promise<{ graph: GraphSnapshot }> {
     const token = requireAuthorization(authorization, "save a graph");
-    const { nodes, links } = readGraphBody(body);
+    if (Buffer.byteLength(JSON.stringify(body ?? null)) > MAX_GRAPH_BODY_BYTES) {
+        throw problem(
+            413,
+            `a graph is ${MAX_GRAPH_BODY_BYTES / 1024} KB at most`,
+            "GRAPH_TOO_LARGE"
+        );
+    }
+    const { nodes, links, edits: sent } = readGraphBody(body);
+    const base = (body as { base_updated_at?: unknown }).base_updated_at;
+    if (base !== undefined && (typeof base !== "string" || Number.isNaN(Date.parse(base)))) {
+        throw problem(422, "base_updated_at is a timestamp", "GRAPH_INVALID");
+    }
     // A graph may be saved before every dataset is bound: the adapter checks the links.
     const read = await readNodes(deps, threadId, nodes, token, "write");
     checkModelNode(read, links);
+    const caller = read[0].context.caller as string;
+    const previous = await deps.graphs.read(threadId, token);
+    // The graph was saved by someone else since the caller loaded it: theirs is not overwritten unseen.
+    if (
+        typeof base === "string" &&
+        previous?.updated_at &&
+        Date.parse(previous.updated_at) > Date.parse(base)
+    ) {
+        throw problem(
+            409,
+            "the thread's graph was saved by someone else since you loaded it; reload it",
+            "GRAPH_STALE",
+            { updated_at: previous.updated_at, updated_by: previous.updated_by }
+        );
+    }
+    const edits = stampEdits(sent, Array.isArray(previous?.edits) ? previous.edits : [], caller);
     const bound = await bindNodes(deps, read, links, token, true);
     await deps.adapterRequest(
         "/plans/graph",
@@ -513,7 +741,8 @@ export async function saveGraph(
                 thread_id: threadId,
                 check_only: true,
                 nodes: bound.map((entry) => entry.request),
-                links
+                links,
+                ...(edits.length ? { edits } : {})
             }
         },
         token
@@ -521,7 +750,8 @@ export async function saveGraph(
     const snapshot: GraphSnapshot = {
         nodes: read.map(({ node, kind }) => ({ ...node, kind })),
         links,
-        updated_by: bound[0].context.caller as string,
+        edits,
+        updated_by: caller,
         updated_at: new Date().toISOString()
     };
     await deps.graphs.write(threadId, snapshot, token);
@@ -632,6 +862,73 @@ interface AdapterGraphPlanNode {
     /** A model node: the declared outputs (ids and labels) and the one its links take. */
     outputs?: unknown;
     output_index?: unknown;
+    /** {policy, default, reasons}: the reuse policy in force and what the default came from. */
+    reuse?: unknown;
+    /** What the planner must accept for this node: the adapter's lists. */
+    unaccepted?: unknown;
+}
+
+/** One thing a node sends to an outside service, as the adapter lists it. */
+interface SendsData {
+    service?: unknown;
+    what?: unknown;
+    step?: unknown;
+}
+
+/** An edit that another user bound, which the planner must accept for the node it sits under. */
+interface ForeignEdit {
+    node?: unknown;
+    output?: unknown;
+    recorded_by?: unknown;
+}
+
+const listOf = <T>(value: unknown): T[] => (Array.isArray(value) ? (value as T[]) : []);
+
+/** A field of the adapter's graph block, wherever the response carries it. */
+function graphField(planned: AdapterResponse, name: string): unknown {
+    return (
+        (planned?.graph as Record<string, unknown> | undefined)?.[name] ??
+        (planned?.plan_json?.graph as Record<string, unknown> | undefined)?.[name]
+    );
+}
+
+/** The node's reuse block as the adapter gives it: {policy, default, reasons}. */
+function readReuse(raw: unknown) {
+    const reuse = raw as { policy?: unknown; default?: unknown; reasons?: unknown } | null;
+    if (!reuse || typeof reuse !== "object") return undefined;
+    return {
+        policy: reuse.policy ?? null,
+        default: reuse.default ?? null,
+        reasons: listOf<unknown>(reuse.reasons)
+    };
+}
+
+/**
+ * What a node's acceptance block lists beside its defaults and links: what it sends to an
+ * outside service, and edits another user bound. The adapter's per-node `unaccepted` lists
+ * decide (a reused node has none); an adapter that gives none leaves the whole lists.
+ */
+function acceptanceExtras(
+    key: string,
+    adapterNode: AdapterGraphPlanNode | undefined,
+    sendsData: (SendsData & { node?: unknown })[],
+    edits: ForeignEdit[],
+    plannedBy: string
+) {
+    const unaccepted = adapterNode?.unaccepted as
+        { sends_data?: unknown; edits?: unknown } | null | undefined;
+    return {
+        sends_data: Array.isArray(unaccepted?.sends_data)
+            ? unaccepted.sends_data
+            : sendsData
+                  .filter((item) => item.node === key)
+                  .map(({ service, what, step }) => ({ service, what, step })),
+        edits: Array.isArray(unaccepted?.edits)
+            ? unaccepted.edits
+            : edits
+                  .filter((edit) => edit.node === key && edit.recorded_by !== plannedBy)
+                  .map(({ node, output, recorded_by }) => ({ node, output, recorded_by }))
+    };
 }
 
 /** The run options of a model node the plan offers, under the plan's `n<key>__` names. */
@@ -704,7 +1001,7 @@ export async function planGraph(
         throw problem(404, "this thread has no graph; save one first", "GRAPH_NOT_FOUND");
     }
     // A thread writer can write the column directly: check its shape as a PUT does.
-    const { nodes: savedNodes, links: savedLinks } = readGraphBody(saved);
+    const { nodes: savedNodes, links: savedLinks, edits: savedEdits } = readGraphBody(saved);
     const read = await readNodes(deps, threadId, savedNodes, token, "read");
     const modelNode = checkModelNode(read, savedLinks);
     const bound = await bindNodes(deps, read, savedLinks, token, false);
@@ -716,7 +1013,8 @@ export async function planGraph(
             body: {
                 thread_id: threadId,
                 nodes: bound.map((entry) => entry.request),
-                links: savedLinks
+                links: savedLinks,
+                ...(savedEdits.length ? { edits: savedEdits } : {})
             }
         },
         token
@@ -727,12 +1025,20 @@ export async function planGraph(
     }
     const planJson = planned.plan_json;
     const parameters: UnifiedParameterDefinition[] = planJson?.parameters || [];
-    const planGraphNodes = (planJson?.graph as { nodes?: AdapterGraphPlanNode[] } | undefined)
-        ?.nodes;
-    const adapterNodes: AdapterGraphPlanNode[] =
-        (Array.isArray(planGraphNodes)
-            ? planGraphNodes
-            : (planned.graph as { nodes?: AdapterGraphPlanNode[] }).nodes) || [];
+    // The adapter lists a node in `plan_json.graph.nodes` (its settings) and in `graph.nodes`
+    // (its digest view: reuse, unaccepted): the two are read together, key by key.
+    const adapterNodes: AdapterGraphPlanNode[] = [];
+    const lists = [
+        (planJson?.graph as { nodes?: unknown } | undefined)?.nodes,
+        (planned.graph as { nodes?: unknown } | undefined)?.nodes
+    ];
+    for (const list of lists) {
+        for (const item of listOf<AdapterGraphPlanNode>(list)) {
+            const at = adapterNodes.findIndex((other) => other.key === item.key);
+            if (at < 0) adapterNodes.push(item);
+            else adapterNodes[at] = { ...adapterNodes[at], ...item };
+        }
+    }
     const linked = Array.isArray(planJson?.flow?.linked_settings)
         ? (planJson.flow.linked_settings as { node?: unknown }[])
         : [];
@@ -740,9 +1046,14 @@ export async function planGraph(
     const sharedArguments = readSharedArguments(planned);
     const shared = new Set(sharedArguments);
     const values = mergedValues(bound, shared, false);
+    const plannedBy = bound[0].context.caller as string;
+    const sendsData = listOf<SendsData & { node?: unknown }>(graphField(planned, "sends_data"));
+    const planEdits = listOf<GraphEdit & ForeignEdit>(graphField(planned, "edits"));
     const nodes = bound.map(({ node, kind, context }) => {
         const own = nodeValues(node.key, context, shared);
         const adapterNode = adapterNodes.find((item) => item.key === node.key);
+        const extras = acceptanceExtras(node.key, adapterNode, sendsData, planEdits, plannedBy);
+        const reuse = readReuse(adapterNode?.reuse);
         if (kind === "model") {
             // No flow author chose anything here: the runner's own options are the parameters.
             return {
@@ -750,7 +1061,8 @@ export async function planGraph(
                 model_id: node.model_id,
                 kind,
                 name: typeof adapterNode?.name === "string" ? adapterNode.name : null,
-                settings: { defaults: {}, links: [] }
+                ...(reuse ? { reuse } : {}),
+                settings: { defaults: {}, links: [], ...extras }
             };
         }
         const names = nodeSettingNames(node.key, parameters, adapterNode?.settings);
@@ -764,6 +1076,7 @@ export async function planGraph(
                     : typeof adapterNode?.flow_name === "string"
                       ? adapterNode.flow_name
                       : null,
+            ...(reuse ? { reuse } : {}),
             // What the flow's author chose for pieces that run with the runner's token. A
             // setting the thread has its own value for replaces it at submit, so it is not
             // listed: the adapter asks acceptance only for the rest.
@@ -778,7 +1091,8 @@ export async function planGraph(
                         )
                         .map((parameter) => [parameter.name, parameter.default])
                 ),
-                links: linked.filter((item) => item.node === node.key)
+                links: linked.filter((item) => item.node === node.key),
+                ...extras
             }
         };
     });
@@ -789,6 +1103,7 @@ export async function planGraph(
         planned_by: bound[0].context.caller as string,
         nodes: read.map(({ node, kind }) => ({ ...node, kind })),
         links: savedLinks,
+        edits: savedEdits.map(plannedEdit),
         shared_arguments: sharedArguments,
         ...(modelNode && modelEntry
             ? {
@@ -808,6 +1123,9 @@ export async function planGraph(
         nodes,
         parameters: modelNode ? [...parameters, ...modelRunOptions(modelNode.key)] : parameters,
         parameter_values: values,
+        // The adapter's view of each edit: original, check, fingerprint_known, stale.
+        edits: Array.isArray(graphField(planned, "edits")) ? planEdits : savedEdits,
+        sends_data: sendsData,
         ...readSecrets(planJson),
         steps: (planJson?.steps || []).map((step) => ({
             step: step.step,
@@ -881,7 +1199,12 @@ function refusedBeforeDispatch(record: UnifiedExecutionRecord): boolean {
 }
 
 const linkId = (link: GraphLink) =>
-    `${link.from.node}.${link.from.output}>${link.to.node}.${link.to.input}`;
+    `${link.from.node}.${link.from.output}>${link.to.node}.${
+        link.to.input ?? `setting:${link.to.setting}`
+    }`;
+
+const editId = (edit: PlannedEdit) =>
+    `${edit.node}.${edit.output}=${edit.output_id}|${edit.url}|${edit.resource_id}`;
 
 /**
  * Refuse to run the plan's frozen nodes when the thread's graph is no longer the one
@@ -893,16 +1216,22 @@ async function assertGraphUnchanged(
     token: string
 ): Promise<void> {
     const saved = await deps.graphs.read(plan.thread_id, token);
-    const current = saved ? readGraphBody(saved) : { nodes: [], links: [] };
-    const nodeId = (node: GraphNode) => `${node.key}=${node.model_id}`;
+    const current = saved ? readGraphBody(saved) : { nodes: [], links: [], edits: [] };
+    const nodeId = (node: GraphNode) =>
+        `${node.key}=${node.model_id}${node.reuse_policy ? `:${node.reuse_policy}` : ""}`;
     const sameSet = (a: string[], b: string[]) =>
         a.length === b.length && [...a].sort().join("\n") === [...b].sort().join("\n");
     const planned = {
         nodes: plan.graph.nodes.map(nodeId),
-        links: (plan.graph.links || []).map(linkId)
+        links: (plan.graph.links || []).map(linkId),
+        edits: (plan.graph.edits || []).map(editId)
     };
-    const now = { nodes: current.nodes.map(nodeId), links: current.links.map(linkId) };
-    const differs = (["nodes", "links"] as const).filter(
+    const now = {
+        nodes: current.nodes.map(nodeId),
+        links: current.links.map(linkId),
+        edits: current.edits.map(editId)
+    };
+    const differs = (["nodes", "links", "edits"] as const).filter(
         (part) => !sameSet(planned[part], now[part])
     );
     if (differs.length) {
@@ -1250,7 +1579,11 @@ function readReusedFrom(raw: unknown): ReusedFrom | undefined {
     return {
         run_id: from.run_id,
         node_key: from.node_key,
-        completed_at: typeof from.completed_at === "string" ? from.completed_at : ""
+        completed_at: typeof from.completed_at === "string" ? from.completed_at : "",
+        ...(typeof from.reason === "string" ? { reason: from.reason } : {}),
+        ...(typeof from.age_seconds === "number" && Number.isFinite(from.age_seconds)
+            ? { age_seconds: from.age_seconds }
+            : {})
     };
 }
 
@@ -1266,16 +1599,48 @@ function nodeStatus(raw: unknown): string {
  * is read too. Anything else is no report: undefined.
  */
 function readOutputs(reported: unknown): unknown[] | undefined {
-    if (Array.isArray(reported)) return reported;
+    if (Array.isArray(reported)) {
+        return reported.map((output) => withEdited(output));
+    }
     if (!reported || typeof reported !== "object") return undefined;
     return Object.entries(reported as Record<string, unknown>).map(([id, found]) => {
-        const where = found as { location?: unknown; uri?: unknown; value?: unknown } | null;
-        return {
+        const where = found as {
+            location?: unknown;
+            uri?: unknown;
+            value?: unknown;
+            edited?: unknown;
+        } | null;
+        return withEdited({
             output_id: id,
             location:
-                typeof found === "string" ? found : (where?.location ?? where?.uri ?? where?.value)
-        };
+                typeof found === "string" ? found : (where?.location ?? where?.uri ?? where?.value),
+            ...(where && typeof where === "object" ? { edited: where.edited } : {})
+        });
     });
+}
+
+/**
+ * An output the user replaced says so: `edited` {recorded_by, recorded_at, dataset_id,
+ * resource_id, url, sha256?}. Only those fields are kept, and an entry without any is left alone.
+ */
+function withEdited<T>(output: T): T {
+    const entry = output as { edited?: unknown } | null;
+    if (!entry || typeof entry !== "object" || !("edited" in entry)) return output;
+    const { edited, ...rest } = entry;
+    const from = edited as Record<string, unknown> | null;
+    if (!from || typeof from !== "object") return rest as T;
+    const kept: Record<string, string> = {};
+    for (const field of [
+        "recorded_by",
+        "recorded_at",
+        "dataset_id",
+        "resource_id",
+        "url",
+        "sha256"
+    ] as const) {
+        if (typeof from[field] === "string") kept[field] = from[field] as string;
+    }
+    return { ...rest, edited: kept as EditedOutput } as T;
 }
 
 /** A node's outputs worth filing: those it declares and whose step said where they are. */

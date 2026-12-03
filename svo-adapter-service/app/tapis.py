@@ -1095,6 +1095,8 @@ def _gather_task(collection: dict[str, Any]) -> dict[str, Any]:
         # An edited file's address is handed to the task as an argument of the run, so a
         # link that carries a credential never sits in the registered pipeline.
         "url_input": bool(collection.get("url_arg")),
+        # The content hash the plan recorded for an edited file: a fetched file with another is refused.
+        **({"expected_sha256": str(collection["expected_sha256"])} if collection.get("expected_sha256") else {}),
         # What the task itself holds the run to, whatever its inputs say.
         "tapis_host": (urllib.parse.urlsplit(settings.tapis_base_url).hostname or "").lower(),
         "tapis_systems": [name.strip() for name in settings.flow_collection_tapis_systems.split(",")
@@ -1120,6 +1122,8 @@ def _gather_task(collection: dict[str, Any]) -> dict[str, Any]:
         # A gather of a graph plan: it reports how it went and exits 0 (see OUTCOME_OUTPUT).
         spec["outcome"] = True
         outputs[OUTCOME_OUTPUT] = {"type": "string"}
+        if collection.get("url_arg"):
+            spec["graph_edit"] = True  # an edited copy: its failures are reported without an address
     if spec["url_input"]:
         inputs["EDIT_URL"] = {"type": "string", "value_from": {"args": str(collection["url_arg"])}}
     if spec["merge_key"]:

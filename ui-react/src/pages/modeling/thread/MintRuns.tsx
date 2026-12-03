@@ -1557,6 +1557,8 @@ export function MintRuns({
             ensembleManagerApi={ensembleManagerApi}
             threadId={threadId}
             runId={graphRunId}
+            canEdit
+            username={currentUsername}
             names={Object.fromEntries(
               Object.entries(threadData.models).map(([id, model]) => [id, model.name ?? id]),
             )}

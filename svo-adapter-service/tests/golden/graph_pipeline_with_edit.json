@@ -1,0 +1,768 @@
+{
+ "pipeline": {
+  "binds_model_input": null,
+  "description": "svo-adapter generated ETL pipeline (2 step(s))",
+  "execution_profile": {
+   "duplicate_submission_policy": "allow"
+  },
+  "group_id": "adapter-ops",
+  "id": "plan-g",
+  "owner": "${apiUserId}",
+  "params": {
+   "allocation": {
+    "default": "PT2050-DataX",
+    "required": false,
+    "type": "string"
+   },
+   "aoi_geojson_uri": {
+    "required": false,
+    "type": "string"
+   },
+   "ckan_token": {
+    "default": "",
+    "required": false,
+    "type": "string"
+   },
+   "ckan_url": {
+    "default": "https://ckan.tacc.utexas.edu",
+    "required": false,
+    "type": "string"
+   },
+   "credentials_url": {
+    "default": "",
+    "required": false,
+    "type": "string"
+   },
+   "earthdata_netrc_uri": {
+    "default": "",
+    "required": false,
+    "type": "string"
+   },
+   "end_date": {
+    "required": false,
+    "type": "string"
+   },
+   "flow_staging_uri": {
+    "description": "The folder this run stages gathered inputs in",
+    "managed": true,
+    "managed_source": "run_folder",
+    "name": "flow_staging_uri",
+    "required": false,
+    "type": "string"
+   },
+   "geo_actor_id": {
+    "default": "",
+    "required": false,
+    "type": "string"
+   },
+   "lat": {
+    "description": "Point latitude (WGS84)",
+    "required": false,
+    "type": "number"
+   },
+   "lon": {
+    "description": "Point longitude (WGS84)",
+    "required": false,
+    "type": "number"
+   },
+   "na__edit_0_url": {
+    "description": "The address of the edited copy of a node's output; set by the server",
+    "managed": true,
+    "managed_source": "edit",
+    "name": "na__edit_0_url",
+    "required": false,
+    "type": "string"
+   },
+   "na__limit": {
+    "default": "5",
+    "default_source": "flow",
+    "name": "na__limit",
+    "required": false,
+    "source_transform": "ingest-limited",
+    "transform_spec_id": "<piece-ingest-limited>",
+    "type": "string",
+    "visibility": "shown"
+   },
+   "na__source_uri_1": {
+    "default": "tapis://sys/docs",
+    "description": "A dataset the flow takes as an input",
+    "managed": true,
+    "managed_source": "flow_input",
+    "name": "na__source_uri_1",
+    "required": false,
+    "type": "string"
+   },
+   "nb__source_uri_1": {
+    "default": "tapis://sys/lexicon.csv",
+    "description": "A dataset the flow takes as an input",
+    "managed": true,
+    "managed_source": "flow_input",
+    "name": "nb__source_uri_1",
+    "required": false,
+    "type": "string"
+   },
+   "nb__top_n": {
+    "default": "25",
+    "default_source": "flow",
+    "name": "nb__top_n",
+    "required": false,
+    "source_transform": "score",
+    "transform_spec_id": "<piece-score>",
+    "type": "string",
+    "visibility": "shown"
+   },
+   "signal_expires": {
+    "default": "",
+    "required": false,
+    "type": "string"
+   },
+   "signal_token": {
+    "default": "",
+    "required": false,
+    "type": "string"
+   },
+   "signal_url": {
+    "default": "",
+    "required": false,
+    "type": "string"
+   },
+   "stac_collection": {
+    "default": "subsidence-rates",
+    "required": false,
+    "type": "string"
+   },
+   "stac_url": {
+    "default": "",
+    "required": false,
+    "type": "string"
+   },
+   "start_date": {
+    "required": false,
+    "type": "string"
+   },
+   "tapis_base_url": {
+    "default": "https://portals.tapis.io",
+    "type": "string"
+   },
+   "tapis_token": {
+    "description": "User Tapis bearer token for the job submissions",
+    "required": true,
+    "type": "string"
+   },
+   "token_fetch_expires": {
+    "default": "",
+    "required": false,
+    "type": "string"
+   },
+   "token_fetch_token": {
+    "default": "",
+    "required": false,
+    "type": "string"
+   },
+   "token_url": {
+    "default": "",
+    "required": false,
+    "type": "string"
+   }
+  },
+  "tasks": [
+   {
+    "code": {
+     "spec": {
+      "backoff_cap_seconds": 60.0,
+      "backoff_seconds": 2.0,
+      "catalog_host": "ckan.example.org",
+      "check": "json",
+      "expected_sha256": "<sha256>",
+      "gather_id": "na__edit-0",
+      "graph_edit": true,
+      "label": "the edited copy of output 1 of node a",
+      "max_bytes": 5242880,
+      "merge_key": "",
+      "outcome": true,
+      "resource_seconds": 1800,
+      "resources": [],
+      "resume": true,
+      "single": true,
+      "tapis_host": "portals.tapis.io",
+      "tapis_systems": [],
+      "tries": 5,
+      "url_input": true
+     }
+    },
+    "description": "Gather the edited copy of output 1 of node a",
+    "execution_profile": {
+     "max_exec_time": 21600,
+     "max_retries": 0
+    },
+    "id": "na__edit-0",
+    "input": {
+     "EDIT_URL": {
+      "type": "string",
+      "value_from": {
+       "args": "na__edit_0_url"
+      }
+     },
+     "STAGING_URI": {
+      "type": "string",
+      "value_from": {
+       "args": "flow_staging_uri"
+      }
+     },
+     "TAPIS_BASE_URL": {
+      "type": "string",
+      "value_from": {
+       "args": "tapis_base_url"
+      }
+     },
+     "TAPIS_TOKEN": {
+      "type": "string",
+      "value_from": {
+       "args": "tapis_token"
+      }
+     }
+    },
+    "installer": "pip",
+    "output": {
+     "outcome": {
+      "type": "string"
+     },
+     "result": {
+      "type": "string"
+     }
+    },
+    "runtime": "python:3.11",
+    "type": "function"
+   },
+   {
+    "code": "# --- written by the SVO adapter: run the piece's script and report how it went ------\nimport json as _svo_json\nfrom owe_python_sdk.runtime import execution_context as _svo_ctx\n\n_svo_inputs = {_name: _svo_ctx.get_input(_name) for _name in [\"LIMIT\", \"SOURCE_1\", \"TAPIS_TOKEN\"]}\n\nimport sys as _svo_sys\n\n_svo_upstream = [_svo_inputs.pop(_n) for _n in [_n for _n in _svo_inputs if _n.startswith(\"UPSTREAM_\")]]\n\n\ndef _svo_message(_exc):\n    # What went wrong, never a traceback and never a credential the task was handed.\n    _text = (\"%s: %s\" % (type(_exc).__name__, _exc))[:500]\n    for _name, _value in list(_svo_inputs.items()):\n        if isinstance(_value, str) and len(_value) >= 4 and any(\n                _word in _name.upper() for _word in (\"TOKEN\", \"SECRET\", \"PASSWORD\")):\n            _text = _text.replace(_value, \"***\")\n    _mask = globals().get(\"_svo_mask\")\n    return _mask(_text) if _mask else _text\n\n\ndef _svo_finish(_status, _payload, _sets):\n    for _id, _value in _sets.items():\n        _svo_ctx.set_output(_id, _value)\n    _svo_ctx.set_output(\"outcome\", _status if _status in (\"ok\", \"skipped_upstream\") else \"error\")\n    # Tapis Workflows does not report a task's named outputs, so they are printed here,\n    # last, for the adapter to read back from the task's stdout.\n    print(_svo_json.dumps({**_payload, \"status\": _status, \"svo_flow_outputs\": _sets}))\n    _svo_sys.exit(0)\n\n\nif any(_v != \"ok\" for _v in _svo_upstream):\n    _svo_finish(\"skipped_upstream\", {}, {})\n\ntry:\n    exec(compile('import json, os\\ntry:\\n    from owe_python_sdk.runtime import execution_context as _ctx\\nexcept Exception:\\n    _ctx = None\\n\\ndef _input(name, default=\"\"):\\n    value = None\\n    if _ctx is not None:\\n        try:\\n            value = _ctx.get_input(name)\\n        except Exception:\\n            value = None\\n    if value in (None, \"\"):\\n        value = os.environ.get(name, default)\\n    return default if value in (None, \"\") else value\\n\\ndef _input_alias(canonical, *legacy, default=\"\"):\\n    # Read canonical task input first, then historical environment names.\\n    for name in (canonical, *legacy):\\n        value = _input(name, \"\")\\n        if value not in (None, \"\"):\\n            return value\\n    return default\\n\\ndef _emit_result(result):\\n    # Keep stdout as a bounded, inspectable record while also publishing the\\n    # same value through the Workflows function-task output contract. The\\n    # latter is the typed handoff consumed by downstream tasks.\\n    text = json.dumps(result)\\n    if _ctx is not None:\\n        try:\\n            _ctx.set_output(\"result\", text)\\n        except Exception:\\n            pass\\n    print(text)\\n\\ndef _die(message):\\n    # Keep task failures structured so Workflows and the facilitator UI can\\n    # distinguish a failed transform from a successful JSON result.\\n    text = json.dumps({\"schema_version\": 1, \"status\": \"error\", \"message\": message})\\n    if _ctx is not None:\\n        try:\\n            _ctx.set_output(\"result\", text)\\n        except Exception:\\n            pass\\n    print(text)\\n    raise SystemExit(1)\\n_raw_source_result = _input_alias(\"SOURCE_RESULT\", \"INTERMEDIATE_RESULT\")\\nif not _raw_source_result:\\n    _die(\"SOURCE_RESULT is required for modular unit conversion\")\\ntry:\\n    _source_payload = json.loads(_raw_source_result) if isinstance(_raw_source_result, str) else _raw_source_result\\nexcept Exception as exc:\\n    _die(f\"SOURCE_RESULT must be JSON: {exc}\")\\nif isinstance(_source_payload, dict) and isinstance(_source_payload.get(\"result\"), dict):\\n    _source_payload = _source_payload[\"result\"]\\nif isinstance(_source_payload, dict) and str(_source_payload.get(\"status\") or \"\").lower() == \"error\":\\n    _die(_source_payload.get(\"message\") or \"upstream transform failed\")\\nif not isinstance(_source_payload, dict):\\n    _die(\"SOURCE_RESULT must be a JSON object containing a numeric value\")\\n_source_value = _source_payload.get(\"value\")\\nif isinstance(_source_value, bool) or not isinstance(_source_value, (int, float)):\\n    for _key in (\"spring_flow\", \"stream_flow\", \"baseflow\", \"flow\", \"total_flow\", \"mean\", \"average\", \"average_value\"):\\n        _candidate = _source_payload.get(_key)\\n        if not isinstance(_candidate, bool) and isinstance(_candidate, (int, float)):\\n            _source_value = _candidate\\n            break\\nif isinstance(_source_value, bool) or not isinstance(_source_value, (int, float)):\\n    _die(\"SOURCE_RESULT did not contain a numeric value\")\\n_src_unit = str(_source_payload.get(\"unit\") or _source_payload.get(\"units\") or _input(\"SOURCE_UNIT\", \"m\"))\\n_tgt_unit = _input(\"TARGET_UNIT\", \"ft\")\\n# Linear factor table \u2014 extend as needed.\\n_FACTORS: dict[tuple[str, str], float] = {\\n    (\"m\", \"ft\"): 3.28084,\\n    (\"ft\", \"m\"): 0.3048,\\n    (\"m\", \"cm\"): 100.0,\\n    (\"cm\", \"m\"): 0.01,\\n    (\"m\", \"mm\"): 1000.0,\\n    (\"mm\", \"m\"): 0.001,\\n    (\"degc\", \"degf\"): None,  # non-linear \u2014 handled below\\n    (\"degf\", \"degc\"): None,\\n    # Flow conversions \u2014 GMA spring/stream flow DFC targets\\n    # 1 cfs = 0.028317 m\u00b3/s; 1 mgd = 0.043813 m\u00b3/s; 1 af/month \u2248 0.0004691 m\u00b3/s (30.44-day avg month)\\n    (\"cfs\", \"m3s\"):      0.028317,\\n    (\"m3s\", \"cfs\"):      35.3147,\\n    (\"mgd\", \"m3s\"):      0.043813,\\n    (\"m3s\", \"mgd\"):      22.8245,\\n    (\"cfs\", \"mgd\"):      0.64632,\\n    (\"mgd\", \"cfs\"):      1.5472,\\n    (\"cfs\", \"af_month\"): 60.376,\\n    (\"af_month\", \"cfs\"): 0.016562,\\n    (\"m3s\", \"af_month\"): 2131.7,\\n    (\"af_month\", \"m3s\"): 0.0004691,\\n}\\n_key = (_src_unit.lower(), _tgt_unit.lower())\\n_factor = _FACTORS.get(_key)\\nif _factor is None and _key == (\"degc\", \"degf\"):\\n    def _convert(v): return v * 9 / 5 + 32\\nelif _factor is None and _key == (\"degf\", \"degc\"):\\n    def _convert(v): return (v - 32) * 5 / 9\\nelif _factor is not None:\\n    def _convert(v): return v * _factor\\nelse:\\n    raise RuntimeError(f\"No unit conversion defined for {_src_unit!r} -> {_tgt_unit!r}\")\\n_converted = _convert(_source_value)\\nresult = {\\n    \"schema_version\": 1,\\n    \"status\": \"ok\",\\n    \"operation\": \"unit_convert\",\\n    \"value\": _converted,\\n    \"source_unit\": _src_unit,\\n    \"unit\": _tgt_unit,\\n    \"conversion_factor\": _factor,\\n}\\n_emit_result(result)\\n', \"piece.py\", \"exec\"), {\"__name__\": \"__main__\"})\nexcept SystemExit as _svo_exit:\n    if _svo_exit.code not in (None, 0):\n        _svo_finish(\"error\", {\"message\": \"the piece exited with %r\" % (_svo_exit.code,)}, {})\nexcept Exception as _svo_exc:\n    _svo_finish(\"error\", {\"message\": _svo_message(_svo_exc)}, {})\n_svo_finish(\"ok\", {}, {})\n",
+    "description": "ingest-limited",
+    "id": "na__step-1-unit_convert",
+    "input": {
+     "LIMIT": {
+      "type": "string",
+      "value_from": {
+       "args": "na__limit"
+      }
+     },
+     "SOURCE_1": {
+      "type": "string",
+      "value_from": {
+       "args": "na__source_uri_1"
+      }
+     },
+     "TAPIS_TOKEN": {
+      "type": "string",
+      "value_from": {
+       "args": "tapis_token"
+      }
+     }
+    },
+    "installer": "pip",
+    "output": {
+     "outcome": {
+      "type": "string"
+     },
+     "result": {
+      "type": "string"
+     }
+    },
+    "runtime": "python:3.11",
+    "type": "function"
+   },
+   {
+    "code": "# --- written by the SVO adapter: run the piece's script and report how it went ------\nimport json as _svo_json\nfrom owe_python_sdk.runtime import execution_context as _svo_ctx\n\n_svo_inputs = {_name: _svo_ctx.get_input(_name) for _name in [\"SOURCE_1\", \"SOURCE_2\", \"SOURCE_RESULT\", \"TAPIS_TOKEN\", \"TOP_N\", \"UPSTREAM_0\"]}\n\nimport sys as _svo_sys\n\n_svo_upstream = [_svo_inputs.pop(_n) for _n in [_n for _n in _svo_inputs if _n.startswith(\"UPSTREAM_\")]]\n\n\ndef _svo_message(_exc):\n    # What went wrong, never a traceback and never a credential the task was handed.\n    _text = (\"%s: %s\" % (type(_exc).__name__, _exc))[:500]\n    for _name, _value in list(_svo_inputs.items()):\n        if isinstance(_value, str) and len(_value) >= 4 and any(\n                _word in _name.upper() for _word in (\"TOKEN\", \"SECRET\", \"PASSWORD\")):\n            _text = _text.replace(_value, \"***\")\n    _mask = globals().get(\"_svo_mask\")\n    return _mask(_text) if _mask else _text\n\n\ndef _svo_finish(_status, _payload, _sets):\n    for _id, _value in _sets.items():\n        _svo_ctx.set_output(_id, _value)\n    _svo_ctx.set_output(\"outcome\", _status if _status in (\"ok\", \"skipped_upstream\") else \"error\")\n    # Tapis Workflows does not report a task's named outputs, so they are printed here,\n    # last, for the adapter to read back from the task's stdout.\n    print(_svo_json.dumps({**_payload, \"status\": _status, \"svo_flow_outputs\": _sets}))\n    _svo_sys.exit(0)\n\n\nif any(_v != \"ok\" for _v in _svo_upstream):\n    _svo_finish(\"skipped_upstream\", {}, {})\n\ntry:\n    exec(compile('import json, os\\ntry:\\n    from owe_python_sdk.runtime import execution_context as _ctx\\nexcept Exception:\\n    _ctx = None\\n\\ndef _input(name, default=\"\"):\\n    value = None\\n    if _ctx is not None:\\n        try:\\n            value = _ctx.get_input(name)\\n        except Exception:\\n            value = None\\n    if value in (None, \"\"):\\n        value = os.environ.get(name, default)\\n    return default if value in (None, \"\") else value\\n\\ndef _input_alias(canonical, *legacy, default=\"\"):\\n    # Read canonical task input first, then historical environment names.\\n    for name in (canonical, *legacy):\\n        value = _input(name, \"\")\\n        if value not in (None, \"\"):\\n            return value\\n    return default\\n\\ndef _emit_result(result):\\n    # Keep stdout as a bounded, inspectable record while also publishing the\\n    # same value through the Workflows function-task output contract. The\\n    # latter is the typed handoff consumed by downstream tasks.\\n    text = json.dumps(result)\\n    if _ctx is not None:\\n        try:\\n            _ctx.set_output(\"result\", text)\\n        except Exception:\\n            pass\\n    print(text)\\n\\ndef _die(message):\\n    # Keep task failures structured so Workflows and the facilitator UI can\\n    # distinguish a failed transform from a successful JSON result.\\n    text = json.dumps({\"schema_version\": 1, \"status\": \"error\", \"message\": message})\\n    if _ctx is not None:\\n        try:\\n            _ctx.set_output(\"result\", text)\\n        except Exception:\\n            pass\\n    print(text)\\n    raise SystemExit(1)\\n_raw_source_result = _input_alias(\"SOURCE_RESULT\", \"INTERMEDIATE_RESULT\")\\nif not _raw_source_result:\\n    _die(\"SOURCE_RESULT is required for modular unit conversion\")\\ntry:\\n    _source_payload = json.loads(_raw_source_result) if isinstance(_raw_source_result, str) else _raw_source_result\\nexcept Exception as exc:\\n    _die(f\"SOURCE_RESULT must be JSON: {exc}\")\\nif isinstance(_source_payload, dict) and isinstance(_source_payload.get(\"result\"), dict):\\n    _source_payload = _source_payload[\"result\"]\\nif isinstance(_source_payload, dict) and str(_source_payload.get(\"status\") or \"\").lower() == \"error\":\\n    _die(_source_payload.get(\"message\") or \"upstream transform failed\")\\nif not isinstance(_source_payload, dict):\\n    _die(\"SOURCE_RESULT must be a JSON object containing a numeric value\")\\n_source_value = _source_payload.get(\"value\")\\nif isinstance(_source_value, bool) or not isinstance(_source_value, (int, float)):\\n    for _key in (\"spring_flow\", \"stream_flow\", \"baseflow\", \"flow\", \"total_flow\", \"mean\", \"average\", \"average_value\"):\\n        _candidate = _source_payload.get(_key)\\n        if not isinstance(_candidate, bool) and isinstance(_candidate, (int, float)):\\n            _source_value = _candidate\\n            break\\nif isinstance(_source_value, bool) or not isinstance(_source_value, (int, float)):\\n    _die(\"SOURCE_RESULT did not contain a numeric value\")\\n_src_unit = str(_source_payload.get(\"unit\") or _source_payload.get(\"units\") or _input(\"SOURCE_UNIT\", \"m\"))\\n_tgt_unit = _input(\"TARGET_UNIT\", \"ft\")\\n# Linear factor table \u2014 extend as needed.\\n_FACTORS: dict[tuple[str, str], float] = {\\n    (\"m\", \"ft\"): 3.28084,\\n    (\"ft\", \"m\"): 0.3048,\\n    (\"m\", \"cm\"): 100.0,\\n    (\"cm\", \"m\"): 0.01,\\n    (\"m\", \"mm\"): 1000.0,\\n    (\"mm\", \"m\"): 0.001,\\n    (\"degc\", \"degf\"): None,  # non-linear \u2014 handled below\\n    (\"degf\", \"degc\"): None,\\n    # Flow conversions \u2014 GMA spring/stream flow DFC targets\\n    # 1 cfs = 0.028317 m\u00b3/s; 1 mgd = 0.043813 m\u00b3/s; 1 af/month \u2248 0.0004691 m\u00b3/s (30.44-day avg month)\\n    (\"cfs\", \"m3s\"):      0.028317,\\n    (\"m3s\", \"cfs\"):      35.3147,\\n    (\"mgd\", \"m3s\"):      0.043813,\\n    (\"m3s\", \"mgd\"):      22.8245,\\n    (\"cfs\", \"mgd\"):      0.64632,\\n    (\"mgd\", \"cfs\"):      1.5472,\\n    (\"cfs\", \"af_month\"): 60.376,\\n    (\"af_month\", \"cfs\"): 0.016562,\\n    (\"m3s\", \"af_month\"): 2131.7,\\n    (\"af_month\", \"m3s\"): 0.0004691,\\n}\\n_key = (_src_unit.lower(), _tgt_unit.lower())\\n_factor = _FACTORS.get(_key)\\nif _factor is None and _key == (\"degc\", \"degf\"):\\n    def _convert(v): return v * 9 / 5 + 32\\nelif _factor is None and _key == (\"degf\", \"degc\"):\\n    def _convert(v): return (v - 32) * 5 / 9\\nelif _factor is not None:\\n    def _convert(v): return v * _factor\\nelse:\\n    raise RuntimeError(f\"No unit conversion defined for {_src_unit!r} -> {_tgt_unit!r}\")\\n_converted = _convert(_source_value)\\nresult = {\\n    \"schema_version\": 1,\\n    \"status\": \"ok\",\\n    \"operation\": \"unit_convert\",\\n    \"value\": _converted,\\n    \"source_unit\": _src_unit,\\n    \"unit\": _tgt_unit,\\n    \"conversion_factor\": _factor,\\n}\\n_emit_result(result)\\n', \"piece.py\", \"exec\"), {\"__name__\": \"__main__\"})\nexcept SystemExit as _svo_exit:\n    if _svo_exit.code not in (None, 0):\n        _svo_finish(\"error\", {\"message\": \"the piece exited with %r\" % (_svo_exit.code,)}, {})\nexcept Exception as _svo_exc:\n    _svo_finish(\"error\", {\"message\": _svo_message(_svo_exc)}, {})\n_svo_finish(\"ok\", {}, {})\n",
+    "depends_on": [
+     {
+      "id": "na__edit-0"
+     }
+    ],
+    "description": "score",
+    "id": "nb__step-2-unit_convert",
+    "input": {
+     "SOURCE_1": {
+      "type": "string",
+      "value_from": {
+       "task_output": {
+        "output_id": "result",
+        "task_id": "na__edit-0"
+       }
+      }
+     },
+     "SOURCE_2": {
+      "type": "string",
+      "value_from": {
+       "args": "nb__source_uri_1"
+      }
+     },
+     "SOURCE_RESULT": {
+      "type": "string",
+      "value_from": {
+       "task_output": {
+        "output_id": "result",
+        "task_id": "na__edit-0"
+       }
+      }
+     },
+     "TAPIS_TOKEN": {
+      "type": "string",
+      "value_from": {
+       "args": "tapis_token"
+      }
+     },
+     "TOP_N": {
+      "type": "string",
+      "value_from": {
+       "args": "nb__top_n"
+      }
+     },
+     "UPSTREAM_0": {
+      "type": "string",
+      "value_from": {
+       "task_output": {
+        "output_id": "outcome",
+        "task_id": "na__edit-0"
+       }
+      }
+     }
+    },
+    "installer": "pip",
+    "output": {
+     "outcome": {
+      "type": "string"
+     },
+     "result": {
+      "type": "string"
+     }
+    },
+    "runtime": "python:3.11",
+    "type": "function"
+   }
+  ],
+  "type": "workflow"
+ },
+ "plan_json": {
+  "flow": {
+   "collections": [
+    {
+     "check": "json",
+     "expected_sha256": "<sha256>",
+     "gather": "na__edit-0",
+     "input": "edit",
+     "label": "the edited copy of output 1 of node a",
+     "max_bytes": 5242880,
+     "node": "a",
+     "resources": [],
+     "single": true,
+     "url_arg": "na__edit_0_url"
+    }
+   ],
+   "configuration_id": null,
+   "inputs": [
+    {
+     "arg": "na__source_uri_1",
+     "data_object_id": "<data-0>",
+     "input_id": "in:corpus",
+     "node": "a"
+    },
+    {
+     "arg": "nb__source_uri_1",
+     "data_object_id": "<data-1>",
+     "input_id": "in:lexicon",
+     "node": "b"
+    }
+   ],
+   "linked_settings": [],
+   "outputs": [
+    {
+     "editable": {
+      "check": "json",
+      "file": "draft.json"
+     },
+     "id": "draft",
+     "node": "a",
+     "output": 1,
+     "step": 1
+    },
+    {
+     "node": "b",
+     "output": 1,
+     "step": 2
+    }
+   ],
+   "pause_after": [],
+   "pieces": [
+    {
+     "etl_process_id": "<piece-ingest-limited>",
+     "node": "a",
+     "step": 1,
+     "transform_spec_id": "<piece-ingest-limited>"
+    },
+    {
+     "etl_process_id": "<piece-score>",
+     "node": "b",
+     "step": 2,
+     "transform_spec_id": "<piece-score>"
+    }
+   ],
+   "thread_bindings": {}
+  },
+  "graph": {
+   "digest": "<sha256>",
+   "edits": [
+    {
+     "check": "json",
+     "dataset_id": "ds-1",
+     "expected_sha256": "<sha256>",
+     "fingerprint": "fp-1",
+     "fingerprint_known": true,
+     "node": "a",
+     "output": 0,
+     "output_id": "draft",
+     "output_position": 1,
+     "recorded_at": "2026-12-03T10:00:00Z",
+     "recorded_by": "demo",
+     "resource_id": "res-1",
+     "step": 1,
+     "url": "https://ckan.example.org/dataset/ds-1/resource/res-1/download/draft.json"
+    }
+   ],
+   "links": [
+    {
+     "from": {
+      "node": "a",
+      "output": 0,
+      "output_position": 1,
+      "step": 1
+     },
+     "to": {
+      "input": "in:clean",
+      "node": "b"
+     }
+    }
+   ],
+   "nodes": [
+    {
+     "flow_id": "cfg-a",
+     "inputs": [
+      {
+       "arg": "na__source_uri_1",
+       "data_object_id": "<data-0>",
+       "input_id": "in:corpus",
+       "resource_uri": "tapis://sys/docs"
+      }
+     ],
+     "key": "a",
+     "name": "clean",
+     "pieces": [
+      {
+       "etl_process_id": "<piece-ingest-limited>",
+       "step": 1,
+       "transform_spec_id": "<piece-ingest-limited>"
+      }
+     ],
+     "row_sha256": "<sha256>",
+     "settings": {
+      "defaults": {
+       "na__limit": "5"
+      },
+      "links": []
+     },
+     "step_range": [
+      1,
+      1
+     ]
+    },
+    {
+     "flow_id": "cfg-b",
+     "inputs": [
+      {
+       "arg": "nb__source_uri_1",
+       "data_object_id": "<data-1>",
+       "input_id": "in:lexicon",
+       "resource_uri": "tapis://sys/lexicon.csv"
+      },
+      {
+       "input_id": "in:clean",
+       "linked": {
+        "node": "a",
+        "output": 0,
+        "output_position": 1,
+        "step": 1
+       }
+      }
+     ],
+     "key": "b",
+     "name": "score",
+     "pieces": [
+      {
+       "etl_process_id": "<piece-score>",
+       "step": 1,
+       "transform_spec_id": "<piece-score>"
+      }
+     ],
+     "row_sha256": "<sha256>",
+     "settings": {
+      "defaults": {
+       "nb__top_n": "25"
+      },
+      "links": []
+     },
+     "step_range": [
+      2,
+      2
+     ]
+    }
+   ],
+   "shared_arguments": [
+    "allocation",
+    "aoi_geojson_uri",
+    "budget_drain_package_candidates",
+    "budget_river_package_candidates",
+    "catalogs",
+    "ckan_org",
+    "ckan_token",
+    "ckan_url",
+    "credentials_url",
+    "earthdata_netrc_uri",
+    "end_date",
+    "execution_id",
+    "flow_staging_uri",
+    "geo_actor_id",
+    "lat",
+    "lon",
+    "product_pattern",
+    "public",
+    "signal_expires",
+    "signal_token",
+    "signal_url",
+    "source_uri",
+    "stac_collection",
+    "stac_item_id",
+    "stac_token",
+    "stac_url",
+    "start_date",
+    "tapis_base_url",
+    "tapis_token",
+    "token_fetch_expires",
+    "token_fetch_token",
+    "token_url"
+   ],
+   "thread_id": "thread-1",
+   "unaccepted": {
+    "edits": []
+   }
+  },
+  "lossy": false,
+  "parameters": [
+   {
+    "default": "PT2050-DataX",
+    "managed": true,
+    "managed_source": "adapter_service",
+    "name": "allocation",
+    "required": false,
+    "source_transform": "workflow",
+    "transform_spec_id": null,
+    "type": "string"
+   },
+   {
+    "description": null,
+    "framing": "area",
+    "name": "aoi_geojson_uri",
+    "required": false,
+    "type": "string",
+    "used_by_plan": false
+   },
+   {
+    "description": null,
+    "framing": "time_period",
+    "name": "end_date",
+    "required": false,
+    "type": "string",
+    "used_by_plan": false
+   },
+   {
+    "description": "Point latitude (WGS84)",
+    "framing": "area",
+    "name": "lat",
+    "required": false,
+    "type": "number",
+    "used_by_plan": false
+   },
+   {
+    "default": "5",
+    "default_source": "flow",
+    "name": "na__limit",
+    "required": false,
+    "source_transform": "ingest-limited",
+    "transform_spec_id": "<piece-ingest-limited>",
+    "type": "string",
+    "visibility": "shown"
+   },
+   {
+    "description": "Point longitude (WGS84)",
+    "framing": "area",
+    "name": "lon",
+    "required": false,
+    "type": "number",
+    "used_by_plan": false
+   },
+   {
+    "description": null,
+    "framing": "time_period",
+    "name": "start_date",
+    "required": false,
+    "type": "string",
+    "used_by_plan": false
+   },
+   {
+    "default": "tapis://sys/docs",
+    "description": "A dataset the flow takes as an input",
+    "managed": true,
+    "managed_source": "flow_input",
+    "name": "na__source_uri_1",
+    "required": false,
+    "type": "string"
+   },
+   {
+    "description": "The folder this run stages gathered inputs in",
+    "managed": true,
+    "managed_source": "run_folder",
+    "name": "flow_staging_uri",
+    "required": false,
+    "type": "string"
+   },
+   {
+    "default": "25",
+    "default_source": "flow",
+    "name": "nb__top_n",
+    "required": false,
+    "source_transform": "score",
+    "transform_spec_id": "<piece-score>",
+    "type": "string",
+    "visibility": "shown"
+   },
+   {
+    "default": "tapis://sys/lexicon.csv",
+    "description": "A dataset the flow takes as an input",
+    "managed": true,
+    "managed_source": "flow_input",
+    "name": "nb__source_uri_1",
+    "required": false,
+    "type": "string"
+   },
+   {
+    "description": "The address of the edited copy of a node's output; set by the server",
+    "managed": true,
+    "managed_source": "edit",
+    "name": "na__edit_0_url",
+    "required": false,
+    "type": "string"
+   }
+  ],
+  "planned_by": "demo",
+  "steps": [
+   {
+    "depends_on": [],
+    "env_from_args": {
+     "LIMIT": "na__limit",
+     "TAPIS_TOKEN": "tapis_token"
+    },
+    "flow_outputs": {
+     "files": {},
+     "outputs": [
+      1
+     ],
+     "values": []
+    },
+    "is_lossy": false,
+    "method": "tapis_function",
+    "name": "ingest-limited",
+    "node_key": "a",
+    "node_step": 1,
+    "parameters_schema_json": {
+     "properties": {
+      "limit": {
+       "type": "string"
+      }
+     },
+     "tapis": {
+      "env_from_args": {
+       "LIMIT": "limit",
+       "TAPIS_TOKEN": "tapis_token"
+      }
+     }
+    },
+    "step": 1,
+    "tapis_app_id": null,
+    "transform_spec_id": "<piece-ingest-limited>",
+    "transform_type": "unit_convert",
+    "wires": [
+     {
+      "from": {
+       "arg": "na__source_uri_1"
+      },
+      "to": {
+       "input": 1
+      }
+     }
+    ]
+   },
+   {
+    "depends_on": [],
+    "env_from_args": {
+     "TAPIS_TOKEN": "tapis_token",
+     "TOP_N": "nb__top_n"
+    },
+    "flow_outputs": {
+     "files": {},
+     "outputs": [
+      1
+     ],
+     "values": []
+    },
+    "is_lossy": false,
+    "method": "tapis_function",
+    "name": "score",
+    "node_key": "b",
+    "node_step": 1,
+    "parameters_schema_json": {
+     "properties": {
+      "top_n": {
+       "type": "string"
+      }
+     },
+     "tapis": {
+      "env_from_args": {
+       "TAPIS_TOKEN": "tapis_token",
+       "TOP_N": "top_n"
+      }
+     }
+    },
+    "step": 2,
+    "tapis_app_id": null,
+    "transform_spec_id": "<piece-score>",
+    "transform_type": "unit_convert",
+    "wires": [
+     {
+      "from": {
+       "gather": "na__edit-0",
+       "gather_output": "result"
+      },
+      "to": {
+       "input": 1
+      }
+     },
+     {
+      "from": {
+       "arg": "nb__source_uri_1"
+      },
+      "to": {
+       "input": 2
+      }
+     }
+    ]
+   }
+  ]
+ }
+}

@@ -118,6 +118,10 @@ class Settings(BaseSettings):
     # Write each node's identity at submit and reuse a node an earlier run completed (graph_reuse).
     # Off: every node runs and no identity is written.
     graph_reuse_enabled: bool = True
+    # Edits of node outputs a graph plan may carry (the files that stand in for an output), and the
+    # most seconds all their fingerprints together may take at plan (a slow answer counts as unknown).
+    graph_max_edits: int = 8
+    graph_edit_fingerprint_timeout_seconds: float = 20.0
     # The largest edited file a resume accepts, in bytes. The gather step that
     # fetches it holds to this, and counts the bytes itself.
     flow_edit_max_bytes: int = 5 * 1024 * 1024
