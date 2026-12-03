@@ -238,6 +238,17 @@ def test_callbacks_operator_routes_and_public_reads_stay_reachable(front_door):
     assert client.get("/runtime-defaults").status_code != 403
 
 
+def test_app_approval_is_reachable_and_still_needs_a_token(front_door):
+    path = "/transform-specs/https://w3id.org/okn/i/mint/etl/x/app-approval"
+    body = {"approved": True, "tapis_app_id": "a", "app_version": "1"}
+    resp = client.put(path, json=body)
+    assert resp.status_code == 401, resp.text  # the route's own sign-in check, not the front door
+    assert (resp.json().get("detail") or {}).get("code") != "FRONT_DOOR_REQUIRED"
+    # the stored-source approval beside it still needs the front door
+    resp = client.put("/transform-specs/x/approval", headers=ALICE, json={"approved": True})
+    assert resp.json()["detail"]["code"] == "FRONT_DOOR_REQUIRED"
+
+
 def test_the_open_routes_are_exactly_the_designs_route_table():
     open_routes = sorted(
         (method, route.path)
@@ -251,6 +262,7 @@ def test_the_open_routes_are_exactly_the_designs_route_table():
     assert open_routes == sorted([
         ("POST", "/runs/{run_id}/signal"), ("GET", "/runs/{run_id}/credentials"),
         ("POST", "/runs/{run_id}/token"), ("GET", "/runs/{run_id}/steps/{step}/secrets"),
+        ("PUT", "/transform-specs/{spec_id:path}/app-approval"),
         ("GET", "/"), ("GET", "/health"), ("GET", "/objectives"), ("GET", "/objectives/{objective_id}"),
         ("GET", "/runtime-defaults"), ("GET", "/spatial/layers"), ("GET", "/etl/common-variables"),
         ("GET", "/dfc-targets"), ("GET", "/forecast/ntgam/options"),
