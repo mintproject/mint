@@ -2,7 +2,7 @@
 
 ## Status
 
-Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1 (1a, 1b, review fixes, 1c) is built offline on branch `feat/thread-model-graphs-p1` (four commits, not pushed, not deployed); merged as PR #499 and deployed to dev; the dev check found three defects, fixed on PR #500, which also carries Phase 2a (built offline, one model node per graph). Phase 2b (edit-and-rerun, setting links, reuse policy, E6) is building on `feat/thread-model-graphs-p2b`; its plan is the last Decisions entry. Deviations are under Decisions.
+Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1 (1a, 1b, review fixes, 1c) is built offline on branch `feat/thread-model-graphs-p1` (four commits, not pushed, not deployed); merged as PR #499 and deployed to dev; the dev check found three defects, fixed on PR #500, which also carries Phase 2a (built offline, one model node per graph). Phase 2b (edit-and-rerun, setting links, reuse policy, E6) merged as PR #501 and deployed to dev. Phase 3 (the Run map, UI only) is built on `feat/thread-model-graphs-p3`. Deviations are under Decisions.
 Built on `develop` of mintproject/monorepo, in worktree `thread-model-graphs` (branch
 `docs/thread-model-graphs`). Code references are to the worktree as checked on 2026-12-03. Items
 marked **UNVERIFIED** were not confirmed in code or live, or could not be checked in this session.
@@ -698,10 +698,85 @@ E5 (cross-user reuse off by default), and E6 (aggregate data path).
 - **Rollback:** reuse flag off, so every node runs. Identity records stay, unused. Edited CKAN datasets are kept (they are
   user uploads); they are not deleted by rollback.
 
+### Phase 3: one editable Run map (UI only)
+
+Why: on dev the Models step shows two pictures that disagree. The **Thread graph** (Phase 1) draws only the nodes and
+links saved in `thread.graph_json`, read-only, links set through the API. The older **Model map** draws every selected
+model on its own row with its adapter path to the outcome; its left-hand input labels and right-hand dangling arrows look
+like links but are not, and its adapter stages look runnable but never run. The user (2026-12-03): "Ideally we see the
+whole map of what we are asking to run."
+
+Scope: replace both pictures with one **Run map** in the Models step. What is drawn solid is exactly what Run graph
+runs. No Ensemble Manager, adapter or catalog change: the map writes through the existing `PUT /threads/{id}/graph`
+(check-only plan, stale guard, size limit), reads `GET` and `POST …/plan`, and reads flow settings through the catalog's
+existing `GET /flows/{id}/settings` (already called by `ui-react/src/lib/flow-settings.ts`). The UI keeps two things it
+already loads and drops today: each input's catalog id (`specToVar` returns it; `ModelRow.needs` drops it) and each flow
+step's `pause_after` (one extra field in the Hasura read). Refusals from the server (`GRAPH_*` codes) stay the backstop;
+the UI prevents the known ones up front.
+
+1. **Nodes.** Every model saved on the thread (`thread_models`) is a node, including models with no declared outputs. A
+   node in the saved graph is "in the run"; one that is not is dimmed and says "not in this run", with an *Add to run*
+   control. Default (user-approved): a model joins the saved graph only when the user links it or adds it. A node in the
+   run with no links says "runs on its own". A graph node whose model left the thread keeps today's "Missing model" card.
+   *Add to run* is disabled with the reason for: a flow with a step that pauses ("pauses for review; not allowed in a
+   graph"), and a second plain model while one is in the run ("a graph takes one plain model"). New node keys are `n`
+   plus the first free counter (`/^[a-z][a-z0-9]{0,15}$/`); a removed key is not reused in the session.
+2. **Ports.** A flow node has a port per input (keyed by the input's catalog id, what `links[].to.input` takes) and per
+   linkable setting on the left, and a port per declared output on the right. A linkable setting is one the flow
+   settings route reports as a string, not fixed, not hidden, and not filled by the thread; the adapter still decides. A
+   plain model node has no input ports (it cannot be a link target) and, once one of its outputs is linked, its other
+   outputs are disabled ("a plain model feeds the graph from one output").
+3. **Links.** The user links by choosing an output port then an input or setting port (click-click, keyboard reachable:
+   Tab to a port, Enter to pick, Escape to cancel; drag is optional polish). An input that already has a link refuses a
+   second ("remove the existing link first"). Adding a link adds a dimmed endpoint node to the run in the same save. A
+   link is removed from its edge (a remove control on the label). Removing a link also drops an edit on that source
+   output when no other link reads it (the adapter refuses an unread edit). Removing a node removes its links and the
+   edits on its outputs. Removing a link never removes a node. The last node cannot be removed (a saved graph needs one
+   node; there is no delete-graph call): its remove control is disabled with the reason.
+4. **Saving.** One snapshot in state, replaced by each PUT's response (no refetch). PUTs are serialised: controls are
+   busy while one is in flight, so each carries the latest `base_updated_at`. A refusal leaves the map equal to the last
+   saved snapshot and shows `graphCodeMessage`; `409 GRAPH_STALE` reloads the graph and says it changed elsewhere
+   (the pending change is not replayed). Nodes keep `reuse_policy` and edits are carried unchanged across saves.
+5. **Suggestions.** Where an in-thread model's output and another in-thread flow's input share a standard-variable URI,
+   a dashed edge is drawn (no format-only matches: too noisy). No suggestion into a node that could not join (pausing
+   flow, plain model target, second plain model) or into an input that already has a link. Clicking a suggestion saves
+   it as a link. Setting links are never suggested (settings carry no standard variable): they are made by hand.
+6. **Loose ends.** An unlinked input of a node in the run says "not linked: the thread's data supplies it". An output
+   whose standard-variable URI is the thread's desired outcome draws a dotted line into one **Outcome** marker at the
+   right edge, labelled "would satisfy the outcome (not a link)"; when no in-run output reaches it the marker says so.
+7. **Adapter conversions are hints.** `findAdapterPath`'s result is a note on the node naming the stages ("not part of
+   this run: can reach the outcome through discover frames, then render report"), not boxes.
+8. **Legend and summary.** A legend: solid = in the run, dashed = suggestion, dotted = outcome, dimmed = not in the run.
+   Above Run graph: "This run: N models, M links." plus "K selected models are not in this run." when K > 0. Run graph is
+   disabled with a reason when the graph is empty. Run graph still plans before it submits, and a plan refusal (missing
+   data, settings to accept) is shown as today.
+9. **The Model map is removed.** Its per-node detail panel (standard variables, formats, units, ETL contracts) opens on
+   clicking a Run map node, including a "Missing model" node. `contractMatches` and `findAdapterPath` move to a `lib/`
+   module and stay exported.
+10. **Kept from Phase 1/2b.** Reuse select per node, acceptance dialog, edits on links with Remove, run-again offer,
+    edit-and-continue on the run panel. The graph section's "Links are set through the API" line goes.
+
+Code layout: pure logic (ports, suggestions, keys, summary text, PUT body builders for add node, add link, remove link,
+remove node) in `ui-react/src/lib/run-map.ts`; the model-map helpers moved out of `ModelsStep.tsx` into a `lib/`
+module; the canvas as a new `ui-react/src/components/modeling/RunMap.tsx` on the same `@xyflow` primitives, with
+per-port handles (`WorkflowCanvas` is not extended; it has one non-connectable handle per side). `ThreadGraphSection`
+hosts the Run map.
+
+- **Done when:** on the dev thread, the Run map shows every selected model; the saved Transcribe→Dictionary link is
+  solid; Transcribe→Narrative and Transcribe→Formulation draft suggestions are dashed and save on click; Draft's lexicon
+  links into Finish's `lexicon_uri` by hand and the graph plans; nothing runs without Run graph. (The pausing-flow refusal
+  is covered by tests: no pausing flow is left on dev.)
+- **Tests:** unit tests for ports (flow, plain model, setting linkability), suggestions (URI only, no suggestion into a
+  refused node or a linked input), keys, summary text, and PUT bodies (add, remove link with and without its edit,
+  remove node cascade, last node). Component tests: dimmed nodes and disabled Add with reasons, click-click and keyboard
+  linking with focus order, second link to an input refused, suggestion accept, refusal leaves the map as saved,
+  serialised saves, `409 GRAPH_STALE` reload, Outcome marker and hint text, legend, detail panel on a node and on a
+  missing node, setting ports before any plan. Model map tests replaced.
+- **Rollback:** revert the UI commit; saved graphs are untouched (same snapshot shape).
+
 ### Later (not in this spec's build)
 
-- Converter suggestions in the graph UI (from `findAdapterPath`, user-accepted).
-- An editable canvas (drag-and-drop beyond the Model map).
+- Converter suggestions as runnable graph nodes (from `findAdapterPath`, user-accepted). Phase 3 shows them as hints.
 - Localex or Wings support, if wanted, as its own spec.
 
 ### Rollback of running graphs and data
@@ -1336,6 +1411,36 @@ Dated 2026-12-03. Source of each change is named.
   - **UI gates.** The edit button was gated on write rights for the run, not the thread; it now takes `canWrite`. A model
     node with `sends_data` or foreign edits but no settings was skipped by the acceptance dialog; `hasSettings` now
     checks those first.
+
+- 2026-12-03, Phase 3 approved (Run map). After #501 the user found the Models step's Thread graph and Model map
+  confusing ("Parts aren't linking up") and asked to "see the whole map of what we are asking to run". Approved ("yes
+  this sounds good"): one editable Run map replacing both (see Rollout, Phase 3), UI only; a selected model joins the
+  run only when linked or added; suggested links are dashed and need a click; adapter conversions are hints; the Model
+  map is removed. Also approved in the same answer: registering Formulation draft and Formulation finish on dev.
+  Rejected: relabelling the two pictures only (leaves the user unable to build the graph in the UI).
+- 2026-12-03, Phase 3 reviews (architect, skeptic: both "revise") folded into the Phase 3 section: input ports keyed by
+  the catalog input id the UI already loads; setting ports from the flow settings route (string, not fixed, not hidden,
+  not thread-filled) so no plan is needed; pausing flows and a second plain model cannot be added; plain models have no
+  input ports and one linked output; one link per input; serialised PUTs with the response as the new snapshot and a
+  reload on `409 GRAPH_STALE`; link and node removal cascade to edits; the last node cannot be removed; suggestions by
+  URI only and never for settings; "from the Data step" replaced by "the thread's data supplies it" (the Models step does
+  not see the thread's bindings); the Outcome marker is dotted and says it is not a link; a new `RunMap` component
+  instead of extending `WorkflowCanvas`; Done-when no longer depends on the Formulation split being registered.
+
+- 2026-12-03, Formulation split registered and the original retired (user: "Retire the original and use the split
+  pair everywhere", then "Delete it its fine"). Registered on dev through the catalog `POST /flows`: Formulation draft
+  (`a84f4f5e-6474-4fb1-a668-f8f01e3ea807`) and Formulation finish (`a3ea0d7c-ce99-4065-ad5e-d339454ddd8d`); the finish
+  body dropped `grounding` (a setting of the draft-lexicon step, which is in the draft flow). The two threads that used
+  the original were switched to the pair with the UI's own save, then the original (`73b5d93b-…`) was deleted; its three
+  runs of 2026-11-20 keep their rows without a model. **Equivalence test J is dropped** by this decision (nothing left
+  to compare against). Outside a graph, Formulation is now draft, edit, finish as separate runs.
+
+- 2026-12-03, Phase 3 built (UI only; ui-react 1887 tests pass, types, lint and format clean). Deviations: drag-to-link
+  is not built (click-click and keyboard only, as the spec allowed); the UI also refuses a self-link and a link that would
+  make a loop; the `409 GRAPH_STALE` text is the section's own ("changed elsewhere … reloaded"); a plain model is any
+  non-flow configuration. **Bug fixed on the way:** `fetchFlowSettings` expected `settings` as an array, but dev's catalog
+  route returns an object keyed by setting name, so it returned nothing for every flow; it now reads both shapes. Not
+  checked in a browser yet: edge and handle alignment (xyflow measures nodes at runtime); the dev check covers it.
 
 ## User feedback / decisions
 

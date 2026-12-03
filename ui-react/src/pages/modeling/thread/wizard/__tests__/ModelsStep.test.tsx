@@ -370,81 +370,6 @@ describe('ModelsStep', () => {
     expect(screen.getByTestId('filtered-by-banner')).toHaveTextContent(/1 of 2/i);
   });
 
-  it('opens model and adapter details from the compact model map', async () => {
-    renderWithProviders(
-      <ModelsStep
-        thread={makeThread({
-          response_variable_id: 'https://w3id.org/okn/i/mint/spring__volume_flow_rate',
-          response_variable: {
-            __typename: 'modelcatalog_standard_variable',
-            id: 'https://w3id.org/okn/i/mint/spring__volume_flow_rate',
-            label: 'spring__volume_flow_rate',
-          },
-          thread_models: [
-            {
-              __typename: 'thread_model',
-              id: 'tm-cbc',
-              thread_id: 't1',
-              modelcatalog_configuration_id: 'modflow-cbc',
-            },
-          ],
-        })}
-        onUpdated={vi.fn()}
-        onContinue={vi.fn()}
-        onBack={vi.fn()}
-      />,
-      { apolloMocks: [dfcTreeMock, dfcAdapterMock] },
-    );
-
-    expect(await screen.findByTestId('model-map')).toBeInTheDocument();
-    expect(await screen.findByTestId('model-map-node-modflow-cbc-etl-0')).toHaveTextContent(
-      'modflow6-drain-gma-extract',
-    );
-    expect(screen.queryByTestId('model-map-node-modflow-cbc-input-0')).not.toBeInTheDocument();
-    expect(screen.getAllByLabelText(/sv-precip/).length).toBeGreaterThan(0);
-    expect(screen.getAllByText('MODFLOW 6 CBC output · cbc-mf6').length).toBeGreaterThan(0);
-    expect(screen.getAllByLabelText(/spring__volume_flow_rate/).length).toBeGreaterThan(0);
-
-    await userEvent.click(screen.getByTestId('model-map-node-modflow-cbc-model'));
-    expect(screen.getByTestId('model-map-details')).toHaveTextContent('Model ports');
-    expect(screen.getByTestId('model-map-details')).toHaveTextContent('MODFLOW 6 CBC output');
-
-    await userEvent.click(screen.getByTestId('model-map-node-modflow-cbc-etl-0'));
-    expect(screen.getByTestId('model-map-details')).toHaveTextContent('ETL contracts');
-    expect(screen.getByTestId('model-map-details')).toHaveTextContent('spring__volume_flow_rate');
-  });
-
-  it('renders selected models in one combined map', async () => {
-    renderWithProviders(
-      <ModelsStep
-        thread={makeThread({
-          thread_models: [
-            {
-              __typename: 'thread_model',
-              id: 'tm-a',
-              thread_id: 't1',
-              modelcatalog_configuration_id: 'cfgA',
-            },
-            {
-              __typename: 'thread_model',
-              id: 'tm-b',
-              thread_id: 't1',
-              modelcatalog_configuration_id: 'cfgB',
-            },
-          ],
-        })}
-        onUpdated={vi.fn()}
-        onContinue={vi.fn()}
-        onBack={vi.fn()}
-      />,
-      { apolloMocks: [treeMock, emptyAdapterMock] },
-    );
-
-    expect(await screen.findByTestId('model-map-canvas')).toBeInTheDocument();
-    expect(screen.getAllByTestId(/model-map-node-.*-model/)).toHaveLength(2);
-    expect(screen.getAllByTestId(/model-map-canvas/)).toHaveLength(1);
-  });
-
   it('warns when a selected model no longer produces the desired outcome', async () => {
     renderWithProviders(
       <ModelsStep
@@ -858,7 +783,14 @@ describe('ModelsStep', () => {
         ],
       });
 
-    it('shows the graph snapshot above the Model map', async () => {
+    const threadModel = (id: string, configuration: string) => ({
+      __typename: 'thread_model' as const,
+      id,
+      thread_id: 't1',
+      modelcatalog_configuration_id: configuration,
+    });
+
+    it('draws the saved graph in the Run map, with the old Model map gone', async () => {
       server.use(
         http.get('http://em.test/v1/threads/t1/graph', () =>
           HttpResponse.json({
@@ -876,17 +808,46 @@ describe('ModelsStep', () => {
         { apolloMocks: treeMocks },
       );
       const section = await screen.findByTestId('thread-graph');
+      expect(section).toHaveTextContent('Run map');
       expect(section).toHaveTextContent('PIHM Flood A');
       expect(screen.getByTestId('run-graph')).toBeEnabled();
+      expect(screen.queryByTestId('model-map')).not.toBeInTheDocument();
     });
 
-    it('adds nothing when the thread has no graph', async () => {
+    it('shows every selected model as a dimmed node when the thread has no graph yet', async () => {
       server.use(
         http.get('http://em.test/v1/threads/t1/graph', () => HttpResponse.json({ graph: null })),
       );
       renderWithProviders(
         <ModelsStep
-          thread={savedThread()}
+          thread={makeThread({
+            thread_models: [threadModel('tm-a', 'cfgA'), threadModel('tm-b', 'cfgB')],
+          })}
+          onUpdated={vi.fn()}
+          onContinue={vi.fn()}
+          onBack={vi.fn()}
+        />,
+        { apolloMocks: [treeMock, emptyAdapterMock] },
+      );
+      expect(await screen.findByTestId('run-map-node-m:cfgA')).toHaveAttribute(
+        'data-in-run',
+        'false',
+      );
+      expect(screen.getByTestId('run-map-node-m:cfgB')).toHaveAttribute('data-in-run', 'false');
+      expect(screen.getAllByTestId(/^run-map-node-/)).toHaveLength(2);
+      expect(screen.getByTestId('run-map-summary')).toHaveTextContent(
+        'This run: 0 models, 0 links. 2 selected models are not in this run.',
+      );
+      expect(screen.getByTestId('run-graph')).toBeDisabled();
+    });
+
+    it('adds nothing when the thread has no models and no graph', async () => {
+      server.use(
+        http.get('http://em.test/v1/threads/t1/graph', () => HttpResponse.json({ graph: null })),
+      );
+      renderWithProviders(
+        <ModelsStep
+          thread={makeThread()}
           onUpdated={vi.fn()}
           onContinue={vi.fn()}
           onBack={vi.fn()}
@@ -895,6 +856,86 @@ describe('ModelsStep', () => {
       );
       await screen.findByText('PIHM Flood A');
       expect(screen.queryByTestId('thread-graph')).not.toBeInTheDocument();
+    });
+
+    it('opens a node’s contracts on click and hints at the adapter stages to the outcome', async () => {
+      server.use(
+        http.get('http://em.test/v1/threads/t1/graph', () => HttpResponse.json({ graph: null })),
+      );
+      renderWithProviders(
+        <ModelsStep
+          thread={makeThread({
+            response_variable_id: 'https://w3id.org/okn/i/mint/spring__volume_flow_rate',
+            response_variable: {
+              __typename: 'modelcatalog_standard_variable',
+              id: 'https://w3id.org/okn/i/mint/spring__volume_flow_rate',
+              label: 'spring__volume_flow_rate',
+            },
+            thread_models: [threadModel('tm-cbc', 'modflow-cbc')],
+          })}
+          onUpdated={vi.fn()}
+          onContinue={vi.fn()}
+          onBack={vi.fn()}
+        />,
+        { apolloMocks: [dfcTreeMock, dfcAdapterMock] },
+      );
+      expect(await screen.findByTestId('run-map-hint-m:modflow-cbc')).toHaveTextContent(
+        'modflow6-drain-gma-extract',
+      );
+      expect(screen.getByTestId('run-map-outcome')).toBeInTheDocument();
+      await userEvent.click(screen.getByTestId('run-map-select-m:modflow-cbc'));
+      const details = screen.getByTestId('run-map-details');
+      expect(details).toHaveTextContent('Inputs');
+      expect(details).toHaveTextContent('MODFLOW 6 CBC output');
+    });
+
+    it('cannot add a flow with a pausing step, and says why', async () => {
+      server.use(
+        http.get('http://em.test/v1/threads/t1/graph', () => HttpResponse.json({ graph: null })),
+      );
+      const pausingTree: MockedResponse = {
+        request: { query: GetModelTreeWithRegionsDocument },
+        result: {
+          data: {
+            modelcatalog_software: [
+              {
+                id: 'sw1',
+                label: 'Flows',
+                versions: [
+                  {
+                    id: 'v1',
+                    label: '1',
+                    configurations: [
+                      {
+                        ...cfg('flowP', 'Formulation', 'sv-lexicon', 'lexicon'),
+                        flow: {
+                          __typename: 'modelcatalog_configuration_flow',
+                          configuration_id: 'flowP',
+                          thread_bindings_json: null,
+                          steps: [{ pause_after: false }, { pause_after: true }],
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      };
+      renderWithProviders(
+        <ModelsStep
+          thread={makeThread({ thread_models: [threadModel('tm-p', 'flowP')] })}
+          onUpdated={vi.fn()}
+          onContinue={vi.fn()}
+          onBack={vi.fn()}
+        />,
+        { apolloMocks: [pausingTree, emptyAdapterMock] },
+      );
+      expect(await screen.findByRole('button', { name: 'Add Formulation to run' })).toBeDisabled();
+      expect(screen.getByTestId('run-map-add-reason-m:flowP')).toHaveTextContent(
+        'pauses for review; not allowed in a graph',
+      );
     });
   });
 });

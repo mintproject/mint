@@ -105,6 +105,18 @@ function isSetting(value: unknown): value is FlowSetting {
 }
 
 /**
+ * The settings as a list. The adapter sends a list; an answer keyed by setting name is read
+ * too (each entry then takes its name from its key, and a visibility of `shown` unless it says).
+ */
+function settingsList(value: unknown): unknown[] | null {
+  if (Array.isArray(value)) return value;
+  if (!isRecord(value)) return null;
+  return Object.entries(value).map(([name, rule]) =>
+    isRecord(rule) ? { name, parameter_id: '', visibility: 'shown', ...rule } : rule,
+  );
+}
+
+/**
  * The adapter's answer for a flow, or null when it cannot be had (no token, no adapter,
  * a catalog without the route, a malformed answer). The form then falls back to the flow's
  * parameter rows, which carry the defaults, choices and bounds but not titles, explanations
@@ -124,9 +136,11 @@ export async function fetchFlowSettings(
     });
     if (!response.ok) return null;
     const body: unknown = await response.json();
-    if (!isRecord(body) || !Array.isArray(body.settings)) return null;
+    if (!isRecord(body)) return null;
+    const listed = settingsList(body.settings);
+    if (!listed) return null;
     return {
-      settings: body.settings.filter(isSetting),
+      settings: listed.filter(isSetting),
       thread_bound: Array.isArray(body.thread_bound)
         ? body.thread_bound.filter((name): name is string => typeof name === 'string')
         : [],

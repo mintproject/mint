@@ -5,13 +5,6 @@ import { useCallback, useMemo, useState } from 'react';
 import { FlowBadge } from '@/components/common/FlowBadge';
 import { LoadingSpinner } from '@/components/common/LoadingSpinner';
 import {
-  WORKFLOW_CANVAS_WIDTH,
-  WORKFLOW_NODE_WIDTH,
-  WorkflowCanvas,
-  type WorkflowCanvasEdge,
-  type WorkflowCanvasPosition,
-} from '@/components/modeling/WorkflowCanvas';
-import {
   ModelConfigInfo,
   ModelSetupInfo,
   Thread,
@@ -26,6 +19,7 @@ import type { UnifiedRunSnapshot } from '@/lib/ensemble-manager';
 import { collectionInputsFromFlow } from '@/lib/thread-execution';
 import { diffThreadModels } from '@/lib/thread-models';
 import { slugFromUri } from '@/lib/uri';
+import type { ModelRow } from '@/lib/model-map';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useDataCatalogVariableAvailability } from '@/hooks/useDataCatalog';
 import { useSemanticSearch } from '@/hooks/useSemanticSearch';
@@ -41,24 +35,6 @@ import {
 import { StepShell } from './StepShell';
 import { FilteredByBanner } from './FilteredByBanner';
 import { ThreadGraphSection } from './ThreadGraphSection';
-
-interface ModelRow {
-  id: string;
-  searchIds: string[];
-  name: string;
-  description?: string | null;
-  region: string;
-  producesIds: string[];
-  producesLabels: string[];
-  outputContracts: { id: string; label?: string | null; format?: string | null }[];
-  /** One label per declared output, in declaration order. */
-  outputLabels: string[];
-  needs: { name: string; varIds: string[]; varLabels: string[]; optional: boolean }[];
-  /** The configuration is a flow (a graph of pieces), not a single model. */
-  isFlow: boolean;
-  /** The flow has an input that takes a set of files as one input. */
-  takesCollection: boolean;
-}
 
 export const ModelOutcomeAdapterInferenceDocument = gql`
   query GetModelOutcomeAdapterInference {
@@ -120,6 +96,7 @@ function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConf
     producesIds: io.producesVariableIds,
     producesLabels: io.outputs.flatMap((o) => o.variableLabels),
     outputLabels: io.outputs.map((output) => output.variableLabels[0] ?? output.name),
+    outputVarIds: io.outputs.map((output) => output.variableIds),
     outputContracts: io.outputs.flatMap((output) => {
       const ids = output.variableIds.length > 0 ? output.variableIds : [''];
       return ids.map((id, index) => ({
@@ -129,12 +106,14 @@ function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConf
       }));
     }),
     needs: io.inputs.map((i) => ({
+      id: i.id,
       name: i.name,
       varIds: i.variableIds,
       varLabels: i.variableLabels,
       optional: i.optional,
     })),
     isFlow: Boolean(flow),
+    pauses: (flow?.steps ?? []).some((step) => step.pause_after === true),
     takesCollection: collectionInputsFromFlow(flow).length > 0,
   };
 }
@@ -280,384 +259,6 @@ function ModelCard({
   );
 }
 
-type ModelMapNodeKind = 'model' | 'etl';
-
-interface ModelMapNode {
-  id: string;
-  kind: ModelMapNodeKind;
-  label: string;
-  subtitle: string;
-  description?: string | null;
-  standardVariableUri?: string | null;
-  format?: string | null;
-  unit?: string | null;
-  model?: ModelRow;
-  transform?: ModelOutcomeAdapterInferenceData['adapterTransforms'][number];
-}
-
-function contractUri(contract: { standard_variable_uri?: string | null }): string {
-  return contract.standard_variable_uri?.trim().toLowerCase() ?? '';
-}
-
-function contractMatches(
-  current: { standard_variable_uri?: string | null; format?: string | null },
-  required: { standard_variable_uri?: string | null; format?: string | null },
-): boolean {
-  const currentUri = contractUri(current);
-  const requiredUri = contractUri(required);
-  if (currentUri && requiredUri) return currentUri === requiredUri;
-  return Boolean(current.format && required.format && current.format === required.format);
-}
-
-function displayVariable(
-  uri?: string | null,
-  label?: string | null,
-  format?: string | null,
-): string {
-  if (format === 'cbc-mf6' && !uri) return 'MODFLOW 6 CBC output';
-  if (label) return label;
-  if (uri) return slugFromUri(uri);
-  if (format) return format;
-  return 'Unlabeled SVO';
-}
-
-function findAdapterPath(
-  row: ModelRow,
-  transforms: ModelOutcomeAdapterInferenceData['adapterTransforms'],
-  outcome?: string | null,
-): Array<ModelOutcomeAdapterInferenceData['adapterTransforms'][number]> {
-  if (!outcome) return [];
-  const outputs = row.outputContracts.map((output) => ({
-    standard_variable_uri: output.id,
-    format: output.format,
-  }));
-  const queue: Array<{
-    contract: { standard_variable_uri?: string | null; format?: string | null };
-    path: Array<ModelOutcomeAdapterInferenceData['adapterTransforms'][number]>;
-  }> = outputs.map((contract) => ({ contract, path: [] }));
-  const visited = new Set<string>();
-  const target = { standard_variable_uri: outcome };
-
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (contractMatches(current.contract, target)) return current.path;
-    const signature = `${current.contract.standard_variable_uri ?? ''}|${current.contract.format ?? ''}`;
-    if (visited.has(signature) || current.path.length >= 6) continue;
-    visited.add(signature);
-
-    for (const transform of transforms) {
-      if (current.path.some((step) => step.id === transform.id)) continue;
-      const inputs = transform.contracts.filter((contract) => contract.role === 'input');
-      const outputs = transform.contracts.filter((contract) => contract.role === 'output');
-      if (!inputs.some((input) => contractMatches(current.contract, input))) continue;
-      for (const output of outputs) {
-        queue.push({
-          contract: output,
-          path: [...current.path, transform],
-        });
-      }
-    }
-  }
-  return [];
-}
-
-function mapNodesForModel(
-  row: ModelRow,
-  transforms: ModelOutcomeAdapterInferenceData['adapterTransforms'],
-  outcome: string | null,
-): ModelMapNode[] {
-  const nodes: ModelMapNode[] = [
-    {
-      id: `${row.id}-model`,
-      kind: 'model',
-      label: 'Model',
-      subtitle: `${row.name} · Model application`,
-      description: row.description,
-      model: row,
-    },
-  ];
-  const path = findAdapterPath(row, transforms, outcome);
-  path.forEach((transform, index) => {
-    const output = transform.contracts.find((contract) => contract.role === 'output');
-    nodes.push({
-      id: `${row.id}-etl-${index}`,
-      kind: 'etl',
-      label: transform.name ?? transform.id ?? `SVO ETL ${index + 1}`,
-      subtitle: 'Adapter transform',
-      description: transform.description,
-      standardVariableUri: output?.standard_variable_uri,
-      format: output?.format,
-      unit: output?.unit,
-      transform,
-      model: row,
-    });
-  });
-  return nodes;
-}
-
-function ModelMapNodeButton({
-  node,
-  selected,
-  onSelect,
-}: {
-  node: ModelMapNode;
-  selected: boolean;
-  onSelect: () => void;
-}) {
-  const kindLabel = node.kind === 'model' ? 'Model' : 'SVO ETL';
-  return (
-    <button
-      type="button"
-      onClick={onSelect}
-      aria-pressed={selected}
-      className={cn(
-        'h-[104px] w-full min-w-0 overflow-hidden rounded border px-3 py-2 text-left text-xs transition-colors 2xl:flex-1',
-        selected
-          ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-200'
-          : 'border-gray-200 bg-white hover:border-blue-300 hover:bg-blue-50/40',
-      )}
-      data-testid={`model-map-node-${node.id}`}
-    >
-      <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide text-gray-500">
-        <span>{kindLabel}</span>
-        {node.format && <span>{node.format}</span>}
-      </div>
-      <div className="mt-1 break-words font-medium text-gray-900">{node.label}</div>
-      <div className="mt-1 break-words text-[11px] text-gray-500">{node.subtitle}</div>
-      {node.unit && <div className="mt-1 text-[11px] text-gray-500">Unit: {node.unit}</div>}
-    </button>
-  );
-}
-
-function ModelMapDetails({ node }: { node: ModelMapNode }) {
-  const model = node.model;
-  return (
-    <aside
-      className="rounded border border-blue-200 bg-blue-50/50 p-3 text-xs"
-      data-testid="model-map-details"
-    >
-      <div className="font-semibold text-blue-950">{node.label}</div>
-      <div className="mt-1 text-blue-800">{node.subtitle}</div>
-      <details className="mt-3" open>
-        <summary className="cursor-pointer font-medium text-blue-900">Details</summary>
-        <div className="mt-2 space-y-2 text-gray-700">
-          {node.description && <p>{node.description}</p>}
-          {node.standardVariableUri && (
-            <div>
-              <div className="font-medium">Standard variable</div>
-              <code className="break-all text-[11px]">{node.standardVariableUri}</code>
-            </div>
-          )}
-          {node.format && (
-            <div>
-              <span className="font-medium">Format:</span> {node.format}
-            </div>
-          )}
-          {node.unit && (
-            <div>
-              <span className="font-medium">Unit:</span> {node.unit}
-            </div>
-          )}
-        </div>
-      </details>
-      {node.kind === 'model' && model && (
-        <details className="mt-3" open>
-          <summary className="cursor-pointer font-medium text-blue-900">Model ports</summary>
-          <div className="mt-2 space-y-2">
-            <div>
-              <div className="font-medium">Inputs</div>
-              <div className="mt-1 space-y-1">
-                {model.needs.map((input) => (
-                  <div key={input.name}>{input.varLabels[0] ?? input.name}</div>
-                ))}
-              </div>
-            </div>
-            <div>
-              <div className="font-medium">Outputs</div>
-              <div className="mt-1 space-y-1">
-                {model.outputContracts.map((output, index) => (
-                  <div key={`${output.id}-${index}`}>
-                    {displayVariable(output.id, output.label, output.format)}
-                    {output.format && <span className="text-gray-500"> · {output.format}</span>}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </details>
-      )}
-      {node.kind === 'etl' && node.transform && (
-        <details className="mt-3" open>
-          <summary className="cursor-pointer font-medium text-blue-900">ETL contracts</summary>
-          <div className="mt-2 space-y-1">
-            {node.transform.contracts.map((contract, index) => (
-              <div key={`${contract.role}-${contract.id ?? index}`}>
-                <span className="font-medium">{contract.role}:</span>{' '}
-                {displayVariable(contract.standard_variable_uri, null, contract.format)}
-                {contract.format && <span className="text-gray-500"> · {contract.format}</span>}
-                {contract.unit && <span className="text-gray-500"> · {contract.unit}</span>}
-              </div>
-            ))}
-          </div>
-        </details>
-      )}
-    </aside>
-  );
-}
-
-function modelMapCanvasLayout(
-  rowNodes: ModelMapNode[],
-  outcome: string | null,
-  outcomeLabel?: string | null,
-): {
-  positions: WorkflowCanvasPosition<ModelMapNode>[];
-  edges: WorkflowCanvasEdge[];
-  height: number;
-} {
-  const models = rowNodes.filter((node) => node.kind === 'model');
-  const branches = models.map((model) => [
-    model,
-    ...rowNodes.filter((node) => node.kind === 'etl' && node.model?.id === model.model?.id),
-  ]);
-  const branchPositions = branches.map((branch, branchIndex) =>
-    branch.map((node, nodeIndex) => ({
-      node,
-      x: 190 + nodeIndex * 230,
-      y: 56 + branchIndex * 176,
-      hasInputPort: nodeIndex > 0 || Boolean(node.model?.needs.length),
-      hasOutputPort: true,
-      inputPortSide: 'left' as const,
-      outputPortSide: 'right' as const,
-    })),
-  );
-  const positions = branchPositions.flat();
-  const positionById = new Map(positions.map((position) => [position.node.id, position]));
-  const edges: WorkflowCanvasEdge[] = branches.flatMap((branch) => {
-    const model = branch[0];
-    if (!model) return [];
-    const modelPosition = positionById.get(model.id);
-    if (!modelPosition) return [];
-    const inputLabels = model.model?.needs.map((input) => input.varLabels[0] ?? input.name) ?? [];
-    const inputStartY = Math.max(
-      28,
-      modelPosition.y + 52 - Math.max(0, inputLabels.length - 1) * 38,
-    );
-    const modelOutput = model.model?.outputContracts[0];
-    const modelOutputLabel = modelOutput
-      ? `${displayVariable(modelOutput.id, modelOutput.label, modelOutput.format)}${
-          modelOutput.format ? ` · ${modelOutput.format}` : ''
-        }`
-      : null;
-    const inputEdges = inputLabels.map((label, index) => ({
-      id: `input-${model.id}-${index + 1}`,
-      source: `input-${model.id}-${index + 1}`,
-      target: model.id,
-      from: { x: 8, y: inputStartY + index * 76 },
-      to: { x: modelPosition.x, y: modelPosition.y + 52 },
-      label,
-    }));
-    const flowEdges = branch.slice(0, -1).flatMap((node, index) => {
-      const next = branch[index + 1];
-      const position = positionById.get(node.id);
-      const nextPosition = next ? positionById.get(next.id) : undefined;
-      if (!next || !position || !nextPosition) return [];
-      const output = node.transform?.contracts.find((contract) => contract.role === 'output');
-      return {
-        id: `${node.id}-to-${next.id}`,
-        source: node.id,
-        target: next.id,
-        from: { x: position.x + WORKFLOW_NODE_WIDTH, y: position.y + 52 },
-        to: { x: nextPosition.x, y: nextPosition.y + 52 },
-        label:
-          index === 0
-            ? modelOutputLabel
-            : output
-              ? `${displayVariable(output.standard_variable_uri, null, output.format)}${
-                  output.format ? ` · ${output.format}` : ''
-                }`
-              : null,
-      };
-    });
-    const last = branch.at(-1);
-    const lastPosition = last ? positionById.get(last.id) : undefined;
-    if (!last || !lastPosition) return [...inputEdges, ...flowEdges];
-    const output = last.transform?.contracts.find((contract) => contract.role === 'output');
-    const finalLabel = output
-      ? `${displayVariable(output.standard_variable_uri, null, output.format)}${
-          output.format ? ` · ${output.format}` : ''
-        }`
-      : (modelOutputLabel ?? outcomeLabel ?? outcome);
-    return [
-      ...inputEdges,
-      ...flowEdges,
-      {
-        id: `${last.id}-to-${model.id}-outcome`,
-        source: last.id,
-        target: `outcome-${model.id}`,
-        from: { x: lastPosition.x + WORKFLOW_NODE_WIDTH, y: lastPosition.y + 52 },
-        to: { x: WORKFLOW_CANVAS_WIDTH - 16, y: lastPosition.y + 52 },
-        label: finalLabel,
-      },
-    ];
-  });
-  const height = Math.max(380, ...positions.map((position) => position.y + 150));
-  return { positions, edges, height };
-}
-
-function ModelMap({
-  rows,
-  transforms,
-  outcome,
-  outcomeLabel,
-}: {
-  rows: ModelRow[];
-  transforms: ModelOutcomeAdapterInferenceData['adapterTransforms'];
-  outcome: string | null;
-  outcomeLabel?: string | null;
-}) {
-  const mapRows = rows.filter(
-    (row) => row.producesIds.length > 0 || row.outputContracts.length > 0,
-  );
-  const mapNodes = useMemo(
-    () => mapRows.flatMap((row) => mapNodesForModel(row, transforms, outcome)),
-    [mapRows, outcome, transforms],
-  );
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const selectedNode = mapNodes.find((node) => node.id === selectedNodeId) ?? mapNodes[0];
-
-  if (mapRows.length === 0) return null;
-  const layout = modelMapCanvasLayout(mapNodes, outcome, outcomeLabel);
-
-  return (
-    <section className="mb-4 rounded border border-gray-200 bg-gray-50 p-3" data-testid="model-map">
-      <div className="mb-3">
-        <h3 className="text-sm font-semibold text-gray-900">Model map</h3>
-        <p className="text-xs text-gray-600">
-          Select a model or adapter stage to inspect its contract. SVOs are shown on the arrows.
-        </p>
-      </div>
-      <div className="space-y-3 rounded border border-gray-200 bg-white p-2">
-        <WorkflowCanvas
-          positions={layout.positions}
-          edges={layout.edges}
-          selectedId={selectedNode?.id}
-          renderNode={(node, selected) => (
-            <ModelMapNodeButton
-              node={node}
-              selected={selected}
-              onSelect={() => setSelectedNodeId(node.id)}
-            />
-          )}
-          height={layout.height}
-          markerId="model-map-arrow-combined"
-          testId="model-map-canvas"
-        />
-        {selectedNode && <ModelMapDetails node={selectedNode} />}
-      </div>
-    </section>
-  );
-}
-
 export function ModelsStep({
   thread,
   onUpdated,
@@ -740,7 +341,10 @@ export function ModelsStep({
     limit: 100,
     filters: semanticFilters,
   });
-  const adapterTransformDetails = adapterInferenceQ.data?.adapterTransforms ?? [];
+  const adapterTransformDetails = useMemo(
+    () => adapterInferenceQ.data?.adapterTransforms ?? [],
+    [adapterInferenceQ.data],
+  );
   const adapterTransforms = useMemo<ContractTransform[]>(
     () =>
       (adapterInferenceQ.data?.adapterTransforms ?? []).map((process) => ({
@@ -986,19 +590,15 @@ export function ModelsStep({
         <ThreadGraphSection
           threadId={thread.id}
           rows={threadRows}
+          transforms={adapterTransformDetails}
+          outcome={indicator}
+          outcomeLabel={indicatorLabel}
           canRun={perm.write}
           username={user?.username ?? ''}
           hasGraphRun={hasGraphRun}
           onRunStarted={onGraphRunStarted}
         />
       )}
-
-      <ModelMap
-        rows={allRows.filter((row) => selectedIds.has(row.id))}
-        transforms={adapterTransformDetails}
-        outcome={indicator}
-        outcomeLabel={indicatorLabel}
-      />
 
       {!availabilityLoading && !availabilityError && unavailableModelCount > 0 && (
         <div className="mb-3 rounded border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
