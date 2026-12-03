@@ -306,6 +306,14 @@ export function ThreadGraphSection({
     [flowIds, flowSettings],
   );
 
+  const picking = useMemo(() => {
+    if (!pending) return null;
+    const modelId =
+      graph?.nodes.find((node) => node.key === pending.nodeId)?.model_id ??
+      pending.nodeId.replace(/^m:/, '');
+    return { modelId, output: pending.output };
+  }, [graph, pending]);
+
   const view = useMemo(
     () =>
       buildRunMapView({
@@ -314,8 +322,9 @@ export function ThreadGraphSection({
         settingPortsByModel: portsByModel,
         transforms,
         outcome,
+        picking,
       }),
-    [graph, rows, portsByModel, transforms, outcome],
+    [graph, rows, portsByModel, transforms, outcome, picking],
   );
 
   const current = acceptance?.queue[0];

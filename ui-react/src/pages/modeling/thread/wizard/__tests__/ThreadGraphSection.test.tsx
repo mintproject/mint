@@ -1070,6 +1070,10 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
       },
     };
     render();
+    expect(await screen.findByText('1 setting can take a link')).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Output clean transcript of Transcribe' }),
+    );
     expect(
       await screen.findByRole('button', { name: 'Setting lexicon uri of Dictionary' }),
     ).toBeInTheDocument();

@@ -33,6 +33,7 @@ import { displayVariable } from '@/lib/model-map';
 import {
   ONE_OUTPUT_REASON,
   OUTCOME_NODE_ID,
+  RUN_MAP_COLUMN_GAP,
   RUN_MAP_HEAD_HEIGHT,
   RUN_MAP_NODE_WIDTH,
   RUN_MAP_ROW_HEIGHT,
@@ -184,7 +185,7 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
                 className={cn(PORT_BUTTON, 'border-gray-300 bg-white')}
                 disabled={!pending || locked}
                 aria-label={`Input ${port.label} of ${node.name}`}
-                title={pending ? undefined : 'Pick an output first'}
+                title={pending ? port.title : `${port.title}\nPick an output first`}
                 onClick={() => actions.onPickTarget(node, { input: port.id })}
                 onKeyDown={keepKey}
                 data-testid={`run-map-in-${node.id}-${port.id}`}
@@ -212,7 +213,7 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
                 className={cn(PORT_BUTTON, 'border-gray-300 bg-gray-50')}
                 disabled={!pending || locked}
                 aria-label={`Setting ${port.label} of ${node.name}`}
-                title={pending ? undefined : 'Pick an output first'}
+                title={pending ? port.label : `${port.label}\nPick an output first`}
                 onClick={() => actions.onPickTarget(node, { setting: port.name })}
                 onKeyDown={keepKey}
                 data-testid={`run-map-setting-${node.id}-${port.name}`}
@@ -242,6 +243,7 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
                   disabled={locked || blocked}
                   aria-pressed={here}
                   aria-label={`Output ${port.label} of ${node.name}`}
+                  title={port.title}
                   onClick={() => actions.onPickOutput(node, port.index)}
                   onKeyDown={keepKey}
                   data-testid={`run-map-out-${node.id}-${port.index}`}
@@ -264,6 +266,12 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
         </ul>
       </div>
       <div className="space-y-0.5 px-3 pb-2 text-[11px]">
+        {node.hiddenSettings > 0 && !pending && (
+          <p className="text-gray-600" data-testid={`run-map-settings-note-${node.id}`}>
+            {node.hiddenSettings} {node.hiddenSettings === 1 ? 'setting' : 'settings'} can take a
+            link
+          </p>
+        )}
         {node.missing && node.status && <p className="text-amber-800">{node.status}</p>}
         {node.addReason && (
           <p className="text-amber-800" data-testid={`run-map-add-reason-${node.id}`}>
@@ -331,7 +339,7 @@ function RunMapEdge({
   data,
 }: EdgeProps<Edge<EdgeData>>) {
   const actions = useActions();
-  const [path, labelX, labelY] = getBezierPath({
+  const [path] = getBezierPath({
     sourceX,
     sourceY,
     sourcePosition,
@@ -340,6 +348,10 @@ function RunMapEdge({
     targetPosition,
     curvature: 0.25,
   });
+  // The chip sits in the gap just right of the source column, never over a node card.
+  const span = targetX - sourceX;
+  const labelX = span > RUN_MAP_COLUMN_GAP ? sourceX + RUN_MAP_COLUMN_GAP / 2 : sourceX + span / 2;
+  const labelY = sourceY + (targetY - sourceY) * (span > 0 ? (labelX - sourceX) / span : 0.5);
   const variant = data?.variant ?? 'saved';
   const style =
     variant === 'saved'
@@ -350,7 +362,7 @@ function RunMapEdge({
   const chip = (children: ReactNode) => (
     <EdgeLabelRenderer>
       <div
-        className="nodrag nopan absolute z-10 flex max-w-[220px] items-center gap-1 rounded border border-slate-200 bg-white/95 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 shadow-sm"
+        className="nodrag nopan absolute z-10 flex max-w-[200px] items-center gap-1 rounded border border-slate-200 bg-white/95 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 shadow-sm"
         style={{
           pointerEvents: 'all',
           transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)`,
@@ -640,7 +652,7 @@ export function RunMap(
     <ActionsContext.Provider value={props}>
       <div
         className="rounded border border-gray-200 bg-white"
-        style={{ height: Math.min(view.height, 720) }}
+        style={{ height: Math.min(900, Math.max(480, view.height)) }}
         data-testid="run-map-canvas"
         onKeyDown={(event) => {
           if (event.key === 'Escape') onCancel();
@@ -653,7 +665,7 @@ export function RunMap(
           nodeTypes={nodeTypes}
           edgeTypes={edgeTypes}
           fitView
-          fitViewOptions={{ padding: 0.1, minZoom: 0.4, maxZoom: 1 }}
+          fitViewOptions={{ padding: 0.1, minZoom: 0.7, maxZoom: 1 }}
           nodesDraggable={false}
           nodesConnectable={false}
           nodesFocusable={false}
