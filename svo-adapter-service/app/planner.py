@@ -67,6 +67,9 @@ FORMAT_ALIASES: dict[str, str] = {
     "json": "json", "application/json": "json",
     "csv": "csv", "text/csv": "csv",
     "png": "png", "image/png": "png",
+    # A piece output that is a folder of files and a piece input that takes one are the
+    # same shape, whichever word the author used.
+    "directory": "directory", "folder": "directory", "dir": "directory",
 }
 
 

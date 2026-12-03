@@ -52,3 +52,14 @@ def test_mime_typed_model_output_reaches_the_publish_piece():
     target = source.model_copy(update={"catalog": "ckan+stac"})
     path = find_path(source, target, registry)
     assert path is not None and [s["id"] for s in path] == ["ts-subside-stac-publish"]
+
+
+@pytest.mark.parametrize("spelling", ["folder", "Folder", "directory", "dir"])
+def test_a_folder_and_a_directory_are_the_same_format(spelling):
+    assert normalize_format(spelling) == "directory"
+
+
+def test_a_folder_output_fits_a_directory_input():
+    src = DataObjectContract(standard_variable_uri=SVO, format="folder")
+    tgt = DataObjectContract(standard_variable_uri=SVO, format="directory")
+    assert _check_format(src, tgt).compatible

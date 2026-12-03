@@ -199,7 +199,19 @@ export default function (service: GraphRoutes) {
      *             schema:
      *               $ref: '#/components/schemas/UnifiedExecutionError'
      *       422:
-     *         description: A node's input is unbound, or the graph does not check out.
+     *         description: A node's input is unbound, the graph does not check out, or the thread's values for a run-wide setting conflict (GRAPH_SHARED_VALUE_CONFLICT).
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       403:
+     *         description: The caller may not read the thread.
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       502:
+     *         description: The adapter returned an incomplete graph plan (GRAPH_PLAN_INVALID).
      *         content:
      *           application/json:
      *             schema:
@@ -276,6 +288,18 @@ export default function (service: GraphRoutes) {
      *           application/json:
      *             schema:
      *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       404:
+     *         description: The thread has no saved graph, or the plan is unknown.
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       422:
+     *         description: accepted_nodes or force_fresh name a node the plan does not have, or the adapter refused the submission (GRAPH_ACCEPTANCE_REQUIRED, GRAPH_FORCE_FRESH_UNKNOWN).
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
      */
     router.post("/:id/graph/submit", async (req, res) => {
         try {
@@ -321,6 +345,12 @@ export default function (service: GraphRoutes) {
      *             schema: {  type: object, additionalProperties: true }
      *       404:
      *         description: Run not found or not accessible.
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       403:
+     *         description: The caller may not read the thread.
      *         content:
      *           application/json:
      *             schema:
