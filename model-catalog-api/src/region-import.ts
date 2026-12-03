@@ -26,6 +26,17 @@ const REGION_CURATOR_QUERY = gql`
   }
 `
 
+const IMPORT_TARGETS_QUERY = gql`
+  query RegionImportTargets($parentId: String!, $categoryId: String!) {
+    region_by_pk(id: $parentId) {
+      id
+    }
+    region_category_by_pk(id: $categoryId) {
+      id
+    }
+  }
+`
+
 const INSERT_REGIONS_MUTATION = gql`
   mutation ImportRegions($objects: [region_insert_input!]!) {
     insert_region(objects: $objects) {
@@ -321,6 +332,26 @@ export function validateRegionImport(payload: unknown): RegionImportPayload {
   }
 }
 
+/**
+ * Imported regions hang off an existing parent region and category. Checking
+ * both first turns a missing target into a clear 400 instead of a foreign key
+ * failure inside the insert.
+ */
+async function assertImportTargetsExist(payload: RegionImportPayload): Promise<void> {
+  const result = await readClient.query({
+    query: IMPORT_TARGETS_QUERY,
+    variables: { parentId: payload.parent_region_id, categoryId: payload.category_id },
+    fetchPolicy: 'no-cache',
+  })
+  const data = result.data as JsonObject
+  if (!data.region_by_pk) {
+    throw new RegionImportError(400, `Parent region '${payload.parent_region_id}' does not exist`)
+  }
+  if (!data.region_category_by_pk) {
+    throw new RegionImportError(400, `Region category '${payload.category_id}' does not exist`)
+  }
+}
+
 function sendRegionImportError(req: any, reply: any, error: unknown): boolean {
   if (error instanceof RegionImportError) {
     reply.code(error.statusCode).send({ error: error.message })
@@ -344,6 +375,7 @@ export async function custom_regions_import_post(req: any, reply: any): Promise<
   try {
     await authorizeCurator(req)
     const payload = validateRegionImport(req.body)
+    await assertImportTargetsExist(payload)
     const objects = payload.regions.map((region) => ({
       id: region.id,
       name: region.name,
@@ -368,6 +400,10 @@ export async function custom_regions_import_post(req: any, reply: any): Promise<
     req.log.error({ err: error }, 'Region import mutation failed')
     if (/duplicate|unique|already exists/i.test(message)) {
       reply.code(409).send({ error: 'One or more region IDs already exist' })
+      return
+    }
+    if (/foreign key/i.test(message)) {
+      reply.code(400).send({ error: 'The parent region or category does not exist' })
       return
     }
     reply.code(502).send({ error: 'Region import write failed' })
