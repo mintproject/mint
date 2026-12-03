@@ -230,6 +230,41 @@ def test_a_node_that_cannot_be_planned_is_named(pieces, monkeypatch):
     assert found[0]["detail"]["inputs"] == ["in:corpus"]
 
 
+# --- a check with gaps ----------------------------------------------------------
+
+def test_a_check_with_an_unbound_input_answers_the_gap_and_still_checks_the_rest(pieces, monkeypatch):
+    """A graph may be saved before every dataset is bound: the check names the gap and goes on."""
+    graph_flows(pieces, monkeypatch)
+    response = graph(check_only=True, nodes=[node("a", "cfg-a"), two_nodes()[1]])
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["plan_id"] is None
+    assert body["gaps"] == [{"node": "a", "input": "in:corpus"}]
+
+
+def test_a_check_with_a_gap_still_reports_a_link_that_does_not_fit(pieces, monkeypatch):
+    graph_flows(pieces, monkeypatch)
+    found = problems_of(graph(
+        check_only=True,
+        links=[{**LINK, "to": {"node": "b", "input": "in:lexicon"}}],
+        nodes=[node("a", "cfg-a"),
+               node("b", "cfg-b", inputs={"in:clean": data_object("clean", "tapis://sys/c")})]))
+    assert sorted((p["code"], p.get("node")) for p in found) == [
+        ("FLOW_INPUT_NOT_BOUND", "a"), ("GRAPH_LINK_INCOMPATIBLE", "b")]
+
+
+def test_a_plan_still_refuses_an_unbound_input(pieces, monkeypatch):
+    graph_flows(pieces, monkeypatch)
+    assert codes(graph(nodes=[node("a", "cfg-a"), two_nodes()[1]])) == ["FLOW_INPUT_NOT_BOUND"]
+
+
+def test_a_check_with_nothing_missing_answers_no_gaps(pieces, monkeypatch):
+    graph_flows(pieces, monkeypatch)
+    response = graph(check_only=True)
+    assert response.status_code == 200, response.text
+    assert response.json()["gaps"] == []
+
+
 # --- the digest -----------------------------------------------------------------
 
 def digest_of(**changes):
