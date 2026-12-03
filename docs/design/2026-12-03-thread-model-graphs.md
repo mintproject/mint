@@ -763,9 +763,9 @@ per-port handles (`WorkflowCanvas` is not extended; it has one non-connectable h
 hosts the Run map.
 
 - **Done when:** on the dev thread, the Run map shows every selected model; the saved Transcribe→Dictionary link is
-  solid; a Transcribe→Narrative suggestion is dashed and saves on click; the old Formulation shows "pauses" with Add
-  disabled; nothing runs without Run graph. When Formulation draft and finish are registered (needs a fresh token), the
-  check extends to linking Draft's lexicon into Finish's `lexicon_uri` by hand and planning.
+  solid; Transcribe→Narrative and Transcribe→Formulation draft suggestions are dashed and save on click; Draft's lexicon
+  links into Finish's `lexicon_uri` by hand and the graph plans; nothing runs without Run graph. (The pausing-flow refusal
+  is covered by tests: no pausing flow is left on dev.)
 - **Tests:** unit tests for ports (flow, plain model, setting linkability), suggestions (URI only, no suggestion into a
   refused node or a linked input), keys, summary text, and PUT bodies (add, remove link with and without its edit,
   remove node cascade, last node). Component tests: dimmed nodes and disabled Add with reasons, click-click and keyboard
@@ -1426,6 +1426,14 @@ Dated 2026-12-03. Source of each change is named.
   URI only and never for settings; "from the Data step" replaced by "the thread's data supplies it" (the Models step does
   not see the thread's bindings); the Outcome marker is dotted and says it is not a link; a new `RunMap` component
   instead of extending `WorkflowCanvas`; Done-when no longer depends on the Formulation split being registered.
+
+- 2026-12-03, Formulation split registered and the original retired (user: "Retire the original and use the split
+  pair everywhere", then "Delete it its fine"). Registered on dev through the catalog `POST /flows`: Formulation draft
+  (`a84f4f5e-6474-4fb1-a668-f8f01e3ea807`) and Formulation finish (`a3ea0d7c-ce99-4065-ad5e-d339454ddd8d`); the finish
+  body dropped `grounding` (a setting of the draft-lexicon step, which is in the draft flow). The two threads that used
+  the original were switched to the pair with the UI's own save, then the original (`73b5d93b-…`) was deleted; its three
+  runs of 2026-11-20 keep their rows without a model. **Equivalence test J is dropped** by this decision (nothing left
+  to compare against). Outside a graph, Formulation is now draft, edit, finish as separate runs.
 
 ## User feedback / decisions
 
