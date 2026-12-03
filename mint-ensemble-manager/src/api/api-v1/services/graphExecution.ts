@@ -810,7 +810,7 @@ export async function saveGraph(
     threadId: string,
     body: unknown,
     authorization: string | undefined
-): Promise<{ graph: GraphSnapshot }> {
+): Promise<{ graph: GraphSnapshot; gaps: GraphGap[] }> {
     const token = requireAuthorization(authorization, "save a graph");
     if (Buffer.byteLength(JSON.stringify(body ?? null)) > MAX_GRAPH_BODY_BYTES) {
         throw problem(
@@ -849,7 +849,7 @@ export async function saveGraph(
         caller
     );
     const bound = await bindNodes(deps, read, links, token, true);
-    await deps.adapterRequest(
+    const checked = await deps.adapterRequest(
         "/plans/graph",
         {
             asUser: true,
@@ -872,7 +872,26 @@ export async function saveGraph(
         updated_at: new Date().toISOString()
     };
     await deps.graphs.write(threadId, snapshot, token);
-    return { graph: { ...snapshot, edits: trustedEdits(threadId, edits) } };
+    return {
+        graph: { ...snapshot, edits: trustedEdits(threadId, edits) },
+        gaps: readGaps(checked)
+    };
+}
+
+/** A required flow input with neither a link nor a dataset: the graph saves, and does not run yet. */
+export interface GraphGap {
+    node: string;
+    input: string;
+}
+
+/** The adapter check's gaps, or none from an adapter that predates them. */
+function readGaps(checked: unknown): GraphGap[] {
+    const listed = (checked as { gaps?: unknown } | null | undefined)?.gaps;
+    if (!Array.isArray(listed)) return [];
+    return listed.flatMap((item) => {
+        const { node, input } = (item ?? {}) as { node?: unknown; input?: unknown };
+        return typeof node === "string" && typeof input === "string" ? [{ node, input }] : [];
+    });
 }
 
 /** The names of a node's settings in the merged plan: the adapter's list, else the prefix. */
