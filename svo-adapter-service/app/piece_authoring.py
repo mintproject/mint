@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import gather_fetch, step_secrets, stored_source
+from .planner import format_warning, normalize_format
 
 ETL_ID_PREFIX = "https://w3id.org/okn/i/mint/etl/"
 GITHUB_RAW_HOST = "raw.githubusercontent.com"
@@ -334,8 +335,11 @@ def _contracts(role: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not isinstance(uri, str) or not uri.strip():
             raise PieceError(422, "PIECE_CONTRACT_INVALID",
                              f"{role}s[{position}]: a standard variable is required")
-        rows.append({"role": role, "position": position,
-                     **{k: item[k] for k in CONTRACT_FIELDS if item.get(k) not in (None, "")}})
+        row = {"role": role, "position": position,
+               **{k: item[k] for k in CONTRACT_FIELDS if item.get(k) not in (None, "")}}
+        if "format" in row:
+            row["format"] = normalize_format(row["format"])
+        rows.append(row)
     return rows
 
 
@@ -405,6 +409,7 @@ def build_piece(request: dict[str, Any], fetched: dict[str, Any], process_id: st
 
     contracts = [*_contracts("input", request.get("inputs") or []),
                  *_contracts("output", request.get("outputs") or [])]
+    warnings += [w for c in contracts if (w := format_warning(c.get("format"), c["role"]))]
     properties, required = _arguments(request.get("arguments") or [])
 
     env_from_args = request.get("env_from_args")

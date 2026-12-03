@@ -1026,6 +1026,21 @@ Dated 2026-12-03. Source of each change is named.
   deploy is not available; the spec branch `docs/thread-model-graphs` is merged into `feat/thread-model-graphs-p1`
   and that branch is the PR. Phase 2a and 2b wait for the dev check.
 
+- 2026-12-03, dev check of Phase 1 (PR #499 merged and deployed to dev) — **three findings, fixed on
+  `fix/format-alias-folder-directory`.** (1) Saving a Transcribe only → Dictionary graph was refused
+  `GRAPH_LINK_INCOMPATIBLE: format conversion required`: the transcribe piece declares its transcripts output as
+  format `folder`, the ingest piece its input as `directory`, same standard variable and the same files (one JSON
+  transcript per recording, which the ingest reader already understands). The planner now treats `folder`,
+  `directory` and `dir` as one format; no converter piece is needed. (2) The general problem behind (1), raised by
+  the user: format is free text, so two authors who never meet can disagree on a word. Formats are now normalized
+  to the planner's canonical vocabulary when a piece is registered or synced, an unknown format is stored
+  lower-cased with a warning in the registration response, and a refusal names both declared words. A
+  controlled format vocabulary in the authoring UI is a follow-up. (3) `POST /graph/submit` with an unknown
+  `force_fresh` key answered 500 on dev because the route did not declare a 422 response; the plan, submit and
+  runs routes now declare every status they send. Verified on dev before the fixes: migrations 0049 and 0050
+  applied with consistent metadata; a one-node graph saved, planned (adapter plan, digest, prefixed settings) and
+  refused on a wrong digest as designed. The two-node run waits for the fixes to deploy.
+
 ## User feedback / decisions
 
 - 2026-12-03, first review:

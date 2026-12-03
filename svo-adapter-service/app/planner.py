@@ -81,6 +81,28 @@ def normalize_format(value: str | None) -> str | None:
     return FORMAT_ALIASES.get(key) or FORMAT_ALIASES.get(key.split(";", 1)[0]) or key
 
 
+def known_formats() -> list[str]:
+    """The canonical format names, sorted."""
+    return sorted(set(FORMAT_ALIASES.values()))
+
+
+def is_known_format(value: str | None) -> bool:
+    """Does `value` normalize to a canonical format name?"""
+    return normalize_format(value) in set(FORMAT_ALIASES.values())
+
+
+def format_warning(declared: str | None, role: str) -> str | None:
+    """A registration warning for a contract whose format is not a known name.
+
+    Not an error: an unknown format still links to an output that says exactly
+    the same thing, and repository sync must keep working."""
+    if not declared or is_known_format(declared):
+        return None
+    return (f"format {declared!r} on {role} contract is not a known format; "
+            f"known formats: {', '.join(known_formats())}. A piece whose input says "
+            f"{declared!r} links only to an output that says exactly {declared!r}.")
+
+
 # ---------------------------------------------------------------------------
 # Per-dimension checks. Each returns a DimensionResult; none short-circuits the
 # others, so the report always covers all six dimensions.
@@ -105,12 +127,17 @@ def _check_semantic(src: DataObjectContract, tgt: DataObjectContract) -> Dimensi
     )
 
 
+def _pair(source: Any, target: Any) -> str:
+    """Both declared values, so a refusal that is only a wording clash shows it."""
+    return f"source {source if source is not None else 'none'!r}, target {target if target is not None else 'none'!r}"
+
+
 def _check_unit(src: DataObjectContract, tgt: DataObjectContract) -> DimensionResult:
     ok = _eq(_normalize_unit(src.unit), _normalize_unit(tgt.unit))
     return DimensionResult(
         dimension=CompatibilityDimension.unit,
         compatible=ok,
-        detail="units equal" if ok else "unit conversion required",
+        detail="units equal" if ok else f"unit conversion required ({_pair(src.unit, tgt.unit)})",
         source=src.unit,
         target=tgt.unit,
     )
@@ -120,18 +147,20 @@ def _check_spatial(src: DataObjectContract, tgt: DataObjectContract) -> Dimensio
     crs_ok = _eq(src.crs, tgt.crs)
     grid_ok = _eq(src.spatial_type, tgt.spatial_type) and _eq(src.grid_id, tgt.grid_id)
     ok = crs_ok and grid_ok
+    source = f"{src.spatial_type}/{src.crs}/{src.grid_id}"
+    target = f"{tgt.spatial_type}/{tgt.crs}/{tgt.grid_id}"
     if ok:
         detail = "CRS and grid compatible"
     elif not crs_ok:
-        detail = "reprojection required"
+        detail = f"reprojection required ({_pair(src.crs, tgt.crs)})"
     else:
-        detail = "regrid / interpolation required"
+        detail = f"regrid / interpolation required ({_pair(source, target)})"
     return DimensionResult(
         dimension=CompatibilityDimension.spatial,
         compatible=ok,
         detail=detail,
-        source=f"{src.spatial_type}/{src.crs}/{src.grid_id}",
-        target=f"{tgt.spatial_type}/{tgt.crs}/{tgt.grid_id}",
+        source=source,
+        target=target,
     )
 
 
@@ -140,7 +169,8 @@ def _check_temporal(src: DataObjectContract, tgt: DataObjectContract) -> Dimensi
     return DimensionResult(
         dimension=CompatibilityDimension.temporal,
         compatible=ok,
-        detail="temporal resolution matches" if ok else "temporal aggregation/resampling required",
+        detail=("temporal resolution matches" if ok else
+                f"temporal aggregation/resampling required ({_pair(src.temporal_resolution, tgt.temporal_resolution)})"),
         source=src.temporal_resolution,
         target=tgt.temporal_resolution,
     )
@@ -158,7 +188,8 @@ def _check_format(src: DataObjectContract, tgt: DataObjectContract) -> Dimension
     return DimensionResult(
         dimension=CompatibilityDimension.format,
         compatible=ok,
-        detail="format/schema compatible" if ok else "format conversion required",
+        detail=("format/schema compatible" if ok else
+                f"format conversion required ({_pair(src.format, tgt.format)})"),
         source=src.format,
         target=tgt.format,
     )

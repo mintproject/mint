@@ -880,6 +880,10 @@ plans through the existing adapter workflow tables.
 | GET | `/standard-variables` | List standard variables known by the registry. |
 | GET | `/reachable/{data_object_id}` | List SVO variables reachable from a registered source. |
 
+#### Contract formats
+
+A contract's `format` is stored as a canonical name, whichever way the author spelled it: `POST /transform-specs`, the catalog sync and `POST /pieces/from-repository` all normalize it (`folder` and `dir` become `directory`; `tif`, `tiff`, `cog` and `image/tiff` become `geotiff`; MIME types and CKAN spellings map the same way). The vocabulary is `csv`, `directory`, `geojson`, `geotiff`, `json`, `netcdf`, `png`. An unknown format is not refused: it is stored lower-cased, and `POST /transform-specs` and `POST /pieces/from-repository` return a `warnings` entry naming it and the known formats. A piece whose input says an unknown word links only to an output that says exactly that word. A refusal for a format mismatch names both declared words, for example `format conversion required (source 'folder', target 'xyz')`.
+
 ### Readiness, planning, and discovery
 
 | Method | Path | Purpose |

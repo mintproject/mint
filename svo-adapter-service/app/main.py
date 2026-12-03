@@ -115,6 +115,8 @@ from .planner import (
     _contract_from_registry,
     find_path,
     first_misfit,
+    format_warning,
+    normalize_format,
     parameter_definitions,
     plan_model_run,
     reachable_variables,
@@ -1154,6 +1156,8 @@ def _contract_insert_obj(c: dict[str, Any]) -> dict[str, Any]:
         meta["standard_variables"] = normalized
     if meta:
         c["metadata_json"] = meta
+    # One spelling per format, so two authors' wordings meet in the registry.
+    c["format"] = normalize_format(c.get("format"))
     return {k: v for k, v in c.items() if k in _CONTRACT_COLUMNS}
 
 
@@ -1169,7 +1173,10 @@ async def list_transform_specs(authorization: str | None = Header(None)):
 async def register_transform_spec(body: TransformSpecIn, authorization: str | None = Header(None)):
     """Register one ETL piece (a transform_spec + its input/output contracts)."""
     h = get_client(_bearer(authorization))
-    obj = _spec_insert_obj(body.model_dump(exclude_none=True))
+    spec = body.model_dump(exclude_none=True)
+    warnings = [w for c in spec.get("contracts") or []
+                if (w := format_warning(c.get("format"), c.get("role", "")))]
+    obj = _spec_insert_obj(spec)
     created = (await h.execute(INSERT_TRANSFORM_SPEC, {"obj": obj}))["insert_adapter_transform_spec_one"]
     await h.execute(INSERT_PROVENANCE, {"obj": {
         "event_type": "transform_spec_registered",
@@ -1179,7 +1186,7 @@ async def register_transform_spec(body: TransformSpecIn, authorization: str | No
     # accelerated BFS without blocking this response.
     if not settings.demo_mode:
         asyncio.create_task(_recompute_edges_bg(), name="recompute-edges")
-    return created
+    return {**created, "warnings": warnings} if warnings else created
 
 
 _EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
