@@ -2,7 +2,7 @@
 
 ## Status
 
-In Review. Drafted 2026-12-03, then revised the same day after a spec-quality review and a skeptic review.
+Approved 2026-12-03. Drafted and revised the same day after a spec-quality review and a skeptic review. Phases 1 and 2 are combined into one phase, the Run path phase (see Decisions).
 
 ## Objective
 
@@ -177,7 +177,7 @@ A dashed line means "suggested, not applied" on the Run map. The #504 linked-inp
 
 ## Proposed design
 
-### Target flow (after Phase 2)
+### Target flow
 
 | # | Step | What it holds | Gate to continue |
 |---|---|---|---|
@@ -187,22 +187,6 @@ A dashed line means "suggested, not applied" on the Run map. The #504 linked-inp
 | 4 | **Settings** | Every model's setting values, on the shared shell. | Unchanged from today's `parametersComplete`. |
 | 5 | **Review & run** | Described below. The **only** place a run starts. | — |
 | 6 | **Monitor & results** | Today's Runs (status, logs, cancel) and Results, merged. Edit-and-rerun starts from a result. | — |
-
-### Phase 1 step order (before the reorder)
-
-| # | Step |
-|---|---|
-| 1 | Framing |
-| 2 | Variables |
-| 3 | Models (the map stays; Run graph leaves) |
-| 4 | Datasets |
-| 5 | Parameters |
-| 6 | **Review & run** (new) |
-| 7 | Runs |
-| 8 | Results |
-| 9 | Summary (stays until Phase 2) |
-
-Step ids are unchanged in Phase 1. The new id is `review`.
 
 ### Review & run
 
@@ -255,7 +239,7 @@ Any of these returns the page to stage 1. Nothing is cached across visits.
 | A graph plus models off the map | The graph as above. Off-map models listed as "Not in this run". | Runs the graph only |
 | A sweep (several values for a setting) | The per-model variant, with the run count | Per model, as today |
 
-Flows take one value per setting, so a sweep only applies to a plain model. It is **not verified** whether a plain model with a sweep can be a graph node. Phase 1 starts by checking this. If it can, the graph variant also shows the run count.
+Flows take one value per setting, so a sweep only applies to a plain model. It is **not verified** whether a plain model with a sweep can be a graph node. The Run path phase starts by checking this. If it can, the graph variant also shows the run count.
 
 ### Running one model alone
 
@@ -324,14 +308,22 @@ It is a lint warning only, not a test. It becomes an error in Phase 3.
 
 The user's rule is one PR per phase, deployed once.
 
+The Run path PR is built as ordered commits, each passing its own tests, so a regression can be traced to one:
+
+1. Adapter: feasibility test, then `check_only` gaps.
+2. Ensemble Manager: `gaps` passed through.
+3. UI: Review & run step, acceptance inline, Run graph and plain per-model Run removed for graph nodes, lock reasons.
+4. UI: reorder and renames, Framing absorbs the outcome, Monitor & results merge, Summary removed, `StepShell` everywhere.
+
+Phases run in this order: V1, then Run path, then Clean up.
+
 | Phase | Scope |
 |---|---|
-| **V1: Visual foundations** | Tokens. `Alert`, `Tooltip`, `Checkbox`, `StatusBadge`. Lint rule (warn). Contrast, minimum size, focus and emoji fixed **only in files that survive Phase 2** (see below). The #504 card moved off the dashed border. |
-| **1: One Run** | `ReviewRunStep` with its variants. Run graph removed from the Models step; the map stays. Acceptance moves from the dialog into stage 2. Per-model Run on graph nodes becomes "Run this model alone". Locked-step reasons. Adapter `check_only` reports gaps and keeps checking; the Ensemble Manager saves with gaps. |
-| **2: Reorder** | Outcome folded into Framing; drivers conditional. Steps renamed (Build the run, Inputs, Settings). Runs and Results merged into Monitor & results. Summary removed. Every step on `StepShell`. |
+| **V1: Visual foundations** | Tokens. `Alert`, `Tooltip`, `Checkbox`, `StatusBadge`. Lint rule (warn). Contrast, minimum size, focus and emoji fixed **only in files that survive the Run path phase** (see below). The #504 card moved off the dashed border. |
+| **Run path** | Adapter `check_only` reports gaps and keeps checking; the Ensemble Manager saves with gaps. `ReviewRunStep` with its variants. Run graph removed from the map; the map stays. Acceptance moves from the dialog into stage 2. Per-model Run on graph nodes becomes "Run this model alone". Locked-step reasons. Outcome folded into Framing; drivers conditional. Steps renamed (Build the run, Inputs, Settings). Runs and Results merged into Monitor & results. Summary removed. Every step on `StepShell`. |
 | **3: Clean up** | Delete the dead components. Lint rule becomes an error in `pages/modeling`. Remaining hand-written controls swapped. |
 
-**Files that survive Phase 2** are the ones V1 restyles:
+**Files that survive the Run path phase** are the ones V1 restyles:
 
 - `FramingStep`, `ModelsStep`, `ThreadGraphSection`, `RunMap`, `DatasetsStep`, `UploadFiles`, `CollectionFiles`
 - `MintParameters`, `MintRuns`, `MintResults`
@@ -348,20 +340,16 @@ V1 skips `VariablesStep`, `MintSummary` and the dead components.
 - every interactive element in those files shows a focus ring on keyboard focus;
 - nothing in the step order or behaviour changes (all existing tests pass unchanged).
 
-**Phase 1 is done when:**
+**The Run path phase is done when:**
 
 - on the wildfire sub-task (`l8blqe2lmx7lax6u`) on dev, walking the steps in order, the first control that can start a run is **Start run** on Review & run;
+- the rail reads Framing, Build the run, Inputs, Settings, Review & run, Monitor & results, and every step uses `StepShell` with a title equal to its rail label;
 - the map saves while an input has no dataset, and lists that gap;
 - a graph with a gap **and** a bad link reports the bad link at save;
 - opening Review & run makes no request to the plan route;
 - Start run is disabled until every node's items are ticked;
 - a sub-task with no graph runs from Review & run as it did from Runs;
-- existing runs and results on graph sub-tasks are still shown.
-
-**Phase 2 is done when:**
-
-- the rail reads Framing, Build the run, Inputs, Settings, Review & run, Monitor & results;
-- every step uses `StepShell` with a title equal to its rail label;
+- existing runs and results on graph sub-tasks are still shown;
 - a sub-task saved on the old Summary step opens on Review & run.
 
 **Phase 3 is done when:**
@@ -382,7 +370,7 @@ All under `ui-react/src/` unless noted.
 - `ui-react/eslint.config.js`
 - `ui-react/package.json`, adding `@radix-ui/react-tooltip` and `@radix-ui/react-checkbox` if they are not already present
 
-**Phase 1:**
+**Run path:**
 
 - `pages/modeling/thread/wizard/ReviewRunStep.tsx`, new
 - `wizard/types.ts`
@@ -396,7 +384,7 @@ All under `ui-react/src/` unless noted.
 - `mint-ensemble-manager/src/api/api-v1/services/graphExecution.ts`, `paths/threads/graph.ts`, and their tests
 - `svo-adapter-service/app/main.py`, `svo-adapter-service/docs/api.md`, `svo-adapter-service/tests/test_graph_plan.py`
 
-**Phase 2:**
+Also, for the reorder:
 
 - `FramingStep.tsx`
 - `VariablesStep.tsx`, folded into Framing
@@ -415,7 +403,7 @@ All under `ui-react/src/` unless noted.
 
 ## API/schema changes
 
-These are Phase 1 only. There is no database change.
+These are in the Run path phase only. There is no database change.
 
 ### Adapter
 
@@ -445,7 +433,7 @@ These are Phase 1 only. There is no database change.
 
 ### Feasibility check
 
-Before Phase 1 code starts, an adapter test plans a graph with one unbound input **and** one incompatible link. It must report the link problem. If the unbound input's contract cannot be known without the dataset, the design falls back to:
+Before any Run path code starts, an adapter test plans a graph with one unbound input **and** one incompatible link. It must report the link problem. If the unbound input's contract cannot be known without the dataset, the design falls back to:
 
 - saving with gaps;
 - re-checking links when the gap is filled;
@@ -483,8 +471,14 @@ Review & run   stage 1: reads only (graph, bindings, settings, last gaps)
   `planGraph` already refuses it with a clear problem.
 - **The adapter change may prove harder than it looks** if an unbound input's output contract depends on the dataset. The feasibility check above decides this before any code.
 - **Removing the plain Run button on graph nodes removes a habit.** "Run this model alone" keeps the path, made explicit.
-- **Phase 2 moves a lot of UI.** Existing tests that target step ids or titles break and are updated in the same PR. A saved `summary` position maps to `review`.
-- **Restyle churn.** V1 only touches files that survive Phase 2.
+- **The Run path PR is large** (about 15 UI files plus the adapter and the Ensemble Manager). Mitigations:
+  - ordered commits, each passing its own tests;
+  - the adapter feasibility test first;
+  - one dev check against the combined criteria.
+
+  Existing tests that target step ids or titles are updated in the same PR. A saved `summary` position maps to `review`.
+- **No dev check between the review page and the reorder.** If the review page proves wrong, it is found after the reorder is built. The user accepted this to avoid building an interim step order.
+- **Restyle churn.** V1 only touches files that survive the Run path phase.
 - **The lint rule could be noisy.** It is a warning until Phase 3.
 
 ## Alternatives considered
@@ -493,7 +487,7 @@ Review & run   stage 1: reads only (graph, bindings, settings, last gaps)
 - **Filter `FLOW_INPUT_NOT_BOUND` in the Ensemble Manager instead of changing the adapter.** Rejected. The adapter stops checking past a node with an unbound input, so the filter would save graphs whose links were never checked.
 - **Plan on entering Review & run.** Rejected. Planning registers datasets and binds the plan to one user and one graph state. Doing it on every visit writes needlessly, and goes stale.
 - **Always use a graph, even for one plain model.** Rejected. A graph allows one plain model and no sweeps.
-- **Restyle everything first, reorder later.** Rejected. It restyles screens Phase 2 rewrites.
+- **Restyle everything first, reorder later.** Rejected. It restyles screens the Run path phase rewrites.
 
 ## Test plan
 
@@ -503,18 +497,18 @@ Review & run   stage 1: reads only (graph, bindings, settings, last gaps)
 - a test that `StatusBadge` always renders text;
 - the lint rule run in CI as a warning.
 
-**Phase 1, adapter:**
+**Run path, adapter:**
 
 - `check_only` with an unbound input returns 200 with `gaps`;
 - an unbound input plus a bad link returns 422 with both problems;
 - a non-`check_only` plan still refuses an unbound input.
 
-**Phase 1, Ensemble Manager:**
+**Run path, Ensemble Manager:**
 
 - `saveGraph` returns `gaps`;
 - an existing test confirms the run route refuses a run without a valid plan and acceptances. Add one if missing.
 
-**Phase 1, UI:**
+**Run path, UI:**
 
 - `ReviewRunStep` stage 1 makes no plan request;
 - Prepare run shows the per-node sections, with nothing pre-ticked;
@@ -524,16 +518,16 @@ Review & run   stage 1: reads only (graph, bindings, settings, last gaps)
 - `MintRuns`: no plain Run on graph nodes, "Run this model alone" confirms, old runs still listed;
 - `deriveStepStates` lock reasons.
 
-**Phase 2:** step order and titles, Framing with an optional outcome, the Monitor & results merge, `summary` mapping to `review`.
+**Run path, reorder:** step order and titles, Framing with an optional outcome, the Monitor & results merge, `summary` mapping to `review`.
 
 **Dev check after each phase:** the acceptance criteria above, on the wildfire sub-task.
 
 ## Documentation plan
 
 - Update this spec's Decisions as phases land.
-- `svo-adapter-service/docs/api.md`: `check_only` gaps (Phase 1).
+- `svo-adapter-service/docs/api.md`: `check_only` gaps (Run path).
 - `ui-react/CLAUDE.md`: the token, component and lint rules (V1).
-- `knowledge-base`: update the thread workflow page, if one exists, with the new step order (Phase 2).
+- `knowledge-base`: update the thread workflow page, if one exists, with the new step order (Run path).
 - The user guide (`mintproject/MINT_USERGUIDE`) gets a follow-up issue rather than an edit here.
 
 ## Rollout/rollback plan
@@ -541,7 +535,7 @@ Review & run   stage 1: reads only (graph, bindings, settings, last gaps)
 - One PR per phase into `develop`, merged only on the user's go-ahead, since `develop` deploys dev.
 - Each phase is a plain revert. V1's revert includes the lint rule and the `package.json` additions.
 - The adapter `gaps` answer is additive. An older Ensemble Manager or UI ignores it.
-- Phase 1 ships and is checked on dev before Phase 2 starts.
+- V1 ships before the Run path phase; the Run path phase ships before Clean up.
 
 ## Open questions
 
@@ -549,11 +543,11 @@ Each question has a proposed default; the spec is written to that default.
 
 | # | Question | Blocks | Proposed default |
 |---|---|---|---|
-| 1 | Should the outcome be optional only on flow-only sub-tasks, or optional everywhere? | Phase 2 | Optional everywhere; models that need it say so. |
-| 2 | Keep "Run this model alone" on graph sub-tasks? | Phase 1 | Keep, behind a confirm (above). |
-| 3 | Should the UI copy say "sub-task" or "thread"? | V1 copy, Phase 2 | "sub-task". |
+| 1 | Should the outcome be optional only on flow-only sub-tasks, or optional everywhere? | Run path | Optional everywhere; models that need it say so. |
+| 2 | Keep "Run this model alone" on graph sub-tasks? | Run path | Keep, behind a confirm (above). |
+| 3 | Should the UI copy say "sub-task" or "thread"? | V1 copy, Run path | "sub-task". |
 | 4 | When a problem statement has a single task, should the left panel collapse it into the problem statement? | None (out of scope) | Leave as is. |
-| 5 | Should Review & run show a rough cost, or only the list of what starts? | Phase 1 | Only the list, in Phase 1. |
+| 5 | Should Review & run show a rough cost, or only the list of what starts? | Run path | Only the list for now. |
 
 ## Decisions
 
@@ -562,14 +556,14 @@ Each question has a proposed default; the spec is written to that default.
 - The audit's findings are the basis of this spec.
 - Visual consistency is part of this spec, with foundations as an early phase.
 
-**Proposed in this spec, awaiting approval:**
+**Approved by the user (2026-12-03, "lets do it"):**
 
+- The spec, with the proposed defaults for open questions 1, 2, 3 and 5.
 - A single Start run, on a Review & run step, with prepare and start as separate stages.
 - Fix gaps in the adapter's `check_only`, not by filtering in the Ensemble Manager.
 - Acceptance inline and per node.
-- The Phase 1 and Phase 2 step orders above.
-- V1 limited to the files that survive Phase 2.
-- The defaults for open questions 1, 2, 3 and 5.
+- V1 limited to the files that survive the Run path phase.
+- Phases 1 and 2 combined into one Run path phase. This avoids building an interim step order, and step ids and tests change once. The cost is no dev check between the review page and the reorder. V1 stays a separate, earlier PR; Clean up stays last.
 
 **Changed after review (2026-12-03):**
 
