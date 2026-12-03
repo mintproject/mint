@@ -2,7 +2,7 @@
 
 ## Status
 
-Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1a and 1b are built offline on branch `feat/thread-model-graphs-p1` (not pushed, not deployed); Phase 1c is next. Deviations are under Decisions.
+Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1 (1a, 1b, review fixes, 1c) is built offline on branch `feat/thread-model-graphs-p1` (four commits, not pushed, not deployed); the final QA pass and the draft PR are next, then a dev check before Phase 2a. Deviations are under Decisions.
 Built on `develop` of mintproject/monorepo, in worktree `thread-model-graphs` (branch
 `docs/thread-model-graphs`). Code references are to the worktree as checked on 2026-12-03. Items
 marked **UNVERIFIED** were not confirmed in code or live, or could not be checked in this session.
@@ -972,6 +972,38 @@ Dated 2026-12-03. Source of each change is named.
   a graph expected to exceed it (several GPU nodes in sequence on a slow week) is split by the user, or waits on
   the retry-with-reuse path (G) after the deadline fails it. The repository variable for the renewal cap is not
   set; add it with the two set today.
+- 2026-12-03, Phase 1c built offline (commit `e71f52a` on `feat/thread-model-graphs-p1`) — **outcome reporting and
+  reuse of completed nodes are in; deviations from the 1c block above:**
+  - **Outcome mode only for graph steps.** Every task of a step that carries a `node_key` declares an `outcome`
+    output (`ok | error | skipped_upstream`), exits 0 on its own failure path, and reads `UPSTREAM_<n>` inputs bound
+    to the `outcome` of its n-th `depends_on` task, skipping itself unless all are `ok`. Stored-source, app-piece and
+    gather tasks all get the variant (app-piece and gather by text substitution of the generated code). Single-flow
+    plans and pipelines are byte-identical to before (golden test). A non-zero exit outside the declared failure
+    paths (import error, token fetch failure) still stops the pipeline as before, so gate (b) remains the fallback.
+  - **Identity is computed at submit, not at plan**, in `app/graph_reuse.py`, because the resolved settings and the
+    re-resolved pieces are only final then. Record: flow `row_sha256` + pieces, per input the resource URI and a
+    content fingerprint, collection resources and fingerprints, region text, the node's resolved prefixed settings
+    minus credential, managed and secret arguments, and the upstream nodes' identities. **The data object id is not
+    part of the identity**: the Ensemble Manager registers a new data object for every plan, so the id would never
+    match across runs. Fingerprint sources: CKAN `resource_show` (last_modified, size, hash) or a strong ETag from a
+    HEAD on the catalog host; Tapis Files listing (path, size, lastModified); anything else is unknown. An unknown
+    fingerprint, a secret-bearing step, a publish step, or a node with no declared outputs gives an
+    `incomplete:` identity that never matches (fail closed).
+  - **Reuse at submit**: candidates are earlier terminal runs of the same `graph.thread_id` planned by the same user
+    whose `graph_run_node` row for that key is completed with an equal identity and whose `tapis://` outputs still
+    stat with the runner's token. A reused node emits no tasks; its outputs enter as managed arguments
+    `n<key>__reused_<i>` where `i` is the declared-output index (a client value for one is
+    `FLOW_ARGUMENT_FIXED`); consumers' wires are rewritten and their `depends_on` drops the node. Provenance
+    `graph.node.reused` records node, identity hash, source run and node, and age. `force_fresh` (node keys, ≤16)
+    overrides; a submit where every node would be reused is refused with `GRAPH_NOTHING_TO_RUN` listing the source
+    runs. Setting `graph_reuse_enabled` (default on) turns it off. A dry run neither writes identities nor reuses.
+    Cross-user reuse is impossible by construction (same planner); the E5 policy knob is still 2b.
+  - **UI**: a reused node shows "Reused from run … (age)"; a "Run everything again" checkbox sends `force_fresh`
+    for all keys; `GRAPH_NOTHING_TO_RUN` is shown as a message with the source runs.
+  - **Not yet verified live**: task ids containing `__`, the Hasura containment query for candidate runs, the CKAN
+    and Tapis fingerprint fields, and the app-piece and gather outcome code (compiled only). Test counts after 1c:
+    adapter 1829 passed (same 9 pre-existing failures), Ensemble Manager 687, UI 1787; lint, format and type checks
+    clean.
 
 ## User feedback / decisions
 
