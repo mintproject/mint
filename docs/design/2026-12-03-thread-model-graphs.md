@@ -698,10 +698,54 @@ E5 (cross-user reuse off by default), and E6 (aggregate data path).
 - **Rollback:** reuse flag off, so every node runs. Identity records stay, unused. Edited CKAN datasets are kept (they are
   user uploads); they are not deleted by rollback.
 
+### Phase 3: one editable Run map (UI only)
+
+Why: on dev the Models step shows two pictures that disagree. The **Thread graph** (Phase 1) draws only the nodes and
+links saved in `thread.graph_json`, read-only, links set through the API. The older **Model map** draws every selected
+model on its own row with its adapter path to the outcome; its left-hand input labels and right-hand dangling arrows look
+like links but are not, and its adapter stages look runnable but never run. The user (2026-12-03): "Ideally we see the
+whole map of what we are asking to run."
+
+Scope: replace both pictures with one **Run map** in the Models step. What is drawn solid is exactly what Run graph
+runs. No Ensemble Manager or adapter change: the map writes through the existing `PUT /threads/{id}/graph` (with its
+check-only plan, stale guard and size limit) and reads `GET` and `POST …/plan`.
+
+1. **Nodes.** Every model saved on the thread (`thread_models`) is a node. A node in the saved graph is "in the run";
+   one that is not is dimmed and says "not in this run", with an *Add to run* control. Default (user-approved): a model
+   joins the saved graph only when the user links it or adds it; selecting a model never adds it by itself. A graph
+   node whose model left the thread keeps today's "Missing model" card.
+2. **Ports and links.** Each node has a port per input and per linkable flow setting on the left, and per declared
+   output on the right. The user links by choosing an output port then an input or setting port (click-click, keyboard
+   reachable; drag is optional polish). Each add or remove is one PUT; the adapter's check-only answer is shown with
+   `graphCodeMessage` and the link is not kept on refusal. Input port ids are what the adapter takes in
+   `links[].to.input`; setting ports come from the node's settings in the latest plan (a setting port is shown once a
+   plan has been fetched). A link is removed from its edge (a remove control on the label).
+3. **Suggestions.** Where an in-thread model's output matches another in-thread model's input by standard variable
+   (the Model map's `contractMatches` rule: URI equal, else format equal), a dashed edge is drawn. Clicking it saves it
+   as a real link (adding both nodes to the run if needed). Suggestions are never saved without a click.
+4. **Loose ends.** An input with no link says where its data comes from: "from the Data step" when the thread binds
+   it, otherwise "not provided yet". An output whose standard variable is the thread's desired outcome draws into one
+   **Outcome** node at the right edge.
+5. **Adapter conversions are hints.** `findAdapterPath`'s result is a note on the node ("can reach the outcome through
+   2 adapter steps: discover frames, render report"), not boxes. Making a conversion a runnable node is later work.
+6. **Run summary.** Above Run graph: "This run: N models, M links." plus "K selected models are not in this run." when
+   K > 0. Run graph is disabled with a reason when the graph is empty.
+7. **The Model map is removed.** Its per-node detail panel (standard variables, formats, units, ETL contracts) opens
+   on clicking a Run map node.
+8. **Kept from Phase 1/2b.** Reuse select per node, acceptance dialog, edits on links with Remove, run-again offer,
+   edit-and-continue on the run panel. The graph section's "Links are set through the API" line goes.
+
+- **Done when:** on the dev thread, the Run map shows all selected models, the saved Transcribe→Dictionary link solid,
+  the suggested Transcribe→Narrative and Transcribe→Formulation draft links dashed; accepting them and linking Draft's
+  lexicon into Finish's `lexicon_uri` saves a graph that plans; nothing runs without Run graph.
+- **Tests:** unit tests for suggestion matching, port lists, the summary text and PUT payloads (add, remove, refusal
+  rolls back); component tests for dimmed nodes, click-click linking, keyboard linking, suggestion accept, Outcome
+  node, hint note; removal of the Model map tests replaced by detail-panel tests.
+- **Rollback:** revert the UI commit; saved graphs are untouched (same snapshot shape).
+
 ### Later (not in this spec's build)
 
-- Converter suggestions in the graph UI (from `findAdapterPath`, user-accepted).
-- An editable canvas (drag-and-drop beyond the Model map).
+- Converter suggestions as runnable graph nodes (from `findAdapterPath`, user-accepted). Phase 3 shows them as hints.
 - Localex or Wings support, if wanted, as its own spec.
 
 ### Rollback of running graphs and data
@@ -1336,6 +1380,13 @@ Dated 2026-12-03. Source of each change is named.
   - **UI gates.** The edit button was gated on write rights for the run, not the thread; it now takes `canWrite`. A model
     node with `sends_data` or foreign edits but no settings was skipped by the acceptance dialog; `hasSettings` now
     checks those first.
+
+- 2026-12-03, Phase 3 approved (Run map). After #501 the user found the Models step's Thread graph and Model map
+  confusing ("Parts aren't linking up") and asked to "see the whole map of what we are asking to run". Approved ("yes
+  this sounds good"): one editable Run map replacing both (see Rollout, Phase 3), UI only; a selected model joins the
+  run only when linked or added; suggested links are dashed and need a click; adapter conversions are hints; the Model
+  map is removed. Also approved in the same answer: registering Formulation draft and Formulation finish on dev.
+  Rejected: relabelling the two pictures only (leaves the user unable to build the graph in the UI).
 
 ## User feedback / decisions
 
