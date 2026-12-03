@@ -839,7 +839,25 @@ Dated 2026-12-03. Source of each change is named.
   infrastructure failure (image pull, node loss) that kills a task process still fails the whole run; that is the
   case the retry-with-reuse path (G) covers.
 - 2026-12-03, Phase 0 gate (a) engine canary, smoke run: one 20-task graph-shaped pipeline (root → three chains of
-  six → fan-in) completed in 91 s, first task terminal at 27 s; 0 wedged. The 20-run batch result follows.
+  six → fan-in) completed in 91 s, first task terminal at 27 s; 0 wedged.
+- 2026-12-03, Phase 0 gate (a) engine canary, 20-run batch — **PASS on the wedge criterion (0 of 20 wedged before
+  ACTIVE), with two bookkeeping defects to design around.** Two forms were run on dev (`adapter-ops`):
+  1. *Twenty runs of one registered pipeline* (not the adapter's shape): the engine terminated three runs when a
+     later run of the same pipeline started, and the remaining seventeen sat `submitted` with no task execution for
+     over fifteen minutes until terminated by hand. Submitting a new run of a pipeline while an earlier run is
+     initialising is unsafe. The adapter registers one pipeline per run, so this does not apply to it, but it rules
+     out any future "re-run the same pipeline" shortcut and it is why the canary tool must use one pipeline per run.
+  2. *Twenty pipelines (`tmg-canary-graph-00..19`), one run each, ten seconds apart* (the adapter's shape): every
+     run started its first task within 15–27 s (median 21 s); 0 wedged; 17 of 20 completed cleanly in about
+     90–115 s. The other three show engine bookkeeping defects, not stalls: runs 04 and 15 reached `completed`
+     with one mid-chain task (`t02`, `t14`) still recorded `active` with no stdout although its dependants ran and
+     completed; run 12 has all 20 tasks `completed` but the run itself stayed `active` for over ten minutes.
+     Consequences for the compiler and poller: (i) a node's status is read from what its tasks *reported* (the
+     `svo_flow_outputs` line, and in 1c the outcome output), never from the Tapis task status alone; (ii) a run
+     whose tasks are all terminal is treated as finished after a grace period even if its run status has not
+     flipped; (iii) the Ensemble Manager's reconcile must tolerate a `completed` run with a task that is not. These
+     three are tests in Phase 1. Tooling in the session scratchpad (`phase0_canary2.py`, result
+     `canary2_result.json`); the canary pipelines are deleted after this record.
 
 - 2026-12-03, Phase 0 spike S1 (two model tasks and a flow in one pipeline) — **done offline; verdict (b) for
   Phase 2a: one model node per graph, keeping the builder seam.** Worktree `spike/graph-two-model-tasks`,
