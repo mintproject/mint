@@ -354,6 +354,10 @@ _FRONT_DOOR_OPEN: tuple[tuple[str, str], ...] = (
     # route is gated by the runner's own Tapis token (it must be the run's submitter)
     # and the step's single-use HMAC credential (X-Step-Secret-Token).
     ("GET", r"/runs/[^/]+/steps/\d+/secrets"),
+    # An admin approves an app piece directly (the registration script): no service
+    # secret, but the route is gated by the caller's own Tapis token and membership
+    # of modelcatalog_admin. Neither the Ensemble Manager nor the catalog forwards it.
+    ("PUT", r"/transform-specs/.+/app-approval"),
     ("GET", r"/"),
     ("GET", r"/health"),
     ("GET", r"/objectives"),
