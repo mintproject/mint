@@ -710,6 +710,8 @@ export interface ThreadGraphOutputEdit {
   resource_id?: string;
   url?: string;
   sha256?: string;
+  /** Where the node's own result was in this run, which the copy replaced. */
+  original_location?: string;
 }
 
 export interface ThreadGraphNodeJob {

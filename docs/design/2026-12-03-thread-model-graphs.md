@@ -1272,6 +1272,37 @@ Dated 2026-12-03. Source of each change is named.
   converter suggestions; an editable canvas; editing a model node's inputs; automatic submit after an edit;
   edits of outputs read only inside their flow.
 
+- 2026-12-03, Phase 2b first half built (commit "edit an output and rerun, links into flow settings"; adapter 1979
+  passed with the 9 known environment failures, Ensemble Manager 732, UI 1818; the Phase 1/2a goldens byte-identical).
+  Deviations from the build plan, by side:
+  - **Adapter.** `graph.unaccepted.edits` is top-level on `graph` (not per node); a foreign edit is accepted by naming
+    its *source* node in `accepted_nodes`, and submit refuses `GRAPH_SETTINGS_NOT_ACCEPTED` with `nodes[<source>].edits`.
+    Plan `edits[]` carries extras the view and digest need: `fingerprint`, `expected_sha256`, `step`, `output_position`.
+    The edit task's generic refusal ("the edited copy was refused: <reason>") covers every failure of a graph edit task,
+    not only a hash mismatch; the single-flow resume gather is untouched. A reader of an edited output no longer waits
+    for the source step (it depends on the edit task), so the source node is not skipped when only the edit is read.
+    A setting is linkable when every piece declaring it has it as a plain string (no enum), it is not managed, secret-
+    looking, shared, author-fixed or hidden, thread-bound or already linked inside the flow, and a step reads it through
+    `env_from_args`. The declared output id for `GRAPH_EDIT_OUTPUT_MOVED` is the flow output's `output_id`, `id` or
+    `name`, else `<step>:<output>`. Only a catalog `hash` or a strong ETag counts as an edit fingerprint (a modification
+    time alone does not, unlike the reuse fingerprint); 401, 403 and 404 all read `GRAPH_EDIT_UNREADABLE`; a slow or
+    failed read is "unknown", not a refusal. `dataset_id` is compared with the URL's dataset segment only when both are
+    UUID-shaped or both are not. Until the second half lands, an incomplete identity is plain `incomplete:<hash>`.
+    `original_location` is recorded from this run's own source output and persisted with the node row's outputs.
+  - **Ensemble Manager.** Too many edits and a duplicate (node, output) both answer `GRAPH_EDIT_INVALID`; a snapshot over
+    64 KB answers `413 GRAPH_TOO_LARGE`; malformed links now answer `GRAPH_LINK_INVALID` (was `GRAPH_INVALID`);
+    `GRAPH_CHANGED_SINCE_PLAN` also fires on a `reuse_policy` change; `age_seconds` is frozen at the first reconcile.
+    `settings.edits` and `settings.sends_data` per node are taken from the adapter's per-node `unaccepted` when present,
+    else derived (edits on that node recorded by someone other than the planner; the node's entries of `sends_data`).
+  - **UI.** The graph section is still Phase 1's read-only view, so there is no link editor: a link into a setting is
+    saved through the API and displayed, not drawn; the Reuse select sits in a per-node row under the link list (no node
+    dialog exists); the default's reasons appear only after a plan has been fetched; the edit button appears on flow-node
+    outputs only (a model node's linked output index is known only from the plan). The "Bound" message has no route to
+    the graph section from the Runs page. The "edit this output" button needs `canEdit` and the username and loads the
+    snapshot itself.
+  - **Cross-check fix.** The Ensemble Manager dropped `original_location` from `edited`; it now passes it and the UI
+    note shows it, so the spec's "the original is never overwritten" is visible to the user.
+
 ## User feedback / decisions
 
 - 2026-12-03, first review:

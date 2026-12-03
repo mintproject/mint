@@ -195,6 +195,8 @@ export interface EditedOutput {
     resource_id?: string;
     url?: string;
     sha256?: string;
+    /** Where the node's own result was in this run, which the copy replaced. */
+    original_location?: string;
 }
 
 /** One node of a graph run as the record keeps it. */
@@ -1621,7 +1623,8 @@ function readOutputs(reported: unknown): unknown[] | undefined {
 
 /**
  * An output the user replaced says so: `edited` {recorded_by, recorded_at, dataset_id,
- * resource_id, url, sha256?}. Only those fields are kept, and an entry without any is left alone.
+ * resource_id, url, sha256?, original_location?}. Only those fields are kept, and an entry
+ * without any is left alone.
  */
 function withEdited<T>(output: T): T {
     const entry = output as { edited?: unknown } | null;
@@ -1636,7 +1639,8 @@ function withEdited<T>(output: T): T {
         "dataset_id",
         "resource_id",
         "url",
-        "sha256"
+        "sha256",
+        "original_location"
     ] as const) {
         if (typeof from[field] === "string") kept[field] = from[field] as string;
     }

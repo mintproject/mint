@@ -89,6 +89,12 @@ export function EditedOutputNote({
           File fetched: <code title={edited.sha256}>{edited.sha256.slice(0, 12)}</code>.
         </>
       )}
+      {edited.original_location && (
+        <>
+          {' '}
+          The node's own result is kept at <code>{edited.original_location}</code>.
+        </>
+      )}
     </div>
   );
 }
