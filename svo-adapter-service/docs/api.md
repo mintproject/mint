@@ -534,7 +534,7 @@ pausing is enabled), `GRAPH_TOO_LARGE` (more steps than `SVO_ADAPTER_GRAPH_MAX_S
 `FLOW_INPUT_NOT_BOUND`) is reported with its own code, the `node`, and the rest of it under
 `detail`.
 
-**Submitting a graph plan** (`POST /workflows/submit`) takes two more fields:
+**Submitting a graph plan** (`POST /workflows/submit`) takes three more fields:
 
 - `graph_digest`: the digest the plan returned. A different one is `409 GRAPH_DIGEST_MISMATCH`
   (which does not say what the right one is).
@@ -545,6 +545,9 @@ pausing is enabled), `GRAPH_TOO_LARGE` (more steps than `SVO_ADAPTER_GRAPH_MAX_S
   submitter accepts. A node with defaults the submitter does not replace by sending a value, or
   with linked settings, that is not listed is `409 GRAPH_SETTINGS_NOT_ACCEPTED`, with
   `nodes: {<key>: {"defaults", "links"}}`.
+- `force_fresh`: keys of nodes to run even when an earlier run completed them with the same identity
+  (see "Reusing completed nodes"). A key that is not a node of the graph is
+  `422 GRAPH_FORCE_FRESH_UNKNOWN`.
 
 A graph plan is run only by the person who planned it (`403 GRAPH_PLAN_NOT_YOURS` otherwise).
 Submit also reads each node's flow again, and resolves its pieces again from the registry, and
@@ -558,8 +561,9 @@ prefixed names. `accepted_nodes` and `graph_digest` are recorded in the
 
 **The run.** `POST /runs/{run_id}/poll` returns `graph` beside `flow`: `{"digest", "nodes",
 "links"}`, where each node is `{"key", "flow_id", "status", "steps", "outputs", "message"?}`.
-`status` is `pending`, `running`, `completed`, `failed`, `cancelled` or `skipped` (a node that never
-ran because a node linked into it did not finish). `steps` are the node's own steps and gathers,
+`status` is `pending`, `running`, `completed`, `failed`, `cancelled`, `skipped` (a node that never
+ran because a task it waits for failed or was skipped) or `reused` (see below; such a node has
+`reused_from: {"run_id", "node_key", "completed_at"}` and no steps). `steps` are the node's own steps and gathers,
 as in `flow`, plus `inferred: true` on a step taken as completed (below). `outputs` are the node's
 declared outputs with `value` and `location`. A reported location is taken only when it is a
 `tapis://<system>/...` URI (no `..`), on one of the systems in `SVO_ADAPTER_GRAPH_OUTPUT_TAPIS_SYSTEMS`
@@ -567,26 +571,98 @@ declared outputs with `value` and `location`. A reported location is taken only 
 Confining a location to the node's own folder is not possible for an app piece, whose outputs live
 in the Tapis job archive, so whatever reuses an output later verifies it with the runner's token.
 
+**Node outcomes.** Tapis Workflows stops a whole pipeline at the first task that exits non-zero, so a
+failed node could not leave its siblings running. Every task of a graph plan (each step, app step and
+gather) therefore declares one more output, `outcome`, and exits 0 even when its piece fails. Its
+values are `ok`, `error` and `skipped_upstream`. A task also takes an input `UPSTREAM_<n>` for each
+task it waits for, the outcome of the n-th entry (from 0) of its `depends_on`; unless all are `ok`
+it does no work, sets `outcome` to `skipped_upstream` and exits 0. A failure anywhere upstream skips
+exactly the tasks downstream of it (through the node's own steps and through links), and nothing else.
+The last stdout line stays the report line and gains `status`:
+`{"status": "ok"|"error"|"skipped_upstream", "svo_flow_outputs": {...}}`; an error also carries
+`message` (the exception type and message, no traceback, the run's tokens masked) or `code`. A piece
+with no entrypoint, and built-in code, run inside the same wrapper. A bug in the wrapper's own
+generated code, or in an app step outside its declared failure paths, still exits non-zero and so
+stops the pipeline. Single flows and chains are unchanged: none of this applies to a plan without
+nodes.
+
 Tapis records a task's status unreliably, so a node's status is read from what its tasks reported
 (the `svo_flow_outputs` line each step prints last) before the status Tapis recorded:
 
-- a step that reported is completed, unless Tapis recorded it failed or cancelled (a report never
+- a step that reported `error` is failed, with the report's message (a node's `message`), and one
+  that reported `skipped_upstream` is skipped, whatever Tapis recorded; a node with a skipped step
+  is `skipped` unless one of its steps failed;
+- a step that reported `ok` (or reported without a status) is completed, unless Tapis recorded it failed or cancelled (a report never
   turns those into success; it does override active, pending and a task Tapis has no record of);
 - a step that did not report, but that a completed step depends on, in its node or through a
   link in another node, is completed (`inferred`);
 - once the run is over (its Tapis status is terminal), a step Tapis still has active that never
   reported is failed with the message `task status lost`; a run Tapis reports completed with such
-  a node is closed as `failed`, with that message.
+  a node, or with a node that reported an error, is closed as `failed`, naming the nodes
+  (`node a: ValueError: ...`).
 
 `adapter.graph_run_node` has one row per node of a graph run: `run_id` (cascades from
 `adapter.workflow_run`), `node_key`, `node_kind` (`flow`), `configuration_id` (the node's flow),
-`status`, `identity_hash`, `reused_from_run_id`, `reused_from_node_key` (the last three are not
-written yet), `outputs_json` and `updated_at`; the key is `(run_id, node_key)`. Submit inserts the
+`status`, `identity_hash`, `reused_from_run_id`, `reused_from_node_key` (written at submit, see below),
+`outputs_json` and `updated_at`; the key is `(run_id, node_key)`. Submit inserts the
 rows with status `queued`. The poller reads the task detail of every active graph run on each
 pass, and writes each node's status and outputs. When every node of a run has ended (completed,
 failed, cancelled or skipped) but Tapis has not closed the run, the poller closes it after
 `SVO_ADAPTER_GRAPH_FINISH_GRACE_SECONDS` (default 300) of seeing it so: `completed`, or `failed`
 naming the nodes that failed. The wait is kept in memory, so a restart starts it again.
+
+### Reusing completed nodes
+
+After a graph run fails part way, running the same graph again does not repeat what already
+worked (design: `docs/design/2026-12-03-thread-model-graphs.md`, sections 3, 4 and 7). Off with
+`SVO_ADAPTER_GRAPH_REUSE_ENABLED=false`: then no identity is written and every node runs. A dry run
+neither writes identities nor reuses.
+
+**Identity.** At submit (not at plan: values are resolved then) the server computes each node's
+identity, the SHA-256 of a canonical JSON (sorted keys, no whitespace) of: the node's flow row hash
+and its pieces list; for each flow input bound to a data object, its resource URI and
+a content fingerprint; for a collection input, the ordered resource names and URLs, each with a
+fingerprint; the region text; the node's resolved settings (its `n<key>__` arguments after
+defaults, and the run-wide framing arguments its steps read: `start_date`, `end_date`,
+`aoi_geojson_uri`, `lat`, `lon`; never credentials, keeper or signal arguments, the run's folder or
+the arguments the adapter fills in); and the identities of the nodes linked into it. The data
+object id is part of it, so a client that wants reuse must register the same dataset under the same
+id each time. It is stored in `graph_run_node.identity_hash` and in the `workflow_submit_requested`
+event (`node_identities`). A client cannot send one: the request has no such field (an extra field is
+ignored).
+
+**Fingerprints** (read with the runner's token, never a body; each is one replaceable function in
+`graph_reuse.py`):
+
+- an `https` resource on `SVO_ADAPTER_FLOW_COLLECTION_CATALOG_HOST`: the catalog's resource
+  metadata (`id`, `last_modified`, `size`, `hash`) when it has a `last_modified` or a `hash`; else the
+  strong ETag of a HEAD request. A weak ETag (`W/`), no ETag or a failed read: unknown;
+- a `tapis://` file: path, size and last-modified time from Tapis Files. A folder or a failed read:
+  unknown;
+- anything else (an `https` resource on another host, a local path): unknown.
+
+**Fail closed.** A node with any unknown fingerprint, a secret binding, or a publishing step, or
+linked from such a node, has identity `incomplete:<hash>` and always runs. So does a node named
+in `force_fresh`, one with no declared outputs, and one that declares a published record.
+
+**Decision.** A node is taken from an earlier run when that run is of this adapter, was planned by
+the same person for the same `thread_id` (never another user's: cross-user reuse is off), has
+ended, and has a `graph_run_node` row for the same node key with status `completed`, the same
+(complete) identity, and `outputs_json` giving a `tapis://` location for every declared output. Each
+location is checked with a Tapis Files read under the runner's token; any failure runs the node.
+A node linked from a node that runs always runs. The newest match wins.
+
+**What a reused node does.** It adds no task. Its outputs enter the pipeline as declared, managed
+arguments `n<key>__reused_<i>` (`i` from 1: the position of the output among the node's declared
+outputs, `managed_source: "reused_output"`, not required), whose default is the earlier location; each
+consumer wire that read the dropped step reads that argument, and `depends_on` entries on dropped
+steps are removed. A client value for one of these names is `422 FLOW_ARGUMENT_FIXED`. The node's row
+is written with status `reused`, `reused_from_run_id`, `reused_from_node_key`, `identity_hash` and
+the earlier `outputs_json`; a `graph.node.reused` provenance event records `{node, reason: "identity
+match", identity_hash, reused_from_run_id, reused_from_node_key, age_seconds}`. The poll view
+shows the node as `reused` with `reused_from` and its outputs. If every node would be reused, submit is
+`409 GRAPH_NOTHING_TO_RUN` (with `reused_from: {node: run_id}`): look at that run, or name a node in
+`force_fresh`.
 
 ### A flow that pauses for an edit
 

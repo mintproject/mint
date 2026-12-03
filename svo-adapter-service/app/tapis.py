@@ -37,7 +37,7 @@ from .config import settings
 from .etl_contract import normalize_env_from_args
 from .run_tokens import RUN_TOKEN_FETCH_CODE, run_token_ttl
 from . import step_secrets
-from .stored_source import allowed_args, runnable_code
+from .stored_source import allowed_args, outcome_script, runnable_code
 
 try:
     from .config import settings
@@ -809,13 +809,28 @@ def _function_code(step: dict[str, Any], inputs: dict[str, Any]) -> str:
     script, so none is emitted.
     """
     source = step.get("python_source")
+    # A step of a graph plan reports how it went and exits 0 (see stored_source._OUTCOME_HEAD).
+    outcome = bool(step.get("node_key"))
     if not source:
         from . import task_code
-        return task_code.get_code(step.get("transform_type"))
+        code = task_code.get_code(step.get("transform_type"))
+        return outcome_script(code, inputs) if outcome else code
     # Every flow step, whatever it returns, reports its outputs where the adapter
     # can read them. A chain step is wrapped exactly as before.
     return runnable_code(source, step.get("python_entrypoint"), inputs, flow_output_ids(step),
-                         secret_step=int(step["step"]) if step.get("secrets") else None)
+                         secret_step=int(step["step"]) if step.get("secrets") else None, outcome=outcome)
+
+
+# The output every task of a graph plan declares, and the inputs it reads it through: the
+# task's outcome is ``ok``, ``error`` or ``skipped_upstream``, and a task waiting for others
+# is given each one's as ``UPSTREAM_<n>``, ``n`` being the position in its ``depends_on``.
+OUTCOME_OUTPUT = "outcome"
+
+
+def upstream_inputs(dependency_ids: list[str]) -> dict[str, dict[str, Any]]:
+    return {f"UPSTREAM_{n}": {"type": "string", "value_from": {
+                "task_output": {"task_id": dep_id, "output_id": OUTCOME_OUTPUT}}}
+            for n, dep_id in enumerate(dependency_ids)}
 
 
 def step_task_id(step: dict[str, Any]) -> str:
@@ -867,8 +882,12 @@ def _app_piece_task(
     task_ids_by_step: dict[int, str],
     steps_by_number: dict[int, dict[str, Any]],
     params: dict[str, dict[str, Any]],
+    upstream: list[str] | None = None,
 ) -> dict[str, Any]:
-    """The function task for a flow step whose piece is a Tapis app."""
+    """The function task for a flow step whose piece is a Tapis app.
+
+    ``upstream`` is given for a step of a graph plan: the ids of the tasks it waits for. The
+    task then reports an outcome (see ``OUTCOME_OUTPUT``) and exits 0 when the job fails."""
     from .app_piece import app_piece_code
 
     env_map = normalize_env_from_args(step.get("env_from_args") or {}) or {}
@@ -959,13 +978,18 @@ def _app_piece_task(
         "poll_seconds": 15,
     }
     declared_outputs = {output["id"] for output in outputs} | set(ids["values"].values()) or {"result"}
+    if upstream is not None:
+        spec["outcome"] = True
+        spec["upstream"] = [f"UPSTREAM_{n}" for n in range(len(upstream))]
+        inputs.update(upstream_inputs(upstream))
     return {
         "id": task_id,
         "type": "function",
         "runtime": "python:3.11",
         "installer": "pip",
         "description": step.get("name"),
-        "output": {output_id: {"type": "string"} for output_id in sorted(declared_outputs)},
+        "output": {output_id: {"type": "string"}
+                   for output_id in sorted(declared_outputs | ({OUTCOME_OUTPUT} if upstream is not None else set()))},
         # The job may queue for hours. One attempt: a retry would submit it again.
         "execution_profile": {"max_retries": 0, "max_exec_time": int(settings.model_task_max_exec_seconds)},
         "input": inputs,
@@ -1035,6 +1059,10 @@ def _gather_task(collection: dict[str, Any]) -> dict[str, Any]:
         "STAGING_URI": {"type": "string", "value_from": {"args": "flow_staging_uri"}},
     }
     outputs = {"result": {"type": "string"}}
+    if collection.get("node"):
+        # A gather of a graph plan: it reports how it went and exits 0 (see OUTCOME_OUTPUT).
+        spec["outcome"] = True
+        outputs[OUTCOME_OUTPUT] = {"type": "string"}
     if spec["url_input"]:
         inputs["EDIT_URL"] = {"type": "string", "value_from": {"args": str(collection["url_arg"])}}
     if spec["merge_key"]:
@@ -1355,7 +1383,8 @@ def generate_tapis_workflow(
             # task can read, so the app runs through a function that submits
             # the job and finds its outputs in the archive.
             task = _app_piece_task(
-                s, pipeline_id, task_id, exec_system, task_ids_by_step, steps_by_number, params)
+                s, pipeline_id, task_id, exec_system, task_ids_by_step, steps_by_number, params,
+                upstream=dependency_ids if s.get("node_key") else None)
         elif app_id:
             task = {
                 "id": task_id,
@@ -1403,6 +1432,8 @@ def generate_tapis_workflow(
             for group in (flow_output_ids(s) or {}).values():
                 for output_id in group.values():
                     task["output"].setdefault(output_id, {"type": "string"})
+            if s.get("node_key"):
+                task["output"][OUTCOME_OUTPUT] = {"type": "string"}
             if s.get("python_source"):
                 task["execution_profile"] = {
                     "max_retries": 0, "max_exec_time": settings.stored_source_max_exec_seconds}
@@ -1486,6 +1517,9 @@ def generate_tapis_workflow(
                 step_secrets.step_inputs_check(s, inputs, env_map)
                 inputs.update(step_secrets.fixed_inputs(int(s["step"])))
                 params.update(step_secrets.fixed_params(int(s["step"])))
+            if s.get("node_key"):
+                # The outcome of each task this one waits for (see upstream_inputs).
+                inputs.update(upstream_inputs(dependency_ids))
             if inputs:
                 task["input"] = inputs
             task["code"] = _function_code(s, inputs)

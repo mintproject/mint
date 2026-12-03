@@ -115,6 +115,9 @@ class Settings(BaseSettings):
     graph_finish_grace_seconds: int = 300
     # Tapis systems a node of a graph run may report an output location on (comma list; empty: any).
     graph_output_tapis_systems: str = ""
+    # Write each node's identity at submit and reuse a node an earlier run completed (graph_reuse).
+    # Off: every node runs and no identity is written.
+    graph_reuse_enabled: bool = True
     # The largest edited file a resume accepts, in bytes. The gather step that
     # fetches it holds to this, and counts the bytes itself.
     flow_edit_max_bytes: int = 5 * 1024 * 1024

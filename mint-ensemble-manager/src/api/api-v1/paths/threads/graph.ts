@@ -224,7 +224,7 @@ export default function (service: GraphRoutes) {
      *       `model_id` `graph` and one execution per node. The run's `output_handoff.graph` holds the digest and,
      *       per node, its key, thread model, execution id and last seen status. 409 GRAPH_ALREADY_RUNNING when the
      *       thread's graph or any node's flow has a run open; GRAPH_DIGEST_MISMATCH, GRAPH_CHANGED_SINCE_PLAN or
-     *       GRAPH_SETTINGS_NOT_ACCEPTED (details `nodes`) from the adapter.
+     *       GRAPH_SETTINGS_NOT_ACCEPTED (details `nodes`) from the adapter. 409 GRAPH_NOTHING_TO_RUN (details `nodes`, `reused_from`) when every node would be reused.
      *     operationId: submitThreadGraph
      *     tags: [Threads]
      *     security:
@@ -249,6 +249,10 @@ export default function (service: GraphRoutes) {
      *                 type: array
      *                 items: { type: string }
      *                 description: Keys of the nodes whose flow-author settings and linked settings the runner accepts.
+     *               force_fresh:
+     *                 type: array
+     *                 items: { type: string }
+     *                 description: Keys of nodes that must run even if an earlier run's result could be reused (422 GRAPH_FORCE_FRESH_INVALID for a key not in the plan).
      *               parameter_values:
      *                 type: object
      *                 additionalProperties: true
@@ -294,7 +298,7 @@ export default function (service: GraphRoutes) {
      *     description: >
      *       Follows the run with the SVO adapter. Node status is read only from the adapter's graph view. A node
      *       that is completed has its outputs filed on its own thread model at once; the run is closed when every
-     *       node is. Answers `{run, nodes: [{key, model_id, execution_id, status, steps, outputs}]}`.
+     *       node is. A node the adapter reused from an earlier run has status `reused` and `reused_from` `{run_id, node_key, completed_at}`. Answers `{run, nodes: [{key, model_id, execution_id, status, steps, outputs, reused_from?}]}`.
      *     operationId: getThreadGraphRun
      *     tags: [Threads]
      *     security:

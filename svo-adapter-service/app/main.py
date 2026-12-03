@@ -58,7 +58,7 @@ if not logging.getLogger().handlers:
 
 log = logging.getLogger(__name__)
 
-from . import app_approval, app_pinning, flow_graph, flow_propose, flow_run, flow_segments, flow_settings, gather_fetch, graph_plan, graph_run, input_plan, ntgam, piece_authoring, publication, qaqc, run_state, run_tokens, stac, step_secrets, stored_source, tapis
+from . import app_approval, app_pinning, flow_graph, flow_propose, flow_run, flow_segments, flow_settings, gather_fetch, graph_plan, graph_reuse, graph_run, input_plan, ntgam, piece_authoring, publication, qaqc, run_state, run_tokens, stac, step_secrets, stored_source, tapis
 from . import secrets as secrets_store
 from .config import settings
 from .hasura import (
@@ -2758,13 +2758,17 @@ def _fixed_flow_args(plan_json: dict[str, Any], args: dict[str, Any]) -> list[st
     # adapter's own setting, never a value from the request.
     fixed.update({"execution_id", "source_uri", "tapis_token", "flow_staging_uri", "tapis_base_url"})
     sent = normalize_args(_wrap_args(args or {}))
+    # The arguments a reused node's outputs enter under are the server's: a graph plan does not
+    # declare them (the run's plan does), so they are named here.
+    fixed_reused = {name for name in sent if graph_reuse.is_reused_argument(name)}
     # Compared trimmed and without case, so a variant spelling is refused as well. (The
     # run itself reads arguments by exact name, so a variant would be unknown anyway.)
     fixed_names = flow_settings.comparable(fixed)
     # What the adapter hands a step bound to a secret: the run, where to fetch, and
     # each step's own fetch credential.
     return sorted(name for name in sent
-                  if flow_settings.comparable([name]) & fixed_names or step_secrets.is_managed_argument(str(name)))
+                  if name in fixed_reused or flow_settings.comparable([name]) & fixed_names
+                  or step_secrets.is_managed_argument(str(name)))
 
 
 def _refused_flow_setting_args(plan_json: dict[str, Any], args: dict[str, Any]) -> dict[str, list[str]]:
@@ -5170,6 +5174,11 @@ async def _check_graph_submit(h, body: SubmitWorkflowIn, plan_json: dict[str, An
         raise HTTPException(403, detail={
             "code": "GRAPH_PLAN_NOT_YOURS",
             "message": "a graph plan can be run only by the person who planned it; plan the graph yourself"})
+    unknown = sorted(set(body.force_fresh) - {node["key"] for node in graph["nodes"]})
+    if unknown:
+        raise HTTPException(422, detail={
+            "code": "GRAPH_FORCE_FRESH_UNKNOWN", "nodes": unknown,
+            "message": "force_fresh names nodes that are not in this graph"})
     if body.graph_digest != graph["digest"]:
         raise HTTPException(409, detail={
             "code": "GRAPH_DIGEST_MISMATCH",
@@ -5214,6 +5223,34 @@ async def _check_graph_submit(h, body: SubmitWorkflowIn, plan_json: dict[str, An
             "code": "GRAPH_SETTINGS_NOT_ACCEPTED", "nodes": missing,
             "message": "these nodes' flows chose settings for pieces that will run with your token; "
                        "send the node in accepted_nodes to use them, or send your own values"})
+
+
+async def _reuse_completed_nodes(
+    h, body: SubmitWorkflowIn, plan: dict[str, Any], token: str | None,
+) -> tuple[dict[str, Any], dict[str, str], dict[str, dict[str, Any]]]:
+    """For a submit of a graph plan: each node's identity as of now, and the nodes an earlier run
+    completed that this run takes from it (see graph_reuse). Returns the plan this run is built
+    from (without the reused nodes), the identities, and the reused nodes by key. A client names
+    no identity: the server computes and writes it. With every node reused there is nothing to run."""
+    plan_json = plan.get("plan_json") or {}
+    if not settings.graph_reuse_enabled:
+        return plan, {}, {}
+    resolved = _validate_plan_args(plan_json, dict(body.args), token, require_required=False)
+    identities = await run_in_threadpool(graph_reuse.node_identities, plan_json, resolved, token)
+
+    async def exists(location: str) -> bool:
+        return await run_in_threadpool(graph_reuse.stat_location, token, location) is not None
+
+    reused = await graph_reuse.decide(
+        h, plan_json, identities, force_fresh=set(body.force_fresh), caller=str(plan_json.get("planned_by")),
+        verify=exists)
+    if len(reused) == len(plan_json["graph"]["nodes"]):
+        raise HTTPException(409, detail={
+            "code": "GRAPH_NOTHING_TO_RUN",
+            "reused_from": {key: found["run_id"] for key, found in reused.items()},
+            "message": "every node is already done, with the same inputs and settings, in an earlier run; "
+                       "look at that run, or name a node in force_fresh to run it again"})
+    return {**plan, "plan_json": graph_reuse.reduce_plan(plan_json, reused)}, identities, reused
 
 
 def _replayable_args(args: dict[str, Any]) -> dict[str, Any]:
@@ -5280,8 +5317,13 @@ async def submit_workflow(
             "message": "the flow's author fixed or hid these settings, so a run cannot change them; "
                        "remove them from the run"})
     graph_record = (plan.get("plan_json") or {}).get("graph")
+    node_identities: dict[str, str] = {}
+    reused_nodes: dict[str, dict[str, Any]] = {}
     if isinstance(graph_record, dict):
         await _check_graph_submit(h, body, plan.get("plan_json") or {}, token)
+        if not body.dry_run:
+            # From here on this run is the plan without the nodes it takes from earlier runs.
+            plan, node_identities, reused_nodes = await _reuse_completed_nodes(h, body, plan, token)
     unaccepted = _unaccepted_flow_settings(plan.get("plan_json") or {}, body.args)
     if (unaccepted["defaults"] or unaccepted["links"]) and not body.accept_flow_settings and not body.dry_run \
             and not isinstance(graph_record, dict):
@@ -5572,7 +5614,9 @@ async def submit_workflow(
                          **({"flow_row_sha256": flow_record["row_sha256"]}
                             if isinstance(flow_record, dict) and flow_record.get("row_sha256") else {}),
                          **({"gather_size": run_size} if run_size else {}),
-                         **({"graph_digest": graph_record["digest"], "accepted_nodes": sorted(body.accepted_nodes)}
+                         **({"graph_digest": graph_record["digest"], "accepted_nodes": sorted(body.accepted_nodes),
+                             **({"force_fresh": sorted(body.force_fresh)} if body.force_fresh else {}),
+                             **({"node_identities": node_identities} if node_identities else {})}
                             if isinstance(graph_record, dict) else {})},
     }})
     if isinstance(graph_record, dict) and not body.dry_run:
@@ -5580,8 +5624,19 @@ async def submit_workflow(
         stamp = datetime.now(tz=timezone.utc).isoformat()
         await h.execute(UPSERT_GRAPH_RUN_NODES, {"objs": [
             {"run_id": run["id"], "node_key": node["key"], "node_kind": "flow",
-             "configuration_id": node.get("flow_id"), "status": "queued", "updated_at": stamp}
+             "configuration_id": node.get("flow_id"), "status": "queued", "updated_at": stamp,
+             **({"identity_hash": node_identities[node["key"]]} if node["key"] in node_identities else {}),
+             **({"status": "reused", "reused_from_run_id": reused_nodes[node["key"]]["run_id"],
+                 "reused_from_node_key": reused_nodes[node["key"]]["node_key"],
+                 "outputs_json": reused_nodes[node["key"]]["outputs_json"]}
+                if node["key"] in reused_nodes else {})}
             for node in graph_record["nodes"]]})
+        for key, found in reused_nodes.items():
+            await h.execute(INSERT_PROVENANCE, {"obj": {
+                "workflow_run_id": run["id"], "event_type": "graph.node.reused",
+                "payload_json": {"node": key, "reason": "identity match", "identity_hash": node_identities[key],
+                                 "reused_from_run_id": found["run_id"], "reused_from_node_key": found["node_key"],
+                                 "age_seconds": found["age_seconds"]}}})
     if stored_source_audit is not None and not body.dry_run:
         # Recorded against the run, so its provenance shows whose code ran.
         await h.execute(INSERT_PROVENANCE, {"obj": {
@@ -5805,7 +5860,8 @@ async def poll_run(
     plan_json_now = (plan_row or {}).get("plan_json") or {}
     if isinstance(plan_json_now.get("graph"), dict):
         # A task Tapis lost track of does not complete the run (see graph_run).
-        adapter_status, update = graph_terminal(plan_json_now, tapis_status, detail)
+        reused = await graph_reuse.load_reused(h, run_id)
+        adapter_status, update = graph_terminal(plan_json_now, tapis_status, detail, reused=reused)
     else:
         adapter_status, update = _terminal_update_set(tapis_status, detail)
     if run.get("completed_at"):
@@ -5876,7 +5932,8 @@ async def poll_run(
         replacement = ((segment or {}).get("segment_json") or {}).get("replacement")
         if replacement:
             response["flow"]["replacement"] = replacement
-    graph_view = graph_run.view(plan_json_now, view_detail, run_finished=tapis_status in _TERMINAL)
+    graph_view = graph_run.view(plan_json_now, view_detail, run_finished=tapis_status in _TERMINAL,
+                                reused=await graph_reuse.load_reused(h, run_id) if isinstance(plan_json_now.get("graph"), dict) else None)
     if graph_view is not None:
         # Each node of a graph run with its status, steps and outputs, beside the whole run's `flow`.
         response["graph"] = graph_view

@@ -120,6 +120,28 @@ class InMemoryHasura:
         found = sorted({run_id for run_id, _ in STORE.graph_run_node if run_id in v["ids"]})
         return {"adapter_graph_run_node": [{"run_id": run_id} for run_id in found]}
 
+    def _op_GraphReuseCandidates(self, v):
+        # The relationships and filters of the real query, by hand: runs by status, plan by thread and planner.
+        found = []
+        for (run_id, node_key), row in sorted(STORE.graph_run_node.items(), key=lambda i: str(i[1].get("updated_at"))):
+            run = STORE.run.get(run_id) or {}
+            plan = (STORE.plan.get(run.get("workflow_plan_id")) or {}).get("plan_json") or {}
+            if node_key == v["node"] and row.get("identity_hash") == v["identity"] and row.get("status") == "completed" \
+                    and run.get("status") in ("completed", "failed", "cancelled") \
+                    and plan.get("planned_by") == v["caller"] and (plan.get("graph") or {}).get("thread_id") == v["thread"]:
+                found.append({**row, "workflow_run": {
+                    "id": run_id, "status": run.get("status"), "completed_at": run.get("completed_at"),
+                    "workflow_plan": {"planned_by": plan.get("planned_by"), "thread_id": plan["graph"]["thread_id"]}}})
+        return {"adapter_graph_run_node": found[::-1][:5]}
+
+    def _op_GraphReusedNodes(self, v):
+        return {"adapter_graph_run_node": [
+            row for (run_id, _), row in STORE.graph_run_node.items()
+            if run_id == v["run"] and row.get("status") == "reused"]}
+
+    def _op_GraphReusedFromRuns(self, v):
+        return {"adapter_workflow_run": [STORE.run[i] for i in v["ids"] if i in STORE.run]}
+
     def _op_UpsertGraphRunNodes(self, v):
         for obj in v["objs"]:
             row = STORE.graph_run_node.setdefault((obj["run_id"], obj["node_key"]), {})

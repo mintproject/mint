@@ -47,6 +47,19 @@ export function findGraphRun(
   );
 }
 
+/** `3 h ago` style age of an ISO time, or an empty string when it is missing or unreadable. */
+export function ageText(time: string | undefined, now: number = Date.now()): string {
+  const then = time ? Date.parse(time) : NaN;
+  if (Number.isNaN(then)) return '';
+  const seconds = Math.max(0, Math.round((now - then) / 1000));
+  if (seconds < 60) return 'just now';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  return `${Math.floor(hours / 24)} d ago`;
+}
+
 /** One output as a short line: a string as is, an object by its label and location. */
 export function graphOutputText(output: unknown): string {
   if (typeof output === 'string') return output;

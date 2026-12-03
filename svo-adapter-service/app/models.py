@@ -400,6 +400,9 @@ class SubmitWorkflowIn(BaseModel):
     # nodes whose defaults and links from their flow's author the submitter accepts.
     graph_digest: str | None = None
     accepted_nodes: list[str] = Field(default_factory=list)
+    # A graph plan: nodes to run even if an earlier run of the same graph completed them with the
+    # same identity (see graph_reuse). Reuse is decided by the server; there is no way to name an identity.
+    force_fresh: list[str] = Field(default_factory=list, max_length=GRAPH_MAX_NODES)
 
 
 class ReplacementIn(BaseModel):

@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
 
 import { render, screen } from '@/test/utils/render';
 import { server } from '@/test/msw/server';
-import { GRAPH_RUN_KEY, findGraphRun, graphOutputText } from '@/lib/thread-graph';
+import { GRAPH_RUN_KEY, ageText, findGraphRun, graphOutputText } from '@/lib/thread-graph';
 import { ThreadGraphRunPanel } from '../ThreadGraphRunPanel';
 
 const EM = 'http://em.test/v1';
@@ -62,6 +62,42 @@ describe('ThreadGraphRunPanel', () => {
     expect(screen.queryByTestId('graph-run-outputs-2')).not.toBeInTheDocument();
   });
 
+  it('shows a reused node as Reused, with the run it came from and its age', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-03T13:00:00Z'));
+    try {
+      server.use(
+        http.get(`${EM}/threads/t1/graph/runs/ue_3`, () =>
+          HttpResponse.json({
+            run: { run_id: 'ue_3', status: 'completed' },
+            nodes: [
+              {
+                key: '1',
+                model_id: 'flowA',
+                status: 'reused',
+                steps: [],
+                outputs: [{ name: 'transcript', uri: 'tapis://sys/a.txt' }],
+                reused_from: {
+                  run_id: 'ue_old',
+                  node_key: '1',
+                  completed_at: '2026-12-03T10:00:00Z',
+                },
+              },
+            ],
+          }),
+        ),
+      );
+      render(<ThreadGraphRunPanel ensembleManagerApi={EM} threadId="t1" runId="ue_3" />);
+      expect(await screen.findByTestId('graph-run-status-1')).toHaveTextContent('Reused');
+      expect(screen.getByTestId('graph-run-reused-1')).toHaveTextContent(
+        'from run ue_old, 3 h ago',
+      );
+      expect(screen.getByTestId('graph-run-outputs-1')).toHaveTextContent('transcript');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('says so when the run cannot be read', async () => {
     server.use(
       http.get(`${EM}/threads/t1/graph/runs/ue_2`, () =>
@@ -86,5 +122,17 @@ describe('findGraphRun', () => {
   it('describes an output as a line', () => {
     expect(graphOutputText('tapis://x')).toBe('tapis://x');
     expect(graphOutputText({ label: 'L', url: 'u' })).toBe('L: u');
+  });
+});
+
+describe('ageText', () => {
+  const now = Date.parse('2026-12-03T12:00:00Z');
+  it('words the age of a time', () => {
+    expect(ageText('2026-12-03T11:59:40Z', now)).toBe('just now');
+    expect(ageText('2026-12-03T11:15:00Z', now)).toBe('45 min ago');
+    expect(ageText('2026-12-03T09:00:00Z', now)).toBe('3 h ago');
+    expect(ageText('2026-12-01T12:00:00Z', now)).toBe('2 d ago');
+    expect(ageText(undefined, now)).toBe('');
+    expect(ageText('not a date', now)).toBe('');
   });
 });

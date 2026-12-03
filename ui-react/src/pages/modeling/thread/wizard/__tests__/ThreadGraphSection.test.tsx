@@ -52,11 +52,14 @@ function serveGraph(value: unknown) {
   server.use(http.get(GRAPH_URL, () => HttpResponse.json({ graph: value })));
 }
 
-function renderSection(overrides: { rows?: GraphModelRow[]; onRunStarted?: () => void } = {}) {
+function renderSection(
+  overrides: { rows?: GraphModelRow[]; onRunStarted?: () => void; hasGraphRun?: boolean } = {},
+) {
   return renderWithProviders(
     <ThreadGraphSection
       threadId="t1"
       rows={overrides.rows ?? rows}
+      hasGraphRun={overrides.hasGraphRun}
       onRunStarted={overrides.onRunStarted}
     />,
   );
@@ -153,6 +156,83 @@ describe('ThreadGraphSection', () => {
     );
     await waitFor(() => expect(started).toHaveBeenCalled());
     expect(await screen.findByTestId('thread-graph-run')).toHaveTextContent('ue_graph1');
+  });
+
+  it('offers to run every model again only when the thread has a graph run, and sends every node key', async () => {
+    serveGraph(graph);
+    const submitted = vi.fn();
+    server.use(
+      http.post(`${GRAPH_URL}/plan`, () =>
+        HttpResponse.json({
+          ...plan,
+          nodes: plan.nodes.map(({ settings: _settings, ...node }) => node),
+        }),
+      ),
+      http.post(`${GRAPH_URL}/submit`, async ({ request }) => {
+        submitted(await request.json());
+        return HttpResponse.json({ run_id: 'ue_graph3', status: 'running' });
+      }),
+      http.get(`${GRAPH_URL}/runs/ue_graph3`, () =>
+        HttpResponse.json({ run: { run_id: 'ue_graph3', status: 'running' }, nodes: [] }),
+      ),
+    );
+    const user = userEvent.setup();
+    const first = renderSection();
+    await screen.findByTestId('run-graph');
+    expect(screen.queryByTestId('run-graph-again')).not.toBeInTheDocument();
+    first.unmount();
+
+    renderSection({ hasGraphRun: true });
+    const box = await screen.findByLabelText('Run every model again, even if nothing changed');
+    expect(box).not.toBeChecked();
+    await user.click(screen.getByTestId('run-graph'));
+    await waitFor(() =>
+      expect(submitted).toHaveBeenLastCalledWith({
+        plan_id: 'p1',
+        graph_digest: 'digest-1',
+        accepted_nodes: [],
+      }),
+    );
+
+    await user.click(box);
+    await user.click(screen.getByTestId('run-graph'));
+    await waitFor(() =>
+      expect(submitted).toHaveBeenLastCalledWith({
+        plan_id: 'p1',
+        graph_digest: 'digest-1',
+        accepted_nodes: [],
+        force_fresh: ['1', '2'],
+      }),
+    );
+  });
+
+  it('explains GRAPH_NOTHING_TO_RUN, names the earlier run and offers the checkbox', async () => {
+    serveGraph(graph);
+    server.use(
+      http.post(`${GRAPH_URL}/plan`, () =>
+        HttpResponse.json({
+          ...plan,
+          nodes: [{ key: '1', model_id: 'flowA', name: 'Ingest flow' }],
+        }),
+      ),
+      http.post(`${GRAPH_URL}/submit`, () =>
+        HttpResponse.json(
+          {
+            code: 'GRAPH_NOTHING_TO_RUN',
+            details: { nodes: ['1'], reused_from: { '1': { run_id: 'ue_prev' } } },
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+    const user = userEvent.setup();
+    renderSection();
+    expect(screen.queryByTestId('run-graph-again')).not.toBeInTheDocument();
+    await user.click(await screen.findByTestId('run-graph'));
+    const problem = await screen.findByTestId('thread-graph-problem');
+    expect(problem).toHaveTextContent('Nothing has changed');
+    expect(problem).toHaveTextContent('Run ue_prev already has the result of every model');
+    expect(screen.getByTestId('run-graph-again')).toBeInTheDocument();
   });
 
   it('does not submit when the user cancels a dialog', async () => {

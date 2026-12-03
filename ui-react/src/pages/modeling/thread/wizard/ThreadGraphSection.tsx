@@ -87,7 +87,11 @@ interface Problem {
   title: string;
   lines: string[];
   runId?: string;
+  /** The adapter found every model's result reusable. */
+  nothingToRun?: boolean;
 }
+
+const RUN_AGAIN_LABEL = 'Run every model again, even if nothing changed';
 
 function problemFor(error: unknown): Problem {
   if (error instanceof EnsembleManagerError) {
@@ -114,6 +118,20 @@ function problemFor(error: unknown): Problem {
           title: 'The graph or a flow changed',
           lines: ['The graph or a flow changed since it was planned. Plan again to run it.'],
         };
+      case 'GRAPH_NOTHING_TO_RUN': {
+        const earlier = Object.values(
+          (details.reused_from as Record<string, { run_id?: unknown }> | undefined) ?? {},
+        )
+          .map((from) => from?.run_id)
+          .find((id): id is string => typeof id === 'string');
+        return {
+          title: 'Nothing has changed',
+          lines: [
+            `${earlier ? `Run ${earlier} already has` : 'An earlier run already has'} the result of every model, and nothing has changed since. Tick "${RUN_AGAIN_LABEL}" to run them anyway.`,
+          ],
+          nothingToRun: true,
+        };
+      }
       case 'GRAPH_SETTINGS_NOT_ACCEPTED':
         return {
           title: 'Settings were not accepted',
@@ -138,11 +156,14 @@ export function ThreadGraphSection({
   threadId,
   rows,
   canRun = true,
+  hasGraphRun = false,
   onRunStarted,
 }: {
   threadId: string;
   rows: GraphModelRow[];
   canRun?: boolean;
+  /** The thread already has a graph run among its remembered runs. */
+  hasGraphRun?: boolean;
   /** Called with the new run so the Runs step can show it too. */
   onRunStarted?: (run: UnifiedRunSnapshot) => void;
 }) {
@@ -152,6 +173,10 @@ export function ThreadGraphSection({
   const [acceptance, setAcceptance] = useState<Acceptance | null>(null);
   const [problem, setProblem] = useState<Problem | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
+  // Offered once there is an earlier run whose results could be reused.
+  const [runAgain, setRunAgain] = useState(false);
+  const [offerRunAgain, setOfferRunAgain] = useState(false);
+  const canRunAgain = hasGraphRun || offerRunAgain;
 
   const rowById = useMemo(() => new Map(rows.map((row) => [row.id, row])), [rows]);
   const names = useMemo(() => Object.fromEntries(rows.map((row) => [row.id, row.name])), [rows]);
@@ -195,8 +220,10 @@ export function ThreadGraphSection({
         plan_id: plan.plan_id,
         graph_digest: plan.graph_digest,
         accepted_nodes: accepted,
+        ...(runAgain ? { force_fresh: plan.nodes.map((node) => node.key) } : {}),
       });
       setRunId(run.run_id ?? null);
+      setOfferRunAgain(true);
       onRunStarted?.(run);
     } catch (error) {
       if (error instanceof EnsembleManagerError && error.code === 'GRAPH_SETTINGS_NOT_ACCEPTED') {
@@ -220,6 +247,7 @@ export function ThreadGraphSection({
       }
       const next = problemFor(error);
       setProblem(next);
+      if (next.nothingToRun) setOfferRunAgain(true);
       if (next.runId) setRunId(next.runId);
     } finally {
       setBusy(false);
@@ -284,6 +312,18 @@ export function ThreadGraphSection({
           {busy ? 'Working…' : 'Run graph'}
         </Button>
       </div>
+      {canRunAgain && (
+        <label className="mb-2 flex items-center gap-2 text-xs text-gray-700">
+          <input
+            type="checkbox"
+            checked={runAgain}
+            onChange={(event) => setRunAgain(event.target.checked)}
+            disabled={busy || acceptance !== null}
+            data-testid="run-graph-again"
+          />
+          {RUN_AGAIN_LABEL}
+        </label>
+      )}
       {missing.length > 0 && (
         <p className="mb-2 text-xs text-amber-800" data-testid="thread-graph-missing">
           {missing.length === 1 ? 'A model in this graph is' : 'Models in this graph are'} missing

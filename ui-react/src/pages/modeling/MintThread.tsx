@@ -81,7 +81,7 @@ import { MintParameters } from './thread/MintParameters';
 import type { PublishRequest } from '@/lib/publish-outputs';
 import type { SpatialSelection } from './thread/SpatialScopeMap';
 import { MintRuns } from './thread/MintRuns';
-import { GRAPH_RUN_KEY } from '@/lib/thread-graph';
+import { GRAPH_RUN_KEY, findGraphRun } from '@/lib/thread-graph';
 import type { RestartOptions } from './thread/RestartRun';
 import { MintResults } from './thread/MintResults';
 import { WizardRail, type ThreadStepNav } from './thread/wizard/WizardRail';
@@ -1252,6 +1252,7 @@ export function MintThread({
             onEditIndicator={() => setCurrentSection('variables')}
             regionGeometry={regionGeometry}
             onGraphRunStarted={(run) => rememberUnifiedRun(GRAPH_RUN_KEY, run)}
+            hasGraphRun={Boolean(findGraphRun(unifiedRuns))}
           />
         );
       case 'datasets':

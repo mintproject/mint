@@ -624,7 +624,15 @@ export type ThreadGraphNodeStatus =
   | 'completed'
   | 'failed'
   | 'cancelled'
-  | 'skipped';
+  | 'skipped'
+  | 'reused';
+
+/** Where a reused node's result came from: an earlier run of the same node. */
+export interface ThreadGraphReusedFrom {
+  run_id: string;
+  node_key?: string;
+  completed_at?: string;
+}
 
 export interface ThreadGraphRunNode {
   key: string;
@@ -633,6 +641,8 @@ export interface ThreadGraphRunNode {
   status: ThreadGraphNodeStatus | string;
   steps?: Array<{ step: string | number; name?: string; status?: string; message?: string }>;
   outputs?: unknown[];
+  /** Set when the node was not run again: its outputs are those of an earlier run. */
+  reused_from?: ThreadGraphReusedFrom;
 }
 
 export interface ThreadGraphRun {
@@ -679,6 +689,8 @@ export function submitThreadGraph(
     plan_id: string;
     graph_digest: string;
     accepted_nodes: string[];
+    /** Node keys that must run again even if an earlier run's result could be reused. */
+    force_fresh?: string[];
     parameter_values?: Record<string, unknown>;
   },
 ): Promise<UnifiedRunSnapshot> {

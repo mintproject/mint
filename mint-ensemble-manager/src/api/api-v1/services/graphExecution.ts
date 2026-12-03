@@ -95,8 +95,16 @@ export interface GraphSubmitBody {
     [key: string]: unknown;
     graph_digest?: unknown;
     accepted_nodes?: unknown;
+    force_fresh?: unknown;
     parameter_values?: Record<string, unknown>;
     idempotency_key?: string;
+}
+
+/** Where a reused node's result came from: an earlier run of the same node. */
+export interface ReusedFrom {
+    run_id: string;
+    node_key: string;
+    completed_at: string;
 }
 
 /** One node of a graph run as the record keeps it. */
@@ -113,6 +121,8 @@ export interface GraphRunNode {
     /** Whether the node's execution has been closed. */
     filed: boolean;
     error_message?: string | null;
+    /** Set when the adapter reused an earlier run's result instead of running the node. */
+    reused_from?: ReusedFrom;
 }
 
 interface GraphRunHandoff {
@@ -140,6 +150,8 @@ interface AdapterGraphNodeView {
     /** Why the node failed or was skipped. The adapter sends `message`. */
     message?: unknown;
     error_message?: unknown;
+    /** A reused node says which earlier run its outputs came from. */
+    reused_from?: unknown;
 }
 
 function problem(status: number, message: string, code: string, details?: unknown) {
@@ -696,6 +708,18 @@ export async function submitGraph(
             "GRAPH_ACCEPTED_NODES_INVALID"
         );
     }
+    const forceFresh = body.force_fresh;
+    if (
+        forceFresh !== undefined &&
+        (!Array.isArray(forceFresh) ||
+            forceFresh.some((key) => typeof key !== "string" || !keys.includes(key)))
+    ) {
+        throw problem(
+            422,
+            "force_fresh lists node keys of this graph",
+            "GRAPH_FORCE_FRESH_INVALID"
+        );
+    }
     const existing = await deps.store.getByPlanId(planId);
     // A refusal before dispatch (the adapter said no, so no run was made) leaves the plan
     // resubmittable: the UI's "accept and retry" sends the same plan id again. The record
@@ -801,6 +825,9 @@ export async function submitGraph(
                     args: values,
                     graph_digest: plan.graph.graph_digest,
                     accepted_nodes: Array.isArray(accepted) ? accepted : [],
+                    ...(Array.isArray(forceFresh) && forceFresh.length
+                        ? { force_fresh: forceFresh }
+                        : {}),
                     idempotency_key: idempotencyKey
                 },
                 idempotencyKey
@@ -838,6 +865,18 @@ export async function submitGraph(
         await failNodeExecutions(deps, failed || { ...parent, output_handoff: handoff });
         throw error;
     }
+}
+
+/** What a reused node's view says about the run it came from, or undefined if it says too little. */
+function readReusedFrom(raw: unknown): ReusedFrom | undefined {
+    const from = raw as Partial<Record<keyof ReusedFrom, unknown>> | null;
+    if (!from || typeof from !== "object") return undefined;
+    if (typeof from.run_id !== "string" || typeof from.node_key !== "string") return undefined;
+    return {
+        run_id: from.run_id,
+        node_key: from.node_key,
+        completed_at: typeof from.completed_at === "string" ? from.completed_at : ""
+    };
 }
 
 function nodeStatus(raw: unknown): string {
@@ -936,12 +975,16 @@ export async function reconcileGraph(
                           ? seen.error_message
                           : null
             };
-            if (next.status === "completed") {
+            const reusedFrom = readReusedFrom(seen.reused_from);
+            if (next.status === "reused" && reusedFrom) next.reused_from = reusedFrom;
+            // A reused node is done from the first look: its outputs are filed as a completed node's are.
+            if (next.status === "completed" || next.status === "reused") {
                 const outputs = filableOutputs(next, seen.outputs);
                 if (next.declared_outputs.length && !outputs.length) {
                     // Every step finished, yet none said where an output is. Filing the node
                     // as done with nothing to show would hide that for good.
                     next.status = "failed";
+                    delete next.reused_from;
                     next.error_message =
                         "the flow finished but its steps did not report where its outputs are";
                     await closeNode(deps, record, next, "failed", []);
@@ -976,7 +1019,7 @@ export async function reconcileGraph(
         output_handoff: { graph: { ...handoff.graph, nodes } }
     };
     if (settled) {
-        const failed = nodes.filter((node) => node.status !== "completed");
+        const failed = nodes.filter((node) => !["completed", "reused"].includes(node.status));
         next.status = failed.length ? "failed" : "completed";
         if (failed.length) {
             next.failure_code = "GRAPH_NODE_FAILED";
@@ -985,10 +1028,18 @@ export async function reconcileGraph(
                     .map((node) => `${node.key}: ${node.error_message || node.status}`)
                     .join("; ") || "a node of the graph failed";
         } else {
+            const reused = nodes.filter((node) => node.reused_from);
             next.model_result = {
                 nodes: Object.fromEntries(
                     nodes.map((node) => [node.key, filableOutputs(node, node.outputs)])
-                )
+                ),
+                ...(reused.length
+                    ? {
+                          reused_from: Object.fromEntries(
+                              reused.map((node) => [node.key, node.reused_from])
+                          )
+                      }
+                    : {})
             };
         }
     }
@@ -1025,7 +1076,8 @@ export function graphRunNodes(record: UnifiedExecutionRecord) {
         status: node.status,
         steps: node.steps,
         outputs: node.outputs,
-        ...(node.error_message ? { error_message: node.error_message } : {})
+        ...(node.error_message ? { error_message: node.error_message } : {}),
+        ...(node.reused_from ? { reused_from: node.reused_from } : {})
     }));
 }
 
@@ -1050,7 +1102,7 @@ export function graphStages(record: UnifiedExecutionRecord): FlowStage[] {
                 stage_id: `${node.key}-flow`,
                 type: "flow_step",
                 depends_on: [],
-                status: node.status,
+                status: node.status === "reused" ? "completed" : node.status,
                 provider: "tapis-workflows",
                 provider_ids: providerIds,
                 error_message: node.error_message || null

@@ -13,7 +13,7 @@ import {
   type ThreadGraphRun,
   type ThreadGraphRunNode,
 } from '@/lib/ensemble-manager';
-import { graphOutputText } from '@/lib/thread-graph';
+import { ageText, graphOutputText } from '@/lib/thread-graph';
 import { flowStepState } from './FlowRunPanel';
 
 const POLL_MS = 5000;
@@ -25,6 +25,7 @@ const STATUS_CLASS = {
   failed: 'bg-red-100 text-red-800',
   cancelled: 'bg-red-100 text-red-800',
   skipped: 'bg-gray-100 text-gray-500',
+  reused: 'bg-teal-100 text-teal-800',
 } as const;
 
 const STATUS_WORD: Record<string, string> = {
@@ -34,6 +35,7 @@ const STATUS_WORD: Record<string, string> = {
   failed: 'Failed',
   cancelled: 'Cancelled',
   skipped: 'Skipped',
+  reused: 'Reused',
 };
 
 function stepsDone(node: ThreadGraphRunNode): { done: number; total: number } {
@@ -102,7 +104,9 @@ export function ThreadGraphRunPanel({
       {run && (
         <ul className="space-y-2">
           {run.nodes.map((node) => {
-            const state = flowStepState(node.status);
+            const reused = node.status === 'reused';
+            const state = reused ? 'reused' : flowStepState(node.status);
+            const age = ageText(node.reused_from?.completed_at);
             const { done, total } = stepsDone(node);
             const outputs = node.outputs ?? [];
             return (
@@ -127,6 +131,14 @@ export function ThreadGraphRunPanel({
                     </span>
                   </span>
                 </div>
+                {reused && (
+                  <div className="mt-1 text-gray-600" data-testid={`graph-run-reused-${node.key}`}>
+                    {node.reused_from?.run_id
+                      ? `from run ${node.reused_from.run_id}`
+                      : 'from an earlier run'}
+                    {age ? `, ${age}` : ''}
+                  </div>
+                )}
                 {outputs.length > 0 && (
                   <ul
                     className="mt-1 space-y-0.5 text-gray-700"

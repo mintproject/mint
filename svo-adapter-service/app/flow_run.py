@@ -35,9 +35,10 @@ def task_id(step: dict[str, Any]) -> str:
     return tapis.step_task_id(step)
 
 
-def report(stdout: Any) -> dict[str, Any] | None:
-    """The outputs a flow step reported on its last report line, or None when it
-    printed none: a task that has not finished, or one that failed, prints no report."""
+def report_payload(stdout: Any) -> dict[str, Any] | None:
+    """The whole last report line of a flow step, or None when it printed none. A step of a
+    graph plan puts ``status`` (``ok``, ``error`` or ``skipped_upstream``) beside the outputs,
+    and a ``message`` or ``code`` when it failed."""
     if not isinstance(stdout, str):
         return None
     for line in reversed(stdout.splitlines()):
@@ -49,8 +50,15 @@ def report(stdout: Any) -> dict[str, Any] | None:
         except Exception:  # a piece's own output: malformed or nested past what json reads
             continue
         if isinstance(payload, dict) and isinstance(payload.get(REPORT_KEY), dict):
-            return payload[REPORT_KEY]
+            return payload
     return None
+
+
+def report(stdout: Any) -> dict[str, Any] | None:
+    """The outputs a flow step reported on its last report line, or None when it
+    printed none: a task that has not finished, or one that failed, prints no report."""
+    payload = report_payload(stdout)
+    return payload[REPORT_KEY] if payload is not None else None
 
 
 def reported_outputs(stdout: Any) -> dict[str, Any]:

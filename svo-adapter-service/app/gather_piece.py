@@ -288,8 +288,26 @@ except BaseException as _error:
 '''
 
 
+# A gather of a graph plan (``spec["outcome"]``) ends with exit 0 whatever happened and says how it
+# went in its output ``outcome``, so that the steps after it skip themselves instead of the engine
+# stopping the pipeline (see stored_source._OUTCOME_HEAD).
+_DIE = '''    print(json.dumps({"status": "error", "code": code, "message": message, **details}))
+    raise SystemExit(1)
+'''
+_DIE_OUTCOME = '''    print(json.dumps({"status": "error", "code": code, "message": message, **details, "svo_flow_outputs": {}}))
+    _ctx.set_output("outcome", "error")
+    raise SystemExit(0)
+'''
+_DONE = '    print(json.dumps({"status": "ok", "svo_flow_outputs": reported}))\n'
+
+
 def gather_code(spec: dict[str, Any]) -> str:
     """The function task's code for one collection. ``spec`` is plain data
     (``gather_id``, ``label``, ``resources``, ``max_bytes``); it reaches the code
     as one JSON string."""
-    return inspect.getsource(gather_fetch) + _SCRIPT.replace("__SPEC__", repr(json.dumps(spec, sort_keys=True)))
+    script = _SCRIPT
+    if spec.get("outcome"):
+        assert _DIE in script and _DONE in script
+        script = script.replace(_DIE, _DIE_OUTCOME, 1).replace(
+            _DONE, '    _ctx.set_output("outcome", "ok")\n' + _DONE, 1)
+    return inspect.getsource(gather_fetch) + script.replace("__SPEC__", repr(json.dumps(spec, sort_keys=True)))

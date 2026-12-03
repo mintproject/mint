@@ -103,6 +103,8 @@ interface ModelsStepProps {
   regionGeometry?: unknown;
   /** Called with a graph run once it starts, so the Runs step can show it. */
   onGraphRunStarted?: (run: UnifiedRunSnapshot) => void;
+  /** The thread already has a graph run among its remembered runs. */
+  hasGraphRun?: boolean;
 }
 
 function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConfigInfo): ModelRow {
@@ -664,6 +666,7 @@ export function ModelsStep({
   onEditIndicator,
   regionGeometry,
   onGraphRunStarted,
+  hasGraphRun,
 }: ModelsStepProps) {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -984,6 +987,7 @@ export function ModelsStep({
           threadId={thread.id}
           rows={threadRows}
           canRun={perm.write}
+          hasGraphRun={hasGraphRun}
           onRunStarted={onGraphRunStarted}
         />
       )}

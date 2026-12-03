@@ -32,7 +32,7 @@ from typing import Any
 
 from starlette.concurrency import run_in_threadpool
 
-from . import graph_run, run_state, run_tokens
+from . import graph_reuse, graph_run, run_state, run_tokens
 from .config import settings
 from . import tapis as tapis_mod
 from .result_contract import task_result
@@ -362,17 +362,21 @@ async def _auto_bind_completed_run(
 
 def graph_terminal(
     plan_json: dict[str, Any], tapis_status: str, detail: dict[str, Any], *, now: datetime | None = None,
+    reused: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str | None, dict[str, Any]]:
     """``_terminal_update_set`` for a run of a graph plan: the same, except that a run Tapis
-    reports completed while one of its tasks is still recorded active is not completed when
-    that task never reported (its node failed: ``task status lost``)."""
+    reports completed while a node failed (its task reported an error, or is still recorded
+    active and never reported: ``task status lost``) is failed, naming the nodes."""
     adapter_status, update = _terminal_update_set(tapis_status, detail, now=now)
-    if adapter_status != "completed":
+    if adapter_status is None:
         return adapter_status, update
-    lost = graph_run.failures(graph_run.view(plan_json, detail, run_finished=True))
+    # A task of a graph plan that fails exits 0 and says so (see graph_run), so Tapis can call
+    # the run completed with a node failed: the run is failed, and names the nodes.
+    lost = graph_run.failures(graph_run.view(plan_json, detail, run_finished=True, reused=reused))
     if not lost:
         return adapter_status, update
-    adapter_status, update = _terminal_update_set("FAILED", detail, now=now)
+    if adapter_status == "completed":
+        adapter_status, update = _terminal_update_set("FAILED", detail, now=now)
     update["error_message"] = safe_error_message("; ".join(lost))
     return adapter_status, update
 
@@ -432,11 +436,12 @@ async def _reconcile_graph_run(
         log.debug("poller: could not fetch task detail for run %s: %s", run_id, exc)
         detail = {"tasks_error": type(exc).__name__}
     readable = not (detail.get("tasks_error") or detail.get("run_error"))
-    shown = graph_run.view(plan_json, detail, run_finished=terminal) if readable else None
+    reused = await graph_reuse.load_reused(h, run_id)
+    shown = graph_run.view(plan_json, detail, run_finished=terminal, reused=reused) if readable else None
     await sync_graph_nodes(h, run_id, shown)
     if terminal:
         _FINISHED_SEEN.pop(run_id, None)
-        adapter_status, update_set = graph_terminal(plan_json, tapis_status, detail)
+        adapter_status, update_set = graph_terminal(plan_json, tapis_status, detail, reused=reused)
         if adapter_status is None:
             return None
         return await _close_run(h, run_id, tapis_status, adapter_status, update_set)

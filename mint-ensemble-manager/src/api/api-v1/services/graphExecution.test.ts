@@ -462,6 +462,43 @@ describe("a thread's graph of flows", () => {
             });
         });
 
+        it("passes force_fresh to the adapter and omits it when empty", async () => {
+            await submitGraph(
+                deps,
+                plan(),
+                "em_plan",
+                "hash",
+                { ...body, force_fresh: ["b"] },
+                AUTH
+            );
+            expect(calls("/workflows/submit")[0][1].body.force_fresh).toEqual(["b"]);
+            records.clear();
+            await submitGraph(deps, plan(), "em_plan2", "hash", { ...body, force_fresh: [] }, AUTH);
+            expect(calls("/workflows/submit")[1][1].body).not.toHaveProperty("force_fresh");
+        });
+
+        it("refuses force_fresh naming a key outside the plan, before anything starts", async () => {
+            for (const force_fresh of [["zzz"], "a", [1]]) {
+                await expect(
+                    submitGraph(deps, plan(), "em_plan", "hash", { ...body, force_fresh }, AUTH)
+                ).rejects.toMatchObject({ statusCode: 422, code: "GRAPH_FORCE_FRESH_INVALID" });
+            }
+            expect(adapterRequest).not.toHaveBeenCalled();
+            expect(startFlowExecution).not.toHaveBeenCalled();
+        });
+
+        it("passes GRAPH_NOTHING_TO_RUN through with the adapter's detail", async () => {
+            const detail = { nodes: ["a", "b"], reused_from: { a: { run_id: "r1" } } };
+            adapterRequest.mockRejectedValueOnce(
+                new UnifiedExecutionError(409, "nothing to run", "GRAPH_NOTHING_TO_RUN", detail)
+            );
+            await expect(submit()).rejects.toMatchObject({
+                statusCode: 409,
+                code: "GRAPH_NOTHING_TO_RUN",
+                details: detail
+            });
+        });
+
         it("marks the run and every started node failed when the adapter refuses", async () => {
             adapterRequest.mockRejectedValueOnce(
                 new UnifiedExecutionError(409, "changed", "GRAPH_CHANGED_SINCE_PLAN")
@@ -784,6 +821,36 @@ describe("a thread's graph of flows", () => {
                 ["failed", "step 2 exited 1"],
                 ["failed", "upstream node failed"]
             ]);
+        });
+
+        it("files a reused node like a completed one and keeps where it came from", async () => {
+            const record = await running();
+            const from = { run_id: "run-old", node_key: "a", completed_at: "2026-12-03T10:00:00Z" };
+            poll("running", [
+                { ...nodeView("a", "reused", "out-a"), reused_from: from },
+                nodeView("b", "running")
+            ]);
+
+            const open = await reconcileGraph(deps, record, AUTH);
+
+            expect(filed()).toEqual([
+                {
+                    model: "cfg-a",
+                    execution: "exec-a",
+                    status: "completed",
+                    outputs: [{ model_io_id: "out-a", name: "Out a", url: location("a") }]
+                }
+            ]);
+            expect(graphRunNodes(open)[0]).toMatchObject({ status: "reused", reused_from: from });
+            expect(graphRunNodes(open)[1]).not.toHaveProperty("reused_from");
+
+            poll("completed", [
+                { ...nodeView("a", "reused", "out-a"), reused_from: from },
+                nodeView("b", "completed", "out-b")
+            ]);
+            const done = await reconcileGraph(deps, open, AUTH);
+            expect(done.status).toBe("completed");
+            expect(done.model_result).toMatchObject({ reused_from: { a: from } });
         });
 
         it("closes a node still pending when the adapter run itself is over", async () => {
