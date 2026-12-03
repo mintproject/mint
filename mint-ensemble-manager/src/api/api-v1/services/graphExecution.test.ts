@@ -1310,7 +1310,18 @@ describe("a thread's graph of flows", () => {
                 poll("completed", {
                     status: "completed",
                     job: { uuid: "job-1", verified: true, health: "ok" },
-                    outputs: { "out-grid": location }
+                    // the adapter's list shape: the declared output with the location its task reported
+                    outputs: [
+                        {
+                            node: "m",
+                            output: 0,
+                            id: "out-grid",
+                            output_id: "out-grid",
+                            label: "Grid",
+                            value: location,
+                            location
+                        }
+                    ]
                 });
 
                 const done = await reconcileGraph(deps, record, AUTH);
@@ -1341,7 +1352,16 @@ describe("a thread's graph of flows", () => {
                 poll("completed", {
                     status: "reused",
                     reused_from: from,
-                    outputs: { "out-grid": { location } }
+                    outputs: [
+                        {
+                            node: "m",
+                            output: 0,
+                            id: "out-grid",
+                            output_id: "out-grid",
+                            label: "Grid",
+                            location
+                        }
+                    ]
                 });
 
                 const done = await reconcileGraph(deps, record, AUTH);

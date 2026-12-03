@@ -192,8 +192,8 @@ def view(
         failed = next((entry for entry in shown["steps"] if entry["status"] == "failed"), None)
         job = None
         if node.get("kind") == "model" and run is not None and key not in reused:
-            job = {"health": run.get("health"), "model_job_uuid": run.get("model_job_uuid"),
-                   "model_job_verified": bool(run.get("model_job_verified"))}
+            job = {"uuid": run.get("model_job_uuid"), "verified": bool(run.get("model_job_verified")),
+                   "health": run.get("health")}
             if status in ("pending", "running") and run.get("health") == run_state.HEALTH_REPORTED_FAILED:
                 # The model said it failed (its last signal) before its task ended.
                 shown["steps"][0].update({"status": "failed", "message": "the model reported a failure"})

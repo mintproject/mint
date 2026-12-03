@@ -1066,14 +1066,32 @@ Dated 2026-12-03. Source of each change is named.
     execution ids the adapter files against — to confirm on dev), and `model_task.node` is set. No input plan is sent
     for the model node (its datasets are static file inputs). A plain composite run of a model held by an open
     graph is refused `GRAPH_ALREADY_RUNNING`; the legacy plain-model path keeps no record and cannot be locked. A
-    completed or reused model node closes through the flow finish path with the view's output URI; the adapter's
-    auto-bind files the data binding.
+    completed or reused model node closes through the flow finish path with the view's output URI. That close is
+    the only filing path: the adapter's auto-bind skips a graph run (a graph plan has no target dataset
+    specification), so the Ensemble Manager files the model node's output itself.
   - **UI.** Model nodes show a Model badge, open no settings dialog, and the Run graph form offers the two run
     options blank (the server default applies). The run panel shows job uuid, verified and health (stalled in
     amber) while running, and outputs by declared label. The Runs step still shows raw output ids for a graph run.
   - **Not verified live:** Tapis accepting the extra `outcome` output on the model task and an empty `token` output on
-    failure; which execution id the auto-bind should file against; the whole two-node and model-node runs. These join
-    the dev check once #500 deploys. Phase 2b remains.
+    failure; which execution id the Runs step reads for the model node's filed output; the whole two-node and
+    model-node runs. These join the dev check once #500 deploys. Phase 2b remains.
+  - **E2 deviation (open).** The approval pin (owner, image, digest) is not re-checked for the model node at graph
+    submit: the adapter's renewal check covers flow app steps only, and the composite path has never carried a pin
+    for the model app (the model job runs under the submitter's own token, so Tapis authorization bounds it). The
+    Phase 2a done-when names E2 for model nodes; it stays open and is owed before 2a is called done.
+- 2026-12-03, Phase 2a QA pass (before merge): three defects fixed on #500. (1) A model node's output entry carried
+  `id` but not `output_id`, the key the Ensemble Manager files by, so every model node would have closed failed as
+  "did not report where its output is"; the entry now carries both. (2) A model node nothing links from recorded no
+  output index, while the Ensemble Manager built its task for output 0, so the node could never file; the adapter
+  now records index 0 too. (3) The adapter's `job` was `{health, model_job_uuid, model_job_verified}` while the
+  Ensemble Manager, its route docs and the UI read `{uuid, verified, health}`; the adapter now sends the latter.
+  The Ensemble Manager's model-node tests now feed the adapter's real list shape (the dict shape they used hid
+  defect 1). Also: the Ensemble Manager secret is now required before a graph submit's reuse decision reads the
+  descriptor (it was checked after). Known gaps left for later: the auto-bind claim (corrected above), E2 for the
+  model node, duplicate output labels resolving to the first output (sending the output id as `output_name` would
+  be unambiguous), `SECRET_PIECE_UNSUPPORTED` for a model-plus-secret-piece graph only at submit, and UI messages
+  for `COMPOSITE_WORKFLOW_UNAVAILABLE`, `INVALID_MAX_MINUTES`, `INVALID_QUEUE`, `GRAPH_MODEL_UNKNOWN`,
+  `GRAPH_MODEL_OUTPUT_UNKNOWN`.
 
 ## User feedback / decisions
 

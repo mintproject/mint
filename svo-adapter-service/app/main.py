@@ -4087,9 +4087,10 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
     defaults: dict[str, Any] = {}
     for key in ordered:
         if key in models:
-            # The one output the links read (checked above to be one), or none when nothing links from it.
+            # The one output the links read (checked above to be one), or the first when nothing links
+            # from it: the Ensemble Manager builds the model task for that output.
             used = sorted({link["from"]["output"] for link in links if link["from"]["node"] == key})
-            output_index = used[0] if used else None
+            output_index = used[0] if used else 0
             records.append({
                 "key": key, "kind": "model", "configuration_id": models[key]["configuration_id"],
                 "task_id": tapis.MODEL_NODE_TASK_ID,
@@ -5511,6 +5512,10 @@ async def submit_workflow(
             "fixed": refused_settings.get("fixed", []), "hidden": refused_settings.get("hidden", []),
             "message": "the flow's author fixed or hid these settings, so a run cannot change them; "
                        "remove them from the run"})
+    if body.model_task is not None:
+        # Before the descriptor is read for anything (a graph's reuse decision included).
+        _require_internal_service(
+            internal_secret, "composite model descriptors require Ensemble Manager authentication")
     graph_record = (plan.get("plan_json") or {}).get("graph")
     node_identities: dict[str, str] = {}
     reused_nodes: dict[str, dict[str, Any]] = {}
@@ -5621,8 +5626,6 @@ async def submit_workflow(
 
     derived: dict[str, Any] | None = None
     if body.model_task is not None:
-        _require_internal_service(
-            internal_secret, "composite model descriptors require Ensemble Manager authentication")
         if _composite_task_contains_secret(body.model_task):
             raise HTTPException(422, detail={
                 "code": "COMPOSITE_MODEL_TASK_SECRET",

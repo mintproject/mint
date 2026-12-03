@@ -415,9 +415,9 @@ def test_the_view_shows_the_model_from_its_task_and_its_job(world):
     assert [node["key"] for node in shown["nodes"]] == ["m", "a", "b"]
     assert nodes["m"]["kind"] == "model" and nodes["m"]["configuration_id"] == CONFIG and "flow_id" not in nodes["m"]
     assert nodes["m"]["status"] == "running" and nodes["m"]["steps"][0]["task_id"] == "model"
-    assert nodes["m"]["job"] == {"health": "ok", "model_job_uuid": "job-1", "model_job_verified": True}
-    assert nodes["m"]["outputs"] == [{"node": "m", "output": 1, "id": OUTPUT_ID, "label": "Corpus", "value": None,
-                                      "location": None}]
+    assert nodes["m"]["job"] == {"uuid": "job-1", "verified": True, "health": "ok"}
+    assert nodes["m"]["outputs"] == [{"node": "m", "output": 1, "id": OUTPUT_ID, "output_id": OUTPUT_ID,
+                                      "label": "Corpus", "value": None, "location": None}]
     assert nodes["a"]["status"] == "pending" and nodes["a"]["steps"][0]["depends_on"] == ["model"]
     assert nodes["a"]["flow_id"] == "cfg-a" and "kind" not in nodes["a"]
 
@@ -457,13 +457,29 @@ def test_a_node_waiting_on_a_failed_model_is_skipped_when_the_run_is_over(world)
     assert nodes["m"]["status"] == "failed" and nodes["a"]["status"] == "skipped"
 
 
+def test_a_model_nothing_links_from_files_its_first_output(world):
+    """The Ensemble Manager builds the model task for the first output when no link names one; the
+    node declares that output too, under its catalog id, so the model's result is filed and the node
+    completes."""
+    body = planned(nodes=[model_node()], links=[])
+    record = body["plan_json"]["graph"]["nodes"][0]
+    assert record["output_index"] == 0
+    clean = "tapis://sys/jobs/one/output/clean.nc"
+    shown = graph_run.view(body["plan_json"], detail_of(model={"status": "COMPLETED", "stdout": stdout("ok", result=clean)}),
+                           run={"health": "ok", "model_job_uuid": "job-1", "model_job_verified": True})
+    node = nodes_of(shown)["m"]
+    assert node["status"] == "completed"
+    assert node["outputs"] == [{"node": "m", "output": 0, "id": "spec-clean", "output_id": "spec-clean",
+                                "label": "Clean", "value": clean, "location": clean}]
+
+
 def test_a_model_that_signalled_its_failure_is_failed_before_its_task_ends(world):
     plan_json = planned()["plan_json"]
     running = detail_of(model={"status": "ACTIVE", "stdout": None})
     row = {"health": "reported_failed", "model_job_uuid": "job-1", "model_job_verified": False}
     node = nodes_of(graph_run.view(plan_json, running, run=row))["m"]
     assert node["status"] == "failed" and node["message"] == "the model reported a failure"
-    assert node["job"]["model_job_verified"] is False
+    assert node["job"]["verified"] is False
 
 
 def test_a_consumer_that_ran_past_an_unreported_model_shows_it_completed(world):

@@ -608,8 +608,9 @@ prefixed names. `accepted_nodes` and `graph_digest` are recorded in the
 "links"}`, where each node is `{"key", "flow_id", "status", "steps", "outputs", "message"?}`. A model node is
 `{"key", "kind": "model", "configuration_id", "status", "steps", "outputs", "job", "message"?}`: its one
 step is the model task (`step: "model"`, which the steps that read it list in `depends_on`), `outputs`
-holds the declared output the links read, with the location the task reported under `result`, and `job`
-is `{"health", "model_job_uuid", "model_job_verified"}` from the run row (a model that signalled its
+holds the declared output the links read (the model's first output when nothing links from it), as
+`{"node", "output", "id", "output_id", "label", "value", "location"}` with the location the task reported
+under `result`, and `job` is `{"uuid", "verified", "health"}` from the run row (a model that signalled its
 own failure shows `failed` before its task ends).
 `status` is `pending`, `running`, `completed`, `failed`, `cancelled`, `skipped` (a node that never
 ran because a task it waits for failed or was skipped) or `reused` (see below; such a node has

@@ -106,13 +106,14 @@ def model_node(plan_json: dict[str, Any], key: str) -> dict[str, Any] | None:
 
 def declared_outputs(plan_json: dict[str, Any], key: str) -> list[dict[str, Any]]:
     """A node's declared outputs in the order the run view shows them. A model node files the one
-    output its links read (none when nothing links from it)."""
+    output its links read (its first output when nothing links from it). The entry carries the
+    output's catalog id as ``output_id`` too, the key under which a flow output is filed."""
     model = model_node(plan_json, key)
     if model is not None:
         index = model.get("output_index")
         declared = next((item for item in model.get("outputs") or [] if item.get("index") == index), None)
-        return [{"node": key, "output": index, "id": declared.get("id"), "label": declared.get("label")}] \
-            if declared else []
+        return [{"node": key, "output": index, "id": declared.get("id"), "output_id": declared.get("id"),
+                 "label": declared.get("label")}] if declared else []
     return [item for item in plan_json["flow"].get("outputs") or []
             if isinstance(item, dict) and item.get("node") == key and type(item.get("step")) is int]
 

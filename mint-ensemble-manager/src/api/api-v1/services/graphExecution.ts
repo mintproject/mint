@@ -1260,9 +1260,10 @@ function nodeStatus(raw: unknown): string {
 }
 
 /**
- * A node's outputs as a list. A flow's view gives a list; a model node's gives the filed
- * location by declared output id, as `{id: "tapis://..."}` (or `{id: {location}}`).
- * Anything else is no report: undefined.
+ * A node's outputs as a list. The adapter's view gives a list for every node, each entry
+ * with the declared `output_id` and the `location` its step reported (a model node's one
+ * entry is its filed output). A dict by output id, `{id: "tapis://..."}` or `{id: {location}}`,
+ * is read too. Anything else is no report: undefined.
  */
 function readOutputs(reported: unknown): unknown[] | undefined {
     if (Array.isArray(reported)) return reported;
