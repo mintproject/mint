@@ -355,7 +355,10 @@ describe("a thread's graph of flows", () => {
             // The thread has a value for start_date, so it is not offered as a default.
             expect(planned.nodes[0].settings.defaults).toEqual({ na__style: "plain" });
             expect(planned.graph.shared_arguments).toEqual(["start_date", "end_date"]);
-            expect(planned.graph.links).toEqual(LINKS);
+            // The plan carries digests, not the lists: it is encoded into a size-limited id.
+            expect(planned.graph.links).toBeUndefined();
+            expect(planned.graph.links_digest).toMatch(/^[0-9a-f]{32}$/);
+            expect(planned.graph.edits_digest).toMatch(/^[0-9a-f]{32}$/);
         });
 
         it("falls back to the dates as shared when an older adapter lists none", async () => {
@@ -1863,16 +1866,15 @@ describe("a thread's graph of flows", () => {
 
             it("freezes edits and setting links in the plan", async () => {
                 const planned = await planGraph(deps, THREAD, AUTH);
-                expect(planned.graph.edits).toEqual([
-                    {
-                        node: "a",
-                        output: 0,
-                        output_id: "out-text",
-                        url: EDIT.url,
-                        resource_id: "r9"
-                    }
-                ]);
-                expect(planned.graph.links).toEqual([LINKS[0], SETTING_LINK]);
+                // Frozen as digests: the lists would push the encoded plan id past its limit.
+                const withEdits = saved;
+                saved = snapshot({ edits: [], links: [LINKS[0]] });
+                const empty = (await planGraph(deps, THREAD, AUTH)).graph;
+                saved = withEdits;
+                expect(planned.graph.edits_digest).toMatch(/^[0-9a-f]{32}$/);
+                expect(planned.graph.links_digest).toMatch(/^[0-9a-f]{32}$/);
+                expect(planned.graph.edits_digest).not.toBe(empty.edits_digest);
+                expect(planned.graph.links_digest).not.toBe(empty.links_digest);
                 expect(planned.graph.nodes[0]).toMatchObject({ reuse_policy: "always_rerun" });
             });
 
@@ -1947,7 +1949,13 @@ describe("a thread's graph of flows", () => {
 
                 it("treats a plan made before edits existed as having none", async () => {
                     const planned = await planGraph(deps, THREAD, AUTH);
-                    const older: Partial<GraphPlan> = { ...planned.graph };
+                    // A plan from before digests and edits: it lists its links and has no edits.
+                    const older: Partial<GraphPlan> = {
+                        ...planned.graph,
+                        links: [LINKS[0], SETTING_LINK]
+                    };
+                    delete older.links_digest;
+                    delete older.edits_digest;
                     delete older.edits;
                     saved = snapshot();
                     await expect(

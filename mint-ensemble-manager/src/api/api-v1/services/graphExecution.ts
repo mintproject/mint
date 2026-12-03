@@ -16,7 +16,7 @@
  * node with its key, thread model, execution id, declared outputs and last seen
  * status, steps and outputs. No column is added.
  */
-import { createHmac, randomBytes, timingSafeEqual } from "crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "crypto";
 import { NotFoundError, UnifiedExecutionError } from "@/classes/common/errors";
 import { adapterInternalSecret } from "./adapterConfig";
 import {
@@ -117,9 +117,15 @@ export interface GraphPlan {
     /** Who planned it. The plan holds that user's datasets, so only they may run it. */
     planned_by: string;
     nodes: GraphNode[];
-    /** The links as planned, to refuse a submit after the saved graph has changed. */
-    links: GraphLink[];
-    /** The edits as planned, for the same. Absent on a plan made before edits existed: none. */
+    /**
+     * A digest of the links and of the edits as planned, to refuse a submit after the
+     * saved graph has changed. Digests, not the lists: the plan is encoded into its id,
+     * a uniquely indexed column, and full links pushed a five-node graph past its limit.
+     */
+    links_digest?: string;
+    edits_digest?: string;
+    /** A plan made before the digests carried the lists themselves. */
+    links?: GraphLink[];
     edits?: PlannedEdit[];
     /** The model node and the declared output its links take, when the graph has one. */
     model?: { key: string; output_name: string };
@@ -1217,8 +1223,8 @@ export async function planGraph(
         graph_digest: digest,
         planned_by: bound[0].context.caller as string,
         nodes: read.map(({ node, kind }) => ({ ...node, kind })),
-        links: savedLinks,
-        edits: savedEdits.map(plannedEdit),
+        links_digest: listDigest(savedLinks.map(linkId)),
+        edits_digest: listDigest(savedEdits.map(plannedEdit).map(editId)),
         shared_arguments: sharedArguments,
         ...(modelNode && modelEntry
             ? {
@@ -1321,6 +1327,14 @@ const linkId = (link: GraphLink) =>
 const editId = (edit: PlannedEdit) =>
     `${edit.node}.${edit.output}=${edit.output_id}|${edit.url}|${edit.resource_id}`;
 
+/** An order-free digest of a list of ids, for what a plan freezes without carrying it. */
+function listDigest(ids: string[]): string {
+    return createHash("sha256")
+        .update([...ids].sort().join("\n"))
+        .digest("hex")
+        .slice(0, 32);
+}
+
 /**
  * Refuse to run the plan's frozen nodes when the thread's graph is no longer the one
  * that was planned: someone saved another graph in between.
@@ -1336,27 +1350,29 @@ async function assertGraphUnchanged(
         `${node.key}=${node.model_id}${node.reuse_policy ? `:${node.reuse_policy}` : ""}`;
     const sameSet = (a: string[], b: string[]) =>
         a.length === b.length && [...a].sort().join("\n") === [...b].sort().join("\n");
-    const planned = {
-        nodes: plan.graph.nodes.map(nodeId),
-        links: (plan.graph.links || []).map(linkId),
-        edits: (plan.graph.edits || []).map(editId)
-    };
     const now = {
         nodes: current.nodes.map(nodeId),
         links: current.links.map(linkId),
-        edits: current.edits.map(editId)
+        edits: current.edits.map(plannedEdit).map(editId)
     };
-    const differs = (["nodes", "links", "edits"] as const).filter(
-        (part) => !sameSet(planned[part], now[part])
-    );
+    const nodesDiffer = !sameSet(plan.graph.nodes.map(nodeId), now.nodes);
+    // A plan made before the digests carries the lists: compare those.
+    const differs = (["links", "edits"] as const).filter((part) => {
+        const digest = plan.graph[`${part}_digest`];
+        if (digest !== undefined) return digest !== listDigest(now[part]);
+        const listed =
+            part === "links"
+                ? (plan.graph.links || []).map(linkId)
+                : (plan.graph.edits || []).map(editId);
+        return !sameSet(listed, now[part]);
+    });
+    if (nodesDiffer) differs.unshift("nodes" as never);
     if (differs.length) {
         throw problem(
             409,
             "the thread's graph was changed after this plan was made; plan it again",
             "GRAPH_CHANGED_SINCE_PLAN",
-            Object.fromEntries(
-                differs.map((part) => [part, { planned: planned[part], current: now[part] }])
-            )
+            Object.fromEntries(differs.map((part) => [part, { current: now[part] }]))
         );
     }
 }

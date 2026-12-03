@@ -439,7 +439,8 @@ export function removeNodeBody(graph: ThreadGraph, key: string): Change {
 // ---- The drawn map ---------------------------------------------------------------------
 
 export const RUN_MAP_NODE_WIDTH = 340;
-export const RUN_MAP_HEAD_HEIGHT = 96;
+// Kind line, a name clamped to two lines with its badge, and the status/control row.
+export const RUN_MAP_HEAD_HEIGHT = 124;
 export const RUN_MAP_ROW_HEIGHT = 40;
 const FOOT_LINE_HEIGHT = 30;
 /** Wide enough for an edge chip to sit between two columns without touching a card. */

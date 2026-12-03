@@ -117,7 +117,8 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
         <div className="mt-0.5 flex flex-wrap items-center gap-1 font-medium text-gray-900">
           <button
             type="button"
-            className="min-w-0 break-words text-left underline-offset-2 hover:underline"
+            className="line-clamp-2 min-w-0 break-words text-left underline-offset-2 hover:underline"
+            title={node.name}
             aria-pressed={selected}
             onClick={() => actions.onSelect(node.id)}
             onKeyDown={keepKey}
