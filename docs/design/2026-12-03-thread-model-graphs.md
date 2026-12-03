@@ -2,7 +2,7 @@
 
 ## Status
 
-Approved (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) may begin; nothing beyond Phase 0 is built until its results are recorded here. No code has been changed yet.
+Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1a and 1b are built offline on branch `feat/thread-model-graphs-p1` (not pushed, not deployed); Phase 1c is next. Deviations are under Decisions.
 Built on `develop` of mintproject/monorepo, in worktree `thread-model-graphs` (branch
 `docs/thread-model-graphs`). Code references are to the worktree as checked on 2026-12-03. Items
 marked **UNVERIFIED** were not confirmed in code or live, or could not be checked in this session.
@@ -883,7 +883,34 @@ Dated 2026-12-03. Source of each change is named.
   `__` in argument names and the new task ids, and any live arming, keeper, sweep or filing per task.
 - 2026-12-03 (user: "continue through the phases while we wait"): Phase 1 implementation started on branch
   `feat/thread-model-graphs-p1` per the plan recorded under Rollout; nothing pushed, merged or deployed without a
-  further go-ahead.
+  further go-ahead. Status moved to **Implementing**.
+- 2026-12-03, Phase 1a and 1b built offline (adapter 1711 → 1757 tests passing with the same 9 pre-existing
+  failures; Ensemble Manager 646 → 668; UI 1766 → 1783; lint, format and type checks clean in all three). Not run
+  against Tapis or Hasura yet. **Deviations from the 1a/1b plan, recorded:**
+  - The per-node run view is returned by `POST /runs/{id}/poll` beside `flow`, not by `GET /runs/{id}`: that route
+    returns only the run row, and the `flow` view has always been built on poll. The Ensemble Manager reads it from
+    the poll response.
+  - The set of arguments left unprefixed is wider than `STANDARD_PARAMS`: also the publish parameters, the
+    planner's managed parameters (`execution_id`, `geo_actor_id`, …), the credential and keeper arguments and
+    `flow_staging_uri`, because the adapter fills those by their plain name at submit. A node parameter named
+    `source_uri` is dropped unless it is the node's first flow input (renamed `n<key>__source_uri_1`).
+  - `POST /plans/graph` answers `status: "ok"` (also for `check_only`, with `plan_id: null`), not the flow route's
+    `transform_required`.
+  - The per-node flow check still uses the 24-step `MAX_STEPS` per node; `graph_max_steps` (48) holds the total.
+    The parameter is plumbed; raising it per node is a later decision.
+  - The grace wait before closing an all-terminal graph run (`graph_finish_grace_seconds`, 300) is in memory, so a
+    poller restart restarts it.
+  - Ensemble Manager: the plan id carries only `{adapter_plan_id, graph_digest, planned_by, nodes: [{key,
+    model_id}]}`, not per-node settings (the plan id has a 2400-character limit); the adapter enforces acceptance.
+    Node executions are started without provenance (the provenance builder reads one flow's plan). Graph state
+    lives on the run record's `output_handoff` (`{graph: {digest, nodes: [...]}}`) and `adapter_run_ids`; no column
+    was added. The graph lock is symmetric (a single-flow submit is refused while an open graph run holds that flow).
+  - UI: the Runs step finds a graph run by the remembered key `graph` (set when the run is started in the session or
+    carried on the snapshot); run history is not searched for earlier graph runs after a reload.
+  - The engine-canary consequences (i)–(iii) are implemented in `graph_run.view` and the graph poller only; the
+    single-flow poll path still trusts Tapis task status and the same defects apply there (small follow-up).
+  - Links are created through `PUT /v1/threads/{id}/graph`; the UI draws them and runs the graph but does not edit
+    them (as planned for Phase 1).
 - 2026-12-03, Phase 0 gate (e) token coverage — **fits the common case, not the tail; one config change closes the gap.**
   From the last 300 finished Tapis jobs of this account (2026-08-24 to 2026-12-03, ls6, GPU and CPU queues mixed;
   the Jobs list does not carry the queue name): queue wait p50 0.2 h, p90 12 h, max 45 h; created→ended p90 16 h,
