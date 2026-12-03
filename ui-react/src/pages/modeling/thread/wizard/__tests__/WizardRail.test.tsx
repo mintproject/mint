@@ -10,6 +10,7 @@ const states: StepStateMap = {
   models: { status: 'upcoming', locked: false, summary: 'None' },
   datasets: { status: 'locked', locked: true, summary: 'Pending' },
   parameters: { status: 'locked', locked: true, summary: 'Pending' },
+  review: { status: 'locked', locked: true, summary: 'Check and start' },
   runs: { status: 'locked', locked: true, summary: 'Pending' },
   results: { status: 'locked', locked: true, summary: 'Pending' },
   summary: { status: 'upcoming', locked: false, summary: 'Review' },

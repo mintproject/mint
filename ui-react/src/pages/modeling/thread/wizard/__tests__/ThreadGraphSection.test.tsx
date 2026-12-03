@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { http, HttpResponse, type JsonBodyType } from 'msw';
+import { http, HttpResponse } from 'msw';
 import userEvent from '@testing-library/user-event';
 
 import { renderWithProviders, screen, waitFor } from '@/test/utils/render';
@@ -55,17 +55,8 @@ function serveGraph(value: unknown) {
   server.use(http.get(GRAPH_URL, () => HttpResponse.json({ graph: value })));
 }
 
-function renderSection(
-  overrides: { rows?: GraphModelRow[]; onRunStarted?: () => void; hasGraphRun?: boolean } = {},
-) {
-  return renderWithProviders(
-    <ThreadGraphSection
-      threadId="t1"
-      rows={overrides.rows ?? rows}
-      hasGraphRun={overrides.hasGraphRun}
-      onRunStarted={overrides.onRunStarted}
-    />,
-  );
+function renderSection(overrides: { rows?: GraphModelRow[] } = {}) {
+  return renderWithProviders(<ThreadGraphSection threadId="t1" rows={overrides.rows ?? rows} />);
 }
 
 describe('ThreadGraphSection', () => {
@@ -82,7 +73,6 @@ describe('ThreadGraphSection', () => {
     expect(screen.getByText('Summarise flow')).toBeInTheDocument();
     expect(screen.getAllByText('Flow')).toHaveLength(2);
     expect(screen.getByTestId('thread-graph-links')).toHaveTextContent('1 → 2: clean transcript');
-    expect(screen.getByTestId('run-graph')).toBeEnabled();
   });
 
   it('labels a link by output number and input when the row names no output', async () => {
@@ -109,224 +99,11 @@ describe('ThreadGraphSection', () => {
     expect(screen.queryByTestId('thread-graph')).not.toBeInTheDocument();
   });
 
-  it('shows a missing model and disables Run', async () => {
+  it('shows a missing model', async () => {
     serveGraph(graph);
     renderSection({ rows: rows.slice(0, 1) });
     expect(await screen.findByTestId('thread-graph-missing')).toBeInTheDocument();
     expect(screen.getByText('Missing model')).toBeInTheDocument();
-    expect(screen.getByTestId('run-graph')).toBeDisabled();
-  });
-
-  it('plans, asks per node without the prefix, then submits the accepted nodes and digest', async () => {
-    serveGraph(graph);
-    const submitted = vi.fn();
-    const started = vi.fn();
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () => HttpResponse.json(plan)),
-      http.post(`${GRAPH_URL}/submit`, async ({ request }) => {
-        submitted(await request.json());
-        return HttpResponse.json({ run_id: 'ue_graph1', status: 'running' });
-      }),
-      http.get(`${GRAPH_URL}/runs/ue_graph1`, () =>
-        HttpResponse.json({ run: { run_id: 'ue_graph1', status: 'running' }, nodes: [] }),
-      ),
-    );
-    const user = userEvent.setup();
-    renderSection({ onRunStarted: started });
-    await user.click(await screen.findByTestId('run-graph'));
-
-    expect(
-      await screen.findByText("Ingest flow: settings chosen by the flow's author"),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId('flow-settings-defaults')).toHaveTextContent('top n: 5');
-    expect(screen.getByTestId('flow-settings-defaults')).not.toHaveTextContent('n1__');
-    await user.click(screen.getByLabelText('I accept these settings'));
-    await user.click(screen.getByRole('button', { name: 'Accept and run' }));
-
-    expect(
-      await screen.findByText("Summarise flow: settings chosen by the flow's author"),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId('flow-settings-defaults')).toHaveTextContent('tone: plain');
-    await user.click(screen.getByLabelText('I accept these settings'));
-    await user.click(screen.getByRole('button', { name: 'Accept and run' }));
-
-    await waitFor(() =>
-      expect(submitted).toHaveBeenCalledWith({
-        plan_id: 'p1',
-        graph_digest: 'digest-1',
-        accepted_nodes: ['1', '2'],
-      }),
-    );
-    await waitFor(() => expect(started).toHaveBeenCalled());
-    expect(await screen.findByTestId('thread-graph-run')).toHaveTextContent('ue_graph1');
-  });
-
-  it('offers to run every model again only when the thread has a graph run, and sends every node key', async () => {
-    serveGraph(graph);
-    const submitted = vi.fn();
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () =>
-        HttpResponse.json({
-          ...plan,
-          nodes: plan.nodes.map(({ settings: _settings, ...node }) => node),
-        }),
-      ),
-      http.post(`${GRAPH_URL}/submit`, async ({ request }) => {
-        submitted(await request.json());
-        return HttpResponse.json({ run_id: 'ue_graph3', status: 'running' });
-      }),
-      http.get(`${GRAPH_URL}/runs/ue_graph3`, () =>
-        HttpResponse.json({ run: { run_id: 'ue_graph3', status: 'running' }, nodes: [] }),
-      ),
-    );
-    const user = userEvent.setup();
-    const first = renderSection();
-    await screen.findByTestId('run-graph');
-    expect(screen.queryByTestId('run-graph-again')).not.toBeInTheDocument();
-    first.unmount();
-
-    renderSection({ hasGraphRun: true });
-    const box = await screen.findByLabelText('Run every model again, even if nothing changed');
-    expect(box).not.toBeChecked();
-    await user.click(screen.getByTestId('run-graph'));
-    await waitFor(() =>
-      expect(submitted).toHaveBeenLastCalledWith({
-        plan_id: 'p1',
-        graph_digest: 'digest-1',
-        accepted_nodes: [],
-      }),
-    );
-
-    await user.click(box);
-    await user.click(screen.getByTestId('run-graph'));
-    await waitFor(() =>
-      expect(submitted).toHaveBeenLastCalledWith({
-        plan_id: 'p1',
-        graph_digest: 'digest-1',
-        accepted_nodes: [],
-        force_fresh: ['1', '2'],
-      }),
-    );
-  });
-
-  it('explains GRAPH_NOTHING_TO_RUN, names the earlier run and offers the checkbox', async () => {
-    serveGraph(graph);
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () =>
-        HttpResponse.json({
-          ...plan,
-          nodes: [{ key: '1', model_id: 'flowA', name: 'Ingest flow' }],
-        }),
-      ),
-      http.post(`${GRAPH_URL}/submit`, () =>
-        HttpResponse.json(
-          {
-            code: 'GRAPH_NOTHING_TO_RUN',
-            details: { reused_from: { '1': 'ue_prev' } },
-          },
-          { status: 409 },
-        ),
-      ),
-    );
-    const user = userEvent.setup();
-    renderSection();
-    expect(screen.queryByTestId('run-graph-again')).not.toBeInTheDocument();
-    await user.click(await screen.findByTestId('run-graph'));
-    const problem = await screen.findByTestId('thread-graph-problem');
-    expect(problem).toHaveTextContent('Nothing has changed');
-    expect(problem).toHaveTextContent('Run ue_prev already has the result of every model');
-    expect(screen.getByTestId('run-graph-again')).toBeInTheDocument();
-  });
-
-  it('does not submit when the user cancels a dialog', async () => {
-    serveGraph(graph);
-    const submitted = vi.fn();
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () => HttpResponse.json(plan)),
-      http.post(`${GRAPH_URL}/submit`, () => {
-        submitted();
-        return HttpResponse.json({});
-      }),
-    );
-    const user = userEvent.setup();
-    renderSection();
-    await user.click(await screen.findByTestId('run-graph'));
-    await user.click(await screen.findByRole('button', { name: 'Cancel' }));
-    expect(submitted).not.toHaveBeenCalled();
-  });
-
-  async function runWithSubmitError(status: number, body: JsonBodyType) {
-    serveGraph(graph);
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () =>
-        HttpResponse.json({
-          ...plan,
-          nodes: [{ key: '1', model_id: 'flowA', name: 'Ingest flow' }],
-        }),
-      ),
-      http.post(`${GRAPH_URL}/submit`, () => HttpResponse.json(body, { status })),
-      http.get(`${GRAPH_URL}/runs/ue_busy`, () =>
-        HttpResponse.json({ run: { run_id: 'ue_busy', status: 'running' }, nodes: [] }),
-      ),
-    );
-    const user = userEvent.setup();
-    renderSection();
-    await user.click(await screen.findByTestId('run-graph'));
-    return user;
-  }
-
-  it('says the graph is already running and shows that run', async () => {
-    await runWithSubmitError(409, {
-      code: 'GRAPH_ALREADY_RUNNING',
-      details: { run_id: 'ue_busy' },
-    });
-    expect(await screen.findByText('This graph is already running')).toBeInTheDocument();
-    expect(await screen.findByTestId('thread-graph-run')).toHaveTextContent('ue_busy');
-  });
-
-  it.each(['GRAPH_DIGEST_MISMATCH', 'GRAPH_CHANGED_SINCE_PLAN'])(
-    'tells the user to plan again on %s',
-    async (code) => {
-      await runWithSubmitError(409, { code, message: 'changed' });
-      expect(await screen.findByText(/Plan again to run it/)).toBeInTheDocument();
-    },
-  );
-
-  it('reopens the dialog for the nodes the server says were not accepted', async () => {
-    serveGraph(graph);
-    let calls = 0;
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () => HttpResponse.json(plan)),
-      http.post(`${GRAPH_URL}/submit`, () => {
-        calls += 1;
-        return calls === 1
-          ? HttpResponse.json(
-              {
-                code: 'GRAPH_SETTINGS_NOT_ACCEPTED',
-                details: { nodes: { '2': { defaults: {} } } },
-              },
-              { status: 409 },
-            )
-          : HttpResponse.json({ run_id: 'ue_graph2', status: 'running' });
-      }),
-      http.get(`${GRAPH_URL}/runs/ue_graph2`, () =>
-        HttpResponse.json({ run: { run_id: 'ue_graph2', status: 'running' }, nodes: [] }),
-      ),
-    );
-    const user = userEvent.setup();
-    renderSection();
-    await user.click(await screen.findByTestId('run-graph'));
-    for (const name of ['Ingest flow', 'Summarise flow']) {
-      await screen.findByText(`${name}: settings chosen by the flow's author`);
-      await user.click(screen.getByLabelText('I accept these settings'));
-      await user.click(screen.getByRole('button', { name: 'Accept and run' }));
-    }
-    expect(await screen.findByTestId('thread-graph-problem')).toHaveTextContent(
-      'Settings were not accepted',
-    );
-    expect(
-      await screen.findByText("Summarise flow: settings chosen by the flow's author"),
-    ).toBeInTheDocument();
   });
 });
 
@@ -347,69 +124,13 @@ describe('ThreadGraphSection with a model node', () => {
     ],
     links: [{ from: { node: 'm', output: 0 }, to: { node: '2', input: 'in-1' } }],
   };
-  const modelPlan = {
-    ...plan,
-    nodes: [
-      {
-        key: 'm',
-        model_id: 'mod1',
-        kind: 'model',
-        configuration_id: 'mod1',
-        output_index: 0,
-        outputs: [{ id: 'head', label: 'head raster' }],
-        settings: { defaults: {}, links: [] },
-      },
-      { key: '2', model_id: 'flowB', kind: 'flow', settings: { defaults: {}, links: [] } },
-    ],
-    parameters: [{ name: 'nm__max_minutes', default: 60 }, { name: 'nm__queue' }],
-  };
 
-  it('badges the model, opens no settings dialog, and sends the run options', async () => {
+  it('badges the model and labels its link', async () => {
     serveGraph(modelGraph);
-    const submitted = vi.fn();
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () => HttpResponse.json(modelPlan)),
-      http.post(`${GRAPH_URL}/submit`, async ({ request }) => {
-        submitted(await request.json());
-        return HttpResponse.json({ run_id: 'ue_m1', status: 'running' });
-      }),
-      http.get(`${GRAPH_URL}/runs/ue_m1`, () =>
-        HttpResponse.json({ run: { run_id: 'ue_m1', status: 'running' }, nodes: [] }),
-      ),
-    );
-    const user = userEvent.setup();
     renderSection({ rows: modelRows });
     expect(await screen.findByTestId('thread-graph-model-badge-m')).toHaveTextContent('Model');
     expect(screen.getAllByText('Flow')).toHaveLength(1);
     expect(screen.getByTestId('thread-graph-links')).toHaveTextContent('m → 2: head raster');
-
-    await user.type(screen.getByTestId('run-option-nm__max_minutes'), '120');
-    await user.click(screen.getByTestId('run-graph'));
-    await waitFor(() =>
-      expect(submitted).toHaveBeenCalledWith({
-        plan_id: 'p1',
-        graph_digest: 'digest-1',
-        accepted_nodes: [],
-        parameter_values: { nm__max_minutes: 120 },
-      }),
-    );
-    expect(screen.queryByText(/settings chosen by the flow's author/)).not.toBeInTheDocument();
-  });
-
-  it('explains GRAPH_TOO_MANY_MODELS', async () => {
-    serveGraph(modelGraph);
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () => HttpResponse.json(modelPlan)),
-      http.post(`${GRAPH_URL}/submit`, () =>
-        HttpResponse.json({ code: 'GRAPH_TOO_MANY_MODELS', message: 'x' }, { status: 422 }),
-      ),
-    );
-    const user = userEvent.setup();
-    renderSection({ rows: modelRows });
-    await user.click(await screen.findByTestId('run-graph'));
-    const problem = await screen.findByTestId('thread-graph-problem');
-    expect(problem).toHaveTextContent('Too many models');
-    expect(problem).toHaveTextContent('only one plain model');
   });
 });
 
@@ -437,8 +158,6 @@ const editGraph = {
   updated_by: 'alice',
   updated_at: '2026-12-03T10:00:00Z',
 };
-
-const barePlan = { ...plan, nodes: plan.nodes.map(({ settings: _s, ...n }) => n) };
 
 describe('ThreadGraphSection: edits, setting links and reuse (Phase 2b)', () => {
   beforeEach(() => setMintConfig({ ENSEMBLE_MANAGER_API: EM }));
@@ -519,143 +238,6 @@ describe('ThreadGraphSection: edits, setting links and reuse (Phase 2b)', () => 
     await user.selectOptions(screen.getByTestId('thread-graph-reuse-2'), '');
     await waitFor(() => expect(put).toHaveBeenCalledTimes(2));
     expect(put.mock.calls[1]![0].nodes[1]).toEqual({ key: '2', model_id: 'flowB' });
-  });
-
-  it('names the reasons for the default from the plan, and the secret wording', async () => {
-    serveGraph(editGraph);
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () =>
-        HttpResponse.json({
-          ...plan,
-          nodes: [
-            {
-              key: '1',
-              model_id: 'flowA',
-              reuse: { policy: 'always_rerun', default: 'always_rerun', reasons: ['secret'] },
-            },
-            {
-              key: '2',
-              model_id: 'flowB',
-              reuse: { policy: 'if_identical', default: 'always_rerun', reasons: ['secret'] },
-            },
-          ],
-        }),
-      ),
-      http.post(`${GRAPH_URL}/submit`, () =>
-        HttpResponse.json({ code: 'GRAPH_NOTHING_TO_RUN', message: 'x' }, { status: 409 }),
-      ),
-    );
-    const user = userEvent.setup();
-    renderSection();
-    await user.click(await screen.findByTestId('run-graph'));
-    await screen.findByTestId('thread-graph-problem');
-    expect(screen.getByTestId('thread-graph-reuse-1')).toHaveTextContent(
-      'Default (always rerun: it uses a saved credential)',
-    );
-    expect(screen.getByTestId('thread-graph-reuse-note-1')).toHaveTextContent(
-      'reruns unless you choose to reuse',
-    );
-    expect(screen.getByTestId('thread-graph-reuse-note-2')).toHaveTextContent(
-      'calls an external service with your secret, so its result is not guaranteed reproducible',
-    );
-  });
-
-  it("lists what a node sends outside and another user's edits in its acceptance", async () => {
-    serveGraph(editGraph);
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () =>
-        HttpResponse.json({
-          ...plan,
-          nodes: [
-            {
-              key: '1',
-              model_id: 'flowA',
-              name: 'Ingest flow',
-              settings: {
-                defaults: {},
-                links: [],
-                sends_data: [{ service: 'OpenAI', what: 'the transcript', step: '2' }],
-                edits: [{ node: '1', output: 0, recorded_by: 'alice' }],
-              },
-            },
-            { key: '2', model_id: 'flowB', name: 'Summarise flow' },
-          ],
-        }),
-      ),
-    );
-    const user = userEvent.setup();
-    renderSection();
-    await user.click(await screen.findByTestId('run-graph'));
-    expect(await screen.findByTestId('flow-sends-data-to')).toHaveTextContent(
-      'OpenAI: the transcript',
-    );
-    expect(screen.getByTestId('flow-settings-edits')).toHaveTextContent(
-      'edited copy of output 1 of node 1, recorded by alice',
-    );
-    // both must be ticked before the node is accepted
-    expect(screen.getByRole('button', { name: 'Accept and run' })).toBeDisabled();
-  });
-
-  it('asks about a model node that carries a foreign edit and accepts it by key', async () => {
-    serveGraph(editGraph);
-    const submitted = vi.fn();
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () =>
-        HttpResponse.json({
-          ...plan,
-          nodes: [
-            {
-              key: '1',
-              kind: 'model',
-              model_id: 'modelA',
-              name: 'Model A',
-              settings: { edits: [{ node: '1', output: 0, recorded_by: 'alice' }] },
-            },
-          ],
-        }),
-      ),
-      http.post(`${GRAPH_URL}/submit`, async ({ request }) => {
-        submitted(await request.json());
-        return HttpResponse.json({ run_id: 'ue_graph1', status: 'running' });
-      }),
-      http.get(`${GRAPH_URL}/runs/ue_graph1`, () =>
-        HttpResponse.json({ run: { run_id: 'ue_graph1', status: 'running' }, nodes: [] }),
-      ),
-    );
-    const user = userEvent.setup();
-    renderSection();
-    await user.click(await screen.findByTestId('run-graph'));
-    expect(await screen.findByTestId('flow-settings-edits')).toHaveTextContent('recorded by alice');
-    await user.click(screen.getByLabelText(/accept/i));
-    await user.click(screen.getByRole('button', { name: 'Accept and run' }));
-    await waitFor(() =>
-      expect(submitted).toHaveBeenCalledWith(expect.objectContaining({ accepted_nodes: ['1'] })),
-    );
-  });
-
-  it.each([
-    ['GRAPH_EDIT_CHANGED', 409, 'The edited file changed'],
-    ['GRAPH_STALE', 409, 'The graph changed; reload'],
-    ['GRAPH_EDIT_UNREAD', 422, 'No node reads this output'],
-    ['GRAPH_LINK_SETTING_UNKNOWN', 422, 'no such setting'],
-    ['GRAPH_LINK_SETTING_NOT_LINKABLE', 422, 'cannot take a link'],
-    ['GRAPH_REUSE_POLICY_INVALID', 422, 'reuse if identical, or always rerun'],
-    ['GRAPH_EDIT_UNREADABLE', 422, 'could not be read'],
-    ['COMPOSITE_WORKFLOW_UNAVAILABLE', 503, 'not available right now'],
-    ['INVALID_MAX_MINUTES', 422, 'whole number of minutes'],
-    ['INVALID_QUEUE', 422, 'not one this model can use'],
-    ['GRAPH_MODEL_UNKNOWN', 422, 'not known to the catalog'],
-    ['GRAPH_MODEL_OUTPUT_UNKNOWN', 422, 'does not declare the output'],
-  ])('explains %s from submit', async (code, status, text) => {
-    serveGraph(editGraph);
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () => HttpResponse.json(barePlan)),
-      http.post(`${GRAPH_URL}/submit`, () => HttpResponse.json({ code, message: 'x' }, { status })),
-    );
-    const user = userEvent.setup();
-    renderSection();
-    await user.click(await screen.findByTestId('run-graph'));
-    expect(await screen.findByTestId('thread-graph-problem')).toHaveTextContent(text);
   });
 });
 
@@ -758,12 +340,9 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
 
   const render = (
     extra: Parameters<typeof ThreadGraphSection>[0] extends infer P ? Partial<P> : never = {},
-  ) =>
-    renderWithProviders(
-      <ThreadGraphSection threadId="t1" rows={mapRows} username="testuser" {...extra} />,
-    );
+  ) => renderWithProviders(<ThreadGraphSection threadId="t1" rows={mapRows} {...extra} />);
 
-  it('draws every thread model before any graph is saved, all dimmed, with Run graph off', async () => {
+  it('draws every thread model before any graph is saved, all dimmed, and says nothing is in the run', async () => {
     serveGraph(null);
     render();
     expect(await screen.findByTestId('run-map-node-m:flowA')).toHaveAttribute(
@@ -774,7 +353,6 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
     expect(screen.getByTestId('run-map-summary')).toHaveTextContent(
       'This run: 0 models, 0 links. 6 selected models are not in this run.',
     );
-    expect(screen.getByTestId('run-graph')).toBeDisabled();
     expect(screen.getByTestId('run-graph-reason')).toBeInTheDocument();
     expect(screen.getByTestId('run-map-legend')).toHaveTextContent('dashed = suggestion');
     expect(screen.queryByText(/Links are set through the API/)).not.toBeInTheDocument();
@@ -811,7 +389,6 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
     expect(await screen.findByTestId('run-map-summary')).toHaveTextContent(
       'This run: 1 model, 0 links.',
     );
-    expect(screen.getByTestId('run-graph')).toBeEnabled();
     expect(reads).toBe(1);
   });
 

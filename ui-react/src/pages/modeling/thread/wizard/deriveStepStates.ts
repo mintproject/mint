@@ -10,6 +10,8 @@ export interface DeriveOpts {
   runsComplete?: boolean;
   /** >=1 model has a successful run to show; this alone unlocks Results. */
   resultsAvailable?: boolean;
+  /** A run has been sent for at least one model, or for the Run map. */
+  runStarted?: boolean;
   /** Models whose runs have all finished, out of the thread's models. */
   finishedModels?: { finished: number; total: number };
 }
@@ -58,7 +60,13 @@ export function deriveStepStates(thread: Thread, opts: DeriveOpts = {}): StepSta
     ),
     datasets: state(datasetsSet, !modelsSet, datasetsSet ? 'All inputs assigned' : 'Pending'),
     parameters: state(parametersSet, !datasetsSet, parametersSet ? 'Configured' : 'Pending'),
-    runs: state(runsSet, !parametersSet, runsSummary),
+    // Review & run checks the earlier steps itself, so only an empty sub-task locks it.
+    review: state(
+      !!opts.runStarted,
+      !modelsSet,
+      opts.runStarted ? 'Run started' : 'Check and start',
+    ),
+    runs: state(runsSet, !opts.runStarted && !runsSet, runsSummary),
     results: state(false, !resultsAvailable, 'Pending'),
     summary: state(false, false, 'Review'),
   };

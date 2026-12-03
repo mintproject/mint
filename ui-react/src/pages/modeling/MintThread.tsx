@@ -92,6 +92,7 @@ import { FramingStep } from './thread/wizard/FramingStep';
 import { VariablesStep } from './thread/wizard/VariablesStep';
 import { ModelsStep } from './thread/wizard/ModelsStep';
 import { DatasetsStep } from './thread/wizard/DatasetsStep';
+import { ReviewRunStep } from './thread/wizard/ReviewRunStep';
 
 // ─── Step order (module scope so nav helpers have a stable reference) ───────────
 
@@ -850,8 +851,14 @@ export function MintThread({
     [flowAcceptance],
   );
 
+  /** Send a model's runs. Resolves true once a run is sent, false when the user declines. */
   const handleSubmitRuns = useCallback(
-    async (modelId: string, maxMinutes: number, publish?: PublishRequest, queue?: string) => {
+    async (
+      modelId: string,
+      maxMinutes: number,
+      publish?: PublishRequest,
+      queue?: string,
+    ): Promise<boolean> => {
       const isFlow = Boolean(threadExecutionData?.models[modelId]?.isFlow);
       if (!isFlow && (adapterPlansLoading || adapterPlanError)) {
         throw new Error('SVO adapter plan discovery must complete before workflow submission.');
@@ -929,7 +936,7 @@ export function MintThread({
             ...(secretsNotReady ? { requiredSecrets: flowPlan.required_secrets ?? [] } : {}),
           });
           // Not ready is never submitted: the dialog only offers to close.
-          if (!proceed || secretsNotReady) return;
+          if (!proceed || secretsNotReady) return false;
         }
         const flowRun = await submitExecutionPlan(ensembleManagerApi, {
           plan_id: flowPlan.plan_id,
@@ -954,7 +961,7 @@ export function MintThread({
           })().catch(() => undefined);
         }
         await refetchExecution();
-        return;
+        return true;
       }
       const plan = await createExecutionPlan(ensembleManagerApi, {
         executor: 'ensemble_manager',
@@ -1033,6 +1040,7 @@ export function MintThread({
       // The engine writes the counters itself; read them back rather than
       // guessing at them locally.
       await refetchExecution();
+      return true;
     },
     [
       adapterPlanError,
@@ -1237,6 +1245,11 @@ export function MintThread({
     runsComplete: runsComplete(threadExecutionData),
     resultsAvailable: anyResults(threadExecutionData),
     finishedModels: finishedModelCount(threadExecutionData),
+    runStarted:
+      Object.keys(unifiedRuns).length > 0 ||
+      Object.values(threadExecutionData?.execution_summary ?? {}).some((summary) =>
+        Boolean(summary?.submitted_for_execution || summary?.submission_time),
+      ),
   });
 
   function renderStep() {
@@ -1270,8 +1283,6 @@ export function MintThread({
             onBack={goBack}
             onEditIndicator={() => setCurrentSection('variables')}
             regionGeometry={regionGeometry}
-            onGraphRunStarted={(run) => rememberUnifiedRun(GRAPH_RUN_KEY, run)}
-            hasGraphRun={Boolean(findGraphRun(unifiedRuns))}
           />
         );
       case 'datasets':
@@ -1305,9 +1316,53 @@ export function MintThread({
             spatialSelection={spatialSelection}
           />
         );
+      case 'review':
+        return (
+          <ReviewRunStep
+            threadId={threadId ?? ''}
+            threadData={execData}
+            graph={threadGraph}
+            graphLoaded={threadGraphLoaded}
+            linked={linked}
+            api={window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? ''}
+            canRun={perm.write}
+            hasGraphRun={Boolean(findGraphRun(unifiedRuns))}
+            onEdit={setCurrentSection}
+            onBack={goBack}
+            onGraphRunStarted={(run) => {
+              rememberUnifiedRun(GRAPH_RUN_KEY, run);
+              setCurrentSection('runs');
+            }}
+            perModelControls={
+              <MintRuns
+                mode="submit"
+                threadId={threadId}
+                threadData={execData}
+                executions={modelExecutions}
+                canWrite={perm.write}
+                canExecute={perm.write}
+                ensembleManagerApi={window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? ''}
+                unifiedRuns={unifiedRuns}
+                onContinue={goNext}
+                onFetchRuns={handleFetchRuns}
+                onSubmitRuns={async (...args) => {
+                  // A sent run is followed on the Runs step.
+                  if (await handleSubmitRuns(...args)) setCurrentSection('runs');
+                }}
+                onOpenFlowRun={handleOpenFlowRun}
+                currentUsername={user?.username ?? ''}
+                adapterPlansLoading={adapterPlansLoading}
+                adapterPlanError={adapterPlanError}
+              />
+            }
+          />
+        );
       case 'runs':
         return (
           <MintRuns
+            mode="monitor"
+            graphModelIds={(threadGraph?.nodes ?? []).map((node) => node.model_id)}
+            onOpenReview={() => setCurrentSection('review')}
             threadId={threadId}
             threadData={execData}
             executions={modelExecutions}

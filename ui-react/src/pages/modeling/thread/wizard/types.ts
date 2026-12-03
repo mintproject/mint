@@ -5,6 +5,7 @@ export type WizardStepId =
   | 'models'
   | 'datasets'
   | 'parameters'
+  | 'review'
   | 'runs'
   | 'results'
   | 'summary';
@@ -30,6 +31,7 @@ export const WIZARD_STEPS: WizardStep[] = [
   { id: 'models', label: 'Models' },
   { id: 'datasets', label: 'Datasets' },
   { id: 'parameters', label: 'Parameters' },
+  { id: 'review', label: 'Review & run' },
   { id: 'runs', label: 'Runs' },
   { id: 'results', label: 'Results' },
   { id: 'summary', label: 'Summary' },

@@ -1,0 +1,311 @@
+/**
+ * Review & run — the one place a run starts.
+ *
+ * Opening the step only reads what is saved: what runs, the data each input takes, the settings
+ * that differ from their defaults, and anything still missing. Each section links back to the
+ * step that changes it. With a saved Run map, "Prepare run" then "Start run" run the graph
+ * (`GraphRunControls`). Without one, each model is sent on its own with the controls the caller
+ * passes in (`perModelControls`).
+ */
+import type { ReactNode } from 'react';
+
+import { Alert } from '@/components/ui/alert';
+import { StatusBadge } from '@/components/ui/status-badge';
+import type { ThreadExecutionData } from '@/graphql/generated/execution';
+import type { ThreadGraph, UnifiedRunSnapshot } from '@/lib/ensemble-manager';
+import { userParameters } from '@/lib/secret-parameters';
+import type { LinkedInputs } from '@/lib/thread-graph';
+import { assignmentsFromBindings } from './DatasetsStep';
+import { GraphRunControls } from './GraphRunControls';
+import { StepShell } from './StepShell';
+import type { WizardStepId } from './types';
+
+/** A required input of a model that will run, with neither a link nor a dataset. */
+export interface ReviewGap {
+  modelId: string;
+  inputId: string;
+}
+
+/** The models that run: the saved graph's nodes, or every model when there is no graph. */
+export function runningModelIds(
+  graph: ThreadGraph | null,
+  threadData: ThreadExecutionData,
+): string[] {
+  const all = Object.keys(threadData.models);
+  if (!graph || graph.nodes.length === 0) return all;
+  return graph.nodes.map((node) => node.model_id).filter((id) => all.includes(id));
+}
+
+/** What is still missing before the run can be prepared. */
+export function reviewGaps(
+  modelIds: string[],
+  threadData: ThreadExecutionData,
+  linked: LinkedInputs,
+): ReviewGap[] {
+  return modelIds.flatMap((modelId) => {
+    const model = threadData.models[modelId];
+    const bindings = threadData.model_ensembles[modelId]?.bindings ?? {};
+    return (model?.input_files ?? [])
+      .filter(
+        (input) =>
+          !input.isOptional &&
+          linked[modelId]?.[input.id] === undefined &&
+          (bindings[input.id] ?? []).length === 0,
+      )
+      .map((input) => ({ modelId, inputId: input.id }));
+  });
+}
+
+function EditLink({
+  step,
+  onEdit,
+  label,
+}: {
+  step: WizardStepId;
+  onEdit: (step: WizardStepId) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      className="text-sm font-medium text-foreground underline hover:no-underline"
+      onClick={() => onEdit(step)}
+      data-testid={`review-edit-${step}`}
+    >
+      {label}
+    </button>
+  );
+}
+
+function Section({
+  title,
+  edit,
+  children,
+  testId,
+}: {
+  title: string;
+  edit?: ReactNode;
+  children: ReactNode;
+  testId: string;
+}) {
+  return (
+    <section className="rounded-md border bg-background p-3" data-testid={testId}>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold text-foreground">{title}</h3>
+        {edit}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+export function ReviewRunStep({
+  threadId,
+  threadData,
+  graph,
+  graphLoaded,
+  linked,
+  api,
+  canRun,
+  hasGraphRun,
+  onEdit,
+  onGraphRunStarted,
+  onBack,
+  perModelControls,
+}: {
+  threadId: string;
+  threadData: ThreadExecutionData;
+  /** The saved Run map, or null when the sub-task has none. */
+  graph: ThreadGraph | null;
+  /** The graph read has answered. */
+  graphLoaded: boolean;
+  linked: LinkedInputs;
+  /** The Ensemble Manager base URL, or empty when none is configured. */
+  api: string;
+  canRun: boolean;
+  hasGraphRun: boolean;
+  onEdit: (step: WizardStepId) => void;
+  onGraphRunStarted: (run: UnifiedRunSnapshot) => void;
+  onBack?: () => void;
+  /** The per-model send controls, for a sub-task without a Run map. */
+  perModelControls: ReactNode;
+}) {
+  const models = threadData.models;
+  const hasGraph = Boolean(graph && graph.nodes.length > 0);
+  const running = runningModelIds(graph, threadData);
+  const offMap = hasGraph ? Object.keys(models).filter((id) => !running.includes(id)) : [];
+  const missingFromThread = hasGraph
+    ? (graph?.nodes ?? []).filter((node) => !models[node.model_id])
+    : [];
+  const gaps = reviewGaps(running, threadData, linked);
+  const assignments = assignmentsFromBindings(threadData.model_ensembles, threadData.data);
+  const names = Object.fromEntries(Object.entries(models).map(([id, m]) => [id, m.name ?? id]));
+
+  const blockedReason =
+    missingFromThread.length > 0
+      ? 'A model on the Run map is no longer on this sub-task. Fix the map first.'
+      : gaps.length > 0
+        ? `${gaps.length} input${gaps.length === 1 ? ' needs' : 's need'} a dataset first.`
+        : null;
+
+  if (running.length === 0) {
+    return (
+      <StepShell
+        title="Review & run"
+        description="Check what will run, then start it."
+        onBack={onBack}
+      >
+        <Alert variant="info">Add a model in Build the run first.</Alert>
+      </StepShell>
+    );
+  }
+
+  return (
+    <StepShell
+      title="Review & run"
+      description="Check what will run, on what data, and with which settings. The run starts only from this page."
+      canContinue={false}
+      onBack={onBack}
+    >
+      <div className="space-y-3">
+        <Section
+          title="What runs"
+          testId="review-what-runs"
+          edit={<EditLink step="models" onEdit={onEdit} label="Edit the run" />}
+        >
+          <ul className="space-y-1 text-sm">
+            {running.map((id) => (
+              <li key={id} className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-foreground">{names[id]}</span>
+                {models[id]?.isFlow && <StatusBadge tone="neutral">flow</StatusBadge>}
+              </li>
+            ))}
+          </ul>
+          {hasGraph && graph && graph.links.length > 0 && (
+            <p className="mt-1 text-sm text-muted-foreground">
+              {graph.links.length} link{graph.links.length === 1 ? '' : 's'} pass outputs between
+              them.
+            </p>
+          )}
+          {offMap.length > 0 && (
+            <div className="mt-2 text-sm" data-testid="review-not-in-run">
+              <p className="text-muted-foreground">Not in this run:</p>
+              <ul className="list-disc pl-5 text-muted-foreground">
+                {offMap.map((id) => (
+                  <li key={id}>{names[id]}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {missingFromThread.length > 0 && (
+            <Alert variant="warning" className="mt-2">
+              {missingFromThread.length === 1 ? 'A model' : 'Models'} on the Run map{' '}
+              {missingFromThread.length === 1 ? 'is' : 'are'} no longer on this sub-task.
+            </Alert>
+          )}
+        </Section>
+
+        <Section
+          title="Data"
+          testId="review-data"
+          edit={<EditLink step="datasets" onEdit={onEdit} label="Edit inputs" />}
+        >
+          <ul className="space-y-2 text-sm">
+            {running.map((id) => (
+              <li key={id}>
+                <p className="font-medium text-foreground">{names[id]}</p>
+                <ul className="mt-0.5 space-y-0.5 pl-4">
+                  {(models[id]?.input_files ?? []).map((input) => {
+                    const source = linked[id]?.[input.id];
+                    const assignment = assignments[id]?.[input.id];
+                    const gap = gaps.some((g) => g.modelId === id && g.inputId === input.id);
+                    return (
+                      <li key={input.id} className="flex flex-wrap items-center gap-2">
+                        <span className="text-foreground">{input.name}:</span>
+                        {source ? (
+                          <StatusBadge tone="linked">
+                            Comes from {names[source.modelId] ?? source.modelId}
+                          </StatusBadge>
+                        ) : assignment ? (
+                          <span className="text-foreground">{assignment.datasetName}</span>
+                        ) : gap ? (
+                          <StatusBadge tone="warning">no dataset yet</StatusBadge>
+                        ) : (
+                          <span className="text-muted-foreground">none (optional)</span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </li>
+            ))}
+          </ul>
+        </Section>
+
+        <Section
+          title="Settings"
+          testId="review-settings"
+          edit={<EditLink step="parameters" onEdit={onEdit} label="Edit settings" />}
+        >
+          {(() => {
+            const changed = running.flatMap((id) => {
+              const model = models[id];
+              const bindings = threadData.model_ensembles[id]?.bindings ?? {};
+              return userParameters(model ?? { input_parameters: [] })
+                .map((param) => ({ param, values: bindings[param.id] ?? [] }))
+                .filter(
+                  ({ param, values }) =>
+                    values.length > 0 &&
+                    !(values.length === 1 && values[0] === (param.default ?? '')),
+                )
+                .map(({ param, values }) => ({ id, param, values }));
+            });
+            if (changed.length === 0) {
+              return (
+                <p className="text-sm text-muted-foreground">Every setting is at its default.</p>
+              );
+            }
+            return (
+              <ul className="space-y-0.5 text-sm">
+                {changed.map(({ id, param, values }) => (
+                  <li key={`${id}-${param.id}`}>
+                    <span className="text-muted-foreground">{names[id]} · </span>
+                    <span className="text-foreground">
+                      {param.name} = {values.join(', ')}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            );
+          })()}
+        </Section>
+
+        {gaps.length > 0 && (
+          <Alert variant="warning" title="Still missing" data-testid="review-gaps">
+            {gaps.length} required input{gaps.length === 1 ? ' has' : 's have'} no link and no
+            dataset. <EditLink step="datasets" onEdit={onEdit} label="Add datasets" />
+          </Alert>
+        )}
+
+        <Section title="Start" testId="review-start">
+          {!graphLoaded ? (
+            <p className="text-sm text-muted-foreground">Reading the Run map…</p>
+          ) : hasGraph && graph && api ? (
+            <GraphRunControls
+              threadId={threadId}
+              api={api}
+              graph={graph}
+              names={names}
+              canRun={canRun}
+              hasGraphRun={hasGraphRun}
+              blockedReason={blockedReason}
+              onRunStarted={onGraphRunStarted}
+            />
+          ) : (
+            perModelControls
+          )}
+        </Section>
+      </div>
+    </StepShell>
+  );
+}

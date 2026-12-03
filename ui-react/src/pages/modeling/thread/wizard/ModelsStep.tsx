@@ -16,7 +16,6 @@ import {
   useSetThreadModelsMutation,
 } from '@/graphql/generated/modeling';
 import { useAuth } from '@/lib/auth/useAuth';
-import type { UnifiedRunSnapshot } from '@/lib/ensemble-manager';
 import { collectionInputsFromFlow } from '@/lib/thread-execution';
 import { diffThreadModels } from '@/lib/thread-models';
 import { slugFromUri } from '@/lib/uri';
@@ -78,10 +77,6 @@ interface ModelsStepProps {
   onEditIndicator?: () => void;
   /** Geometry selected in Problem Framing, used for data-feasibility filtering. */
   regionGeometry?: unknown;
-  /** Called with a graph run once it starts, so the Runs step can show it. */
-  onGraphRunStarted?: (run: UnifiedRunSnapshot) => void;
-  /** The thread already has a graph run among its remembered runs. */
-  hasGraphRun?: boolean;
 }
 
 function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConfigInfo): ModelRow {
@@ -267,8 +262,6 @@ export function ModelsStep({
   onBack,
   onEditIndicator,
   regionGeometry,
-  onGraphRunStarted,
-  hasGraphRun,
 }: ModelsStepProps) {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -594,10 +587,7 @@ export function ModelsStep({
           transforms={adapterTransformDetails}
           outcome={indicator}
           outcomeLabel={indicatorLabel}
-          canRun={perm.write}
-          username={user?.username ?? ''}
-          hasGraphRun={hasGraphRun}
-          onRunStarted={onGraphRunStarted}
+          canEdit={perm.write}
         />
       )}
 
