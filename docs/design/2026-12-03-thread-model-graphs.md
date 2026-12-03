@@ -2,7 +2,7 @@
 
 ## Status
 
-In Review (revised after review; all open questions answered by the user on 2026-12-03 with the recommended defaults). Not yet approved for implementation. No code has been changed.
+Approved (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) may begin; nothing beyond Phase 0 is built until its results are recorded here. No code has been changed yet.
 Built on `develop` of mintproject/monorepo, in worktree `thread-model-graphs` (branch
 `docs/thread-model-graphs`). Code references are to the worktree as checked on 2026-12-03. Items
 marked **UNVERIFIED** were not confirmed in code or live, or could not be checked in this session.
@@ -734,4 +734,7 @@ Dated 2026-12-03. Source of each change is named.
 - 2026-12-03, after the reviews: the user accepted all recommended defaults for the open questions (see Decisions)
   and asked for the spec to be committed to its branch.
 
-_Status is In Review. Implementation starts only when the user marks the spec Approved; Phase 0 checks are the first work._
+- 2026-12-03: the user approved the spec ("approved"). Status set to Approved. The run-token settings
+  (default 5) were set as repository variables the same day.
+
+_Status is Approved. Phase 0 checks are the first work; their results go under Decisions before Phase 1 starts._
