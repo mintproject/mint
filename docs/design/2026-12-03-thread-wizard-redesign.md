@@ -565,6 +565,16 @@ Each question has a proposed default; the spec is written to that default.
 - V1 limited to the files that survive the Run path phase.
 - Phases 1 and 2 combined into one Run path phase. This avoids building an interim step order, and step ids and tests change once. The cost is no dev check between the review page and the reorder. V1 stays a separate, earlier PR; Clean up stays last.
 
+**Feasibility check passed (2026-12-03):**
+
+- A gap is taken as the type the flow's author declared, as the adapter already does for the region and collections (`_marked_input_contract`).
+- `check_only` then checks the rest of the graph.
+- Adapter tests:
+  - a gap-only graph answers 200 with `gaps`;
+  - a gap plus an incompatible link reports both;
+  - a real plan still refuses the gap.
+- No fallback is needed.
+
 **Changed after review (2026-12-03):**
 
 - The plan is no longer made on page entry. The skeptic found that it registers datasets and binds to a user.
