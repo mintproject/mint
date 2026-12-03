@@ -593,6 +593,94 @@ completed nodes after a failure (G); graph lock (C). No plain models, no edit-an
 - **Rollback:** flag off; graph routes and UI disappear. Graph rows (or the snapshot column) are kept until a go-ahead to
   drop them. Running graphs are cancelled first (see below).
 
+#### Phase 1 implementation plan (2026-12-03, branch `feat/thread-model-graphs-p1`)
+
+Three pull requests, in order. Each is offline-tested before anything is deployed; the dev check happens once
+after 1b, and again after 1c. Grounding below is read from `develop` at f996d6d.
+
+**1a. Adapter: graph plan, compile, submit, run view, `graph_run_node`.**
+- `POST /plans/graph` (`GraphPlanIn`): `thread_id` (recorded only), `nodes` (each `key` matching
+  `^[a-z][a-z0-9]{0,15}$`, `kind: "flow"`, `flow_id`, and the same `inputs`, `collections`, `collection_datasets`,
+  `region`, `allow_unapproved_piece_ids` a `FlowPlanIn` takes), `links` (`from: {node, output}` naming an entry of
+  the source flow's declared `outputs` by index, `to: {node, input}` naming a flow input id), `check_only`
+  (validate and report, insert nothing). Response: `plan_id`, `plan_json`, and `graph` (digest, per-node settings
+  defaults and linked settings for acceptance, resolved links, unresolved problems).
+- Compile reuses the single-flow planner: the body of `create_flow_plan` (main.py L3380–3681) is split into a
+  per-node function that returns the node's plan fragment and flow record without inserting; the graph route
+  calls it once per node and merges. Steps are renumbered globally (node A 1..n, node B n+1..), each step carries
+  `node_key` and `node_step`, so the builder's integer `depends_on` and `step` wires (tapis.py L1337,
+  `_flow_inputs` L1051) work unchanged. Task ids become `n<key>__step-<n>-<type>` through one shared helper that
+  replaces `flow_run.task_id` (L33) and the literal at tapis.py L1337; `in<k>-step-…` input chains are untouched.
+- Per-node argument names: every non-standard parameter of a node and the matching `env_from_args` values are
+  prefixed `n<key>__` at plan time (precedent: `in<k>_<arg>` for input chains, tapis.py L1152–1175), except
+  `STANDARD_PARAMS`, `flow_staging_uri` (one run folder) and the chain convention name `source_uri` inside
+  `env_from_args` (it is overridden by the first data wire, `_flow_inputs` L1095–1103, and taken away otherwise).
+  Flow-input arguments are `n<key>__source_uri_<i>`; gather ids `n<key>__gather-<i>`; each node's `output_uri`
+  default is `<run folder>/n<key>/outputs`. So no two nodes share an argument by accident, and E8 holds.
+- A link rewrites the target node's `{"flow_input": X}` wires into `{"step": <source global step>, "output": p}`
+  wires and adds the source step to the consuming step's `depends_on`; the target input is then not bound to a
+  data object and declares no argument. The link is checked with the same contract comparison a flow wire gets
+  (`flow_graph` `compatibility`): source = the piece output's contract, target = the contract of the piece input
+  the flow input feeds. Only data outputs (not values) link in Phase 1. A node whose flow pauses (`pause_after`
+  with `flow_pause_enabled`) is refused (`GRAPH_NODE_PAUSES`), per (g).
+- Size: `flow_graph.check` takes `max_steps` (default `MAX_STEPS`); the graph total is held to a new
+  `graph_max_steps` setting (default 48). Hard-coded 24s in position validation (L215–226) use the parameter.
+- `plan_json` of a graph plan carries both a merged `flow` record (collections, outputs tagged with `node`,
+  `linked_settings` with `node`, `pieces`, `pause_after: []`, `configuration_id: null`) so the 25 `plan_json["flow"]`
+  sites in main.py, `flow_app_steps`, staging and token-address paths behave, and `graph` (`digest`, `nodes` with
+  `key`, `flow_id`, `row_sha256`, `step_range`, `settings` names, `inputs`, `links`). Each site is listed in the
+  PR with how it behaves for a graph plan.
+- Digest (D): sha256 of the canonical JSON of nodes (flow id, `row_sha256`, data object ids and resource URIs,
+  collection resources, region), links and settings defaults. Submit of a graph plan requires `graph_digest`
+  equal to the stored one (`GRAPH_DIGEST_MISMATCH`, 409) and re-reads each flow row to compare `row_sha256`
+  (`GRAPH_CHANGED_SINCE_PLAN`, 409). `accept_flow_settings` is refused for a graph plan; `accepted_nodes` (a list
+  of keys) must cover every node that has defaults or linked settings (E1, 409 with the missing keys and their
+  settings). The `_fixed_flow_args` and refused-settings checks already act on the prefixed names.
+- Run view: `graph_run.view(plan_json, detail)` returns one entry per node (key, flow id, status derived from its
+  steps, its steps via the `flow_run` logic, its outputs) plus the links; `GET /runs/{id}` returns it as `graph`
+  beside `flow`. Hasura: migration `1771300000049_adapter_graph_run_node` creates `adapter.graph_run_node`
+  (`run_id` → `workflow_run`, `node_key`, `node_kind`, `configuration_id`, `status`, `identity_hash`,
+  `reused_from_run_id`, `reused_from_node_key`, `outputs_json`, `updated_at`; PK `(run_id, node_key)`), tracked
+  with the same roles and filters as `workflow_run`. Rows are inserted at submit (`queued`) and upserted by the
+  poller from the view on every poll of a graph run.
+- Not in 1a: node outcome reporting (tasks exiting 0 with a status output, gate (b) decision) and reuse of
+  completed nodes (G). A failed step still fails the pipeline in 1a, which for two chained nodes is the same
+  outcome. Both land in 1c.
+- Tests: `tests/test_graph_plan.py` and `tests/test_graph_pipeline.py`: two flows and one link compile to one
+  pipeline with namespaced task ids, the link's `depends_on` and `task_output`, no shared non-standard argument;
+  a mismatched link is refused with the contract reason; a loop, two sources on one input, a link into a missing
+  node, a pausing node, and a graph over `graph_max_steps` are refused; the digest changes with each identity
+  part; submit refuses a wrong digest, a changed flow row, a missing node acceptance, and `accept_flow_settings`;
+  the single-flow plan JSON and pipeline are byte-identical to before (golden).
+
+**1b. Ensemble Manager and UI: snapshot, graph routes, graph lock, read-only view, run.**
+- Migration `1771300000050_thread_graph_json`: `thread.graph_json jsonb` (`{nodes: [{key, model_id}], links,
+  updated_by, updated_at}`), exposed to `user` under the thread's existing update filter (E4; no `filter: {}`).
+- Routes under `/v1/threads/{id}/graph`: `GET` (snapshot), `PUT` (save; write access on the thread, every node a
+  flow model of this thread, links checked with the adapter's `check_only` plan), `POST /plan` (registers each
+  node's data objects as `planFlow` does, calls `/plans/graph`, returns per-node settings for acceptance and the
+  digest), `POST /submit` (`plan_id`, `graph_digest`, `accepted_nodes`, `parameter_values` keyed by the prefixed
+  names; the graph lock refuses when any non-terminal run exists for the thread's graph or for any node's flow,
+  reusing `listByThread`), `GET /runs/{runId}` (node rows from the adapter's `graph` view).
+- One `unified_execution` record per graph run (`model_id` = the sentinel `graph`, the digest and node keys in
+  the record), plus one flow execution per node through `startFlowExecution`, so each node's outputs file on its
+  own thread model; `reconcileFlow` gains a per-node form that reads the `graph` view.
+- UI (`ModelsStep.tsx`): a read-only "Thread graph" section drawn from the snapshot (nodes and links, the same
+  `WorkflowCanvas`), and a "Run graph" action: plan, one acceptance dialog per node (the existing
+  `FlowSettingsDialog`, titled by node), submit; `MintRuns.tsx` shows one row per node. Links are created through
+  the `PUT` route in Phase 1 (no drag-to-link yet; a flag for the user).
+
+**1c. Partial failure: outcome reporting and reuse of completed nodes (G).**
+- Node tasks exit 0 and report `status: ok | error | skipped_upstream` as an output (gate (b) decision); a
+  dependant reads its upstream's status; `graph_run_node` records it; the poller does not read success from the
+  Tapis run status alone.
+- Identity v0 per node (flow `row_sha256` and pinned pieces, bound data object resource URIs with the CKAN strong
+  ETag where it exists, resolved settings, upstream identities) written by the server at plan; a rerun of the
+  same thread graph after a failure reuses a completed node whose identity matches and whose outputs still exist,
+  entering its outputs as declared arguments; the UI shows reused, from which run, and the age. Cross-user reuse
+  stays off (E5). Negative tests: a forged identity from a client is ignored; a changed ETag, setting, or flow row
+  forces a run.
+
 ### Phase 2a: plain models (per S1)
 
 Scope: model nodes on the composite path. If S1 picks (a), per-node descriptors (own task id, inputs, signal args, job uuid,
@@ -753,6 +841,31 @@ Dated 2026-12-03. Source of each change is named.
 - 2026-12-03, Phase 0 gate (a) engine canary, smoke run: one 20-task graph-shaped pipeline (root → three chains of
   six → fan-in) completed in 91 s, first task terminal at 27 s; 0 wedged. The 20-run batch result follows.
 
+- 2026-12-03, Phase 0 spike S1 (two model tasks and a flow in one pipeline) — **done offline; verdict (b) for
+  Phase 2a: one model node per graph, keeping the builder seam.** Worktree `spike/graph-two-model-tasks`,
+  uncommitted: `svo-adapter-service/docs/spike-two-model-tasks.md` (inventory with file:line and the gate (d)
+  answer), a prototype in `tapis.py` (about 180 lines: `_model_node_tasks` extracts the model block of
+  `generate_tapis_workflow`, keyed by an optional node; `plan_json["model_tasks"]` gives per-node task ids
+  `n<key>__model`, input chains `n<key>__in<k>-…`, arguments `execution_id__n<key>`, `source_uri__n<key>`,
+  `signal_*__n<key>`, `input_staging_dir__n<key>`; a flow step reads a model through a `{"model": key}` wire), 16
+  tests, and a golden showing the single-model pipeline byte-identical. Adapter suite: 1711 → 1728 passed, the same
+  9 pre-existing failures before and after (test_demo_api ×4, test_gather ×2, test_run_token_keeper trio ×3).
+  Why (b): the run row, the signals, the stall sweep and cancel all key on one model job: `SIGNAL_TASK_ID` is the
+  constant `model` and the signal dedupe key is `task:attempt:event`, so a second node's `started` is dropped as a
+  duplicate; `model_job_uuid`, `model_job_verified`, `health`, `last_signal_at` are singular on
+  `adapter.workflow_run` (migration 1771300000034), so one node's signals mask the other's silence; cancel
+  (main.py L6353–6364) cancels one Tapis job, leaving a second running on the allocation. Each fails silently.
+  Estimated cost of (a): 450–600 non-test lines across six files plus a migration and about 400 test lines.
+  **Gate (d):** a model cannot take another task's output location today: bound datasets are static
+  `fileInputs` from the Ensemble Manager; produced inputs are chains reading the argument `in<k>_source`, whose
+  content the model task writes to Tapis Files. Chaining a model onto a task result needs one new "input is a
+  task result URI" stage. Also found: `_RESERVED_INPUT_ARGS` (main.py L4246) would not match the prototype's
+  names, so adopting them as they are would let a caller pre-set server-owned arguments (fix before any of this
+  ships); `_app_piece_task` does not accept `{"model": …}` wires yet. Not verified: that Tapis Workflows accepts
+  `__` in argument names and the new task ids, and any live arming, keeper, sweep or filing per task.
+- 2026-12-03 (user: "continue through the phases while we wait"): Phase 1 implementation started on branch
+  `feat/thread-model-graphs-p1` per the plan recorded under Rollout; nothing pushed, merged or deployed without a
+  further go-ahead.
 - 2026-12-03, Phase 0 gate (e) token coverage — **fits the common case, not the tail; one config change closes the gap.**
   From the last 300 finished Tapis jobs of this account (2026-08-24 to 2026-12-03, ls6, GPU and CPU queues mixed;
   the Jobs list does not carry the queue name): queue wait p50 0.2 h, p90 12 h, max 45 h; created→ended p90 16 h,
