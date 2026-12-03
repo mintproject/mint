@@ -255,6 +255,16 @@ class SpecApprovalIn(BaseModel):
     approved: bool
 
 
+class AppApprovalIn(BaseModel):
+    """Approve, or withdraw approval of, a Tapis app piece. An approval names the app id and the
+    version the admin reviewed; it is refused if the piece names others now. ``reason`` is kept
+    with the audit event."""
+    approved: bool
+    tapis_app_id: str | None = None
+    app_version: str | None = None
+    reason: str | None = Field(default=None, max_length=500)
+
+
 class PieceContractIn(BaseModel):
     """One input or output of a piece, by standard variable."""
     model_config = ConfigDict(extra="forbid")

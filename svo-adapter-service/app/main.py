@@ -57,7 +57,7 @@ if not logging.getLogger().handlers:
 
 log = logging.getLogger(__name__)
 
-from . import flow_graph, flow_propose, flow_run, flow_segments, flow_settings, gather_fetch, input_plan, ntgam, piece_authoring, publication, qaqc, run_state, run_tokens, stac, step_secrets, stored_source, tapis
+from . import app_approval, app_pinning, flow_graph, flow_propose, flow_run, flow_segments, flow_settings, gather_fetch, input_plan, ntgam, piece_authoring, publication, qaqc, run_state, run_tokens, stac, step_secrets, stored_source, tapis
 from . import secrets as secrets_store
 from .config import settings
 from .hasura import (
@@ -99,6 +99,7 @@ from .models import (
     ReadinessStatus,
     RegisterOutputIn,
     ResumeRunIn,
+    AppApprovalIn,
     SpecApprovalIn,
     SubmitWorkflowIn,
     TransformSpecIn,
@@ -1542,6 +1543,85 @@ async def set_transform_spec_approval(body: SpecApprovalIn):
     return {"spec_id": body.spec_id, "approved": body.approved, "approved_source_sha256": sha}
 
 
+def _pin_error(error: "app_pinning.PinError") -> HTTPException:
+    return HTTPException(error.status, detail={"code": error.code, "message": error.message})
+
+
+@app.put("/transform-specs/{spec_id:path}/app-approval", tags=["Core: Registry"])
+async def set_piece_app_approval(
+    spec_id: str, body: AppApprovalIn, authorization: str | None = Header(None),
+):
+    """Approve, or withdraw approval of, a Tapis app piece so that anyone may run it, for a
+    signed-in member of ``modelcatalog_admin`` (as the stored-source approval is).
+
+    Approving names the app id and app version the admin reviewed; both must equal what the piece
+    names now (409), and the piece must pin a version (400). The Tapis app must exist at that id
+    and version (422). Its owner and ``containerImage`` are recorded, with the digest the image
+    tag resolves to at the registry (503 ``IMAGE_DIGEST_UNAVAILABLE`` when that cannot be read:
+    nothing is approved), and a hash of the piece's job-shaping fields. The approval, who gave
+    it, when and why, and its audit event are written in one request. Withdrawing clears it; it
+    does not stop a run already started.
+    """
+    token = _bearer(authorization)
+    username = await _require_caller(token)
+    if not await _is_catalog_admin(token, username, strict=True):
+        raise HTTPException(403, detail={
+            "code": "ADMIN_REQUIRED", "message": "only a catalog administrator may approve a piece"})
+    from .hasura import GET_APPROVAL_SPEC_QUERY, SET_SPEC_APP_APPROVAL_MUTATION
+
+    admin = get_client(None)
+    spec = (await admin.execute(GET_APPROVAL_SPEC_QUERY, {"id": spec_id}))["adapter_transform_spec_by_pk"]
+    if not spec:
+        raise HTTPException(404, detail={"code": "PIECE_NOT_FOUND", "message": "transform spec not found"})
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cleared = {key: None for key in (
+        "approved_app_id", "approved_app_version", "approved_app_owner", "approved_app_image",
+        "approved_app_digest", "approved_spec_sha256", "approved_by", "approved_at", "approved_reason")}
+    if body.approved:
+        app_id, version = spec.get("tapis_app_id"), app_approval.app_version(spec)
+        if not app_id:
+            raise HTTPException(400, detail={
+                "code": "NO_TAPIS_APP", "message": "this piece runs no Tapis app, so it has none to approve"})
+        if not version:
+            raise HTTPException(400, detail={
+                "code": "APP_VERSION_REQUIRED",
+                "message": "this piece pins no app version; set app_version before approving it"})
+        if (body.tapis_app_id, body.app_version) != (app_id, version):
+            raise HTTPException(409, detail={
+                "code": "APP_APPROVAL_MISMATCH", "tapis_app_id": app_id, "app_version": version,
+                "message": "send the app id and version the piece names now; it may have changed"})
+        try:
+            app_record = await run_in_threadpool(app_pinning.fetch_app, token, app_id, version)
+            pinned = app_pinning.snapshot(app_record)
+            digest = await run_in_threadpool(app_pinning.resolve_digest, pinned["container_image"])
+        except app_pinning.PinError as error:
+            raise _pin_error(error)
+        if spec.get("container_image") and spec["container_image"] != pinned["container_image"]:
+            raise HTTPException(409, detail={
+                "code": "APP_IMAGE_MISMATCH", "container_image": pinned["container_image"],
+                "message": "the piece names a different container image than the Tapis app has"})
+        changes = {"approved_app_id": app_id, "approved_app_version": version,
+                   "approved_app_owner": pinned["owner"], "approved_app_image": pinned["container_image"],
+                   "approved_app_digest": digest, "approved_spec_sha256": app_approval.job_fields_sha256(spec),
+                   "approved_by": username, "approved_at": now, "approved_reason": body.reason}
+    elif not spec.get("approved_app_id"):
+        return {"spec_id": spec_id, "approved": False}
+    else:
+        changes = cleared
+    payload = {"transform_spec_id": spec_id, "owner_username": spec.get("owner_username"),
+               "action": "approved" if body.approved else "withdrawn", "approved_by": username,
+               "approved_at": now, "reason": body.reason,
+               **{key: changes[key] for key in ("approved_app_id", "approved_app_version", "approved_app_owner",
+                                                 "approved_app_image", "approved_app_digest",
+                                                 "approved_spec_sha256")}}
+    await admin.execute(SET_SPEC_APP_APPROVAL_MUTATION, {
+        "id": spec_id, "set": changes,
+        "event": {"event_type": "transform_spec_app_approval_set", "payload_json": payload}})
+    return {"spec_id": spec_id, "approved": body.approved, "approved_by": username, "approved_at": now,
+            **{key: changes[key] for key in ("approved_app_id", "approved_app_version", "approved_app_owner",
+                                              "approved_app_image", "approved_app_digest")}}
+
+
 # ---------------------------------------------------------------------------
 # Pieces from a repository commit, and approval from the web app
 # (design 2026-11-20-flow-authoring-in-the-ui.md, parts D1 and D2)
@@ -2846,6 +2926,10 @@ def _resolved_pieces(rows: list[dict[str, Any]], specs: list[dict[str, Any] | No
             "tapis_app_id": spec.get("tapis_app_id"), "app_version": spec.get("app_version"),
             "container_image": spec.get("container_image"),
             "approved_source_sha256": spec.get("approved_source_sha256"),
+            "approved_app_id": spec.get("approved_app_id"),
+            "approved_app_version": spec.get("approved_app_version"),
+            "approved_app_digest": spec.get("approved_app_digest"),
+            "approved_spec_sha256": spec.get("approved_spec_sha256"),
         }
         resolved.append({key: value for key, value in item.items() if value is not None})
     return resolved
@@ -3429,6 +3513,12 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
             and contract["schema_requirement_json"].get("archived_directory")}
         if directories:
             step_json["flow_outputs"]["directories"] = directories
+        # A step trusted only because an admin approved its app records what the task checks the Tapis
+        # app against, right before it posts the job (see app_piece).
+        if step_json.get("tapis_app_id") and not app_approval.trusted_without_approval(spec, caller):
+            pins = app_approval.pins(spec)
+            if pins:
+                step_json["approved_app"] = {"owner": pins["owner"], "container_image": pins["container_image"]}
         if step.get("pause_after"):
             step_json["pause_after"] = True
         for name, value in (step.get("settings") or {}).items():
@@ -4356,7 +4446,9 @@ async def _store_run_token(h: Any, run_id: str, args: dict[str, Any]) -> int:
     return fetch_expires
 
 
-async def _check_app_step_renewal(h: Any, app_steps: list[dict[str, Any]], token: str | None) -> None:
+async def _check_app_step_renewal(
+    h: Any, app_steps: list[dict[str, Any]], token: str | None, *, digest: bool = False,
+) -> None:
     """A flow's Tapis app step may queue for hours, so it renews the runner's token
     through the keeper. Refuse, before anything is dispatched, a run whose keeper is
     off, and one whose app step is not approved: the renewal path is only for the
@@ -4371,12 +4463,45 @@ async def _check_app_step_renewal(h: Any, app_steps: list[dict[str, Any]], token
             "message": "this service cannot renew a run's Tapis token, which a Tapis app step needs "
                        "because its job may queue for hours"})
     registry = await _registry(h, plannable=False)
-    bad = _untrusted_step({"steps": app_steps}, registry, await _caller_or_none(token))
+    username = await _caller_or_none(token)
+    bad = _untrusted_step({"steps": app_steps}, registry, username)
     if bad is not None:
         raise HTTPException(403, detail={
             "code": "APP_STEP_NOT_APPROVED", "step": bad.get("step"),
             "message": "a Tapis app step keeps your token fresh for as long as its job runs, so it may be "
                        "only an approved piece or your own; this step is neither"})
+    await _recheck_approved_apps(app_steps, registry, token, username, digest=digest)
+
+
+async def _recheck_approved_apps(
+    app_steps: list[dict[str, Any]], registry: list[dict[str, Any]], token: str | None,
+    username: str | None, *, digest: bool,
+) -> None:
+    """A step trusted because its app was approved: the Tapis app must still have the owner and
+    container image it had then, read with the runner's token (skipped when there is none), and,
+    when ``digest`` (submit and resume), the image tag must still resolve to the approved digest.
+    The generated task checks the app again right before it posts the job."""
+    if not token:
+        return
+    by_id = {spec.get("id"): spec for spec in registry}
+    for step in app_steps:
+        spec = by_id.get(step.get("transform_spec_id"))
+        pins = None if app_approval.trusted_without_approval(spec, username) else app_approval.pins(spec)
+        if not pins:
+            continue
+        try:
+            live = app_pinning.snapshot(await run_in_threadpool(
+                app_pinning.fetch_app, token, pins["app_id"], pins["app_version"]))
+            now_digest = (await run_in_threadpool(app_pinning.resolve_digest, live["container_image"])
+                          if digest else pins["digest"])
+        except app_pinning.PinError as error:
+            raise _pin_error(error)
+        if live["owner"] != pins["owner"] or live["container_image"] != pins["container_image"] \
+                or now_digest != pins["digest"]:
+            raise HTTPException(409, detail={
+                "code": "APP_CHANGED_SINCE_APPROVAL", "step": step.get("step"),
+                "message": "the Tapis app's owner, container image or image digest is not what was approved; "
+                           "an administrator has to approve the piece again"})
 
 
 async def _with_run_token(args: dict[str, Any], caller_token: str | None) -> dict[str, Any]:
@@ -4499,15 +4624,15 @@ def _step_untrusted(step: dict[str, Any], spec: dict[str, Any] | None, username:
     """Whether a step is something other than built-in code, an approved piece, or
     the runner's own piece. Every step holds the runner's Tapis token (an app step
     receives it as TAPIS_TOKEN and its env arguments as well), so an app piece is held
-    to the same rule: it counts only when it is the runner's own, or a seeded piece
-    with no owner and no catalog author."""
+    to the same rule: it counts only when it is the runner's own, a seeded piece with no
+    owner and no catalog author, or one an admin approved for exactly the app and version
+    the step runs (app/app_approval.py)."""
     if step.get("python_source"):
         return spec is None or stored_source.decision(spec, username, ()) not in _SECRET_TRUSTED
     if step.get("tapis_app_id"):
         if spec is None:
             return True
-        owner = spec.get("owner_username")
-        return not ((owner and owner == username) or (not owner and not spec.get("mint_etl_process_id")))
+        return not (app_approval.trusted_without_approval(spec, username) or app_approval.is_approved(spec, step))
     return False
 
 
@@ -4815,7 +4940,7 @@ async def submit_workflow(
                         if pause is not None else plan.get("plan_json") or {})
     flow_bound = await _bind_flow_secrets_and_check_conflict(
         h, token, submit_plan_json, has_model_task=body.model_task is not None, dry_run=body.dry_run)
-    await _check_app_step_renewal(h, tapis.flow_app_steps(submit_plan_json), token)
+    await _check_app_step_renewal(h, tapis.flow_app_steps(submit_plan_json), token, digest=True)
     flow_record = (plan.get("plan_json") or {}).get("flow")
     run_size = None
     if isinstance(flow_record, dict) and flow_record.get("collections"):
@@ -6382,7 +6507,7 @@ async def resume_run(run_id: str, body: ResumeRunIn, request: Request, authoriza
         raise HTTPException(403, detail={"code": "STORED_SOURCE_REFUSED", "problems": problems})
     flow_bound = await _bind_flow_secrets_and_check_conflict(
         h, token, later, has_model_task=False, dry_run=False)
-    await _check_app_step_renewal(h, tapis.flow_app_steps(later), token)
+    await _check_app_step_renewal(h, tapis.flow_app_steps(later), token, digest=True)
 
     service_args = dict((run.get("segment_json") or {}).get("args") or {})
     taken = sorted((set(values) | {flow_segments.EDIT_URL_ARG}) & set(service_args))

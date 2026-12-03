@@ -1147,6 +1147,124 @@ Built in `svo-adapter-service` from this spec. Adapter suite: 4 failed / 1524 pa
   version. **Not implemented in Phase 2**: it changes the catalog schema, so it is Phase 3 work. The trust rule
   in code is unchanged until then.
 
+### Phase 3 implementation (2026-12-02, branch `feat/transcription-phase3`, stacked on `feat/transcription-adapter`)
+
+**Verified live 2026-12-02 (read-only):**
+- `app_pinning.resolve_digest` against ghcr.io returns `sha256:0da1e123...` for `sha-36de5ff`, matching GHCR.
+- `fetch_app` reads `whisper-transcription-folder` 0.2.2 (owner `wmobley`, image `sha-36de5ff`) from Tapis.
+
+**Standard variables in the dev catalog** (`mintdevapi`, read-only lookup):
+- `document_collection__text` exists as `https://w3id.org/okn/i/mint/document_collection__text`, the same prefix the Semantic-Sensemaking pieces use. The piece and flow definitions were corrected from the assumed `geoscienceontology.org/svo/svl/variable/` prefix.
+- `recording_collection__audio` and `recording_collection__transcription_report` do **not** exist. They must be registered (a catalog write, with approval) before `--live`.
+
+
+Code only. Nothing is registered, approved, pushed or deployed. Adapter suite: 4 failed / 1651 passed
+before, 4 failed / 1674 passed after (the same 4 `test_demo_api` tests; "before" is the after count less the
+23 new tests). `graphql_engine/tests`: 3 new tests.
+
+- **App-piece approval (decision "A").** `PUT /admin/transform-spec-app-approval`
+  (superseded: see the review fixes below) is an operator route: `X-Admin-Secret`, the guard every
+  `/admin/*` route already has (`_operator_route_guard`). It writes `approved_app_id` and
+  `approved_app_version` on `adapter.transform_spec` and a `transform_spec_app_approval_set` event (a separate
+  event type, so the stored-source approval page does not read it). `app/app_approval.py` holds the rule:
+  `_step_untrusted` counts an app step as trusted when the registry row and the plan step both name the
+  approved app id and version. A piece with no pinned version cannot be approved (400), a mismatch with what
+  the piece names now is a 409, and a sync that moves the piece to another version lapses the approval (the
+  sync upserts never write the columns). Revoking is `approved: false`.
+- **Migration** `1771300000048_adapter_transform_spec_app_approval`: two nullable text columns and a check that
+  an approval has a non-empty version. `adapter.transform_spec` has select permissions only (anonymous and
+  `user`, both given the two columns so planning as the caller can read them); there is no insert, update or
+  delete permission for any role, so only the admin secret path can write them. Down drops the columns.
+- **Deviation: the approval also covers secret runs.** `_step_untrusted` also feeds
+  `_check_secret_run_trust`, so an approved app step now counts as trusted where a run binds the runner's
+  secrets (the same trust rule, one place). Say so to the approver: approving an app gives it the runner's
+  token and secrets.
+- **Deviation: no approver identity.** The admin secret names no person, so the event records no
+  `approved_by` (the stored-source route for a signed-in catalog admin records one). A catalog-admin route for
+  app approval is not built.
+- **Piece and flow definitions** (not registered): `examples/transcribe_recordings_piece.json` and
+  `examples/transcribe_only_flow.json`, registered by `scripts/register_transcription_flow.py`. Default is a
+  dry run that checks both with the adapter's own `flow_graph` and prints the payloads; `--live` needs
+  `MINT_HASURA_ADMIN_SECRET` (piece upsert), `SVO_ADAPTER_ADMIN_ROUTE_SECRET` (sync, then the approval) and
+  `TAPIS_TOKEN` (flow `POST /flows`) plus the three URLs, and sends nothing if any is missing. Never run.
+  The piece file is named so `register_existing_etl_pieces.py` (public, trusted) does not pick it up.
+- **Piece facts.** App `whisper-transcription-folder`, `app_version` **0.2.2**, built from the whisper repo's
+  commit `4e9c946` and now registered in Tapis (see the review fixes). `container_image` is left empty in the
+  piece: the approval pins the app's own image. Input: file input `recordings`, standard variable
+  `recording_collection__audio`. Outputs: position 0 directory `transcripts`
+  (`document_collection__text`, `archived_directory`), position 1 file `report.json`
+  (`recording_collection__transcription_report`). Positions are 0-based, as `register_existing_etl_pieces`
+  stores them. Allocation is not in the piece: the app task reads `ALLOCATION` from the run.
+- **UNCONFIRMED, needs a catalog check.** `recording_collection__audio` and
+  `recording_collection__transcription_report` are proposed names. `document_collection__text` is assumed to
+  live under `https://www.geoscienceontology.org/svo/svl/variable/` like the other variables in `examples/`.
+  The flow `version` label `0.2.2` and the software label `Transcription` are my choices.
+- **Flow.** One input `recordings` (a collection, so a gather runs first) with `collection_limits` `max_bytes`
+  20 GiB (21474836480, which equals the server cap), one step, two outputs. The `thread_bindings` use input
+  keys; model-catalog-api rewrites them to input ids.
+- **"Transcribe, then analyse": deferred, steps written here.** The Narrative flow row
+  (`46a71ea2-e42d-48ee-b455-a92e7b1060ef`) lives in the catalog and its steps are not in any repository, so a
+  correct definition cannot be written offline. To build it: (1) read the row (`GET` the configuration with its
+  flow steps); (2) `POST /flows` a new flow whose input `recordings` replaces the corpus input, marked a
+  collection with the 20 GiB limit; (3) step 1 is `transcribe-recordings` wired from `recordings`; (4) copy
+  every Narrative step with its position plus 1, its settings and its other wires, and the output positions
+  plus 1; (5) rewire the ingest step's corpus input from the old flow input to `{step: 1, output: 0}` (the
+  transcripts folder); the flow outputs and `report.json` stay available as output 1 of step 1; (6) keep the
+  Narrative author defaults. Untested for an app step followed by ingest (the Phase 2 stand-in test showed
+  ingest reads a `tapis://` folder, not that the wire works in a plan). It is a new flow row (insert-only).
+- **Not done.** Registering anything, approving anything, tagging the recordings.
+
+**Review fixes (security and QA, 2026-12-02), superseding the bullets above where they differ.**
+
+- *H1, an approval pins code, not a name.* `PUT /admin/transform-spec-app-approval` is **removed**. The
+  approval is `PUT /transform-specs/{id}/app-approval` (`{approved, tapis_app_id, app_version, reason?}`) for a
+  signed-in member of `modelcatalog_admin` (Tapis token, checked as the stored-source approval is). Approving
+  reads the Tapis app with the approver's token (422 `APP_NOT_FOUND` if absent), records its owner and
+  `containerImage`, resolves the image tag to its registry digest (`app/app_pinning.py`: anonymous ghcr.io
+  token, `HEAD` of the manifest with OCI and Docker Accept headers, `Docker-Content-Digest`) and fails closed
+  with 503 `IMAGE_DIGEST_UNAVAILABLE` if the registry cannot be read. Only ghcr.io images can be pinned.
+  Rechecks: the app's owner and image are read again with the runner's token at plan, submit and resume (409
+  `APP_CHANGED_SINCE_APPROVAL`, skipped when there is no token); the digest at submit and resume (not at plan);
+  and the generated app-piece task reads the app again right before it posts the job. An owner's own run, and
+  an ownerless non-catalog piece, are not held to the pins.
+- *H2, one resolver.* `app_approval.job_hint` is the only place a step's or spec's job hint is resolved
+  (field first, then `parameters_schema_json.tapis`, an empty string counts as missing). The planner's two
+  `is not None` copies now call it. An approved step needs its own top-level `app_version` equal to
+  `approved_app_version`, so an approved step never runs `${LATEST}`.
+- *M1.* `approved_spec_sha256` covers app id and version, `env_from_args`, `file_inputs`, `stage`,
+  `app_args`, `max_minutes_arg`, secrets, `sends_data_to`, `container_image`, input and output contracts and
+  the declared arguments. Any change lapses the approval. Note a change back to the approved content reads as
+  approved again (the content is the same); the app itself is still checked by the pins above.
+- *M2.* Approver identity and audit: the approval, `approved_by`, `approved_at`, `approved_reason` and the
+  `transform_spec_app_approval_set` event are one Hasura request (two root fields, one transaction). The
+  shared-secret approval route is removed, since nothing needs it; the script approves with the admin's Tapis
+  token.
+- *Migration 048 (edited in place, not merged)* adds `approved_app_id`, `approved_app_version`,
+  `approved_app_owner`, `approved_app_image`, `approved_app_digest`, `approved_spec_sha256`, `approved_by`,
+  `approved_at`, `approved_reason`, with a check that an approval has every pin. Select permissions (anonymous
+  and `user`) get the pins and the hash, not `approved_by`, `approved_at` or `approved_reason` (read from the
+  audit event by the adapter's own client). No role has insert, update or delete.
+- *App settings reach Tapis.* A piece's `parameters_schema_json.tapis.app_args` maps an app argument name to a
+  setting (sent as `parameterSet.appArgs`), and `max_minutes_arg` maps one setting to the job's `maxMinutes`
+  (a whole number from 1 to `SVO_ADAPTER_APP_PIECE_MAX_MINUTES_CAP`, default 2880; the task refuses
+  otherwise, and the schema's `maximum` refuses at submit). `transcribe-recordings` exposes `batch_size` 8,
+  `time_budget_min` 660, `language` en and `max_minutes`; the flow sets `max_minutes` 720. The cap is checked in
+  the task, not at plan time.
+- *Not in v1.* The app's optional `previous` file input (a second input contract that every flow would have to
+  wire or mark optional) and the `excluded/` output (the task fails the step if a declared folder is missing,
+  and the app may not create `excluded/` when nothing is excluded: confirm that first).
+- *Registration script.* Needs `--yes` after it prints the target hosts and warns that `/admin/sync-from-mint`
+  is a full registry sync; https only (localhost excepted); order Tapis app exists, upsert, sync, approve, flow;
+  the sync must have created or updated something and named no warning for the piece (it cannot say more);
+  stops at the first failure and prints the response body, never headers. **Deviation:** the flow is looked up
+  by its fixed `configuration.id` (`GET /flows/{id}/settings`, 404 if absent), not by label, because the catalog
+  API has no lookup by label; a second run skips it. Tests fake `_send`.
+- *M3.* Withdrawing an approval does not stop runs already started (stated in `docs/api.md`).
+- *Tapis app 0.2.2 exists.* It is registered on the portals tenant: `whisper-transcription-folder` 0.2.2,
+  owner `wmobley`, `containerImage` `docker://ghcr.io/in-for-disaster-analytics/whipser-container:sha-36de5ff`
+  (digest `sha256:0da1e1239d940bb526380a2b240b2e6f83ca91de76f8074d1ab233fee8d73825` per the build). The
+  earlier note that 0.2.2 does not exist yet, and the open item to build and register it, are done.
+
 ## User feedback / decisions
 
 - 2026-12-02, after Phase 0: "continue with your recommendations". Approved: (1) Decision B amended — pin

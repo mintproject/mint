@@ -24,7 +24,7 @@ from .models import (
     ReadinessResult,
     ReadinessStatus,
 )
-from . import flow_settings
+from . import app_approval, flow_settings
 from .etl_contract import canonical_key, normalize_env_from_args
 from .step_secrets import declared_secrets, declared_sends_data_to
 from .stored_source import annotate_step, stored_entrypoint, stored_source
@@ -411,6 +411,20 @@ def reachable_variables(
     return list(reached.values())
 
 
+_JOB_HINTS = ("app_version", "stage", "env_from_args", "file_inputs", "app_args", "max_minutes_arg")
+
+
+def _carry_job_hints(step: dict[str, Any], spec: dict[str, Any]) -> None:
+    """Carry the Tapis job-shaping hints a registered transform declares through to workflow
+    generation: app version, STAGE selector, how the app's env vars, app arguments and file inputs
+    bind to pipeline run args. Read by ``app_approval.job_hint``, the one resolver, so an empty
+    string never wins over the value packed under ``parameters_schema_json.tapis``."""
+    for key in _JOB_HINTS:
+        val = app_approval.job_hint(spec, key)
+        if val is not None:
+            step[key] = normalize_env_from_args(val) if key == "env_from_args" else val
+
+
 def _carry_stored_source(step: dict[str, Any], spec: dict[str, Any]) -> None:
     """Copy a piece's stored Python source onto its plan step, with the record
     the submit-time check needs."""
@@ -453,15 +467,7 @@ def build_plan_json(path: list[dict[str, Any]]) -> dict[str, Any]:
         # Hints may be top-level (fixtures) or packed under
         # parameters_schema_json.tapis (how they round-trip through Hasura, which
         # has no dedicated columns for them).
-        hints = (spec.get("parameters_schema_json") or {}).get("tapis") or {}
-        for key in ("app_version", "stage", "env_from_args", "file_inputs"):
-            val = spec.get(key)
-            if val is None:
-                val = hints.get(key)
-            if val is not None:
-                if key == "env_from_args":
-                    val = normalize_env_from_args(val)
-                step[key] = val
+        _carry_job_hints(step, spec)
         schema = spec.get("parameters_schema_json") or {}
         if isinstance(schema, dict) and schema.get("properties"):
             step["parameters_schema_json"] = schema
@@ -616,13 +622,7 @@ def _step_from_spec(idx: int, spec: dict[str, Any], depends_on: list[int]) -> di
         "tapis_app_id": spec.get("tapis_app_id"),
         "depends_on": depends_on,
     }
-    hints = (spec.get("parameters_schema_json") or {}).get("tapis") or {}
-    for key in ("app_version", "stage", "env_from_args", "file_inputs"):
-        val = spec.get(key) if spec.get(key) is not None else hints.get(key)
-        if val is not None:
-            if key == "env_from_args":
-                val = normalize_env_from_args(val)
-            step[key] = val
+    _carry_job_hints(step, spec)
     schema = spec.get("parameters_schema_json") or {}
     if isinstance(schema, dict) and schema.get("properties"):
         step["parameters_schema_json"] = schema
