@@ -1442,6 +1442,17 @@ Dated 2026-12-03. Source of each change is named.
   route returns an object keyed by setting name, so it returned nothing for every flow; it now reads both shapes. Not
   checked in a browser yet: edge and handle alignment (xyflow measures nodes at runtime); the dev check covers it.
 
+- 2026-12-03, Phase 3 dev check (wildfire thread, after #502 deployed). Found and fixed on `fix/run-map-layout`:
+  the map laid nodes out in one column regardless of data flow, drew a port for every flow setting and zoomed to
+  unreadable (now: columns by data flow over links and suggestions, setting ports only when linked or while picking,
+  minimum zoom 0.7, chips between columns, names on two lines); a refused save showed only `GRAPH_DOES_NOT_CHECK_OUT`
+  (now: the model and the adapter's reason, for example an unlinked input); **planning a five-node graph failed with
+  `PLAN_TOO_LARGE`** because the graph plan carried its links and edits in full inside the encoded plan id (now: an
+  order-free digest of each; older plans still compare their lists). Learned: a flow input with neither a link nor
+  thread data refuses the save, so on this thread Transcribe must feed both Formulation flows before the lexicon link.
+  The dev graph now saved: Transcribe → Dictionary, Formulation draft, Formulation finish; Draft's lexicon →
+  Finish's `lexicon_uri`. Its plan is owed after the fix deploys.
+
 ## User feedback / decisions
 
 - 2026-12-03, first review:
