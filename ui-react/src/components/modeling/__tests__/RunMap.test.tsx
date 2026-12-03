@@ -72,7 +72,20 @@ function Harness({
 }) {
   const [pending, setPending] = useState<PendingOutput | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const view = buildRunMapView({ graph: g, models, settingPortsByModel: settings, outcome });
+  const view = buildRunMapView({
+    graph: g,
+    models,
+    settingPortsByModel: settings,
+    outcome,
+    picking: pending
+      ? {
+          modelId:
+            g.nodes.find((n) => n.key === pending.nodeId)?.model_id ??
+            pending.nodeId.replace(/^m:/, ''),
+          output: pending.output,
+        }
+      : null,
+  });
   return (
     <>
       <RunMap
@@ -180,6 +193,17 @@ describe('RunMap', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Output transcript of Transcribe' }));
     await userEvent.click(screen.getByRole('button', { name: 'Setting lexicon uri of Narrative' }));
     expect(onPickTarget).toHaveBeenCalledWith('narr', { setting: 'lexicon_uri' });
+  });
+
+  it('hides setting ports behind a count until an output is picked', async () => {
+    render(<Harness settings={{ narr: [{ name: 'lexicon_uri', label: 'lexicon uri' }] }} />);
+    expect(screen.queryByRole('button', { name: 'Setting lexicon uri of Narrative' })).toBeNull();
+    expect(screen.getByTestId('run-map-settings-note-m:narr')).toHaveTextContent(
+      '1 setting can take a link',
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'Output transcript of Transcribe' }));
+    expect(screen.getByRole('button', { name: 'Setting lexicon uri of Narrative' })).toBeEnabled();
+    expect(screen.queryByTestId('run-map-settings-note-m:narr')).toBeNull();
   });
 
   it('removes a link from its edge label and a node with its own control', async () => {

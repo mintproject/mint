@@ -172,11 +172,38 @@ const SAVE_CODES_FROM_RUN = new Set([
   'GRAPH_MODEL_ONE_OUTPUT',
 ]);
 
+/**
+ * The adapter's reasons for refusing a graph, one line each, naming the model by the
+ * node key it was given in the body that was sent.
+ */
+function refusalLines(error: unknown, nodeNames: Record<string, string>): string[] {
+  if (!(error instanceof EnsembleManagerError)) return [];
+  const details =
+    error.details && typeof error.details === 'object'
+      ? (error.details as { problems?: unknown })
+      : {};
+  if (!Array.isArray(details.problems)) return [];
+  return details.problems.flatMap((item) => {
+    if (!item || typeof item !== 'object') return [];
+    const found = item as { code?: unknown; message?: unknown; node?: unknown };
+    const who = typeof found.node === 'string' ? (nodeNames[found.node] ?? found.node) : '';
+    const what =
+      found.code === 'FLOW_INPUT_NOT_BOUND'
+        ? 'an input has no source. Link it from another model first, or bind data to it in the Datasets step.'
+        : typeof found.message === 'string'
+          ? found.message
+          : String(found.code ?? 'refused');
+    return [who ? `${who}: ${what}` : what];
+  });
+}
+
 /** What a refused or failed save says. */
-function saveProblemFor(error: unknown): Problem {
+function saveProblemFor(error: unknown, nodeNames: Record<string, string> = {}): Problem {
   if (error instanceof EnsembleManagerError && error.code && SAVE_CODES_FROM_RUN.has(error.code)) {
     return problemFor(error);
   }
+  const reasons = refusalLines(error, nodeNames);
+  if (reasons.length) return { title: 'The graph could not be saved', lines: reasons };
   return (
     graphCodeMessage(error) ?? {
       title: 'The graph could not be saved',
@@ -306,6 +333,14 @@ export function ThreadGraphSection({
     [flowIds, flowSettings],
   );
 
+  const picking = useMemo(() => {
+    if (!pending) return null;
+    const modelId =
+      graph?.nodes.find((node) => node.key === pending.nodeId)?.model_id ??
+      pending.nodeId.replace(/^m:/, '');
+    return { modelId, output: pending.output };
+  }, [graph, pending]);
+
   const view = useMemo(
     () =>
       buildRunMapView({
@@ -314,8 +349,9 @@ export function ThreadGraphSection({
         settingPortsByModel: portsByModel,
         transforms,
         outcome,
+        picking,
       }),
-    [graph, rows, portsByModel, transforms, outcome],
+    [graph, rows, portsByModel, transforms, outcome, picking],
   );
 
   const current = acceptance?.queue[0];
@@ -406,7 +442,14 @@ export function ThreadGraphSection({
         setPending(null);
         refetch();
       } else {
-        setProblem(saveProblemFor(error));
+        setProblem(
+          saveProblemFor(
+            error,
+            Object.fromEntries(
+              next.nodes.map((node) => [node.key, names[node.model_id] ?? node.key]),
+            ),
+          ),
+        );
       }
     } finally {
       savingRef.current = false;

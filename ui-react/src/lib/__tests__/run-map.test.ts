@@ -12,6 +12,7 @@ import {
   addNodeBody,
   adapterHint,
   buildRunMapView,
+  dataFlowColumns,
   inputPorts,
   linkRefusal,
   nextNodeKey,
@@ -102,10 +103,20 @@ describe('keys', () => {
 describe('ports', () => {
   it('gives a flow a port per input keyed by catalog id, and a port per output', () => {
     expect(inputPorts(dict)).toEqual([
-      { id: 'in-t', label: 'sv:transcript', varIds: ['sv:transcript'] },
+      {
+        id: 'in-t',
+        label: 'sv:transcript',
+        varIds: ['sv:transcript'],
+        title: 'in-t\nsv:transcript',
+      },
     ]);
     expect(outputPorts(trans)).toEqual([
-      { index: 0, label: 'transcript', varIds: ['sv:transcript'] },
+      {
+        index: 0,
+        label: 'transcript',
+        varIds: ['sv:transcript'],
+        title: 'transcript\nsv:transcript',
+      },
     ]);
   });
 
@@ -404,6 +415,86 @@ describe('summary, outcome and hints', () => {
   });
 });
 
+describe('dataFlowColumns', () => {
+  const cols = (ids: string[], edges: [string, string][]) =>
+    Object.fromEntries(
+      dataFlowColumns(
+        ids,
+        edges.map(([from, to]) => ({ from, to })),
+      ),
+    );
+
+  it('puts sources left and uses the longest chain', () => {
+    expect(
+      cols(
+        ['c', 'b', 'a'],
+        [
+          ['a', 'b'],
+          ['b', 'c'],
+          ['a', 'c'],
+        ],
+      ),
+    ).toEqual({ a: 0, b: 1, c: 2 });
+  });
+
+  it('falls back to column 0 for nodes in a cycle', () => {
+    expect(
+      cols(
+        ['a', 'b', 'c'],
+        [
+          ['a', 'b'],
+          ['b', 'a'],
+          ['b', 'c'],
+        ],
+      ),
+    ).toEqual({ a: 0, b: 0, c: 1 });
+  });
+});
+
+describe('buildRunMapView layout and ports', () => {
+  it('places a source left of its consumer, and a suggestion-only consumer right of its source', () => {
+    const view = buildRunMapView({ graph: saved(), models });
+    const x = (id: string) => view.nodes.find((n) => n.modelId === id)!.x;
+    expect(x('trans')).toBeLessThan(x('dict'));
+    // narr is not in the run, but the suggestion trans -> narr still puts it right of trans.
+    expect(x('trans')).toBeLessThan(x('narr'));
+  });
+
+  it('shows a setting only when linked or while an output is picked', () => {
+    const settingPortsByModel = { narr: [{ name: 'lexicon_uri', label: 'lexicon uri' }] };
+    const idle = buildRunMapView({ graph: saved(), models, settingPortsByModel });
+    expect(idle.nodes.find((n) => n.modelId === 'narr')).toMatchObject({
+      settings: [],
+      hiddenSettings: 1,
+    });
+    const picking = buildRunMapView({
+      graph: saved(),
+      models,
+      settingPortsByModel,
+      picking: { modelId: 'trans', output: 0 },
+    });
+    expect(picking.nodes.find((n) => n.modelId === 'narr')!.settings).toHaveLength(1);
+    expect(picking.nodes.find((n) => n.modelId === 'narr')!.height).toBeGreaterThan(
+      idle.nodes.find((n) => n.modelId === 'narr')!.height - 31,
+    );
+  });
+
+  it('prefers the declared output label, else the standard-variable slug', () => {
+    const labelled: RunMapModel = {
+      ...trans,
+      outputContracts: [{ id: 'sv:transcript', label: 'Transcripts' }],
+    };
+    expect(outputPorts(labelled)[0]).toMatchObject({ label: 'Transcripts' });
+    expect(outputPorts(labelled)[0]!.title).toContain('sv:transcript');
+    const bare: RunMapModel = {
+      ...trans,
+      outputLabels: [''],
+      outputVarIds: [['https://x.org/standard_variables/document_collection__text']],
+    };
+    expect(outputPorts(bare)[0]!.label).toBe('document_collection__text');
+  });
+});
+
 describe('buildRunMapView', () => {
   it('draws every model: in-run ones live, the rest dimmed with their reasons', () => {
     const view = buildRunMapView({
@@ -421,9 +512,8 @@ describe('buildRunMapView', () => {
       status: 'not in this run',
       addReason: null,
     });
-    expect(node('narr').settings).toEqual([
-      { name: 'lexicon_uri', label: 'lexicon uri', linked: false },
-    ]);
+    expect(node('narr').settings).toEqual([]);
+    expect(node('narr').hiddenSettings).toBe(1);
     expect(node('pause').addReason).toBe(PAUSES_REASON);
     expect(view.links).toEqual([
       expect.objectContaining({ index: 0, fromId: 'n1', toId: 'n2', label: 'transcript' }),

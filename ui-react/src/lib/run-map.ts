@@ -40,8 +40,11 @@ export interface RunMapModel {
 export interface InputPort {
   /** The input's catalog id. */
   id: string;
+  /** The standard variable's label, else the input's name. */
   label: string;
   varIds: string[];
+  /** Full text for a tooltip: the name and its standard variable. */
+  title: string;
 }
 
 export interface SettingPort {
@@ -51,9 +54,20 @@ export interface SettingPort {
 
 export interface OutputPort {
   index: number;
+  /** The declared output label, else the standard-variable slug. */
   label: string;
   varIds: string[];
+  /** Full text for a tooltip: the label and its standard variable. */
+  title: string;
 }
+
+/** The last path segment of a standard-variable URI. */
+function variableSlug(uri: string | undefined): string {
+  return uri ? (uri.split(/[/#]/).filter(Boolean).pop() ?? uri) : '';
+}
+
+const withVariable = (label: string, varId: string | undefined) =>
+  varId && varId !== label ? `${label}\n${varId}` : label;
 
 /** A node key is a letter then letters or digits, 16 at most. */
 export const NODE_KEY_PATTERN = /^[a-z][a-z0-9]{0,15}$/;
@@ -72,16 +86,27 @@ export function nextNodeKey(used: Iterable<string>, retired: Iterable<string> = 
 export function inputPorts(model: RunMapModel): InputPort[] {
   if (!model.isFlow) return [];
   return (model.needs ?? []).flatMap((need) =>
-    need.id ? [{ id: need.id, label: need.varLabels[0] ?? need.name, varIds: need.varIds }] : [],
+    need.id
+      ? [
+          {
+            id: need.id,
+            label: need.varLabels[0] ?? need.name,
+            varIds: need.varIds,
+            title: withVariable(need.name, need.varIds[0]),
+          },
+        ]
+      : [],
   );
 }
 
 export function outputPorts(model: RunMapModel): OutputPort[] {
-  return model.outputLabels.map((label, index) => ({
-    index,
-    label,
-    varIds: model.outputVarIds?.[index] ?? [],
-  }));
+  return model.outputLabels.map((declared, index) => {
+    const contract = model.outputContracts?.[index];
+    const varIds = model.outputVarIds?.[index] ?? [];
+    const varId = varIds[0] ?? contract?.id;
+    const label = contract?.label || declared || variableSlug(varId);
+    return { index, label, varIds, title: withVariable(label, varId) };
+  });
 }
 
 /**
@@ -413,11 +438,13 @@ export function removeNodeBody(graph: ThreadGraph, key: string): Change {
 
 // ---- The drawn map ---------------------------------------------------------------------
 
-export const RUN_MAP_NODE_WIDTH = 300;
-export const RUN_MAP_HEAD_HEIGHT = 96;
+export const RUN_MAP_NODE_WIDTH = 340;
+// Kind line, a name clamped to two lines with its badge, and the status/control row.
+export const RUN_MAP_HEAD_HEIGHT = 124;
 export const RUN_MAP_ROW_HEIGHT = 40;
 const FOOT_LINE_HEIGHT = 30;
-const COLUMN_GAP = 120;
+/** Wide enough for an edge chip to sit between two columns without touching a card. */
+export const RUN_MAP_COLUMN_GAP = 220;
 const ROW_GAP = 24;
 export const OUTCOME_NODE_ID = 'outcome';
 
@@ -437,7 +464,10 @@ export interface RunMapNodeView {
   inRun: boolean;
   model: RunMapModel | null;
   inputs: Array<InputPort & { linked: boolean }>;
+  /** The setting ports drawn: linked ones, and every linkable one while an output is picked. */
   settings: Array<SettingPort & { linked: boolean }>;
+  /** Linkable settings left off the card; the card says how many. */
+  hiddenSettings: number;
   outputs: OutputPort[];
   /** "runs on its own", "not in this run" and the like. */
   status: string | null;
@@ -485,14 +515,61 @@ export interface RunMapView {
   height: number;
 }
 
+/**
+ * Each id's column: the longest path to it from a source. An id on a cycle goes to column 0, and
+ * paths run through it from there. Edges to an unknown id are ignored.
+ */
+export function dataFlowColumns(
+  ids: readonly string[],
+  edges: ReadonlyArray<{ from: string; to: string }>,
+): Map<string, number> {
+  const known = new Set(ids);
+  const next = new Map<string, string[]>();
+  for (const edge of edges) {
+    if (!known.has(edge.from) || !known.has(edge.to) || edge.from === edge.to) continue;
+    next.set(edge.from, [...(next.get(edge.from) ?? []), edge.to]);
+  }
+  const reaches = (start: string, goal: string): boolean => {
+    const seen = new Set<string>();
+    const stack = [...(next.get(start) ?? [])];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      if (id === goal) return true;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      stack.push(...(next.get(id) ?? []));
+    }
+    return false;
+  };
+  const cyclic = new Set(ids.filter((id) => reaches(id, id)));
+  const feeders = new Map<string, string[]>();
+  for (const [from, tos] of next) {
+    for (const to of tos) feeders.set(to, [...(feeders.get(to) ?? []), from]);
+  }
+  const column = new Map<string, number>();
+  const depth = (id: string): number => {
+    const known = column.get(id);
+    if (known !== undefined) return known;
+    const value = cyclic.has(id)
+      ? 0
+      : Math.max(-1, ...(feeders.get(id) ?? []).map((from) => depth(from))) + 1;
+    column.set(id, value);
+    return value;
+  };
+  for (const id of ids) depth(id);
+  return column;
+}
+
 export function buildRunMapView(args: {
   graph: ThreadGraph | null;
   models: readonly RunMapModel[];
   settingPortsByModel?: Record<string, SettingPort[]>;
   transforms?: AdapterTransform[];
   outcome?: string | null;
+  /** The output the user has picked and is choosing a target for. */
+  picking?: LinkSource | null;
 }): RunMapView {
-  const { graph, models, transforms = [], outcome = null } = args;
+  const { graph, models, transforms = [], outcome = null, picking = null } = args;
   const settingPortsByModel = args.settingPortsByModel ?? {};
   const links = graph?.links ?? [];
   const idOf = (modelId: string) => nodeFor(graph, modelId)?.key ?? `m:${modelId}`;
@@ -507,6 +584,16 @@ export function buildRunMapView(args: {
     const hasLinks =
       key !== null && links.some((link) => link.from.node === key || link.to.node === key);
     const stopped = addRefusal(graph, model, models);
+    const settings = (model.isFlow ? (settingPortsByModel[model.id] ?? []) : []).map((port) => ({
+      ...port,
+      linked: touched(settingHandleId(port.name)),
+    }));
+    const shown = settings.filter(
+      (port) =>
+        port.linked ||
+        (picking !== null &&
+          linkRefusal(graph, models, picking, { modelId: model.id, setting: port.name }) === null),
+    );
     entries.push({
       id: idOf(model.id),
       key,
@@ -520,10 +607,8 @@ export function buildRunMapView(args: {
         ...port,
         linked: touched(inputHandleId(port.id)),
       })),
-      settings: (model.isFlow ? (settingPortsByModel[model.id] ?? []) : []).map((port) => ({
-        ...port,
-        linked: touched(settingHandleId(port.name)),
-      })),
+      settings: shown,
+      hiddenSettings: settings.length - shown.length,
       outputs: outputPorts(model),
       status: node ? (hasLinks ? null : 'runs on its own') : 'not in this run',
       addReason: node ? null : stopped,
@@ -544,6 +629,7 @@ export function buildRunMapView(args: {
       model: null,
       inputs: [],
       settings: [],
+      hiddenSettings: 0,
       outputs: [],
       status: 'This model is not part of the thread.',
       addReason: null,
@@ -552,34 +638,37 @@ export function buildRunMapView(args: {
     });
   }
 
-  // Columns: how long the longest chain of saved links into the node is.
-  const column = new Map<string, number>();
-  const depth = (id: string, trail: Set<string>): number => {
-    const known = column.get(id);
-    if (known !== undefined) return known;
-    if (trail.has(id)) return 0;
-    trail.add(id);
-    const feeders = links.filter((link) => link.to.node === id).map((link) => link.from.node);
-    const value = feeders.length === 0 ? 0 : Math.max(...feeders.map((f) => depth(f, trail))) + 1;
-    trail.delete(id);
-    column.set(id, value);
-    return value;
-  };
+  // Columns: the longest chain from a source over saved links and suggestions.
+  const suggested = suggestions(graph, models).map((item) => ({
+    from: idOf(item.from.modelId),
+    to: idOf(item.to.modelId),
+  }));
+  const column = dataFlowColumns(
+    entries.map((entry) => entry.id),
+    [...links.map((link) => ({ from: link.from.node, to: link.to.node })), ...suggested],
+  );
   const used = new Map<number, number>();
-  const nodes: RunMapNodeView[] = entries.map((entry) => {
-    const col = depth(entry.id, new Set());
+  const placed = [...entries].sort(
+    (a, b) =>
+      (column.get(a.id) ?? 0) - (column.get(b.id) ?? 0) || Number(b.inRun) - Number(a.inRun),
+  );
+  const at = new Map<string, { x: number; y: number; height: number }>();
+  for (const entry of placed) {
+    const col = column.get(entry.id) ?? 0;
     const rows = Math.max(entry.inputs.length + entry.settings.length, entry.outputs.length);
     const foot = [
       entry.addReason,
       entry.removeReason,
       entry.hint,
       entry.missing ? entry.status : null,
+      entry.hiddenSettings > 0 && picking === null ? 'settings' : null,
     ].filter(Boolean).length;
     const height = RUN_MAP_HEAD_HEIGHT + 16 + rows * RUN_MAP_ROW_HEIGHT + foot * FOOT_LINE_HEIGHT;
     const top = used.get(col) ?? 24;
     used.set(col, top + height + ROW_GAP);
-    return { ...entry, x: 24 + col * (RUN_MAP_NODE_WIDTH + COLUMN_GAP), y: top, height };
-  });
+    at.set(entry.id, { x: 24 + col * (RUN_MAP_NODE_WIDTH + RUN_MAP_COLUMN_GAP), y: top, height });
+  }
+  const nodes: RunMapNodeView[] = entries.map((entry) => ({ ...entry, ...at.get(entry.id)! }));
 
   const labelFor = (fromId: string, output: number, target: string) => {
     const node = nodes.find((n) => n.id === fromId);
@@ -616,7 +705,7 @@ export function buildRunMapView(args: {
   const reach = outcomeReach(graph, models, outcome);
   const columns = Math.max(
     0,
-    ...nodes.map((node) => (node.x - 24) / (RUN_MAP_NODE_WIDTH + COLUMN_GAP)),
+    ...nodes.map((node) => (node.x - 24) / (RUN_MAP_NODE_WIDTH + RUN_MAP_COLUMN_GAP)),
   );
   const bottom = Math.max(0, ...nodes.map((node) => node.y + node.height));
   const outcomeY = Math.max(24, Math.min(bottom / 2, bottom) - 40);
@@ -632,7 +721,7 @@ export function buildRunMapView(args: {
     })),
     outcome: outcome
       ? {
-          x: 24 + (columns + 1) * (RUN_MAP_NODE_WIDTH + COLUMN_GAP),
+          x: 24 + (columns + 1) * (RUN_MAP_NODE_WIDTH + RUN_MAP_COLUMN_GAP),
           y: outcomeY,
           reached: reach.some((item) => item.inRun),
         }

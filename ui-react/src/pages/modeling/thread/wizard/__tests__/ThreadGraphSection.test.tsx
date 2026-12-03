@@ -979,6 +979,31 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
     expect(screen.getByTestId('run-map-node-m:flowC')).toHaveAttribute('data-in-run', 'false');
   });
 
+  it("names the model and the adapter's reason when the graph does not check out", async () => {
+    serveGraph(aToB);
+    putRecorder((body) => {
+      const added = (body as { nodes: { key: string }[] }).nodes.at(-1)!.key;
+      return HttpResponse.json(
+        {
+          code: 'GRAPH_DOES_NOT_CHECK_OUT',
+          message: 'SVO adapter returned 422 GRAPH_DOES_NOT_CHECK_OUT',
+          details: {
+            code: 'GRAPH_DOES_NOT_CHECK_OUT',
+            problems: [{ code: 'FLOW_INPUT_NOT_BOUND', message: 'unbound', node: added }],
+          },
+        },
+        { status: 422 },
+      );
+    });
+    const user = userEvent.setup();
+    render();
+    await user.click(await screen.findByRole('button', { name: 'Add Narrative to run' }));
+    const problem = await screen.findByTestId('thread-graph-problem');
+    expect(problem).toHaveTextContent('The graph could not be saved');
+    expect(problem).toHaveTextContent('Narrative: an input has no source');
+    expect(screen.getByTestId('run-map-node-m:flowC')).toHaveAttribute('data-in-run', 'false');
+  });
+
   it('saves one change at a time, each on the latest base time', async () => {
     serveGraph(aToB);
     let release: () => void = () => {};
@@ -1070,6 +1095,10 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
       },
     };
     render();
+    expect(await screen.findByText('1 setting can take a link')).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Output clean transcript of Transcribe' }),
+    );
     expect(
       await screen.findByRole('button', { name: 'Setting lexicon uri of Dictionary' }),
     ).toBeInTheDocument();
