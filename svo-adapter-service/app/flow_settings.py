@@ -123,7 +123,7 @@ def thread_bound_names(thread_bindings: Any) -> set[str]:
     names: set[str] = set()
     for role, target in (thread_bindings.items() if isinstance(thread_bindings, dict) else []):
         parameter = target.get("parameter") if isinstance(target, dict) else None
-        if role != "collections" and isinstance(parameter, str) and PARAMETER_MARKER in parameter:
+        if role not in ("collections", "collection_limits") and isinstance(parameter, str) and PARAMETER_MARKER in parameter:
             names.add(parameter.rpartition(PARAMETER_MARKER)[2])
     return names
 

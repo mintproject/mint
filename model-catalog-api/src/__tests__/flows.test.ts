@@ -224,6 +224,48 @@ describe('the catalog rows for a flow', () => {
     }
   })
 
+  it('stores the limits of a collection input by input id, beside the marker', () => {
+    const body = {
+      ...BODY(),
+      thread_bindings: {
+        region: { input: 'corpus' }, collections: ['corpus'],
+        collection_limits: { corpus: { max_bytes: 15032385536, resource_seconds: 7200 } },
+      },
+    }
+    const stored = buildRows(body, planRegistration(body), PIECES, 'alice').flow.thread_bindings_json
+    expect(stored).toEqual({
+      region: { input: `${C}_input_1` }, collections: [`${C}_input_1`],
+      collection_limits: { [`${C}_input_1`]: { max_bytes: 15032385536, resource_seconds: 7200 } },
+    })
+  })
+
+  it('does not take collection_limits for a thread role', () => {
+    const body = {
+      ...BODY(),
+      thread_bindings: { collections: ['corpus'], collection_limits: { corpus: { max_bytes: 1 } } },
+    }
+    expect(() => buildRows(body, planRegistration(body), PIECES, 'alice')).not.toThrow()
+  })
+
+  it('refuses limits for an input that is not a collection, or that are not whole numbers above 0', () => {
+    const cases: unknown[] = [
+      { corpus: { max_bytes: 1 } },                      // not listed in collections (below: no marker)
+      { nope: { max_bytes: 1 } },
+      { corpus: { max_bytes: 0 } },
+      { corpus: { max_bytes: 1.5 } },
+      { corpus: { max_bytes: '9' } },
+      { corpus: { files: 3 } },
+      { corpus: {} },
+      { corpus: 5 },
+      [],
+    ]
+    for (const [index, limits] of cases.entries()) {
+      const marked = index === 0 ? [] : ['corpus']
+      const bad = { ...BODY(), thread_bindings: { collections: marked, collection_limits: limits } }
+      expect(() => buildRows(bad, planRegistration(bad), PIECES, 'alice')).toThrow('thread_bindings.collection_limits')
+    }
+  })
+
   it('stores each step with its links as the adapter checked them', () => {
     const step = rows().flow.steps.data[1]
     expect(step).toEqual({

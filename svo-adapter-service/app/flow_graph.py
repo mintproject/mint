@@ -537,6 +537,29 @@ def _check_pause(flow: dict[str, Any], by_position: dict[int, dict[str, Any]], r
 
 
 _THREAD_ROLES = ("region", "start_date", "end_date")
+# Not a role either: the author's per-input limits for a collection input,
+# ``{input: {"max_bytes": n, "resource_seconds": n}}``. The server holds them to its caps
+# when a flow is planned (main._flow_collection_limits); here only their form is checked.
+COLLECTION_LIMITS = "collection_limits"
+COLLECTION_LIMIT_KEYS = ("max_bytes", "resource_seconds")
+
+
+def _check_collection_limits(bindings: dict[str, Any], collections: list[Any], problems: list[Problem]) -> None:
+    limits = bindings.get(COLLECTION_LIMITS)
+    if limits is None:
+        return
+    if not isinstance(limits, dict):
+        problems.append(Problem("FLOW_THREAD_BINDING", f"{COLLECTION_LIMITS}: an object, one entry per collection input"))
+        return
+    for input_id, entry in sorted(limits.items(), key=lambda item: str(item[0])):
+        if input_id not in collections:
+            problems.append(Problem(
+                "FLOW_THREAD_BINDING", f"{COLLECTION_LIMITS}.{input_id}: not one of the flow's collection inputs"))
+        elif not (isinstance(entry, dict) and entry and set(entry) <= set(COLLECTION_LIMIT_KEYS)
+                  and all(type(value) is int and value > 0 for value in entry.values())):
+            problems.append(Problem(
+                "FLOW_THREAD_BINDING",
+                f"{COLLECTION_LIMITS}.{input_id}: {' and/or '.join(COLLECTION_LIMIT_KEYS)}, each a whole number above 0"))
 
 
 def _check_thread_bindings(
@@ -555,7 +578,8 @@ def _check_thread_bindings(
             and all(_is_name(item) and item in flow_inputs for item in collections)):
         problems.append(Problem(
             "FLOW_THREAD_BINDING", "collections: a list of the flow's inputs, each named once"))
-    for role, target in sorted((r, t) for r, t in bindings.items() if r != "collections"):
+    _check_collection_limits(bindings, collections if isinstance(collections, list) else [], problems)
+    for role, target in sorted((r, t) for r, t in bindings.items() if r not in ("collections", COLLECTION_LIMITS)):
         known = isinstance(target, dict) and (
             (set(target) == {"input"} and _is_name(target["input"]) and target["input"] in flow_inputs)
             or (set(target) == {"parameter"} and _is_name(target["parameter"])

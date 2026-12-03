@@ -152,6 +152,10 @@ class FlowPlanIn(BaseModel):
     # flow input id -> its files, for an input the flow marks as taking a collection.
     # Such an input is not also given in ``inputs``.
     collections: dict[str, FlowCollectionIn] = Field(default_factory=dict)
+    # flow input id -> the catalog dataset (CKAN id or name) the thread bound to that
+    # collection. Only read when ``flow_collection_bind_to_dataset`` is on: each file
+    # must then be one of that dataset's resources.
+    collection_datasets: dict[str, str] = Field(default_factory=dict)
     # The thread's region, for the flow input the flow marks as its region:
     # {"input": <flow input id>, "source": {"kind": "geojson", "geometry": ...} or
     # {"kind": "bbox", "bbox": [...]}}. The piece receives it as GeoJSON text.

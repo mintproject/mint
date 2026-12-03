@@ -257,6 +257,9 @@ submitting again, so a late start never duplicates a job.
 - Provenance: `run.token.stored`, `run.token.fetched`, `run.token.renewed`,
   `run.token.renew_failed`, `run.token.refused`, `run.token.cleared`,
   `run.token.expired_unrenewed`. None carries a token.
+- A flow's Tapis app step uses the keeper too (see `docs/api.md`, "A piece that runs as
+  a Tapis app"): a flow with one is refused at plan and submit unless the keeper is
+  configured, and there is no setting that turns that off.
 - Needs the `1771300000035_adapter_workflow_run_token_keeper` migration. A task
   whose baked token has expired and that cannot fetch fails with
   `RUN_TOKEN_EXPIRED_BEFORE_START`.

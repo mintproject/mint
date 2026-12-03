@@ -74,6 +74,30 @@ class Settings(BaseSettings):
     flow_collection_tapis_systems: str = ""
     # The longest one file of a collection may take to arrive, in seconds.
     flow_collection_resource_seconds: int = 1800
+    # What a flow's author may raise a collection's limits to, per input, in the flow
+    # row's ``thread_bindings.collection_limits`` (design:
+    # docs/design/2026-12-02-transcription-flow-step.md, 2c). A flow that asks for more
+    # is refused when it is planned. A runner cannot set either limit.
+    flow_collection_max_bytes_cap: int = 20 * 1024 ** 3
+    # Per try, and never above half the gather task's own 6 h limit (a retry must still fit).
+    flow_collection_resource_seconds_cap: int = 2 * 3600
+    # One file is fetched up to this many times (a 429, a 5xx or a network error is
+    # tried again), waiting ``backoff`` seconds, doubled each time and never more than
+    # the cap. A file the server can resume (an ETag or Last-Modified, and Range) is
+    # carried on from what arrived rather than fetched again from the start.
+    flow_collection_resource_tries: int = 5
+    flow_collection_retry_backoff_seconds: float = 2
+    flow_collection_retry_backoff_cap_seconds: float = 60
+    flow_collection_resume_enabled: bool = True
+    # A run's files and bytes, over all its collections (the sum of each collection's
+    # byte limit is what is counted, since a gather stops at it). A run above either is
+    # refused when it is planned and again when it is submitted: it needs approval. 0 = no cap.
+    flow_run_max_files: int = 500
+    flow_run_max_bytes: int = 20 * 1024 ** 3
+    # Hold each collection to the dataset the thread bound to it: the plan names the
+    # catalog dataset, and every file must be one of that dataset's resources. Off: a
+    # plan's list is taken as it comes (checked for form only).
+    flow_collection_bind_to_dataset: bool = False
     # The catalog's host name (e.g. ckan.tacc.utexas.edu). A gather task sends the
     # runner's token, as a bearer credential, to this host and no other, so it can
     # read private catalog files. Empty disables it.

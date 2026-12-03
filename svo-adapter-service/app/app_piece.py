@@ -7,17 +7,23 @@ output by the file name the piece declared, or the archive folder when it
 declared none. Each becomes a named task output, like any other piece's.
 
 This is separate from the model stage (``tapis._model_execution_code``), which
-also reports liveness to the Ensemble Manager, renews its token and fetches
-stored credentials. An app piece does none of that yet: a job that outlasts the
-runner's Tapis token cannot be followed to its end, and says so.
+also reports liveness to the Ensemble Manager and fetches stored credentials. An
+app piece does not. It does renew its token, the way the model stage does: on a
+401 it fetches the run's live token from the adapter's token keeper (the snippet
+in ``run_tokens`` is shared) and tries again once, so a job that queues for
+hours can still be followed to its end. A 403 ends the step. The step refuses to
+start without the keeper's address and credential, so no run holds a token that
+cannot be renewed.
 """
 from __future__ import annotations
 
 import json
 from typing import Any
 
+from .run_tokens import RUN_TOKEN_FETCH_CODE
+
 _TEMPLATE = r'''
-import fnmatch, json, time, urllib.error as _ue, urllib.parse as _up, urllib.request as _ur
+import base64, fnmatch, json, time, urllib.error as _ue, urllib.parse as _up, urllib.request as _ur
 from owe_python_sdk.runtime import execution_context as _ctx
 
 _SPEC = json.loads(__SPEC__)
@@ -38,24 +44,62 @@ _token = _in("TAPIS_TOKEN")
 if not _base or not _token:
     _die("APP_PIECE_AUTH_REQUIRED", "the step was given no Tapis address or token")
 
+# Token keeper (adapter run_tokens.py): a job may queue for hours, so the token this
+# step started with can expire under it. The adapter keeps a live copy and serves it
+# at TOKEN_URL to the holder of this run's fetch credential. These are inputs of this
+# task only; the Tapis job never receives them. Without them the step does not start.
+_token_url = _in("TOKEN_URL").strip()
+_fetch_cred = _in("TOKEN_FETCH_TOKEN").strip()
+_fetch_expires = _in("TOKEN_FETCH_EXPIRES").strip()
+if not (_token_url and _fetch_cred):
+    _die("APP_PIECE_TOKEN_RENEWAL_REQUIRED",
+         "the step was given no way to renew the run's Tapis token, and a job that queues cannot be followed without one")
+_auth = {"token": _token}
+_attempts = []
+
+
+def _note(entry):
+    _attempts.append(entry)
+    del _attempts[:-50]
+
+
+__RUN_TOKEN_FETCH__
+
+
+def _expired_or_due():
+    try:
+        _payload = _auth["token"].split(".")[1]
+        _payload += "=" * (-len(_payload) % 4)
+        _exp = json.loads(base64.urlsafe_b64decode(_payload)).get("exp")
+    except Exception:
+        return False
+    return bool(_exp) and int(_exp) - time.time() <= 300
+
 
 class _Transient(Exception):
     pass
 
 
-def _request(path, method="GET", payload=None):
+def _request(path, method="GET", payload=None, renew=True):
     body = None if payload is None else json.dumps(payload).encode()
-    headers = {"X-Tapis-Token": _token, "Accept": "application/json"}
+    headers = {"X-Tapis-Token": _auth["token"], "Accept": "application/json"}
     if body is not None:
         headers["Content-Type"] = "application/json"
     try:
         with _ur.urlopen(_ur.Request(_base + path, data=body, headers=headers, method=method), timeout=90) as response:
             return json.loads(response.read().decode())
     except _ue.HTTPError as error:
+        # A 401 is an expired token, and Tapis did not process the request (so a submit is
+        # safe to repeat): one fetch from the keeper and one retry. A 403 is a real refusal
+        # and ends the step. Any other failed submit is not repeated (see below).
+        if error.code == 401 and renew and _fetch_token():
+            return _request(path, method, payload, renew=False)
         if error.code in (401, 403):
             _die("APP_PIECE_AUTH_FAILED",
-                 "Tapis rejected the run's token; a job that outlasts the token cannot be followed to its end",
-                 http_status=error.code, path=path)
+                 "Tapis rejected the run's token"
+                 + ((" and no fresh one could be fetched" if renew else ", and the renewed one too")
+                    if error.code == 401 else ""),
+                 http_status=error.code, path=path, attempts=_attempts[-10:])
         if error.code >= 500 or error.code in (408, 429):
             raise _Transient()
         _die("APP_PIECE_REQUEST_FAILED", "Tapis answered HTTP %s" % error.code, path=path)
@@ -72,6 +116,10 @@ def _read(path):
             time.sleep(10)
     _die("APP_PIECE_REQUEST_FAILED", "Tapis kept failing", path=path)
 
+
+if _expired_or_due():
+    # The engine can start this task after the token it was given has expired.
+    _fetch_token()
 
 _env = [{"key": "STAGE", "value": _SPEC["stage"]}]
 for _key in _SPEC["env_keys"]:
@@ -129,29 +177,45 @@ if not _system or not _folder:
     _die("APP_PIECE_ARCHIVE_UNKNOWN", "Tapis did not say where the job's archive is", job_uuid=_uuid)
 
 _listed = []
-if any(_output.get("file") for _output in _SPEC["outputs"]):
+if any(_output.get("file") or _output.get("directory") for _output in _SPEC["outputs"]):
     # Tapis pages the listing. Stop on an empty page, not a short one.
     for _page in range(5):
         _found = (_read("/v3/jobs/%s/output/list/?limit=1000&skip=%d" % (_up.quote(_uuid, safe=""), _page * 1000))
                   or {}).get("result") or []
         if not _found:
             break
-        _listed.extend(entry for entry in _found if isinstance(entry, dict) and entry.get("type") != "dir")
+        _listed.extend(entry for entry in _found if isinstance(entry, dict))
+_files = [entry for entry in _listed if entry.get("type") != "dir"]
+_dirs = [entry for entry in _listed if entry.get("type") == "dir"]
 _names = [str(entry.get("name") or "") for entry in _listed]
+
+
+def _location(entry):
+    _path = str(entry.get("path") or "").lstrip("/")
+    return "tapis://%s/%s" % (_system, _path or (_folder + "/" + str(entry.get("name"))))
+
 
 _results = {}
 for _output in _SPEC["outputs"]:
     _wanted = _output.get("file")
+    _folder_name = _output.get("directory")
+    if _folder_name:
+        # A folder, matched by its exact name; only the listing's directories count.
+        _matches = [entry for entry in _dirs if str(entry.get("name") or "") == _folder_name]
+        if not _matches:
+            _die("APP_PIECE_OUTPUT_MISSING", "the output folder %s is not in the job's archive" % _folder_name,
+                 job_uuid=_uuid, archived_files=_names[:40])
+        _results[_output["id"]] = _location(_matches[0])
+        continue
     if not _wanted:
         _results[_output["id"]] = "tapis://%s/%s" % (_system, _folder)
         continue
-    _matches = [entry for entry in _listed if fnmatch.fnmatchcase(str(entry.get("name") or ""), _wanted)]
+    _matches = [entry for entry in _files if fnmatch.fnmatchcase(str(entry.get("name") or ""), _wanted)]
     if len(_matches) != 1:
         _die("APP_PIECE_OUTPUT_MISSING" if not _matches else "APP_PIECE_OUTPUT_AMBIGUOUS",
              "the output file %s matched %d files in the job's archive" % (_wanted, len(_matches)),
              job_uuid=_uuid, archived_files=_names[:40])
-    _path = str(_matches[0].get("path") or "").lstrip("/")
-    _results[_output["id"]] = "tapis://%s/%s" % (_system, _path or (_folder + "/" + str(_matches[0].get("name"))))
+    _results[_output["id"]] = _location(_matches[0])
 if _SPEC.get("job_uuid_output"):
     _results[_SPEC["job_uuid_output"]] = _uuid
 for _id, _value in _results.items():
@@ -166,4 +230,7 @@ def app_piece_code(spec: dict[str, Any]) -> str:
     """The function task's code for one app piece. ``spec`` is plain data built by
     the pipeline generator; it reaches the code as one JSON string, never as
     interpolated source."""
-    return _TEMPLATE.replace("__SPEC__", repr(json.dumps(spec, sort_keys=True)))
+    # The spec goes in last: it is data from the pipeline generator and must never be
+    # re-scanned for a placeholder.
+    return _TEMPLATE.replace("__RUN_TOKEN_FETCH__\n", RUN_TOKEN_FETCH_CODE, 1).replace(
+        "__SPEC__", repr(json.dumps(spec, sort_keys=True)))

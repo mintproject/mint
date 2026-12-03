@@ -146,6 +146,40 @@ describe('request bodies', () => {
     });
   });
 
+  it('keeps the limits of a collection input in the check and the save, and drops them with the input', () => {
+    const draft = twoSteps();
+    draft.bindings = {
+      region: '',
+      start_date: '',
+      end_date: '',
+      collections: ['corpus'],
+      collectionLimits: { corpus: { max_bytes: 15032385536, resource_seconds: 7200 } },
+    };
+    const limits = { corpus: { max_bytes: 15032385536, resource_seconds: 7200 } };
+    expect(buildSaveBody(draft).thread_bindings).toEqual({
+      collections: ['corpus'],
+      collection_limits: limits,
+    });
+    expect(buildCheckBody(draft).thread_bindings).toEqual({
+      collections: ['corpus'],
+      collection_limits: limits,
+    });
+    const removed = removeInput(draft, 'corpus');
+    expect(buildSaveBody(removed).thread_bindings).toEqual({});
+  });
+
+  it('sends no limits for an input that is no longer a collection', () => {
+    const draft = twoSteps();
+    draft.bindings = {
+      region: '',
+      start_date: '',
+      end_date: '',
+      collections: [],
+      collectionLimits: { corpus: { max_bytes: 1 } },
+    };
+    expect(buildSaveBody(draft).thread_bindings).toEqual({});
+  });
+
   it('the save body carries labels for dataset outputs only', () => {
     const draft = twoSteps();
     draft.configuration = { label: 'My flow', description: '' };
@@ -276,6 +310,25 @@ describe('editing as a copy', () => {
     expect(body.software).toEqual({ id: 'sw-1', label: 'Sense' });
     expect(body.version).toEqual({ id: 'ver-1', label: '1.0' });
     expect(body.configuration.label).toBe('Dictionary (copy)');
+  });
+
+  it('reads the limits of a stored flow by input key and writes them back unchanged', () => {
+    const withLimits = {
+      ...stored,
+      flow: {
+        ...stored.flow,
+        thread_bindings_json: {
+          ...(stored.flow.thread_bindings_json as Record<string, unknown>),
+          collection_limits: { cfg_input_1: { max_bytes: 15032385536 }, gone: 'x' },
+        },
+      },
+    };
+    const draft = draftFromStoredFlow(withLimits);
+    expect(draft.bindings.collectionLimits).toEqual({ Text_corpus: { max_bytes: 15032385536 } });
+    expect(buildSaveBody(draft).thread_bindings).toMatchObject({
+      collections: ['Text_corpus'],
+      collection_limits: { Text_corpus: { max_bytes: 15032385536 } },
+    });
   });
 
   it('reads a malformed stored flow without throwing', () => {

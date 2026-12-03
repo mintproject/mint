@@ -92,14 +92,19 @@ def _gather():
     if status in (401, 403):
         staging_failed("Tapis refused to make the staging folder", http_status=status)
 
-    def download(index, resource, out, budget):
+    def download(index, resource, out, budget, state):
+        """Fetch a resource into ``out``, from where ``out`` ends. Returns the file's
+        size. Only an https file with a validator (ETag or Last-Modified) is resumed;
+        a server that answers with the whole file again has the copy start over."""
         try:
             place = check_url(resource["url"])
         except ValueError as error:
             raise GatherError("GATHER_RESOURCE_FAILED", "the link is not allowed: %s" % error)
+        offset = out.tell() if place["scheme"] == "https" else 0
         if place["scheme"] == "https":
             connection, response = open_https(
-                resource["url"], _READ_TIMEOUT, token, _SPEC.get("catalog_host") or None)
+                resource["url"], _READ_TIMEOUT, token, _SPEC.get("catalog_host") or None,
+                resume_from=offset, validator=state.get("validator"))
         elif place["system"] not in _SPEC["tapis_systems"]:
             raise GatherError("GATHER_RESOURCE_FAILED", "a collection may not read from this Tapis system")
         else:
@@ -110,8 +115,27 @@ def _gather():
             except (OSError, http.client.HTTPException) as error:
                 raise Transient("Tapis could not be reached (%s)" % type(error).__name__)
         try:
-            check_status(response.status)
-            return copy_stream(response, out, budget, time.monotonic() + _SPEC["resource_seconds"])
+            check_status(response.status, ranged=bool(offset))
+            if offset and response.status == 206:
+                total = content_range_total(response.getheader("Content-Range"))
+                changed = validator_of(response) not in (None, state["validator"])
+                if content_range_start(response.getheader("Content-Range")) != offset or changed \
+                        or (state["total"] is not None and total != state["total"]):
+                    # A part, but not of the file that was started, or not the part asked for:
+                    # never splice it in. Start over.
+                    raise Transient("the server resumed with a different file or the wrong part", 416)
+            if not offset or response.status != 206:
+                # All of the file is coming: from the start, or because the server sent it
+                # again (the file changed, or it ignores Range). What was kept is dropped.
+                out.seek(0)
+                out.truncate()
+                budget.used = state["before"]
+                if place["scheme"] == "https":
+                    state["validator"] = validator_of(response)
+                    length = response.getheader("Content-Length")
+                    state["total"] = int(length) if length and length.isdigit() else None
+            copy_stream(response, out, budget, time.monotonic() + _SPEC["resource_seconds"])
+            return out.tell()
         except (OSError, http.client.HTTPException) as error:
             raise Transient("the transfer broke off (%s)" % type(error).__name__)
         finally:
@@ -176,24 +200,37 @@ def _gather():
         except ValueError:
             host = "an address that is not allowed"
         before = budget.used
-        spill = None
-        for attempt in range(FETCH_TRIES):
-            spill = tempfile.TemporaryFile()
-            budget.used = before
-            try:
-                size = download(index, resource, spill, budget)
-                break
-            except Transient as error:
-                spill.close()
-                spill = None
-                last = error
-                if attempt + 1 < FETCH_TRIES:
-                    time.sleep(2 ** attempt)
-            except GatherError as error:
-                spill.close()
-                _die(error.code, "resource %d at %s: %s" % (index, host, error.message),
-                     index=index, host=host, **error.details)
-        if spill is None:
+        # One spill file across the tries: a broken transfer of a file the server can
+        # resume carries on from what arrived (_SPEC["resume"]); anything else starts over.
+        state = {"validator": None, "total": None, "before": before}
+        tries = int(_SPEC.get("tries") or FETCH_TRIES)
+        spill = tempfile.TemporaryFile()
+        size = None
+        try:
+            for attempt in range(tries):
+                if not (_SPEC.get("resume") and state["validator"] and spill.tell()):
+                    spill.seek(0)
+                    spill.truncate()
+                budget.used = before + spill.tell()
+                try:
+                    size = download(index, resource, spill, budget, state)
+                    break
+                except Transient as error:
+                    last = error
+                    if error.status == 416:
+                        state["validator"] = None
+                    if attempt + 1 < tries:
+                        time.sleep(backoff_seconds(
+                            attempt, _SPEC.get("backoff_seconds") or 1, _SPEC.get("backoff_cap_seconds") or 60))
+                except GatherError as error:
+                    spill.close()
+                    _die(error.code, "resource %d at %s: %s" % (index, host, error.message),
+                         index=index, host=host, **error.details)
+        except BaseException:
+            spill.close()  # whatever stopped the task, the partial file is not left open
+            raise
+        if size is None:
+            spill.close()
             _die("GATHER_RESOURCE_FAILED", "resource %d at %s: %s" % (index, host, last.message),
                  index=index, host=host, http_status=last.status)
         if _SPEC.get("check"):
