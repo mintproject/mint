@@ -1,0 +1,737 @@
+# Thread model graphs: one model's output feeds other models
+
+## Status
+
+In Review (revised after review; all open questions answered by the user on 2026-12-03 with the recommended defaults). Not yet approved for implementation. No code has been changed.
+Built on `develop` of mintproject/monorepo, in worktree `thread-model-graphs` (branch
+`docs/thread-model-graphs`). Code references are to the worktree as checked on 2026-12-03. Items
+marked **UNVERIFIED** were not confirmed in code or live, or could not be checked in this session.
+
+**What to approve:** the phase list (§Rollout), the one-pipeline-per-graph shape with its Phase 0
+gates, and the security requirements E1–E10 (§Proposed design, §6). Nothing beyond Phase 0 is built
+until the spike results are recorded.
+
+**To confirm** (each `[ASSUMPTION — confirm]` below is listed here too):
+1. Primary user is a domain scientist; authors and admins are secondary.
+2. Localex and Wings are out of scope for this spec.
+3. Cross-user reuse is off by default.
+4. Secret-using nodes are never reused by default. (Resolved by review; pending user confirmation.)
+5. Admin may view and cancel any graph, but may run another user's graph as themselves only with their
+   own acceptance. (Resolved by review; pending user confirmation.)
+6. Fingerprint-less inputs always rerun.
+
+Builds on:
+- `2026-11-19-flows-as-models.md` (flows are graphs of pieces; thread run path; non-goals)
+- `2026-11-20-flow-pause-for-edit.md` (pause as segments; one pause per flow; **not used in graphs**)
+- `2026-11-20-flow-authoring-in-the-ui.md`
+- `2026-10-28-svo-adapter-workflow-token-lifecycle.md` (per-run token and keeper)
+- `2026-09-28-svo-owned-composite-model-workflow.md`, `2026-09-24-single-model-workflow-pipeline.md`
+- `2026-11-07-output-file-binding.md` (archived file binding for plain model outputs)
+- `2026-12-02-transcription-flow-step.md`
+
+## Objective
+
+In a MINT/DYNAMO modeling thread, let the output of one model feed the inputs of other models. The
+user builds a graph across models. The thread runs the graph as one unit, and shared upstream work is
+done once. When the user edits an intermediate output, a rerun redoes only what depends on that edit.
+
+Driving example: recordings go through the "Transcribe only" flow. Its transcript folder (standard
+variable `document_collection__text`) feeds three analysis flows (Dictionary, Narrative, Formulation
+sensemaking). Each analysis flow's corpus input takes `document_collection__text`. Transcription runs once;
+its output is used three times.
+
+Today the thread runs the selected models side by side, each on the thread's bound datasets. Nothing
+links them. A flow's steps can only be pieces; a flow cannot contain a model or another flow. The
+workaround (one combined flow per analysis flow, with transcription copied in front) transcribes three
+times and ingests three times.
+
+## User need
+
+- **Primary user:** a domain scientist running a modeling thread. Knows the subject and the data at a
+  reading level. Does not write code. Runs flows and models from the thread screens. (Source: the driving
+  example and the user's decisions of 2026-12-03. No requirements-interviewer profile exists.)
+  **[ASSUMPTION — confirm]:** this is the only primary user.
+- **Secondary user:** the author of a flow or model, who decides what it takes and produces.
+  **[ASSUMPTION — confirm]:** authors do not build thread graphs.
+- **Secondary user:** an admin (`modelcatalog_admin`). Can view and cancel any graph. (Review decision; see
+  §6.)
+- **Job-to-be-done:** get one set of results from several analyses that share a preparation step, without
+  paying for that step more than once; and review an intermediate result by editing it and rerunning only
+  what it affects.
+- **Current pain:** the workaround repeats transcription and ingest per analysis flow. Models cannot be
+  chained at all. Results from one model cannot be handed to another. A human review of a draft means
+  running the steps by hand.
+- **Definition of success:** the user draws one graph in the thread (Transcribe, then Dictionary, Narrative,
+  Formulation), runs it once, and sees one run with each node's status and all results. Transcription runs
+  once (visible in the run record). A plain model (for example MODFLOW) can sit in the graph. The user edits
+  an output (for example Formulation's draft lexicon), saves the edit, and reruns: every node not downstream
+  of the edit is shown as "reused", and only the rest runs. **[ASSUMPTION — confirm]:** these are the success
+  measures the user cares about.
+
+## Current code/system summary
+
+**Flows are pieces only.** A flow is a graph of pieces, not of models.
+- Limits: `MAX_STEPS = 24`, `MAX_LINKS = 64` per step, `MAX_INPUTS = 64` (`svo-adapter-service/app/flow_graph.py`
+  L25–27). Position validation hard-codes `MAX_STEPS` (L215–226).
+- A step reads only from lower-numbered steps, which rules out loops (L8–9, L273–275). Fan-out is allowed:
+  one output can be wired to several later inputs. Each input has at most one source (`wired_inputs`,
+  L319–333). The check is per flow; nothing links two flows.
+- Links are checked by `compatibility()` against the piece's contracts (L326).
+- Pause rules: `_check_pause` (L495–536). One pause per flow: "a flow may pause only once" (L510–511).
+- "Runs after" links exist (a link with empty `to`, L304–308). Steps are referenced by integer position
+  (`depends_on`, L373).
+
+**Plain models are the run's single backbone, not nodes.** Checked by the architect review against the
+code; the line references below are from that review and were re-spot-checked where marked.
+- `app/tapis.py` L1246–1325: a run has one `model_task`, with plan-level `source_uri`, `stage_id`,
+  `execution_id`, `input_staging_dir`, and `input_steps`.
+- `app/main.py` L5001–5073: the single-model request fields.
+- `app/main.py` L5238–5248 (re-checked): `signals_armed` is one boolean, set only when the body carries one
+  `model_task`, with one `max_minutes` (L5241) and plan-level signal URL and token. The token keeper runs when
+  `signals_armed` or a flow has a Tapis app step (L5256). **So arming depends on the singular
+  `body.model_task`.** A pipeline with two model tasks has no defined arming.
+- `app/main.py` L5739: the stall sweep is keyed on one model job.
+- `app/poller.py` L49–50 and L242–343: the run row has singular `execution_id`, `signals_armed`, and
+  `model_job_uuid`; output filing is keyed on one `execution_id`.
+- Consequence: a plain model cannot be added as a second model node in one pipeline without refactoring
+  this. The spike in Phase 0 decides how (§2).
+
+**Plan and pipeline.**
+- Flow plans: `POST /plans/flow` (`svo-adapter-service/app/main.py` L3379). Submit: `POST /workflows/submit`
+  (main.py L4855). One Tapis Workflows pipeline per submit.
+- Pipeline task dependencies come from `depends_on` (`app/tapis.py` L1191, L1324, L1501–1506, L1705–1721).
+  Task ids are `step-N` style (L1337). A task's inputs come from pipeline arguments, another task in the same
+  pipeline, or a gather task. A link cannot point at a task in another pipeline (`_flow_inputs`, tapis.py
+  L999–1009; UNVERIFIED in this session).
+- The composite model stage requires the caller's `TAPIS_TOKEN` (tapis.py L386, `MODEL_SUBMISSION_AUTH_REQUIRED`).
+- Pipeline arguments are validated before dispatch (tapis.py L1253–1257, review-reported).
+
+**Tokens.**
+- Per-run token minted at submit: `_store_run_token` (main.py L4421). Token lifecycle spec (2026-10-28): renewal
+  by the adapter's sweep (`poller.renew_run_tokens`), hard deadline `dispatch + 72 h`, renewals capped at 12 per
+  run (default).
+- **Live values on dev (set by hand on the `mintdevsvo` pod, 2026-12-03):** per-run TTL 14400 s
+  (`SVO_ADAPTER_RUN_TOKEN_TTL_SECONDS`) and the keeper sweep on (`SVO_ADAPTER_RUN_TOKEN_KEEPER_SWEEP_ENABLED=true`);
+  the pod's startup log reads `token_keeper_sweep=on`. Before that it was 900 s with the sweep off, and the first
+  Transcribe-only run failed 15 minutes after submit while its job was queued. Code defaults: TTL 43,200 s clamped
+  to 900–172,800 s, sweep off, 12 renewals, 72 h deadline (`app/config.py`). A token is renewed when a quarter of
+  its life is left (`run_tokens.renew_margin_seconds`), so at 4 h one run is covered for about 4 h + 12 × 3 h ≈ 40 h,
+  inside the 72 h deadline. The repository variables for these settings are unset, so a pod recreate returns to
+  the defaults.
+- The token keeper covers a run with a **model** task (`signals_armed`, which depends on the singular
+  `body.model_task`) or a flow with a **Tapis app step** (`tapis.flow_app_steps`). A flow run with only function
+  pieces has neither. The stall sweep judges only armed (model) runs.
+
+**Ensemble Manager (thread side).**
+- Flow path (`mint-ensemble-manager/src/api/api-v1/services/flowExecution.ts`): `planFlow` L440, `submitFlow` L632,
+  `reconcileFlow` L779. Plan and submit require the caller to be the plan's maker (`FLOW_PLAN_NOT_YOURS`).
+  The one-open-run check is `FLOW_ALREADY_RUNNING` (L670–680), keyed on (thread, flow configuration).
+- Model path: `unifiedExecutionService.ts` and `ExecutionCreation` build one Tapis job per model;
+  `buildCompositeJob` is the composite path (**UNVERIFIED** line numbers in this session).
+
+**Thread UI.**
+- `ui-react/src/pages/modeling/thread/wizard/ModelsStep.tsx`: `findAdapterPath` (L315) and `mapNodesForModel`
+  (L355) draw each selected model as its own row from its inputs and outputs. This is the "Model map". It has no
+  links between rows, so it is the screen that becomes the editable graph. `displayVariable` (L303) falls back to
+  an output's id or label when it has no standard variable.
+- `ui-react/src/pages/modeling/MintThread.tsx`: run submission for flows and models (**UNVERIFIED** line numbers).
+
+**Thread data (graphql_engine).**
+- `graphql_engine/metadata/tables.yaml` exposes `thread_models` (L1428), `thread_data` (L1421), `thread_model_ios`
+  (L70), `thread_model_executions` (L284), `thread_model_parameters` (L3374), and related tables. Migrations not
+  read. **UNVERIFIED** column shapes. Thread-level links are not stored anywhere today.
+
+**Reuse and identity.** No code identifies an input by content or reuses an earlier run's output. CKAN on
+ckan.tacc.utexas.edu returns a strong `ETag` for resource downloads and honours `If-Range` (checked live on the
+Marshall Fire recordings, 2026-12-03), but the adapter does not read or store it. **UNVERIFIED** whether Tapis path
+checksums are read anywhere, and whether every CKAN resource (links to outside URLs, for one) has an ETag.
+
+**Confirmed 2026-12-03:** `_unaccepted_flow_settings` (`svo-adapter-service/app/main.py` L2722) and
+`_fixed_flow_args` (L2741) both return nothing unless `plan_json["flow"]` is a dict, and both are called from
+`submit_workflow` (L4890, L4904). A compiled graph plan with no single `flow` object would pass both checks with
+nothing to accept, which is why requirement E1 below fails closed on a plan without per-node structure.
+
+## Non-goals
+
+- Pauses inside a graph (replaced by edit-and-rerun, §5).
+- Loops, and a node that runs a varying number of times.
+- Localex and Wings engines (`ExecutionCreation` local and Wings paths).
+- Nested graphs (a graph inside a node). Flows stay pieces-only.
+- An in-browser editor for outputs (download, edit offline, upload).
+- Changing flow rows (flows stay insert-only).
+- Production deploys (each needs its own go-ahead).
+
+## Proposed design
+
+### 1. The graph (what the user builds)
+
+- A **thread graph** has nodes and links.
+  - A node is one selected **flow**, one **plain model** (a model configuration on the Tapis job or composite
+    model path), or a thread-bound **dataset**.
+  - A link goes from an output of one node to an input of another. It is checked by standard variable and
+    contract, the same check flow wires use (`compatibility`).
+- **Authoring and runtime are stored apart.**
+  - *Authoring* (nodes and links the user draws): in Hasura thread tables. Phase 1 may hold a single JSON snapshot
+    column on the thread instead.
+  - *Runtime* (node status, identity, lineage, reuse provenance): in the adapter, in `graph_run_node` (§2).
+  - The Ensemble Manager holds only a reference to the adapter run.
+- The Model map (`ModelsStep.tsx`) becomes an editable graph. The user drags a link from an output port to an
+  input port. Links that fail the contract check are refused in the UI and by the server.
+- **No pauses inside a graph (decision of 2026-12-03).** The graph runs straight through; human review is "edit an
+  output and rerun" (§5). Checked 2026-12-03: there is **no per-run pause switch**. A pause comes from `pause_after`
+  on the flow's step, and the only off switch is service-wide (`settings.flow_pause_enabled`). So a paused flow in a
+  graph is either split into two flows (needs no new code; flows are insert-only, so the split is a new flow), or
+  run with its pause off, which needs a new per-run option in the compiler. Open question 8.
+
+### 2. How a graph runs
+
+**Chosen shape (proposal): one Tapis Workflows pipeline per graph run.** The adapter compiles the graph into one
+pipeline. The Ensemble Manager stores the graph and hands it to the adapter, which already builds every pipeline.
+- one task group per node that is not reused (§4);
+- a flow's steps expanded inline, with the flow's own wires, namespaced per node (§C below);
+- a plain model as a composite model task (the adapter already runs plain models through `model_task`);
+- `depends_on` built from the links, plus cross-flow links resolved by a new layer;
+- a node with several consumers is one task, so shared work runs once;
+- one run token and one keeper entry for the graph (see the token limit below).
+
+**What is still open about plain models (this is the main unknown).** Today a run has one `model_task` and one
+model job, and arming, stall sweep, and output filing all key on that singular model (§Current code/system summary).
+Two designs are possible, and **Phase 0 spike S1 decides between them**:
+- **(a) Refactor `model_task` into per-node descriptors:** each model node gets its own task id, input stages,
+  per-node signal arguments, its own `model_job_uuid`, and its own arming and `max_minutes`. The run row holds a
+  list of nodes, not one `execution_id`. Largest change; touches `poller.py` and the stall sweep.
+- **(b) Phase 2a limited to one model node per graph.** No refactor of the singular path; a graph may hold at most
+  one model node. Smaller, but it does not deliver "plain models in the graph" in full, so (b) is a stepping stone,
+  and (a) is needed before a graph with two models.
+- The spike: compile one pipeline with **two model tasks and one flow**, submit it on dev, and record whether arming,
+  the keeper, the stall sweep and output filing work per task. Outcome picks (a) or (b). Until then, the keeper
+  statement is: arming depends on the singular `body.model_task` (main.py L5239), so model nodes are **not** covered
+  by the keeper in the current code.
+
+**Namespacing and the compiler (C).**
+- Each node gets a key. Task ids are `n<node_key>__<step>` (never bare `step-N`), so two copies of the same flow or
+  the same piece in one graph cannot collide. `depends_on` uses these ids, not integer positions.
+- Cross-flow link resolution is a new layer. Today `compatibility` and `wired_inputs` (flow_graph.py L319–333)
+  handle one flow. The compiler resolves a link from node A's output to node B's input by standard variable, and
+  reports the unresolved ones.
+- Reused outputs enter as **new declared pipeline arguments per reused node** (a Tapis location each), validated
+  before dispatch (tapis.py L1253–1257). A reused node adds no task.
+- The checker's size limit is a parameter: `MAX_STEPS` is no longer hard-coded into position validation (L215–226),
+  and a graph has its own limit.
+
+**Token and size limits, stated honestly.**
+- **One failure surface.** The 2026-11-03 engine stall (runs wedged before ACTIVE, at random) would hold the whole
+  graph. Phase 0 gate (a).
+- **One token and one deadline for the graph.** On dev a run is covered for about 40 h (TTL 14400 s). A graph
+  longer than that fails. Partial failure (G) keeps completed work.
+- **Size.** Expanded size is checked against the graph limit (gate (c)).
+- **Failure isolation.** Whether sibling tasks keep running when one fails depends on `depends_on` and `can_fail`
+  behaviour. **UNVERIFIED.** Phase 0 gate (b). If the whole pipeline stops, the branch-failure rule becomes "the
+  graph stops", and recovery relies on G.
+- **Pipelines take no human input**, so review happens between runs (§5).
+
+**Fallback (Option B): the Ensemble Manager runs one run per node and waits on dependencies.** Each flow and each
+plain model is its own run. A downstream run starts when its upstream run has completed, with the upstream output's
+Tapis location as its input. Minimal design:
+- a scheduler in the Ensemble Manager: wait, poll, start, skip on upstream failure, cancel the graph;
+- one run per node, each with its own token and TTL (the token limit does not apply to the whole graph);
+- node identity and reuse as in §4, decided by the Ensemble Manager, with the same frozen-plan digest (D);
+- the one-open-run rule rewritten for graphs (a graph-level lock, below).
+
+Its costs: a scheduler in the Ensemble Manager, which has no pipeline builder, and per-node dedup decided outside
+the adapter. **Used only if Phase 0 gates (a), (b) or (c) go badly.**
+
+**Recorded disagreement (security vs. architecture).** Security prefers Option B for its smaller token blast radius
+(one token per node, not one per graph). The recommendation remains one pipeline, with the safeguards in E7 (approval
+pins re-checked, per-node acceptance, token revoked at terminal state). Revisit if Phase 0 shows the whole-graph
+token or the failure surface is too wide.
+
+**Option C (Workflows-native nested pipelines):** not pursued.
+
+### 3. Dedup and sharing
+
+- Within one graph, a node with several consumers is one task (one pipeline) and runs once.
+- Across runs, a node whose identity is unchanged is not put in the pipeline. Its earlier output enters as a
+  declared pipeline argument (§2, C), which is how "reused" is realised without a task that does nothing.
+
+### 4. Identity, reuse and reuse policy
+
+A node's output may be reused from an earlier run **only** when nothing that affects it has changed. Its identity
+is the hash of a canonical record containing:
+
+1. **Code identity:** for a flow, each piece's catalog id and pinned code version; for a plain model, the model
+   configuration id, its software version, and the **resolved image digest at plan** (a moving tag such as `:main` is
+   not identity). A revision of a piece or model must always get a new catalog id. **UNVERIFIED:** that this holds in
+   the catalog today.
+2. **Input identity:** for each input, the identity of its source. A thread dataset: the CKAN resource id plus its
+   **strong** content hash or ETag. A **weak** ETag (`W/`) or a missing ETag counts as unknown. A Tapis path: the path
+   plus a checksum. An upstream node's output: that node's identity, recursively.
+3. **Settings:** the resolved settings after defaults, including defaults the adapter filled in.
+4. **Lineage:** the ordered list of upstream identities.
+
+**Reuse policy (per node).**
+- `always rerun` or `reuse if identical`. Default: **`always rerun`** for nondeterministic pieces (LLM calls, random
+  seeds) and for any node that uses a **secret** (the secret's use is not captured by identity). **[ASSUMPTION —
+  confirm]:** secret-using nodes are never reused by default (review decision; pending user confirmation).
+- A **force fresh** control on rerun overrides reuse for any node.
+- Fail closed: any missing part of the identity (no strong ETag, no checksum, no digest, unknown source) means the
+  node runs.
+- The UI shows, for each reused node: the run it came from, the reason it matched, and the age of that output.
+
+**Identity provenance.** Identities and reuse are recorded in the adapter (`graph_run_node`, §API). A client cannot
+supply an identity; the server writes it.
+
+**UNVERIFIED:** whether CKAN resources expose a stable hash to the adapter (the strong ETag is verified live), and
+whether Tapis file listings give checksums. If neither, reuse can only be keyed on dataset version ids, which must be
+confirmed immutable.
+
+### 5. Review by editing an output and rerunning (replaces pauses in graphs)
+
+Decision of 2026-12-03: human review inside a graph is "edit an output and rerun". The earlier design (a pause that
+holds only its own branch) is superseded (see Decisions).
+
+- The user opens a finished graph run, picks any node output, downloads it, edits it offline, and saves the edit as
+  a new input. The edit is an upload, which goes through CKAN as a private dataset in the user's organisation (the
+  rule of 2026-11-20).
+- The UI offers "edit this output and continue". It binds the edited dataset in place of that output and starts a
+  rerun of the graph.
+- The rerun works out identities (§4). The edited output is replaced by the edited dataset, so its consumers see a
+  new input identity and run. Nodes upstream of the edit and siblings that do not read it are reused.
+- Example: editing Formulation's draft lexicon reruns score, map and report of that branch. Transcription and the
+  other two analyses are reused.
+- **Formulation's post-review steps must be separable.** Edit-and-rerun works only if score, map and report read only
+  their lexicon input and not hidden in-run state. A test (Phase 2b) compares an edited-and-rerun Formulation with a
+  paused run on the same inputs. Splitting Formulation into a pre-review flow and a post-review flow is the fallback;
+  it needs a new flow, since flows are insert-only.
+- **Edited outputs are untrusted inputs (E).** The edit records the editor and time, the original and replacement
+  identities. Only the run's submitter or a user with write access to the thread may edit. The edited file is
+  re-validated on rerun. A user cannot edit a node's output to make it look unchanged.
+
+### 6. Who can run, edit, approve, and what the runner must accept
+
+- **Run a graph:** the thread's creator, or a user with write access to the thread, and who can see and run every
+  node. Flows are public, but private pieces and private models are checked for the runner at plan and again at
+  submit.
+- **Edit links:** requires run permission on the thread. (Security: links change what runs.) Negative test required.
+- **Edit an output and rerun:** same as run, and the editor is recorded.
+- **Admin** (`modelcatalog_admin`): may view and cancel any graph. May **run another user's graph as themselves only
+  with their own per-node acceptance**. (Review decision; pending user confirmation.)
+- **Author of a flow:** does not approve others' runs. **[ASSUMPTION — confirm]:** no author approval is needed.
+- **"Owner" (user's words: "owner or admin"):** recommended reading is "the thread's creator, plus thread writers who
+  can run, plus admin view and cancel". Open question 1.
+
+**Security requirements (hard, from the security review).** Each is a must-have before Phase 2 ships, and each has a
+negative test (§Test plan).
+
+- **E1. Per-node acceptance.** Every inlined flow's defaults and linked settings are accepted per node, keyed by node.
+  Shown at plan, recorded at submit. The per-node fixed-args check is also per node. A compiled plan without per-node
+  structure fails closed. (The single `plan_json["flow"]` keying is UNVERIFIED in this tree; §Current code.)
+- **E2. Approval pin.** Every Tapis app task, including model nodes, has its approval pinned (owner, image, digest).
+  Re-checked at submit.
+- **E3. Plan snapshot hash.** See D below.
+- **E4. Row-level permissions.** New tables carry Hasura row permissions tied to thread membership. No `filter: {}`.
+  Who may edit links is stated (§6). Negative tests.
+- **E5. Cross-user reuse OFF by default.** When enabled: a submit-time check with the runner's token on the actual
+  resource; the reused output must be immutable and checksummed, and verified at reuse; lineage is server-written
+  only; identities of secret-dependent or user-specific-source nodes are never reusable.
+- **E6. Data path aggregate.** `sends_data_to` is aggregated across the graph with the data path, e.g. "X from node A
+  reaches endpoint Z via node C". The runner accepts the aggregate.
+- **E7. Token.** Revoked at terminal state. The 72 h hard deadline is kept. The runner sees every author and every
+  piece and model before submit.
+- **E8. Per-node secret numbering.** Per-node step numbering keeps secret bindings and step credentials unambiguous.
+  Per-step secret rules apply per node: one-time issue, rate limit, and the submitter's row at the bound version.
+- **E9. Admin.** See §6 (view and cancel; run as self only with own acceptance).
+- **E10. Negative tests.** Unaccepted default in a graph; a writer swaps a node after plan; reuse of another user's
+  private output; a forged identity. All four are tests (§Test plan).
+
+**D. Frozen plan.** A graph plan is an immutable snapshot: node references and versions, links, resolved settings,
+reuse decisions, and the graph editor. It has a digest. Submit runs only the accepted digest. Any graph edit, or any
+upstream identity change since plan, makes submit **refused** (fail closed). A reuse decided at plan is revalidated at
+submit. The authoring tables are not read at submit.
+
+**Graph lock (C).** `FLOW_ALREADY_RUNNING` (flowExecution.ts L670–680) is keyed on (thread, flow configuration). A graph
+needs a thread-level graph lock, and an **identity-claim lock** so two runs cannot both launch the same expensive node.
+
+### 7. Partial failure (G)
+
+- Completed nodes are **filed and reusable** after a failure, a stall, or a token expiry. This uses the same identity
+  machinery as §4, and is in **Phase 1**, not later.
+- After a mid-graph failure the user can: rerun the graph (completed nodes are reused; failed and downstream nodes
+  run), or force fresh on a chosen node.
+- Test: kill the token at hour N in a long run; completed nodes are filed and reused by the rerun.
+
+## Generality and limits
+
+Links are made by **standard variable and declared contract**, not by model type. Any model, flow, or piece that
+declares input and output contracts can be wired. The check is the one flow wires use (`compatibility`,
+`flow_graph.py` L326).
+
+- **(a) Outputs with no declared standard variable.** A plain model output with only a format and a label cannot be
+  linked by variable. `displayVariable` (`ModelsStep.tsx` L303) shows it, but the check has nothing to match. These
+  need catalog contracts first (an author or admin declares the variable). The graph refuses the link with a reason.
+- **(b) Matching variable, wrong unit or form.** Needs an ETL converter. The design reuses `findAdapterPath`
+  (`ModelsStep.tsx` L315) to propose converters; the user accepts one and it is inserted as a visible node (§8). A
+  converter with `is_lossy: true` shows a warning and needs acceptance. Nothing is inserted silently.
+- **(c) Plain model outputs are found by archived file name, not by label.** Relies on the `archived_file` binding
+  (output-file-binding, Implemented 2026-11-07). An output with no file binding cannot feed a link and is refused.
+- **(d) Engines.** Out of scope: localex and Wings. A graph with a node on another engine is refused at plan.
+  **[ASSUMPTION — confirm]:** acceptable for the first release.
+- **(e) No loops.** A graph is a DAG, as flows are.
+- **(f) One source per input.** Several sources for one input are refused. Several datasets on one flow input are
+  refused today (`FLOW_FANOUT_UNSUPPORTED`).
+- **(g) Pauses.** A flow with a pause in a graph is split or runs with its pause off (§1). Single flows keep their
+  pause.
+
+## 8. Worked example (hypothesis): a plain MODFLOW model feeding SUBSIDE
+
+**This example is a hypothesis until the Phase 0 spike closes.** It tests that the design is not sensemaking-only. It
+uses a plain model, a converter, and a flow.
+
+Grounding (read from the repo):
+- SUBSIDE forecast contracts: `svo-adapter-service/examples/subside_forecast_transforms.json`. The forecast
+  (`ts-subside-forecast`, a function piece with no Tapis job) takes three inputs, each with a declared standard
+  variable: water level `groundwater__hydraulic_head` (unit **ft**), storage coefficient `aquifer__storativity`, and
+  land surface `land_surface__elevation` (unit **ft**). Output: `land_surface__subsidence` plus a risk value.
+- The same file states that a MODFLOW head output carries `groundwater__hydraulic_head`, so it is a valid head source.
+  Its unit is metres on the model datum.
+- Converter `ts-head-m-to-ft-msl` (`unit_convert`, `is_lossy: false`) takes head in metres and returns feet above mean
+  sea level. Its `DATUM_OFFSET_M` is a setting. `ts-elevation-m-to-ft` does the same for land surface.
+- MODFLOW output labels in the live catalog are human labels such as "Simulated heads (binary)" (output-file-binding
+  spec). The file is found by its archived file name.
+
+```
+[Plain model: MODFLOW]  --heads (m)-->  [Converter: head m -> ft MSL] --> [Flow: SUBSIDE forecast]
+  output "Simulated heads (binary)"        (inserted from the adapter path)    input: water level
+[Dataset: storativity] ------------------------------------------------------> input: storage coefficient
+[Dataset: land surface DEM] --(converter ts-elevation-m-to-ft if in m)-------> input: land surface
+```
+
+How the same mechanism would handle it:
+1. **Link check.** The MODFLOW head output (`groundwater__hydraulic_head`, m) against the forecast's water-level input
+   (same variable, ft). The variable matches, the unit does not. The direct link is refused and a converter is offered,
+   found by the search `findAdapterPath` (`ModelsStep.tsx` L315) already does. The user accepts it; it becomes a visible
+   node.
+2. **Plain model node.** MODFLOW runs as a composite model task in the same pipeline (which depends on spike S1). Its
+   output is selected by archived file name.
+3. **Converter node** runs as a function piece (`tapis_function`). The forecast takes its output as the water-level input.
+4. **Flow node.** The forecast runs with its three inputs bound: two from datasets, one from the converter. Missing inputs
+   are checked at plan time.
+5. **Review.** Editing the converted heads reruns only the forecast. Changing the datum offset reruns the converter and
+   the forecast; the MODFLOW node is reused (its identity does not include the converter's settings).
+
+**UNVERIFIED:** that the MODFLOW output's archived file name is recorded for the composite path on dev (not checked
+against current catalog rows); how the composite model takes an input location today (decides how the converter output
+enters it); and that a converter can be inserted as a node (today it is found only as an adapter path).
+
+## Files likely affected
+
+| Area | Where | Files (expected, not yet confirmed) |
+|---|---|---|
+| Authoring storage | `graphql_engine` | migration for thread graph nodes and links (or a JSON snapshot column in Phase 1); `metadata/tables.yaml`; row permissions (E4) |
+| Graph check and compile | `svo-adapter-service` | `app/flow_graph.py` (model node contracts; parameterised size limit; cross-flow link layer); `app/tapis.py` (compile, namespacing, reused outputs as arguments); `app/main.py` (graph plan and submit, frozen digest, per-node acceptance); `app/models.py` |
+| Model refactor (if S1 picks (a)) | `svo-adapter-service` | `app/main.py` L5001–5073, L5238–5262, L5739; `app/poller.py` L49–50, L242–343 |
+| Runtime state | `svo-adapter-service` | `graph_run_node` table and migration; `app/poller.py` (fill per node, like `flow_run.py` L120–146) |
+| Identity and reuse | `svo-adapter-service` | identity function; CKAN ETag read; Tapis checksum (**UNVERIFIED**) |
+| Graph run in EM | `mint-ensemble-manager` | graph service beside `flowExecution.ts`; `unifiedExecutionService.ts`; graph lock; tests |
+| Thread UI | `ui-react` | `pages/modeling/thread/wizard/ModelsStep.tsx` (editable graph, read-only view in Phase 1); `pages/modeling/MintThread.tsx`; `pages/modeling/thread/MintRuns.tsx` (node rows, reused, reason, age); edit-and-continue (Phase 2b) |
+| Catalog | `model-catalog-api` | none expected |
+| Docs | `docs/design`, DSO-Architecture | see Documentation plan |
+
+## API/schema changes
+
+- **Authoring (Hasura):** `thread_graph_node` (thread id, kind flow/model/dataset, reference id, position) and
+  `thread_graph_link` (source node and output, target node and input or setting), with foreign keys to the thread and
+  row permissions tied to thread membership (E4). Phase 1 may use one JSON snapshot column instead. Links are not stored
+  in the flow tables.
+- **Runtime (adapter):** `graph_run_node` with `run_id`, `node_key`, `node_kind` (flow, model, dataset, converter),
+  `task_id`, `status` (queued, running, reused, completed, failed, skipped, cancelled), `identity_hash`,
+  `reused_from_run_id`, `reused_from_node_key`, `model_job_uuid`, and output references. Filled by the poller, as
+  `flow_run.py` L120–146 maps flow steps. This is the provenance home for "reused from run X".
+- **Frozen plan:** the snapshot and its digest, stored with the plan; submit takes a digest, not a graph.
+- **Ensemble Manager:** graph plan and submit (for example `POST /v1/threads/{id}/graph/plan` and `/submit`); an
+  edit-and-rerun route; run status with one row per node. Existing flow and model routes unchanged.
+- **Adapter:** a graph plan route; flow checks extended to model contracts; a parameterised graph size limit; per-node
+  acceptance and fixed-args checks (E1).
+- **UNVERIFIED:** how a composite model takes an input location, which may need a new input mapping.
+- No change to `modelcatalog_*` tables expected.
+
+## Data flow
+
+1. The user draws the graph. The server checks every link (standard variable and contract; model contracts for model
+   nodes) and stores nodes and links (authoring).
+2. Plan: the Ensemble Manager sends the graph to the adapter. The adapter checks it, computes each node's identity (§4),
+   decides reuse per node policy, and records a frozen snapshot with its digest. The user sees every author, every piece
+   and model, per-node acceptance, and the aggregate data path (E6, E7).
+3. The user accepts. Submit sends the digest only. The adapter refuses if the digest no longer matches, or if any upstream
+   identity has changed (D).
+4. The adapter compiles the non-reused nodes into one pipeline (§2): namespaced tasks, plain models as composite tasks
+   (per S1 outcome), reused outputs as declared arguments, `depends_on` from links.
+5. Submit with the user's token. One run record, one token, one keeper entry (subject to S1 and E7).
+6. The adapter fills `graph_run_node` from the poller. The Ensemble Manager polls one run and shows one row per node.
+7. A failed node marks its downstream nodes skipped. Whether siblings continue depends on Phase 0 gate (b).
+8. Completed nodes are filed as they complete, linked to their node. They are reusable after a failure (G).
+9. Review: the user edits an output and reruns (§5). Steps 1–8 repeat with the edited input.
+
+## Risks and tradeoffs
+
+- **Plain models are a singular backbone today (high).** Arming, the stall sweep, and output filing key on one model job.
+  Spike S1 must pass before any graph holds two models. Phase 2a is limited to one model node if it does not.
+- **One pipeline, one failure surface (high).** The 2026-11-03 engine stall would hold the whole graph. Gate (a).
+- **Token lifetime and blast radius (high).** One token covers the graph; on dev about 40 h (TTL 14400 s, set by hand).
+  Security prefers per-node tokens (Option B). Mitigated by E7 (revoke at terminal, keep the 72 h deadline). Repository
+  variables needed to make the values durable (open question 5).
+- **Reuse correctness (high).** Wrong reuse gives silently stale results. Mitigated by fail-closed identity, strong
+  ETag only, secret nodes not reusable, server-written identity, and a visible reason and age. Depends on identity sources
+  (UNVERIFIED).
+- **Cross-user reuse (high).** Off by default (E5). When on, the risk is leaking another user's private output by identity
+  match. E5 controls apply.
+- **Edited outputs (medium-high).** Untrusted content feeds later nodes and pieces run with the runner's token. Mitigated
+  by the editor record, re-validation, and submitter or thread-writer only (E / §5). What the sensemaking loader rejects is
+  UNVERIFIED.
+- **Failure isolation (medium-high).** Unknown whether siblings survive a failed task in one pipeline. Gate (b).
+- **Graph lock and races (medium).** `FLOW_ALREADY_RUNNING` (keyed on thread and flow configuration) must become a graph
+  lock with an identity-claim lock. Double close across replicas needs guarded updates.
+- **Compiler complexity (medium).** Namespacing, cross-flow resolution, reused-output arguments, and per-node acceptance
+  are new. Each needs a negative test.
+- **Formulation split or hidden state (medium).** Edit-and-rerun needs separable post-review steps (§5, Phase 2b test).
+- **Generality (medium).** Must not be sensemaking-only. The MODFLOW and SUBSIDE hypothesis (§8) is the check.
+- **Scope (medium).** Reuse and edit-and-rerun are both needed for review to work. They ship together in Phase 2b.
+
+## Alternatives considered
+
+- **One pipeline per graph (chosen).** Dedup inside the pipeline is free; plain models run as the adapter already runs
+  them (subject to S1); one token and one lineage. Costs: one failure surface, one token, a size limit, a model refactor
+  if S1 picks (a). Chosen because it fits the existing builder and the review model.
+- **One run per node with dependency waits (Option B, fallback, minimal design in §2).** Isolates stalls and tokens per
+  node. Costs a scheduler in the Ensemble Manager, which has no pipeline builder. Security's preferred option for blast
+  radius. Used only if Phase 0 gates (a), (b) or (c) go badly.
+- **Pauses that hold a branch (rejected for graphs).** Superseded by edit-and-rerun. Still used for single flows.
+- **Compile everything into one flow plan with models as flow steps.** Rejected as a route: flow plans are pieces-only
+  by design, and flows are insert-only. The graph holds flows and models as nodes instead.
+- **Copy transcription in front of each analysis flow (today's workaround).** Rejected: transcribes three times.
+- **Separate models run by hand.** Rejected: no shared identity and no review path.
+
+## Test plan
+
+Pass criteria are concrete. Each test runs against the adapter or Ensemble Manager test suite unless marked live.
+
+- **Graph check:** a link that does not fit is refused (contract); a model node with no contracts is refused with a
+  reason; a loop is refused; two sources to one input are refused; a link into a deleted node is refused; a graph over
+  the parameterised limit is refused.
+- **Compile and namespacing:** two copies of the same flow in one graph produce distinct task ids and no collision;
+  `depends_on` matches the links (assert on the generated pipeline); a node with three consumers is one task; a reused
+  node adds no task and its output appears as a declared argument.
+- **Spike S1 (Phase 0):** two model tasks and one flow in one pipeline on dev. Pass: each model task arms, its stall sweep
+  judges it, and its outputs are filed, or the outcome is recorded as (a) or (b).
+- **Dedup (live):** the driving example compiles to one transcription task with three consumers; one transcription run.
+- **Identity and reuse:** identical inputs, settings, and code reuse. A changed input checksum or ETag, a changed setting,
+  a changed piece version, a changed image digest, a weak or missing ETag, and a missing identity each force a run (fail
+  closed). Secret-using nodes never reuse by default. Force fresh overrides reuse.
+- **Edit and rerun (Phase 2b):** an edit to an intermediate output reruns only its downstream nodes (exactly those, by
+  identity); upstream and sibling nodes show "reused" with the reason and age; the edit records the editor; the original is
+  never overwritten; a malformed edit fails its node with a reason.
+- **Formulation equivalence (Phase 2b, J):** an edited-and-rerun Formulation and a paused run on the same inputs produce
+  identical final results.
+- **Partial failure (G, Phase 1):** kill the token at hour N in a long run. Pass: completed nodes are filed and a rerun reuses
+  them; the failed and downstream nodes run.
+- **Token (Phase 2b):** a task longer than the TTL. Pass: renewals are at least 1 and the node completes; a renewal failure
+  fails only the graph with a reason. Live check of the actual TTL.
+- **Frozen plan (D):** a graph edit after plan is refused at submit; an upstream identity change after plan is refused at
+  submit; a reuse decided at plan is revalidated at submit.
+- **Permissions (E4, E10):** a runner without visibility of one private node is refused at plan and at submit; a non-run-
+  permitted thread writer cannot edit links (negative); admin can cancel but cannot run as another user without acceptance
+  (negative); a second account cannot edit another run's output (negative).
+- **Security negative tests (E10):** (1) unaccepted default in a graph is refused at submit; (2) a writer swaps a node after
+  plan and submit is refused; (3) reuse of another user's private output is refused (E5, default off); (4) a forged identity
+  supplied by a client is ignored and the server's identity is used.
+- **Per-node acceptance and fixed args (E1):** a compiled plan without per-node structure fails closed.
+- **Pause inside a graph:** a flow with a pause is refused in a graph until split, or runs with pause off if the switch is
+  added and verified.
+- **Plain model (live):** a MODFLOW node in a graph with a converter and the SUBSIDE forecast, through the composite path.
+- **Generality:** the transcription example (sensemaking) and the MODFLOW/SUBSIDE example use the same code path with no
+  special case.
+- **Live (dev):** the driving example end to end; then edit Formulation's draft lexicon and rerun; expect transcription and
+  the other two analyses to show "reused".
+- Unit tests (graph check, compile, identity, frozen plan) plus adapter and Ensemble Manager integration. No live external
+  writes without approval.
+
+## Documentation plan
+
+- DSO-Architecture: the thread graph, the compile step, the runtime table, the identity rule, reuse policy, and edit-and-rerun.
+- User page: building a graph, reading a graph run, reuse reasons and age, and editing an output to rerun.
+- Ensemble Manager and adapter API documents for the graph routes.
+- `svo-adapter-service/docs/api.md` for the graph plan, the digest, and the identity fields.
+- Nothing documented as working until verified in code (repo rule).
+
+## Rollout/rollback plan
+
+Phased. Each phase merges and is checked on dev on its own. No production deploy without a separate go-ahead.
+
+### Phase 0: checks (no feature code)
+
+| Gate | Check | Proposed pass criterion (proposal, not agreed) | Owner |
+|---|---|---|---|
+| (a) Engine reliability | Re-run the canary (`canary.py`, `diagnose_stalls.py` in svo-adapter-service, if present; UNVERIFIED that they are in this tree) on pipelines of about 20 tasks | At least 20 canary pipelines; at most 5% wedged before ACTIVE. Above that, switch to Option B | implementer + tester |
+| (b) Failure isolation | A two-branch test pipeline where one task fails | Record whether siblings keep running. If the whole pipeline stops, the branch rule becomes "graph stops" and recovery relies on G. Check `can_fail` on `depends_on` | implementer |
+| (c) Size | Tapis-side limit on tasks per pipeline; expanded size of the driving example | Expanded size is: Dictionary 4 steps + Narrative 4 + Formulation 6 = 14, plus the transcription node (step count UNVERIFIED) counted once. Pass if the total is at most 16 (about 8 below the current 24). The graph limit is set above the measured need | architect |
+| S1 (plain models) | Two model tasks and one flow in one pipeline | Pass criterion in the Test plan. Outcome picks (a) or (b) | architect + implementer |
+| (d) Composite model inputs | How the composite model takes an input location; whether a model's contract can be declared | Written answer with file:line references | architect |
+| (e) Token settings | Live TTL and renewal cap | Recorded; dev values made repository variables (open question 5) | implementer |
+| (f) Pause switch | Whether a flow's pause can be switched off per run | Done 2026-12-03: no per-run switch; only the service-wide `flow_pause_enabled` | done |
+| (g) Identity sources | CKAN strong ETag readable by the adapter; Tapis checksum | Written answer; reuse for inputs without identity is off | implementer |
+
+If (a), (b), or (c) go badly, switch to Option B and revise this spec. Results go under Decisions.
+
+### Phase 1: graph of two flows, one link, one pipeline
+
+Scope: two flow nodes and one link (`document_collection__text`); the Ensemble Manager stores a snapshot; `graph_run_node`
+records status; a read-only graph view and API; frozen plan with digest (D); per-node acceptance (E1); reuse of
+completed nodes after a failure (G); graph lock (C). No plain models, no edit-and-rerun, no reuse across runs.
+- **Done when:** the two-flow graph runs in one pipeline on dev; a second run after a forced failure reuses the completed
+  node; submit refuses a changed snapshot; per-node acceptance is recorded; the security negative tests in E10 for this
+  scope pass.
+- **Rollback:** flag off; graph routes and UI disappear. Graph rows (or the snapshot column) are kept until a go-ahead to
+  drop them. Running graphs are cancelled first (see below).
+
+### Phase 2a: plain models (per S1)
+
+Scope: model nodes on the composite path. If S1 picks (a), per-node descriptors (own task id, inputs, signal args, job uuid,
+arming, max_minutes). If S1 picks (b), one model node per graph.
+- **Done when:** the MODFLOW-style model node runs in a graph on dev with its arming and output filing working; E2 (approval
+  pin) and E7 (token revoke at terminal) pass; the model's outputs feed a flow.
+- **Rollback:** flag off for model nodes; graphs holding model nodes are cancelled first.
+
+### Phase 2b: reuse across runs, edit-and-rerun, reuse policy
+
+Scope: identity and reuse across runs (§4), reuse policy and force fresh, edit-and-rerun (§5), the Formulation test (J),
+E5 (cross-user reuse off by default), and E6 (aggregate data path).
+- **Done when:** the driving example's edit of the draft lexicon reruns only the downstream nodes on dev; the Formulation
+  equivalence test passes; the identity negative tests pass; cross-user reuse is refused by default.
+- **Rollback:** reuse flag off, so every node runs. Identity records stay, unused. Edited CKAN datasets are kept (they are
+  user uploads); they are not deleted by rollback.
+
+### Later (not in this spec's build)
+
+- Converter suggestions in the graph UI (from `findAdapterPath`, user-accepted).
+- An editable canvas (drag-and-drop beyond the Model map).
+- Localex or Wings support, if wanted, as its own spec.
+
+### Rollback of running graphs and data
+
+- **Who cancels:** the graph's submitter, or an admin, cancels in-flight graph runs before a revert. The flag stops new graph
+  submits first. The Ensemble Manager refuses new graph submits while the flag is off.
+- **Graph rows:** kept on rollback. They are not dropped without a separate go-ahead.
+- **Edited CKAN datasets:** kept. They are user uploads in the user's organisation. Rollback does not delete them.
+
+### UNVERIFIED items
+
+| Item | Check | Phase | Owner |
+|---|---|---|---|
+| Two model tasks plus a flow in one pipeline (arming, stall sweep, output filing) | Spike S1 | 0 | architect + implementer |
+| Engine stall rate for ~20-task pipelines | Canary (gate (a)) | 0 | implementer + tester |
+| Sibling behaviour on task failure; `can_fail` | Gate (b) | 0 | implementer |
+| Tapis-side task limit per pipeline | Gate (c) | 0 | architect |
+| How a composite model takes an input location | Gate (d) | 0 | architect |
+| Live token TTL and renewal cap | Gate (e) | 0 | implementer |
+| CKAN strong ETag readable by the adapter; Tapis checksums | Gate (g) | 0 | implementer |
+| Whether a piece or model revision always gets a new catalog id | Catalog check | 1 | implementer |
+| `_unaccepted_flow_settings` and `_fixed_flow_args` in this tree | Code check | 1 | implementer |
+| Migration column shapes for thread tables | Migration read | 1 | implementer |
+| MintThread.tsx and unifiedExecutionService.ts line numbers | Code check | 1 | implementer |
+| Whether a flow's pause can be switched off per run | Gate (f) (done: no switch) | 0 | done |
+| MODFLOW archived file name on the composite path | Catalog check | 2a | implementer |
+| Transcribe-only flow step count (used in gate (c)) | Flow read | 0 | architect |
+| Whether the sensemaking loader rejects malformed edits | Code check | 2b | implementer |
+
+## Open questions
+
+**Resolved 2026-12-03:** the user accepted every recommended default below. They are recorded under Decisions;
+the list is kept here so a reader sees what was asked. The only item still open is 2 (branch failure), which waits on
+Phase 0 gate (b). Item 5's second half (is ~40 h enough for MODFLOW-scale runs) stays a check for Phase 0 gate (e).
+
+1. **Owner.** Recommended: the thread's creator, plus thread writers who can run, plus admin for view and cancel. Confirm.
+2. **Branch failure.** Recommended: decided by Phase 0 gate (b). If siblings continue, they run; if the pipeline stops, the
+   graph stops and G recovers completed work. Not decidable until gate (b) is run.
+3. **Inputs without a fingerprint.** Recommended: always rerun (fail closed). Confirm.
+4. **Converter placement.** Recommended: a visible node the user can remove. Confirm.
+5. **Token settings as repository variables.** Recommended: yes, so a pod recreate keeps them. And about 40 h per run is
+   enough for the longest graph expected? Recommended: yes for the driving example; confirm for MODFLOW-scale runs.
+6. **Formulation: split or per-run pause option.** Recommended: split into a pre-review and post-review flow (no new
+   code path; flows stay insert-only).
+7. **Localex and Wings.** Recommended: out of scope for this spec. Confirm.
+8. **Cross-user reuse.** Recommended: off by default (E5). Confirm.
+9. **Secrets and reuse.** Secret-using nodes are never reused by default; resolved by review, pending user confirmation.
+10. **Admin.** Admin may view and cancel; may run as another user only with that user's own acceptance. Resolved by review,
+    pending user confirmation.
+
+## Decisions
+
+Dated 2026-12-03. Source of each change is named.
+
+- **User (first review):** plain models are in scope and must be included in thread graphs.
+- **User (first review):** a pause pauses only its own branch; multiple pauses supported. **Superseded the same day**
+  by the decision below.
+- **User (second review):** no pauses in graphs. Human review is "edit an output and rerun". The reason as recorded: review
+  by editing and rerunning makes a held branch unnecessary. Pauses remain inside single flows. The multi-pause phase is
+  removed.
+- **User (second review):** reuse moves to Phase 2 with plain models, because it is what makes review work. Fail-closed
+  identity rules kept.
+- **User (second review):** run shape is one Tapis Workflows pipeline per graph run, compiled by the adapter. Option B is the
+  fallback only, used if Phase 0 gates go badly. Phase 0 adds the engine canary, failure isolation, and size checks.
+- **User (second review):** who may run is "owner or admin"; owner definition open (open question 1).
+- **User (review approval, 2026-12-03):** the four reviews' revisions are applied.
+- **From review: architect (high):** plain models are a singular backbone today. A refactor or a one-model-node phase is
+  required. Spike S1 added. "No blocker" wording about the keeper for model nodes is removed.
+- **From review: architect:** authoring and runtime split. Phase 1 may hold authoring as a JSON snapshot column.
+  `graph_run_node` added in the adapter.
+- **From review: architect:** compiler namespacing, cross-flow link resolution, reused outputs as declared arguments, and a
+  parameterised size limit.
+- **From review: architect and skeptic:** completed-node reuse after failure moved into Phase 1 (G). Phase 1 trimmed to two
+  flows and one link.
+- **From review: skeptic:** the Formulation separability test added (J). Edit-and-rerun depends on it.
+- **From review: skeptic:** reuse policy per node, default always rerun for nondeterministic and secret-using nodes (F).
+- **From review: security (hard requirements):** E1 to E10 added as must-haves with negative tests. Frozen plan digest (D).
+  Cross-user reuse off by default (E5). Admin view and cancel only, unless the user accepts (E9).
+- **From review: security vs. architecture (recorded disagreement):** security prefers Option B for token blast radius;
+  architecture and this draft prefer one pipeline with the E7 safeguards. Revisit if Phase 0 shows the blast radius is
+  too wide.
+- **From review: design-review:** section order fixed; Data flow is a real section (the §7 stub removed); Non-goals added;
+  Generality and limits moved into Proposed design; Option C conditional removed; "not used in graphs" link text; one
+  UNVERIFIED table; §8 labelled a hypothesis; concrete pass criteria; rollback owners named.
+- **Proposals moved here from Decisions (not yet confirmed):** a graph is stored as nodes and links on the thread
+  (authoring) and in `graph_run_node` (runtime). Flows stay insert-only. See Open questions 1 and 4.
+
+- 2026-12-03 (user, "accept all defaults"): open questions resolved as recommended —
+  (1) a graph may be run by the thread's creator and by thread writers; admins view and cancel only;
+  (3) an input with no fingerprint is always rerun;
+  (4) a converter between mismatched variables is a visible node the user can remove;
+  (5) the run-token settings (TTL 14400 s, keeper sweep on) become repository variables; ~40 h per run is accepted
+  for the driving example and re-checked for MODFLOW-scale runs in Phase 0;
+  (6) Formulation is split into a pre-review flow and a post-review flow rather than given a per-run pause switch;
+  (7) localex and Wings are out of scope;
+  (8) cross-user reuse is off by default (E5);
+  (9) a node that uses a secret is never reused by default;
+  (10) an admin may run another user's graph only with that user's own acceptance.
+  (2) branch failure stays open until Phase 0 gate (b) reports.
+
+## User feedback / decisions
+
+- 2026-12-03, first review:
+  1. Plain models must be included.
+  2. A pause pauses only its branch; multiple pauses supported. Superseded later the same day.
+  3. Reuse only if nothing changed; define "nothing changed"; fail closed.
+  4. Run and approve rights for graphs built from others' flows: owner or admin. Owner definition open.
+- 2026-12-03, second review:
+  1. One Tapis Workflows pipeline per graph run; plain models and flows as nodes.
+  2. No pauses in graphs; edit an output and rerun; "edit this output and continue" may be offered.
+  3. Reuse moves into Phase 2 with plain models.
+  4. Option B is the fallback only.
+  5. Phase 0: engine canary, failure isolation, size.
+  6. Revised phases: 0 checks; 1 flows compiled to one pipeline; 2 plain models and reuse with edit-and-rerun.
+- 2026-12-03, review approval: the user approved applying the four reviews' revisions (architect, skeptic, security,
+  design-review).
+
+- 2026-12-03, after the reviews: the user accepted all recommended defaults for the open questions (see Decisions)
+  and asked for the spec to be committed to its branch.
+
+_Status is In Review. Implementation starts only when the user marks the spec Approved; Phase 0 checks are the first work._
