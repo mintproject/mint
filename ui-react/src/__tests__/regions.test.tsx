@@ -6,14 +6,18 @@
  * without hanging or crashing.
  */
 import { describe, it, expect, vi } from 'vitest';
-import { screen } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { renderWithProviders } from '@/test/utils/render';
+import { LIST_REGION_IMPORT_PARENTS } from '@/graphql/queries/regions';
+import { importRegions } from '@/lib/region-import-api';
 
 import { RegionsHome } from '../pages/regions/RegionsHome';
 import { RegionsManual } from '../pages/regions/RegionsManual';
 import { RegionsAdministrative } from '../pages/regions/RegionsAdministrative';
 import { RegionsHydrology } from '../pages/regions/RegionsHydrology';
 import { RegionsAgriculture } from '../pages/regions/RegionsAgriculture';
+import { RegionsEditor } from '../pages/regions/RegionsEditor';
 import {
   calculateBoundingBox,
   parseGeoJsonFeatures,
@@ -21,6 +25,11 @@ import {
   generateRegionId,
 } from '../pages/regions/regionUtils';
 import type { RegionGeometryData } from '../pages/regions/regionUtils';
+
+vi.mock('@/lib/region-import-api', () => ({
+  getRegionImportAccess: vi.fn(async () => true),
+  importRegions: vi.fn(async () => ({ count: 1, regions: [] })),
+}));
 
 // ─── Mock leaflet + react-leaflet so jsdom doesn't hang ──────────────────────
 
@@ -253,5 +262,73 @@ describe('RegionsAgriculture', () => {
       initialEntries: ['/regions/agriculture'],
     });
     expect(document.body).toBeTruthy();
+  });
+});
+
+describe('RegionsEditor add regions dialog', () => {
+  const parentsMock = {
+    request: { query: LIST_REGION_IMPORT_PARENTS },
+    result: {
+      data: {
+        region: [
+          { __typename: 'region', id: 'ethiopia', name: 'Ethiopia' },
+          { __typename: 'region', id: 'texas', name: 'Texas' },
+        ],
+      },
+    },
+  };
+  const geojsonFile = new File(
+    [
+      JSON.stringify({
+        type: 'FeatureCollection',
+        features: [
+          {
+            type: 'Feature',
+            properties: { NAME: 'Travis' },
+            geometry: { type: 'Point', coordinates: [-97.7, 30.3] },
+          },
+        ],
+      }),
+    ],
+    'regions.geojson',
+    { type: 'application/geo+json' },
+  );
+
+  async function openDialog(ui: React.ReactElement) {
+    const user = userEvent.setup();
+    renderWithProviders(ui, { apolloMocks: [parentsMock] });
+    const addButton = await screen.findByRole('button', { name: /add regions/i });
+    await waitFor(() => expect(addButton).toBeEnabled());
+    await user.click(addButton);
+    await screen.findByRole('option', { name: 'Texas' });
+    return user;
+  }
+
+  it('requires a parent region when the page does not supply one', async () => {
+    vi.mocked(importRegions).mockClear();
+    const user = await openDialog(<RegionsEditor />);
+
+    const parentSelect = screen.getByLabelText('Parent region');
+    expect(parentSelect).toHaveValue('');
+
+    await user.upload(
+      document.querySelector('input[type="file"]') as HTMLInputElement,
+      geojsonFile,
+    );
+    await user.type(await screen.findByPlaceholderText('Region name'), 'Travis');
+    expect(screen.getByRole('button', { name: /add 1 region$/i })).toBeDisabled();
+
+    await user.selectOptions(parentSelect, 'texas');
+    await user.click(screen.getByRole('button', { name: /add 1 region$/i }));
+
+    await waitFor(() => expect(importRegions).toHaveBeenCalledTimes(1));
+    const payload = vi.mocked(importRegions).mock.calls[0]![0];
+    expect(payload.parent_region_id).toBe('texas');
+    expect(payload.regions[0]!.id).toMatch(/^texas__travis__/);
+  });
+
+  it('preselects the parent region the page supplies', async () => {
+    await openDialog(<RegionsEditor regionId="ethiopia" />);
+    expect(screen.getByLabelText('Parent region')).toHaveValue('ethiopia');
   });
 });

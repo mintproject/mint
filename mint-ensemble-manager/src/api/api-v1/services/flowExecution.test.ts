@@ -214,8 +214,22 @@ describe("running a flow from a thread", () => {
         });
 
         it("shows the runner what the flow's author chose, and what the thread fills in", async () => {
+            flows.flowContext.mockResolvedValue(
+                context({
+                    parameters: [
+                        { id: "par-start", name: "start" },
+                        { id: "par-top", name: "top_n" }
+                    ]
+                })
+            );
             const plan = await service().createPlan(BODY, AUTH);
             expect(plan.flow_settings).toEqual({ defaults: { top_n: "25" }, links: [] });
+        });
+
+        it("does not list an author default the thread has its own value for", async () => {
+            const plan = await service().createPlan(BODY, AUTH);
+            // The thread's value replaces the author's at submit, so there is nothing to accept.
+            expect(plan.flow_settings).toEqual({ defaults: {}, links: [] });
             // The thread's own value for a setting, and its start date where the flow asks.
             expect(plan.parameter_values).toEqual({ top_n: "9", start: "2020-01-01" });
         });

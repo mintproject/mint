@@ -1,6 +1,20 @@
-import { describe, expect, it } from 'vitest'
+import { createSign, generateKeyPairSync } from 'node:crypto'
+
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const { mockQuery, mockMutate } = vi.hoisted(() => ({
+  mockQuery: vi.fn(),
+  mockMutate: vi.fn(),
+}))
+
+vi.mock('../hasura/client.js', () => ({
+  readClient: { query: mockQuery, mutate: mockMutate },
+  gql: (strings: TemplateStringsArray, ...values: unknown[]) =>
+    strings.reduce((text, part, index) => text + part + (values[index] ?? ''), ''),
+}))
 
 import {
+  custom_regions_import_post,
   RegionImportError,
   regionImportBodyLimit,
   validateRegionImport,
@@ -15,19 +29,19 @@ const polygon = JSON.stringify({
 describe('region import validation', () => {
   it('normalizes a valid import payload', () => {
     expect(validateRegionImport({
-      parent_region_id: 'global',
+      parent_region_id: 'texas',
       category_id: 'administrative',
-      regions: [{ id: 'global__one', name: 'One', geometries: [polygon] }],
+      regions: [{ id: 'texas__one', name: 'One', geometries: [polygon] }],
     })).toEqual({
-      parent_region_id: 'global',
+      parent_region_id: 'texas',
       category_id: 'administrative',
-      regions: [{ id: 'global__one', name: 'One', geometries: [polygon] }],
+      regions: [{ id: 'texas__one', name: 'One', geometries: [polygon] }],
     })
   })
 
   it('rejects duplicate IDs before the Hasura mutation', () => {
     expect(() => validateRegionImport({
-      parent_region_id: 'global',
+      parent_region_id: 'texas',
       category_id: 'administrative',
       regions: [
         { id: 'same', name: 'One', geometries: [polygon] },
@@ -38,7 +52,7 @@ describe('region import validation', () => {
 
   it('rejects malformed geometries', () => {
     expect(() => validateRegionImport({
-      parent_region_id: 'global',
+      parent_region_id: 'texas',
       category_id: 'administrative',
       regions: [{ id: 'bad', name: 'Bad', geometries: [{ type: 'Polygon', coordinates: [] }] }],
     })).toThrow('Geometry coordinates cannot be empty')
@@ -81,5 +95,97 @@ describe('region category validation', () => {
       name: 'Aquifer GAMs',
       citation: 42,
     })).toThrowError(new RegionImportError(400, 'citation must be a string'))
+  })
+})
+
+describe('region import write', () => {
+  const body = {
+    parent_region_id: 'global',
+    category_id: 'administrative',
+    regions: [{ id: 'global__one', name: 'One', geometries: [polygon] }],
+  }
+
+  function fakeReply() {
+    const reply = { statusCode: 0, payload: undefined as unknown, code: vi.fn(), send: vi.fn() }
+    reply.code.mockImplementation((status: number) => { reply.statusCode = status; return reply })
+    reply.send.mockImplementation((payload: unknown) => { reply.payload = payload; return reply })
+    return reply
+  }
+
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url')
+
+  function curatorToken(): string {
+    const header = encode({ alg: 'RS256', typ: 'JWT' })
+    const claims = encode({
+      iss: 'https://portals.tapis.io/v3/tokens',
+      exp: Math.floor(Date.now() / 1000) + 300,
+      'tapis/tenant_id': 'portals',
+      'tapis/username': 'curator',
+    })
+    const signer = createSign('RSA-SHA256')
+    signer.update(`${header}.${claims}`)
+    return `${header}.${claims}.${signer.sign(privateKey).toString('base64url')}`
+  }
+
+  const curatorRow = { data: { region_curator: [{ tenant_id: 'portals', username: 'curator' }] } }
+
+  async function post(): Promise<ReturnType<typeof fakeReply>> {
+    const reply = fakeReply()
+    await custom_regions_import_post(
+      { body, headers: { authorization: `Bearer ${curatorToken()}` }, log: { error: vi.fn() } },
+      reply,
+    )
+    return reply
+  }
+
+  beforeAll(() => {
+    process.env.TAPIS_JWKS_URI = 'https://keys.test/region-import'
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ result: { public_key: publicKey.export({ type: 'spki', format: 'pem' }) } })),
+    )
+  })
+
+  afterAll(() => {
+    delete process.env.TAPIS_JWKS_URI
+    vi.restoreAllMocks()
+  })
+
+  beforeEach(() => {
+    mockQuery.mockReset()
+    mockMutate.mockReset()
+    mockQuery.mockResolvedValueOnce(curatorRow)
+  })
+
+  it('rejects a parent region that does not exist without writing', async () => {
+    mockQuery.mockResolvedValueOnce({
+      data: { region_by_pk: null, region_category_by_pk: { id: 'administrative' } },
+    })
+    const reply = await post()
+    expect(reply.statusCode).toBe(400)
+    expect(reply.payload).toEqual({ error: "Parent region 'global' does not exist" })
+    expect(mockMutate).not.toHaveBeenCalled()
+  })
+
+  it('rejects a category that does not exist without writing', async () => {
+    mockQuery.mockResolvedValueOnce({
+      data: { region_by_pk: { id: 'global' }, region_category_by_pk: null },
+    })
+    const reply = await post()
+    expect(reply.statusCode).toBe(400)
+    expect(reply.payload).toEqual({ error: "Region category 'administrative' does not exist" })
+    expect(mockMutate).not.toHaveBeenCalled()
+  })
+
+  it('reports a foreign key failure as a 400', async () => {
+    mockQuery.mockResolvedValueOnce({
+      data: { region_by_pk: { id: 'global' }, region_category_by_pk: { id: 'administrative' } },
+    })
+    mockMutate.mockRejectedValue(
+      new Error('Foreign key violation. insert or update on table "region" violates foreign key constraint "region_parent_region_id_fkey"'),
+    )
+    const reply = await post()
+    expect(reply.statusCode).toBe(400)
+    expect(reply.payload).toEqual({ error: 'The parent region or category does not exist' })
   })
 })

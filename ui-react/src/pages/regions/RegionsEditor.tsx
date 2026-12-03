@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { MapContainer, TileLayer, GeoJSON as LeafletGeoJSON, useMapEvents } from 'react-leaflet';
 import L from 'leaflet';
+import { useQuery } from '@apollo/client';
 import 'leaflet/dist/leaflet.css';
 import { Plus, Download, AlertCircle } from 'lucide-react';
 
@@ -19,6 +20,7 @@ import { LoadingSpinner } from '@/components/common/LoadingSpinner';
 import { useAuth } from '@/lib/auth/useAuth';
 
 import { useListRegionsByCategoryQuery } from '@/graphql/generated/graphql';
+import { LIST_REGION_IMPORT_PARENTS } from '@/graphql/queries/regions';
 import { useListRegionCategoriesWithHierarchy } from './useRegionCategories';
 import { RegionDatasets } from './RegionDatasets';
 import { RegionModels } from './RegionModels';
@@ -119,7 +121,7 @@ interface RegionsEditorProps {
 
 /** Map + GeoJSON polygon CRUD + subcategory tabs. */
 export function RegionsEditor({
-  regionId = 'global',
+  regionId,
   regionType = 'administrative',
   mapHeight = '320px',
 }: RegionsEditorProps) {
@@ -568,7 +570,8 @@ interface SubcatItem {
 interface AddRegionsDialogProps {
   open: boolean;
   onClose: () => void;
-  parentRegionId: string;
+  /** Preselected parent region; the dialog asks for one when omitted. */
+  parentRegionId?: string;
   regionType: string;
   subcategories: SubcatItem[];
   activeCategoryId: string;
@@ -588,6 +591,11 @@ function AddRegionsDialog({
 }: AddRegionsDialogProps) {
   const { isAuthenticated } = useAuth();
   const [selectedCategoryId, setSelectedCategoryId] = useState(activeCategoryId);
+  const [selectedParentId, setSelectedParentId] = useState(parentRegionId ?? '');
+  const { data: parentData, loading: parentsLoading } = useQuery<{
+    region: Array<{ id: string; name: string }>;
+  }>(LIST_REGION_IMPORT_PARENTS, { skip: !open });
+  const parentOptions = parentData?.region ?? [];
   const [parsedFeatures, setParsedFeatures] = useState<NewRegionFromGeoJSON[]>([]);
   const [nameProperty, setNameProperty] = useState<string>('');
   const [idProperty, setIdProperty] = useState<string>('');
@@ -720,13 +728,18 @@ function AddRegionsDialog({
       return;
     }
 
+    if (!selectedParentId) {
+      setError('Please choose the parent region these regions belong to.');
+      return;
+    }
+
     const regions = selected.map((i) => {
       const feature = parsedFeatures[i]!;
       const name = names[i] ?? '';
       const sourceId = idProperty ? String(feature.featureProperties[idProperty] ?? '').trim() : '';
       const id = sourceId
-        ? `${parentRegionId}__${sourceId.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`
-        : generateRegionId(parentRegionId, name);
+        ? `${selectedParentId}__${sourceId.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`
+        : generateRegionId(selectedParentId, name);
       return {
         id,
         name: name.trim(),
@@ -737,7 +750,7 @@ function AddRegionsDialog({
     setLoading(true);
     try {
       await importRegions({
-        parent_region_id: parentRegionId,
+        parent_region_id: selectedParentId,
         category_id: selectedCategoryId,
         regions,
       });
@@ -777,6 +790,27 @@ function AddRegionsDialog({
         </DialogHeader>
 
         <div className="space-y-4">
+          {/* Parent region selector */}
+          <div>
+            <Label htmlFor="parent-region-select">Parent region</Label>
+            <select
+              id="parent-region-select"
+              className="mt-1 block w-full rounded border border-input bg-background px-3 py-2 text-sm"
+              value={selectedParentId}
+              onChange={(e) => setSelectedParentId(e.target.value)}
+              disabled={parentsLoading}
+            >
+              <option value="">
+                {parentsLoading ? 'Loading regions…' : 'Choose a parent region'}
+              </option>
+              {parentOptions.map((parent) => (
+                <option key={parent.id} value={parent.id}>
+                  {parent.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
           {/* Category selector */}
           <div>
             <Label htmlFor="category-select">Category</Label>
@@ -960,6 +994,7 @@ function AddRegionsDialog({
               !isAuthenticated ||
               !canImportRegions ||
               loading ||
+              !selectedParentId ||
               parsedFeatures.length === 0 ||
               checkedIndices.size === 0
             }
