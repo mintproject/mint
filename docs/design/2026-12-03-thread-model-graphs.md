@@ -1314,6 +1314,29 @@ Dated 2026-12-03. Source of each change is named.
   the reuse decision (a reused node sends nothing), a refusal for `sends_data` can arrive as a second round after a
   defaults, links or edits refusal; the UI avoids it by accepting nodes with `settings.sends_data` up front.
 
+- 2026-12-03, Phase 2b QA pass (read-only cross-check of the branch; six findings, all fixed before merge):
+  - **Signed edit stamps (Ensemble Manager).** `thread.graph_json` is writable by any thread writer directly, so a
+    saved `recorded_by`/`recorded_at` was not evidence of who recorded an edit, and a writer could forge a stamp in the
+    planner's name to skip acceptance. The PUT now signs each stamp (HMAC-SHA256 over
+    `thread_id|node|output|output_id|url|resource_id|recorded_by|recorded_at`, keyed by the adapter shared secret, else
+    a random per-process key) into `recorded_sig`; every read strips the signature and treats a stamp whose signature is
+    missing or wrong as recorded by nobody (foreign: the runner must accept it). Consequences: edits saved before this
+    change count as foreign until re-saved; without a configured secret every stamp goes untrusted after a restart. The
+    signature never reaches a client or the adapter.
+  - **`from_run_id` mapping (Ensemble Manager).** The UI records the unified run id (`ue_…`); the adapter needs its own
+    run id. At plan and at the PUT's check the Ensemble Manager maps a `ue_` id to the matching graph run's
+    `adapter_run_ids[0].run_id`; an id that matches no graph run of this thread is dropped; any other id passes as is.
+    The snapshot keeps the `ue_` id.
+  - **Filed node freeze (Ensemble Manager).** A filed source node's `steps` and its outputs' `edited` now refresh from
+    the adapter's view on every poll while the run is open (status, error and filing untouched), so the edit step and
+    the fetched `sha256` appear; a failed `edit:<output>` step is named in the run's `error_message`.
+  - **Edit fingerprint (adapter).** Only a 64-hex sha256 catalog `hash` counts as a fingerprint (lower-cased); an ETag
+    or any other hash leaves the edit unfingerprinted, so its readers always run and `expected_sha256` is never a
+    non-sha256 value. The PR body's "strong ETag" wording is superseded.
+  - **UI gates.** The edit button was gated on write rights for the run, not the thread; it now takes `canWrite`. A model
+    node with `sends_data` or foreign edits but no settings was skipped by the acceptance dialog; `hasSettings` now
+    checks those first.
+
 ## User feedback / decisions
 
 - 2026-12-03, first review:

@@ -42,8 +42,9 @@ export default function (service: GraphRoutes) {
      *     summary: Get the thread's graph of models.
      *     description: >
      *       The saved graph as `{graph: {nodes, links, edits, updated_by, updated_at} | null}`.
-     *       Each edit carries the server's stamps `recorded_by` and `recorded_at`; a graph saved before
-     *       edits existed answers `edits: []`. The caller must be able to read the thread.
+     *       Each edit carries the server's stamps `recorded_by` and `recorded_at`, which are left out of an
+     *       edit whose stamp the server did not sign (a stamp written any other way names no recorder); a graph
+     *       saved before edits existed answers `edits: []`. The caller must be able to read the thread.
      *     operationId: getThreadGraph
      *     tags: [Threads]
      *     security:
@@ -106,6 +107,8 @@ export default function (service: GraphRoutes) {
      *       more than 8 edits, or two for one (node, output) is 422 GRAPH_EDIT_INVALID. The server stamps
      *       `recorded_by` and `recorded_at` on a new edit, or one whose node, output, output_id, url or
      *       resource_id changed; an unchanged edit keeps its saved stamps, and stamps in the request are ignored.
+     *       The stamps are signed (HMAC with the server's key) when saved; the signature is stored with the
+     *       graph and never returned, and a stamp whose signature is missing or wrong counts as recorded by nobody.
      *       The body is at most 64 KB (413 GRAPH_TOO_LARGE). `base_updated_at` (the `updated_at` of the graph the
      *       client loaded) makes the save answer 409 GRAPH_STALE, with `details.updated_at` and `updated_by`, when
      *       the saved graph is newer. The adapter's own checks of edits (GRAPH_EDIT_*) come back as it
@@ -174,7 +177,7 @@ export default function (service: GraphRoutes) {
      *                     url: { type: string }
      *                     dataset_id: { type: string }
      *                     resource_id: { type: string }
-     *                     from_run_id: { type: string, description: The graph run the output was seen in; a hint only. }
+     *                     from_run_id: { type: string, description: The graph run the output was seen in (a `ue_` run id of this thread); a hint only. }
      *                     recorded_by: { type: string, readOnly: true, description: Set by the server. }
      *                     recorded_at: { type: string, readOnly: true, description: Set by the server. }
      *               base_updated_at: { type: string, description: The `updated_at` of the graph the client loaded. }
@@ -238,8 +241,10 @@ export default function (service: GraphRoutes) {
      *       `{plan_id, plan_hash, adapter_plan_id, graph_digest, nodes: [{key, model_id, kind, name, reuse?, settings: {defaults, links, sends_data, edits}}],
      *       edits, sends_data, parameters, parameter_values, required_secrets, secrets_ready, sends_data_to, steps}`. Each node's
      *       `settings.defaults` are the flow author's settings the runner must accept before running. The saved
-     *       `edits` (with `recorded_by`/`recorded_at`), each node's `reuse_policy` and the setting links are sent to the
-     *       adapter. `edits` is the adapter's view of each: `{node, output, output_id, url, dataset_id, resource_id,
+     *       `edits` (with `recorded_by`/`recorded_at`, only where signed by this server: otherwise the edit has no recorder and
+     *       counts as another user's), each node's `reuse_policy` and the setting links are sent to the
+     *       adapter. An edit's `from_run_id` goes as the adapter's own run id for that graph run of this thread,
+     *       or not at all. `edits` is the adapter's view of each: `{node, output, output_id, url, dataset_id, resource_id,
      *       recorded_by, recorded_at, check, fingerprint_known, stale?, original?: {run_id, location}}`. `sends_data` is
      *       the adapter's `[{node, service, what, step}]`. A node's `reuse` is `{policy, default, reasons}`: the policy
      *       in force, the default, and what the default came from (`secret`, ...). `settings.sends_data` lists what the
@@ -412,6 +417,8 @@ export default function (service: GraphRoutes) {
      *       `reason` is `identical` or `policy` and `age_seconds` is the earlier result's age when the node was first seen reused. A plain model node has `kind` "model" and the adapter's `job` `{uuid, verified, health}`. Answers `{run, nodes: [{key, model_id, kind, execution_id, status, steps, outputs, job?, reused_from?}]}`.
      *       An output the user replaced has `edited` `{recorded_by, recorded_at, dataset_id, resource_id, url, sha256?}` on its entry in `outputs`.
      *       A node's `steps` include the adapter's `edit:<output>` step (`{step: "edit:<output>", task_id, status, message}`) when an edit feeds from the node.
+     *       While the run is open a node's `steps` and its outputs' `edited` follow the adapter after the node is filed
+     *       (the edit step runs after it); a failed edit step's message is part of the failed run's `error_message`.
      *     operationId: getThreadGraphRun
      *     tags: [Threads]
      *     security:

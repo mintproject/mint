@@ -261,10 +261,10 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 def edit_fingerprint(url: str, token: str | None) -> dict[str, Any]:
     """What can be said of an edited file at ``url``, read with ``token``: ``{"status", "fingerprint",
     "sha256"}``. ``status`` is ``unreadable`` when the catalog answers 401, 403 or 404 (no more is
-    said of why), else ``readable``. The ``fingerprint`` is set only for a content ``hash`` the catalog
-    records for the resource, or a strong ETag: a modification time or a weak ETag does not vouch for
-    the bytes, so such a file is readable and unfingerprinted. ``sha256`` is the hash when it is a
-    sha256 (what the edit task then holds the fetched file to)."""
+    said of why), else ``readable``. The ``fingerprint`` is set only for a sha256 content ``hash`` the
+    catalog records for the resource, which the edit task then holds the fetched file to (``sha256``):
+    any other hash, an ETag or a modification time cannot be checked against the bytes at fetch time,
+    so such a file is readable and unfingerprinted (its readers always run)."""
     host = _catalog_host()
     unknown = {"status": EDIT_READABLE, "fingerprint": None, "sha256": None}
     try:
@@ -285,18 +285,15 @@ def edit_fingerprint(url: str, token: str | None) -> dict[str, Any]:
             if response.status_code in (401, 403, 404):
                 return refused
             meta = (response.json().get("result") or {}) if response.status_code == 200 else {}
-            recorded = str(meta.get("hash") or "").strip()
-            if meta.get("id") == found.group(1) and recorded:
-                return {"status": EDIT_READABLE, "sha256": recorded.lower() if _SHA256.match(recorded.lower()) else None,
-                        "fingerprint": "ckan:" + json.dumps({key: meta.get(key) for key in ("id", "size", "hash")},
-                                                            sort_keys=True, separators=(",", ":"))}
+            recorded = str(meta.get("hash") or "").strip().lower()
+            if meta.get("id") == found.group(1) and _SHA256.match(recorded):
+                return {"status": EDIT_READABLE, "sha256": recorded,
+                        "fingerprint": "ckan:" + json.dumps({"id": meta.get("id"), "size": meta.get("size"),
+                                                             "hash": recorded}, sort_keys=True, separators=(",", ":"))}
         head = httpx.head(url, headers=_headers(token), timeout=timeout, follow_redirects=False)
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, AttributeError):
         return unknown
-    if head.status_code in (401, 403, 404):
-        return refused
-    etag = head.headers.get("ETag") if head.status_code == 200 else None
-    return {**unknown, "fingerprint": f"etag:{etag}"} if etag and not etag.startswith("W/") else unknown
+    return refused if head.status_code in (401, 403, 404) else unknown
 
 
 def stat_location(token: str | None, location: str) -> list[dict[str, Any]] | None:

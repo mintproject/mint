@@ -371,7 +371,7 @@ def test_a_refused_or_missing_resource_is_unreadable(monkeypatch, status):
     assert graph_reuse.edit_fingerprint(URL, "tok") == UNREADABLE
 
 
-def test_only_a_content_hash_or_a_strong_etag_is_a_fingerprint(monkeypatch):
+def test_only_a_sha256_content_hash_is_a_fingerprint(monkeypatch):
     global URL
     shown = URL
     URL = f"https://{CATALOG}/dataset/ds-1/resource/res-0001-abcd/download/draft.json"  # the catalog's ids are long
@@ -391,13 +391,17 @@ def _only_a_content_hash_or_a_strong_etag(monkeypatch):
     only_time = {"result": {"id": "res-0001-abcd", "hash": "", "last_modified": "2026-12-03T10:00:00"}}
     stub_catalog(monkeypatch, show=FakeResponse(200, only_time), head=FakeResponse(200, headers={"ETag": 'W/"1"'}))
     assert graph_reuse.edit_fingerprint(URL, "tok") == {"status": "readable", "fingerprint": None, "sha256": None}
+    # a strong ETag does not vouch for the bytes either: the edit task cannot check the file against it
     stub_catalog(monkeypatch, show=FakeResponse(200, only_time), head=FakeResponse(200, headers={"ETag": '"abc"'}))
-    assert graph_reuse.edit_fingerprint(URL, "tok") == {"status": "readable", "fingerprint": 'etag:"abc"', "sha256": None}
-    # a hash that is not a sha256 is a fingerprint, but not one the edit task can hold the file to
+    assert graph_reuse.edit_fingerprint(URL, "tok") == {"status": "readable", "fingerprint": None, "sha256": None}
+    # nor does a hash that is not a sha256 (a user-settable catalog field the fetch cannot verify)
     odd = {"result": {"id": "res-0001-abcd", "hash": "md5-1234"}}
     stub_catalog(monkeypatch, show=FakeResponse(200, odd), head=FakeResponse(200))
-    assert graph_reuse.edit_fingerprint(URL, "tok")["sha256"] is None
-    assert graph_reuse.edit_fingerprint(URL, "tok")["fingerprint"].startswith("ckan:")
+    assert graph_reuse.edit_fingerprint(URL, "tok") == {"status": "readable", "fingerprint": None, "sha256": None}
+    # an upper-case sha256 is taken, lower-cased
+    upper = {"result": {"id": "res-0001-abcd", "hash": HASH.upper(), "size": 14}}
+    stub_catalog(monkeypatch, show=FakeResponse(200, upper), head=FakeResponse(200))
+    assert graph_reuse.edit_fingerprint(URL, "tok")["sha256"] == HASH
 
 
 def test_a_slow_fingerprint_is_unknown_not_a_refusal(ew, monkeypatch):

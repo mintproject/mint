@@ -61,12 +61,14 @@ interface GraphViewNode {
 
 /** Whether the node has anything the runner must accept: settings, outside sends, others' edits. */
 function hasSettings(node: ThreadGraphPlanNode): boolean {
-  if (node.kind === 'model') return false;
+  const outside =
+    (node.settings?.sends_data ?? []).length > 0 || (node.settings?.edits ?? []).length > 0;
+  // A model node has no defaults or links, but can still carry a foreign edit or an outside send.
+  if (node.kind === 'model') return outside;
   return (
     Object.keys(node.settings?.defaults ?? {}).length > 0 ||
     (node.settings?.links ?? []).length > 0 ||
-    (node.settings?.sends_data ?? []).length > 0 ||
-    (node.settings?.edits ?? []).length > 0
+    outside
   );
 }
 

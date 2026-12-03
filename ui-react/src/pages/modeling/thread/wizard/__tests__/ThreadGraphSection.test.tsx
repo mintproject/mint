@@ -593,6 +593,43 @@ describe('ThreadGraphSection: edits, setting links and reuse (Phase 2b)', () => 
     expect(screen.getByRole('button', { name: 'Accept and run' })).toBeDisabled();
   });
 
+  it('asks about a model node that carries a foreign edit and accepts it by key', async () => {
+    serveGraph(editGraph);
+    const submitted = vi.fn();
+    server.use(
+      http.post(`${GRAPH_URL}/plan`, () =>
+        HttpResponse.json({
+          ...plan,
+          nodes: [
+            {
+              key: '1',
+              kind: 'model',
+              model_id: 'modelA',
+              name: 'Model A',
+              settings: { edits: [{ node: '1', output: 0, recorded_by: 'alice' }] },
+            },
+          ],
+        }),
+      ),
+      http.post(`${GRAPH_URL}/submit`, async ({ request }) => {
+        submitted(await request.json());
+        return HttpResponse.json({ run_id: 'ue_graph1', status: 'running' });
+      }),
+      http.get(`${GRAPH_URL}/runs/ue_graph1`, () =>
+        HttpResponse.json({ run: { run_id: 'ue_graph1', status: 'running' }, nodes: [] }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderSection();
+    await user.click(await screen.findByTestId('run-graph'));
+    expect(await screen.findByTestId('flow-settings-edits')).toHaveTextContent('recorded by alice');
+    await user.click(screen.getByLabelText(/accept/i));
+    await user.click(screen.getByRole('button', { name: 'Accept and run' }));
+    await waitFor(() =>
+      expect(submitted).toHaveBeenCalledWith(expect.objectContaining({ accepted_nodes: ['1'] })),
+    );
+  });
+
   it.each([
     ['GRAPH_EDIT_CHANGED', 409, 'The edited file changed'],
     ['GRAPH_STALE', 409, 'The graph changed; reload'],

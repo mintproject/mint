@@ -12,11 +12,22 @@ import {
     planGraph,
     reconcileGraph,
     saveGraph,
+    signStamp,
     submitGraph
 } from "./graphExecution";
 import { UnifiedExecutionRecord, UnifiedExecutionStore } from "./unifiedExecutionStore";
 
+// No shared secret is configured here: stamps are signed with the process's own random key.
+jest.mock("@/classes/mint/mint-functions", () => ({
+    getConfiguration: jest.fn().mockReturnValue({})
+}));
+
 const AUTH = "Bearer user-token";
+const withoutRun = <T extends { from_run_id?: string }>(edit: T) => {
+    const rest = { ...edit };
+    delete rest.from_run_id;
+    return rest;
+};
 const THREAD = "thread-1";
 const NODES = [
     { key: "a", model_id: "cfg-ingest" },
@@ -1522,9 +1533,14 @@ describe("a thread's graph of flows", () => {
                 expect(init.body.nodes[1]).not.toHaveProperty("reuse_policy");
                 // A linked setting is no dataset: the input stays bound.
                 expect(init.body.nodes[1].inputs).toEqual({ "in-text": "do-2" });
-                expect(init.body.edits).toEqual(graph.edits);
+                // The adapter gets no signature, and no run id it does not know (none is recorded here).
+                expect(init.body.edits).toEqual(graph.edits!.map((edit) => withoutRun(edit)));
                 expect(graph.nodes[0]).toMatchObject({ reuse_policy: "always_rerun" });
-                expect(saved).toEqual(graph);
+                // The saved copy is signed; the answer is not.
+                expect(saved).toEqual({
+                    ...graph,
+                    edits: [{ ...graph.edits![0], recorded_sig: expect.any(String) }]
+                });
             });
 
             it("stamps a new edit from the caller and ignores the client's stamps", async () => {
@@ -1619,8 +1635,21 @@ describe("a thread's graph of flows", () => {
                     recorded_by: "alice",
                     recorded_at: "2026-12-03T00:00:00Z"
                 };
-                saved = { ...saved, edits: [stamped] };
+                const sig = signStamp(THREAD, stamped);
+                saved = { ...saved, edits: [{ ...stamped, recorded_sig: sig }] };
+                // The signature checks the stamp and is never shown.
                 expect((await getGraph(deps, THREAD, AUTH)).graph?.edits).toEqual([stamped]);
+                // A stamp with no signature, or one that does not verify, is shown as no recorder.
+                const bare: Record<string, unknown> = { ...stamped };
+                delete bare.recorded_by;
+                delete bare.recorded_at;
+                saved = { ...saved, edits: [stamped] };
+                expect((await getGraph(deps, THREAD, AUTH)).graph?.edits).toEqual([bare]);
+                saved = {
+                    ...saved,
+                    edits: [{ ...stamped, recorded_by: "bob", recorded_sig: sig }]
+                };
+                expect((await getGraph(deps, THREAD, AUTH)).graph?.edits).toEqual([bare]);
                 saved = null;
                 expect((await getGraph(deps, THREAD, AUTH)).graph).toBeNull();
             });
@@ -1628,6 +1657,9 @@ describe("a thread's graph of flows", () => {
 
         describe("planning, submitting and following", () => {
             const STAMPED = { ...EDIT, recorded_by: "bob", recorded_at: "2026-12-03T00:00:00Z" };
+            const SIGNED = { ...STAMPED, recorded_sig: signStamp(THREAD, STAMPED) };
+            // What the adapter is sent: no signature, and the unified run id is not one it knows.
+            const SENT = withoutRun(STAMPED);
             const ADAPTER_EDIT = {
                 node: "a",
                 output: 0,
@@ -1646,7 +1678,7 @@ describe("a thread's graph of flows", () => {
             const snapshot = (over: Partial<GraphSnapshot> = {}): GraphSnapshot => ({
                 nodes: [{ ...NODES[0], reuse_policy: "always_rerun" }, NODES[1]],
                 links: [LINKS[0], SETTING_LINK],
-                edits: [STAMPED],
+                edits: [SIGNED],
                 updated_by: "alice",
                 updated_at: "now",
                 ...over
@@ -1692,10 +1724,107 @@ describe("a thread's graph of flows", () => {
             it("sends edits with their stamps, reuse policies and setting links to the adapter", async () => {
                 await planGraph(deps, THREAD, AUTH);
                 const [, init] = calls("/plans/graph")[0];
-                expect(init.body.edits).toEqual([STAMPED]);
+                expect(init.body.edits).toEqual([SENT]);
                 expect(init.body.links).toEqual([LINKS[0], SETTING_LINK]);
                 expect(init.body.nodes[0].reuse_policy).toBe("always_rerun");
                 expect(init.body.nodes[1]).not.toHaveProperty("reuse_policy");
+            });
+
+            describe("who recorded an edit", () => {
+                // The adapter echoes the edits it was sent, as it would with the recorder absent.
+                beforeEach(() => {
+                    adapterRequest.mockImplementation(
+                        async (path: string, init: { body: { edits: unknown } }) => {
+                            if (path === "/data-objects") return { id: "do" };
+                            if (path === "/plans/graph") {
+                                return adapterPlan({ edits: init.body.edits, sends_data: [] });
+                            }
+                            throw new Error(`unexpected adapter call ${path}`);
+                        }
+                    );
+                });
+
+                it.each([
+                    ["no signature", STAMPED],
+                    ["an invalid signature", { ...STAMPED, recorded_sig: "ab12" }],
+                    [
+                        "a signature of other stamps",
+                        { ...STAMPED, recorded_by: "alice", recorded_sig: SIGNED.recorded_sig }
+                    ]
+                ])("plans an edit with %s as foreign", async (_name, edit) => {
+                    saved = snapshot({ edits: [edit] });
+                    const planned = await planGraph(deps, THREAD, AUTH);
+                    const sent = calls("/plans/graph")[0][1].body.edits[0];
+                    expect(sent).not.toHaveProperty("recorded_by");
+                    expect(sent).not.toHaveProperty("recorded_at");
+                    expect(sent).not.toHaveProperty("recorded_sig");
+                    expect(planned.nodes[0].settings.edits).toHaveLength(1);
+                    expect(planned.nodes[0].settings.edits[0].recorded_by).toBeUndefined();
+                });
+
+                it("keeps a signed stamp, without the signature", async () => {
+                    const planned = await planGraph(deps, THREAD, AUTH);
+                    expect(calls("/plans/graph")[0][1].body.edits).toEqual([SENT]);
+                    expect(planned.edits).toEqual([SENT]);
+                    expect(planned.nodes[0].settings.edits).toEqual([
+                        { node: "a", output: 0, recorded_by: "bob" }
+                    ]);
+                });
+
+                it("takes a signed stamp of the planner as their own edit", async () => {
+                    const own = { ...STAMPED, recorded_by: "alice" };
+                    saved = snapshot({
+                        edits: [{ ...own, recorded_sig: signStamp(THREAD, own) }]
+                    });
+                    const planned = await planGraph(deps, THREAD, AUTH);
+                    expect(planned.nodes[0].settings.edits).toEqual([]);
+                });
+
+                it("survives an unchanged PUT, signed and not shown", async () => {
+                    saved = null;
+                    const first = (await put({ edits: [EDIT] })).graph;
+                    const written = saved!.edits![0];
+                    expect(written.recorded_sig).toBe(signStamp(THREAD, written));
+                    expect(first.edits![0]).not.toHaveProperty("recorded_sig");
+                    const again = (await put({ edits: [EDIT] })).graph;
+                    expect(saved!.edits![0]).toEqual(written);
+                    expect(again.edits![0].recorded_by).toBe("alice");
+                });
+            });
+
+            describe("from_run_id", () => {
+                const insertRun = (thread: string, adapterRunId: string) =>
+                    deps.store.insert({
+                        plan_id: `plan-${thread}`,
+                        thread_id: thread,
+                        model_id: "graph",
+                        execution_engine: "tapis",
+                        status: "adapter_running",
+                        idempotency_key: "k",
+                        plan_hash: "h",
+                        adapter_steps: [],
+                        adapter_run_ids: [{ run_id: adapterRunId, status: "running" }],
+                        parameter_values: {}
+                    });
+                const sentFrom = async (from_run_id: string) => {
+                    saved = snapshot({ edits: [{ ...SIGNED, from_run_id }] });
+                    await planGraph(deps, THREAD, AUTH);
+                    return calls("/plans/graph")[0][1].body.edits[0];
+                };
+
+                it("maps a unified run id of this thread to the adapter's run id", async () => {
+                    const run = await insertRun(THREAD, "adapter-uuid");
+                    expect((await sentFrom(`ue_${run.id}`)).from_run_id).toBe("adapter-uuid");
+                });
+
+                it("drops the id of another thread's run, or of none", async () => {
+                    const other = await insertRun("other-thread", "adapter-other");
+                    expect(await sentFrom(`ue_${other.id}`)).not.toHaveProperty("from_run_id");
+                });
+
+                it("keeps an id that is already the adapter's", async () => {
+                    expect((await sentFrom("adapter-uuid-2")).from_run_id).toBe("adapter-uuid-2");
+                });
             });
 
             it("sends no edits key when there are none", async () => {
@@ -1959,6 +2088,93 @@ describe("a thread's graph of flows", () => {
                         stage_id: "a-step-edit:0",
                         status: "completed"
                     });
+                });
+
+                it("follows a filed node's edit step: it fails, and the run says why", async () => {
+                    const record = await running();
+                    const view = (aStep: Record<string, unknown>, bStatus: string) => ({
+                        status: "running",
+                        graph: {
+                            nodes: [
+                                {
+                                    key: "a",
+                                    status: "reused",
+                                    reused_from: {
+                                        run_id: "r",
+                                        node_key: "a",
+                                        completed_at: "t"
+                                    },
+                                    steps: [aStep],
+                                    outputs: [{ output_id: "out-a", location: location("a") }]
+                                },
+                                { key: "b", status: bStatus, steps: [], outputs: [] }
+                            ]
+                        }
+                    });
+                    adapterRequest.mockImplementationOnce(async () =>
+                        view(
+                            { step: "edit:0", task_id: "t1", status: "pending", message: "" },
+                            "pending"
+                        )
+                    );
+                    const first = await reconcileGraph(deps, record, AUTH);
+                    expect(graphRunNodes(first)[0].steps).toEqual([
+                        { step: "edit:0", task_id: "t1", status: "pending", message: "" }
+                    ]);
+                    expect(finishFlowExecution).toHaveBeenCalledTimes(1);
+
+                    const refusal = "the edited copy was refused: not a lexicon";
+                    adapterRequest.mockImplementationOnce(async () =>
+                        view(
+                            { step: "edit:0", task_id: "t1", status: "failed", message: refusal },
+                            "skipped"
+                        )
+                    );
+                    const second = await reconcileGraph(deps, first, AUTH);
+                    expect(graphRunNodes(second)[0].steps).toEqual([
+                        { step: "edit:0", task_id: "t1", status: "failed", message: refusal }
+                    ]);
+                    // The node is not filed twice.
+                    expect(finishFlowExecution).toHaveBeenCalledTimes(2);
+                    expect(second.status).toBe("failed");
+                    expect(second.error_message).toContain(`a: edit:0: ${refusal}`);
+                    expect(second.error_message).toContain("b: upstream node failed");
+                });
+
+                it("fills a filed node's edited sha256 on a later poll", async () => {
+                    const record = await running();
+                    const poll = (edited?: Record<string, string>) => async () => ({
+                        status: "running",
+                        graph: {
+                            nodes: [
+                                {
+                                    key: "a",
+                                    status: "completed",
+                                    outputs: [
+                                        {
+                                            output_id: "out-a",
+                                            location: location("a"),
+                                            ...(edited ? { edited } : {})
+                                        }
+                                    ]
+                                },
+                                { key: "b", status: "running", steps: [], outputs: [] }
+                            ]
+                        }
+                    });
+                    adapterRequest.mockImplementationOnce(poll({ recorded_by: "bob" }));
+                    const first = await reconcileGraph(deps, record, AUTH);
+                    adapterRequest.mockImplementationOnce(
+                        poll({ recorded_by: "bob", sha256: "ab12" })
+                    );
+                    const second = await reconcileGraph(deps, first, AUTH);
+                    expect(graphRunNodes(second)[0].outputs).toEqual([
+                        {
+                            output_id: "out-a",
+                            location: location("a"),
+                            edited: { recorded_by: "bob", sha256: "ab12" }
+                        }
+                    ]);
                 });
 
                 it("leaves reason and age out when the adapter gives none", async () => {

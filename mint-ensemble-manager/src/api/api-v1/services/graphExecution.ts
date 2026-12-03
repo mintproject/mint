@@ -16,7 +16,9 @@
  * node with its key, thread model, execution id, declared outputs and last seen
  * status, steps and outputs. No column is added.
  */
+import { createHmac, randomBytes, timingSafeEqual } from "crypto";
 import { NotFoundError, UnifiedExecutionError } from "@/classes/common/errors";
+import { adapterInternalSecret } from "./adapterConfig";
 import {
     ageMs,
     bindFlowInputs,
@@ -86,6 +88,8 @@ export interface GraphEdit {
     from_run_id?: string;
     recorded_by?: string;
     recorded_at?: string;
+    /** HMAC of the edit and its stamps (see `signStamp`). Never sent to a client or the adapter. */
+    recorded_sig?: string;
 }
 
 /** What `thread.graph_json` holds. */
@@ -326,8 +330,96 @@ function readEdit(raw: unknown, keys: Set<string>): GraphEdit {
         resource_id: edit.resource_id as string,
         ...(edit.from_run_id === undefined ? {} : { from_run_id: edit.from_run_id as string }),
         ...(typeof edit.recorded_by === "string" ? { recorded_by: edit.recorded_by } : {}),
-        ...(typeof edit.recorded_at === "string" ? { recorded_at: edit.recorded_at } : {})
+        ...(typeof edit.recorded_at === "string" ? { recorded_at: edit.recorded_at } : {}),
+        ...(typeof edit.recorded_sig === "string" ? { recorded_sig: edit.recorded_sig } : {})
     };
+}
+
+/**
+ * The key stamps are signed with: the adapter shared secret, else a random key made once
+ * per process, so a stamp is never trusted without a key only the server holds.
+ */
+let processKey: Buffer | undefined;
+function stampKey(): string | Buffer {
+    return adapterInternalSecret() || (processKey ??= randomBytes(32));
+}
+
+/**
+ * The signature of an edit's stamp: HMAC-SHA256, hex, over
+ * `thread_id|node|output|output_id|url|resource_id|recorded_by|recorded_at`.
+ * `thread.graph_json` is writable by a thread's writers directly, so a stamp without a
+ * valid signature is not evidence of who recorded the edit.
+ */
+export function signStamp(threadId: string, edit: GraphEdit): string {
+    const input = [
+        threadId,
+        edit.node,
+        edit.output,
+        edit.output_id,
+        edit.url,
+        edit.resource_id,
+        edit.recorded_by,
+        edit.recorded_at
+    ].join("|");
+    return createHmac("sha256", stampKey()).update(input).digest("hex");
+}
+
+/**
+ * The saved edits as they may be trusted and shown: `recorded_sig` is removed, and
+ * `recorded_by`/`recorded_at` too when the signature is missing or does not verify (the
+ * edit then has no recorder: foreign, so the runner must accept it).
+ */
+function trustedEdits(threadId: string, edits: GraphEdit[]): GraphEdit[] {
+    return edits.map((edit) => {
+        const { recorded_sig: sig, ...rest } = edit;
+        const expected = isString(sig) ? Buffer.from(signStamp(threadId, edit), "hex") : null;
+        const given = isString(sig) ? Buffer.from(sig, "hex") : null;
+        const valid =
+            isString(edit.recorded_by) &&
+            isString(edit.recorded_at) &&
+            expected !== null &&
+            given !== null &&
+            expected.length === given.length &&
+            timingSafeEqual(expected, given);
+        if (valid) return rest;
+        delete rest.recorded_by;
+        delete rest.recorded_at;
+        return rest;
+    });
+}
+
+/**
+ * The edits as the adapter is told them: a `from_run_id` that is a unified run id (`ue_...`)
+ * becomes the adapter run id of that run, which the adapter looks up; one that is not a
+ * graph run of this thread is dropped; any other id is passed as it is.
+ */
+async function adapterEdits(
+    deps: GraphDeps,
+    threadId: string,
+    edits: GraphEdit[]
+): Promise<GraphEdit[]> {
+    let runs: UnifiedExecutionRecord[] | undefined;
+    const out: GraphEdit[] = [];
+    for (const edit of edits) {
+        const from = edit.from_run_id;
+        const rest: GraphEdit = { ...edit };
+        delete rest.from_run_id;
+        delete rest.recorded_sig;
+        if (!isString(from)) {
+            out.push(rest);
+            continue;
+        }
+        if (!from.startsWith("ue_")) {
+            out.push({ ...rest, from_run_id: from });
+            continue;
+        }
+        runs ??= await deps.store.listByThread(threadId, GRAPH_MODEL_ID);
+        const run = runs.find((candidate) => deps.parentRunId(candidate.id) === from);
+        const adapterRun = (run?.adapter_run_ids as { run_id?: unknown }[] | undefined)?.[0]
+            ?.run_id;
+        out.push(isString(adapterRun) ? { ...rest, from_run_id: adapterRun } : rest);
+    }
+    return out;
 }
 
 /**
@@ -435,12 +527,18 @@ export function readGraphBody(body: unknown): {
  * snapshot (same node, output, output id, file) keeps its saved stamps; a new or changed one
  * is stamped from the caller. Whatever stamps the client sent are ignored.
  */
-function stampEdits(edits: GraphEdit[], previous: GraphEdit[], caller: string): GraphEdit[] {
+function stampEdits(
+    threadId: string,
+    edits: GraphEdit[],
+    previous: GraphEdit[],
+    caller: string
+): GraphEdit[] {
     const now = new Date().toISOString();
     return edits.map((edit) => {
         const bare: GraphEdit = { ...edit };
         delete bare.recorded_by;
         delete bare.recorded_at;
+        delete bare.recorded_sig;
         const before = previous.find(
             (other) => other.node === edit.node && other.output === edit.output
         );
@@ -451,11 +549,12 @@ function stampEdits(edits: GraphEdit[], previous: GraphEdit[], caller: string): 
             before.resource_id === edit.resource_id &&
             isString(before.recorded_by) &&
             isString(before.recorded_at);
-        return {
+        const stamped: GraphEdit = {
             ...bare,
             recorded_by: unchanged ? (before.recorded_by as string) : caller,
             recorded_at: unchanged ? (before.recorded_at as string) : now
         };
+        return { ...stamped, recorded_sig: signStamp(threadId, stamped) };
     });
 }
 
@@ -686,7 +785,12 @@ export async function getGraph(
         threadId,
         requireAuthorization(authorization, "read a graph")
     );
-    return { graph: graph && { ...graph, edits: Array.isArray(graph.edits) ? graph.edits : [] } };
+    return {
+        graph: graph && {
+            ...graph,
+            edits: Array.isArray(graph.edits) ? trustedEdits(threadId, graph.edits) : []
+        }
+    };
 }
 
 /**
@@ -732,7 +836,12 @@ export async function saveGraph(
             { updated_at: previous.updated_at, updated_by: previous.updated_by }
         );
     }
-    const edits = stampEdits(sent, Array.isArray(previous?.edits) ? previous.edits : [], caller);
+    const edits = stampEdits(
+        threadId,
+        sent,
+        Array.isArray(previous?.edits) ? trustedEdits(threadId, previous.edits) : [],
+        caller
+    );
     const bound = await bindNodes(deps, read, links, token, true);
     await deps.adapterRequest(
         "/plans/graph",
@@ -744,7 +853,7 @@ export async function saveGraph(
                 check_only: true,
                 nodes: bound.map((entry) => entry.request),
                 links,
-                ...(edits.length ? { edits } : {})
+                ...(edits.length ? { edits: await adapterEdits(deps, threadId, edits) } : {})
             }
         },
         token
@@ -757,7 +866,7 @@ export async function saveGraph(
         updated_at: new Date().toISOString()
     };
     await deps.graphs.write(threadId, snapshot, token);
-    return { graph: snapshot };
+    return { graph: { ...snapshot, edits: trustedEdits(threadId, edits) } };
 }
 
 /** The names of a node's settings in the merged plan: the adapter's list, else the prefix. */
@@ -1003,7 +1112,9 @@ export async function planGraph(
         throw problem(404, "this thread has no graph; save one first", "GRAPH_NOT_FOUND");
     }
     // A thread writer can write the column directly: check its shape as a PUT does.
-    const { nodes: savedNodes, links: savedLinks, edits: savedEdits } = readGraphBody(saved);
+    const { nodes: savedNodes, links: savedLinks, edits: shapedEdits } = readGraphBody(saved);
+    // Only a stamp the server signed names who recorded an edit.
+    const savedEdits = trustedEdits(threadId, shapedEdits);
     const read = await readNodes(deps, threadId, savedNodes, token, "read");
     const modelNode = checkModelNode(read, savedLinks);
     const bound = await bindNodes(deps, read, savedLinks, token, false);
@@ -1016,7 +1127,9 @@ export async function planGraph(
                 thread_id: threadId,
                 nodes: bound.map((entry) => entry.request),
                 links: savedLinks,
-                ...(savedEdits.length ? { edits: savedEdits } : {})
+                ...(savedEdits.length
+                    ? { edits: await adapterEdits(deps, threadId, savedEdits) }
+                    : {})
             }
         },
         token
@@ -1719,11 +1832,11 @@ export async function reconcileGraph(
 
     const nodes: GraphRunNode[] = [];
     for (const node of handoff.graph.nodes) {
+        const seen = viewed.find((item) => item.key === node.key);
         if (node.filed) {
-            nodes.push(node);
+            nodes.push(seen ? refreshedFiled(node, seen) : node);
             continue;
         }
-        const seen = viewed.find((item) => item.key === node.key);
         let next: GraphRunNode = node;
         if (seen) {
             next = {
@@ -1790,9 +1903,10 @@ export async function reconcileGraph(
         if (failed.length) {
             next.failure_code = "GRAPH_NODE_FAILED";
             next.error_message =
-                failed
-                    .map((node) => `${node.key}: ${node.error_message || node.status}`)
-                    .join("; ") || "a node of the graph failed";
+                [
+                    ...failed.map((node) => `${node.key}: ${node.error_message || node.status}`),
+                    ...failedEditSteps(nodes)
+                ].join("; ") || "a node of the graph failed";
         } else {
             const reused = nodes.filter((node) => node.reused_from);
             next.model_result = {
@@ -1811,6 +1925,41 @@ export async function reconcileGraph(
     }
     const updated = await deps.store.update(record.id, next);
     return updated || { ...record, ...next };
+}
+
+/**
+ * A filed node still has things to say while the run is open: the edit steps that feed from
+ * it run after it is done, and the copy they check gains its `sha256`. Its steps and the
+ * `edited` of its outputs are refreshed from the adapter's view; its status, error and
+ * filing are left as they were.
+ */
+function refreshedFiled(node: GraphRunNode, seen: AdapterGraphNodeView): GraphRunNode {
+    const reported = readOutputs(seen.outputs) as
+        { output_id?: unknown; edited?: unknown }[] | undefined;
+    return {
+        ...node,
+        steps: Array.isArray(seen.steps) ? seen.steps : node.steps,
+        outputs: (node.outputs as { output_id?: unknown }[]).map((output) => {
+            const fresh = reported?.find(
+                (other) => other?.output_id !== undefined && other.output_id === output?.output_id
+            );
+            return fresh?.edited ? { ...output, edited: fresh.edited } : output;
+        })
+    };
+}
+
+/** What the failed `edit:<output>` steps said, to name a refused edit in the run's error. */
+function failedEditSteps(nodes: GraphRunNode[]): string[] {
+    return nodes.flatMap((node) =>
+        (node.steps as { step?: unknown; status?: unknown; message?: unknown }[])
+            .filter(
+                (step) =>
+                    typeof step?.step === "string" &&
+                    step.step.startsWith("edit:") &&
+                    String(step.status).toLowerCase() === "failed"
+            )
+            .map((step) => `${node.key}: ${step.step}: ${step.message || "the edit failed"}`)
+    );
 }
 
 /** Close one node's execution, and remember it so it is not closed again. */

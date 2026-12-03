@@ -840,9 +840,10 @@ Plan problems (all reported together, each with `node` and `edit`, the index in 
 
 The file is fingerprinted at plan with the planner's token, in the thread pool, all together within
 `SVO_ADAPTER_GRAPH_EDIT_FINGERPRINT_TIMEOUT_SECONDS` (default 20; a late or failed read is unknown, not a
-refusal). Only a content `hash` the catalog records for the resource, or a strong ETag, is a fingerprint
-(a modification time or a weak ETag is not): `fingerprint_known` says which. A file with none is
-allowed, but its readers' identities are `incomplete` (they always run).
+refusal). Only a sha256 content `hash` the catalog records for the resource is a fingerprint, because
+that is what the edit task can hold the fetched file to; any other hash, an ETag or a modification time
+is not: `fingerprint_known` says which. A file with none is allowed, but its readers' identities are
+`incomplete` (they always run).
 
 `graph.edits` (and `plan_json.graph.edits`) carries, per edit: `{node, output, output_id, url, dataset_id,
 resource_id, recorded_by?, recorded_at?, check, fingerprint_known, fingerprint, expected_sha256?, step,

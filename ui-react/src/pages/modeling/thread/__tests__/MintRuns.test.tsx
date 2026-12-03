@@ -3,7 +3,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { http, HttpResponse } from 'msw';
 import { renderWithProviders } from '@/test/utils/render';
+import { server } from '@/test/msw/server';
+import { setMintConfig } from '@/test/utils/mint-config';
 import { storeTokens } from '@/lib/auth/token-store';
 import { MintRuns } from '../MintRuns';
 import type { ThreadExecutionData, ModelExecutionsMap } from '@/graphql/generated/execution';
@@ -1019,5 +1022,73 @@ describe('MintRuns runs table columns', () => {
     const wrapper = screen.getByTestId('runs-table-model-1').parentElement;
     expect(wrapper?.className).not.toContain('max-h-96');
     expect(wrapper?.className).not.toMatch(/\boverflow-(auto|y-)/);
+  });
+});
+
+describe('MintRuns graph run edit button', () => {
+  const EM = 'http://ensemble';
+  const graphRun = { run_id: 'ue_g1', model_id: 'graph' } as unknown as UnifiedRunSnapshot;
+
+  beforeEach(() => setMintConfig({ ENSEMBLE_MANAGER_API: EM }));
+  afterEach(() => {
+    delete (window as { __MINT_CONFIG__?: unknown }).__MINT_CONFIG__;
+  });
+
+  function serveGraphRun() {
+    const graph = {
+      nodes: [
+        { key: 'a', model_id: 'flowA' },
+        { key: 'b', model_id: 'flowB' },
+      ],
+      links: [{ from: { node: 'a', output: 0 }, to: { node: 'b', input: 'in-1' } }],
+      edits: [],
+    };
+    const run = {
+      run: { run_id: 'ue_g1', status: 'completed', started_by: 'alice' },
+      nodes: [
+        {
+          key: 'a',
+          model_id: 'flowA',
+          status: 'completed',
+          steps: [],
+          outputs: [{ id: 'o', label: 'out', uri: 'tapis://sys/o.json' }],
+        },
+        { key: 'b', model_id: 'flowB', status: 'running', steps: [], outputs: [] },
+      ],
+    };
+    server.use(
+      http.get(`${EM}/threads/thread-1/graph`, () => HttpResponse.json({ graph })),
+      http.get(`${EM}/threads/thread-1/graph/runs/ue_g1`, () => HttpResponse.json(run)),
+    );
+  }
+
+  function renderRuns(canWrite: boolean) {
+    serveGraphRun();
+    renderWithProviders(
+      <MintRuns
+        threadData={mockThreadDataSubmitted}
+        executions={emptyExecutions}
+        unifiedRuns={{ graph: graphRun }}
+        canWrite={canWrite}
+        canExecute
+        ensembleManagerApi={EM}
+        threadId="thread-1"
+        currentUsername="alice"
+        onContinue={vi.fn()}
+        onFetchRuns={vi.fn()}
+        onSubmitRuns={vi.fn()}
+      />,
+    );
+  }
+
+  it('offers no edit button to a reader', async () => {
+    renderRuns(false);
+    await screen.findByTestId('graph-run-node-a');
+    expect(screen.queryByTestId('graph-run-edit-a-0')).not.toBeInTheDocument();
+  });
+
+  it('offers the edit button to a writer', async () => {
+    renderRuns(true);
+    expect(await screen.findByTestId('graph-run-edit-a-0')).toBeInTheDocument();
   });
 });
