@@ -1265,6 +1265,29 @@ before, 4 failed / 1674 passed after (the same 4 `test_demo_api` tests; "before"
   (digest `sha256:0da1e1239d940bb526380a2b240b2e6f83ca91de76f8074d1ab233fee8d73825` per the build). The
   earlier note that 0.2.2 does not exist yet, and the open item to build and register it, are done.
 
+**Rollout to dev (2026-12-03), recorded as deviations.**
+
+- #493 and #494 were squash-merged to `develop` and deployed to dev (migration 048 applied).
+- *Front door.* With the front door on, `PUT /transform-specs/{id}/app-approval` was refused
+  (`FRONT_DOOR_REQUIRED`): no front door forwards it. #495 opened the route past the front door; it
+  keeps its own check (signed in, `modelcatalog_admin`). Verified on dev: an unsigned call gets 401
+  from the route, not the front door.
+- *Registration without admin secrets.* The registration script no longer needs
+  `MINT_HASURA_ADMIN_SECRET` or `SVO_ADAPTER_ADMIN_ROUTE_SECRET`. It inserts the piece through Hasura with
+  the user's Tapis token (the catalog records the signed-in user as owner; a piece already there is not
+  inserted again), and drops the full `/admin/sync-from-mint`. The approval route copies a piece that is
+  not yet in the registry from the catalog, as the stored-source approval route already did. Rejected: the
+  full registry sync, which rewrites every piece to add one.
+- *Audio variables.* `recording_collection__audio` and `recording_collection__transcription_report` were
+  created in the dev catalog (`https://w3id.org/okn/i/mint/`), with the user's approval.
+- *Recordings tagged.* All 63 recordings resources carry `mint_standard_variables =
+  recording_collection__audio` in CKAN (user's approval; rollback: patch the field back to empty).
+- *CKAN Range verified live.* The 1.53 GiB private recording answers `Range` with 206 and a strong ETag;
+  `If-Range` with that ETag gives 206, a stale one gives 200 with the whole file. This was UNVERIFIED above.
+- *Gap found, not fixed.* The adapter's CKAN sync (`app/ckan_sync.py` `STDVAR_TO_SVO`) maps neither
+  `document_collection__text` nor `recording_collection__audio`, so it makes no data objects for either
+  dataset. Whether the flow's run path needs them is to be checked at the first live run.
+
 ## User feedback / decisions
 
 - 2026-12-02, after Phase 0: "continue with your recommendations". Approved: (1) Decision B amended — pin
