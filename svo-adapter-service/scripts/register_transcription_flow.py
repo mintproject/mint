@@ -104,6 +104,12 @@ def _send(url: str, method: str, body: dict | None, headers: dict) -> dict:
     return json.loads(text) if text else {}
 
 
+def insert_object(row: dict) -> dict:
+    """The row as a signed-in user may insert it: a new piece with its contracts, with no
+    ``on_conflict`` (the user role may not update contracts, and a piece that exists is skipped)."""
+    return {**row, "contracts": {"data": row["contracts"]["data"]}}
+
+
 def _graphql(url: str, query: str, variables: dict, headers: dict) -> dict:
     result = _send(url, "POST", {"query": query, "variables": variables}, headers)
     if result.get("errors"):
@@ -144,9 +150,10 @@ def live(spec: dict, flow: dict, args: argparse.Namespace) -> None:
             print(f"SKIPPED piece {row['id']}: already registered (owner {existing['owner_username']}, "
                   f"version {existing['version']}); the approval checks it against what is there")
         else:
-            created = _graphql(hasura, INSERT_PIECE, {"object": row}, tapis_token)["insert_modelcatalog_etl_process_one"]
+            created = _graphql(hasura, INSERT_PIECE, {"object": insert_object(row)}, tapis_token)[
+                "insert_modelcatalog_etl_process_one"]
             print(f"REGISTERED piece {created['id']} (owner {created['owner_username']})")
-        approval = _send(f"{adapter}/transform-specs/{quoted(row['id'], safe='/:')}/app-approval", "PUT", {
+        approval = _send(f"{adapter}/transform-specs/{quoted(row['id'], safe='')}/app-approval", "PUT", {
             "approved": True, "tapis_app_id": spec["tapis_app_id"], "app_version": spec["app_version"],
             "reason": args.reason}, tapis_token)
         print(f"APPROVED {approval['approved_app_id']} {approval['approved_app_version']} "
@@ -160,7 +167,8 @@ def live(spec: dict, flow: dict, args: argparse.Namespace) -> None:
             print(f"SKIPPED flow {flow['configuration']['id']}: already registered")
             return
         except SendError as error:
-            if error.status != 404:
+            # the catalog answers a missing flow with 422 FLOW_NOT_FOUND, not only a 404
+            if error.status != 404 and '"FLOW_NOT_FOUND"' not in error.body:
                 raise
         created = _send(f"{catalog}/flows", "POST", flow, tapis_token)
         print(f"REGISTERED flow {json.dumps(created)[:300]}")
