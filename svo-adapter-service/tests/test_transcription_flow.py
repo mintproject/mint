@@ -318,10 +318,14 @@ def test_live_runs_in_order_and_approves_with_the_admins_tapis_token(monkeypatch
     assert server.steps() == ORDER
     approve_call = server.calls[3]
     assert approve_call[3] == {"Authorization": "Bearer tok"} and approve_call[2]["tapis_app_id"] == "whisper-transcription-folder"
-    assert approve_call[1].startswith("https://adapter.example/transform-specs/https://w3id.org/")
+    # the id's slashes are encoded: a proxy merges a literal "//" and the piece is not found
+    assert approve_call[1].startswith("https://adapter.example/transform-specs/https%3A%2F%2Fw3id.org%2F")
     # the piece is written with the user's own token, so the catalog records them as its owner
     assert server.calls[1][3] == server.calls[2][3] == {"Authorization": "Bearer tok"}
-    assert "owner_username" not in server.calls[2][2]["variables"]["object"]
+    inserted = server.calls[2][2]["variables"]["object"]
+    assert "owner_username" not in inserted
+    # the user role may not update contracts, so the insert carries no upsert clause
+    assert set(inserted["contracts"]) == {"data"} and inserted["contracts"]["data"]
     assert "tok" not in capsys.readouterr().out.replace("token", "")
 
 
@@ -364,6 +368,27 @@ def test_a_flow_failure_after_the_approval_says_what_was_done(monkeypatch):
         run_live(monkeypatch, "--yes")
     assert server.steps() == ORDER
     assert "registered and approved, but the flow is not" in str(stopped.value) and "Re-running is safe" in str(stopped.value)
+
+
+def test_the_catalogs_422_flow_not_found_counts_as_absent(monkeypatch):
+    server = Server(monkeypatch)
+    original = server.__call__
+
+    def lookup_422(url, method, body, headers):
+        if url.endswith("/settings"):
+            server.calls.append((method, url, body, headers))
+            raise script.SendError(422, '{"code":"FLOW_NOT_FOUND","message":"no such flow"}')
+        return original(url, method, body, headers)
+    monkeypatch.setattr(script, "_send", lookup_422)
+    run_live(monkeypatch, "--yes")
+    assert server.steps() == ORDER
+
+
+def test_another_422_from_the_flow_lookup_stops(monkeypatch):
+    server = Server(monkeypatch, fail={"flow-lookup": 422})
+    with pytest.raises(SystemExit):
+        run_live(monkeypatch, "--yes")
+    assert server.steps() == ORDER[:-1]   # stopped at the lookup; nothing posted
 
 
 def test_a_rerun_skips_a_flow_that_exists_and_posts_nothing_new(monkeypatch, capsys):
