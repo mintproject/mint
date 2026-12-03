@@ -723,6 +723,16 @@ Dated 2026-12-03. Source of each change is named.
   and stay separate tasks. The 24-step checker limit still needs parameterising (finding C), since a graph of
   larger flows would cross it.
 
+- 2026-12-03, Phase 0 gate (g) identity sources — **checked.** Tapis Files gives no checksum: a listing
+  (`/v3/files/ops`) carries `size`, `lastModified`, `mimeType`, `nativePermissions`; stat (`/v3/files/utils/linux`)
+  carries `size`, `modifyTime`, `uid`, `gid`, `perms`. CKAN gives a strong `ETag` on resource downloads (checked
+  earlier the same day). Consequence for §4 identity: a Tapis-path input is identified by path + size +
+  modifyTime, which detects replacement but not an in-place edit that keeps the size; a run that needs a stronger
+  guarantee must hash the bytes itself (a gather task can emit a SHA-256 per file at little cost, since it already
+  reads them). Flow outputs produced by our own pipelines can be hashed by the producing task and recorded on
+  `graph_run_node`, so reuse never depends on Tapis metadata alone. UNVERIFIED: whether an outside URL behind a CKAN
+  resource gives an ETag; such inputs rerun.
+
 ## User feedback / decisions
 
 - 2026-12-03, first review:
