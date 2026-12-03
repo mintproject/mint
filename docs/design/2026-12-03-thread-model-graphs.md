@@ -947,7 +947,15 @@ Dated 2026-12-03. Source of each change is named.
     (`GRAPH_CHANGED_SINCE_PLAN` when the saved nodes or links differ), with the saved snapshot validated at plan and
     submit (a writer can write `thread.graph_json` directly through Hasura).
   - **Resubmit after a refusal was a no-op (QA risk):** the run record inserted before dispatch made a second
-    submit of the same plan return the failed record. Fixed so a pre-dispatch refusal leaves the plan resubmittable.
+    submit of the same plan return the failed record. Fixed: a record that is failed with no adapter run (and not
+    cancelled by the user) is claimed by the retry with a compare-and-set on its revision, so of two simultaneous
+    retries one wins; the claim re-checks the snapshot and the lock and starts fresh node executions. A dispatched
+    plan still returns its existing record. Plan ids made before the fix carry no links and are refused with
+    `GRAPH_CHANGED_SINCE_PLAN` (plan again).
+  - **Shared-name thread values (Ensemble Manager choices):** a value the caller sends in `parameter_values` for a
+    shared name settles a conflict between nodes' thread values instead of refusing it; at plan time a conflicting
+    shared value is left out of `parameter_values` so the plan can still be shown; without the adapter's list (an
+    older adapter) only `start_date` and `end_date` are treated as shared.
   - **Graph lock is check-then-insert (security medium): accepted as best effort for Phase 1**, documented at the
     lock; a partial unique index on open graph runs per thread is the follow-up.
   - **Not fixed, recorded:** Hasura row-permission tests for `graph_json` and `graph_run_node` (E4 negatives) do not
