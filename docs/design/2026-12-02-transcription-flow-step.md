@@ -1147,6 +1147,65 @@ Built in `svo-adapter-service` from this spec. Adapter suite: 4 failed / 1524 pa
   version. **Not implemented in Phase 2**: it changes the catalog schema, so it is Phase 3 work. The trust rule
   in code is unchanged until then.
 
+### Phase 3 implementation (2026-12-02, branch `feat/transcription-phase3`, stacked on `feat/transcription-adapter`)
+
+Code only. Nothing is registered, approved, pushed or deployed. Adapter suite: 4 failed / 1651 passed
+before, 4 failed / 1674 passed after (the same 4 `test_demo_api` tests; "before" is the after count less the
+23 new tests). `graphql_engine/tests`: 3 new tests.
+
+- **App-piece approval (decision "A").** `PUT /admin/transform-spec-app-approval`
+  (`{spec_id, approved, tapis_app_id, app_version}`) is an operator route: `X-Admin-Secret`, the guard every
+  `/admin/*` route already has (`_operator_route_guard`). It writes `approved_app_id` and
+  `approved_app_version` on `adapter.transform_spec` and a `transform_spec_app_approval_set` event (a separate
+  event type, so the stored-source approval page does not read it). `app/app_approval.py` holds the rule:
+  `_step_untrusted` counts an app step as trusted when the registry row and the plan step both name the
+  approved app id and version. A piece with no pinned version cannot be approved (400), a mismatch with what
+  the piece names now is a 409, and a sync that moves the piece to another version lapses the approval (the
+  sync upserts never write the columns). Revoking is `approved: false`.
+- **Migration** `1771300000048_adapter_transform_spec_app_approval`: two nullable text columns and a check that
+  an approval has a non-empty version. `adapter.transform_spec` has select permissions only (anonymous and
+  `user`, both given the two columns so planning as the caller can read them); there is no insert, update or
+  delete permission for any role, so only the admin secret path can write them. Down drops the columns.
+- **Deviation: the approval also covers secret runs.** `_step_untrusted` also feeds
+  `_check_secret_run_trust`, so an approved app step now counts as trusted where a run binds the runner's
+  secrets (the same trust rule, one place). Say so to the approver: approving an app gives it the runner's
+  token and secrets.
+- **Deviation: no approver identity.** The admin secret names no person, so the event records no
+  `approved_by` (the stored-source route for a signed-in catalog admin records one). A catalog-admin route for
+  app approval is not built.
+- **Piece and flow definitions** (not registered): `examples/transcribe_recordings_piece.json` and
+  `examples/transcribe_only_flow.json`, registered by `scripts/register_transcription_flow.py`. Default is a
+  dry run that checks both with the adapter's own `flow_graph` and prints the payloads; `--live` needs
+  `MINT_HASURA_ADMIN_SECRET` (piece upsert), `SVO_ADAPTER_ADMIN_ROUTE_SECRET` (sync, then the approval) and
+  `TAPIS_TOKEN` (flow `POST /flows`) plus the three URLs, and sends nothing if any is missing. Never run.
+  The piece file is named so `register_existing_etl_pieces.py` (public, trusted) does not pick it up.
+- **Piece facts.** App `whisper-transcription-folder`, `app_version` **0.2.2**: that version does not exist
+  until it is built from the whisper repo's commit `4e9c946` and registered in Tapis. `container_image` is left
+  empty (no image to name yet). Input: file input `recordings`, standard variable
+  `recording_collection__audio`. Outputs: position 0 directory `transcripts`
+  (`document_collection__text`, `archived_directory`), position 1 file `report.json`
+  (`recording_collection__transcription_report`). Positions are 0-based, as `register_existing_etl_pieces`
+  stores them. Allocation is not in the piece: the app task reads `ALLOCATION` from the run.
+- **UNCONFIRMED, needs a catalog check.** `recording_collection__audio` and
+  `recording_collection__transcription_report` are proposed names. `document_collection__text` is assumed to
+  live under `https://www.geoscienceontology.org/svo/svl/variable/` like the other variables in `examples/`.
+  The flow `version` label `0.2.2` and the software label `Transcription` are my choices.
+- **Flow.** One input `recordings` (a collection, so a gather runs first) with `collection_limits` `max_bytes`
+  20 GiB (21474836480, which equals the server cap), one step, two outputs. The `thread_bindings` use input
+  keys; model-catalog-api rewrites them to input ids.
+- **"Transcribe, then analyse": deferred, steps written here.** The Narrative flow row
+  (`46a71ea2-e42d-48ee-b455-a92e7b1060ef`) lives in the catalog and its steps are not in any repository, so a
+  correct definition cannot be written offline. To build it: (1) read the row (`GET` the configuration with its
+  flow steps); (2) `POST /flows` a new flow whose input `recordings` replaces the corpus input, marked a
+  collection with the 20 GiB limit; (3) step 1 is `transcribe-recordings` wired from `recordings`; (4) copy
+  every Narrative step with its position plus 1, its settings and its other wires, and the output positions
+  plus 1; (5) rewire the ingest step's corpus input from the old flow input to `{step: 1, output: 0}` (the
+  transcripts folder); the flow outputs and `report.json` stay available as output 1 of step 1; (6) keep the
+  Narrative author defaults. Untested for an app step followed by ingest (the Phase 2 stand-in test showed
+  ingest reads a `tapis://` folder, not that the wire works in a plan). It is a new flow row (insert-only).
+- **Not done.** Registering anything, approving anything, a catalog-admin approval route, the version 0.2.2
+  build, the image reference, tagging the recordings.
+
 ## User feedback / decisions
 
 - 2026-12-02, after Phase 0: "continue with your recommendations". Approved: (1) Decision B amended — pin

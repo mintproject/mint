@@ -1,0 +1,32 @@
+{
+  "_about": "The transcribe-recordings app piece (design: docs/design/2026-12-02-transcription-flow-step.md, Phase 3). Registered by scripts/register_transcription_flow.py, which is a dry run unless --live. Its filename does not end in _transforms.json, so scripts/register_existing_etl_pieces.py does not pick it up: this piece is not public-and-trusted, it runs for other people only after an admin approves its exact app and version (PUT /admin/transform-spec-app-approval). UNCONFIRMED: recording_collection__audio and recording_collection__transcription_report are proposed standard variable names, not checked against the catalog. app_version 0.2.2 is the version to be built from the whisper repo's commit 4e9c946 and registered in Tapis; it does not exist until then. The allocation is not declared here: the run supplies ALLOCATION. Output positions (0-based, as the catalog stores them): output 0 is the transcripts folder, output 1 is report.json.",
+  "transform_specs": [
+    {
+      "id": "https://w3id.org/okn/i/mint/etl/transcribe-recordings",
+      "name": "transcribe-recordings",
+      "version": "1.0.0",
+      "description": "Transcribe a folder of audio or video recordings with Whisper on a GPU. Writes one transcript JSON per recording into a transcripts folder, and a report.json that names each file's status (ok, failed, empty, suspect).",
+      "transform_type": "custom",
+      "is_lossy": false,
+      "method": "tapis_job",
+      "tapis_app_id": "whisper-transcription-folder",
+      "app_version": "0.2.2",
+      "stage": "transcribe",
+      "env_from_args": {},
+      "file_inputs": [
+        {"name": "recordings", "from_arg": "source_uri", "target_path": "recordings"}
+      ],
+      "parameters_schema_json": {"properties": {}},
+      "contracts": [
+        {"role": "input", "format": "folder",
+         "standard_variable_uri": "https://www.geoscienceontology.org/svo/svl/variable/recording_collection__audio"},
+        {"role": "output", "format": "folder",
+         "standard_variable_uri": "https://www.geoscienceontology.org/svo/svl/variable/document_collection__text",
+         "schema_requirement_json": {"archived_directory": "transcripts"}},
+        {"role": "output", "format": "json",
+         "standard_variable_uri": "https://www.geoscienceontology.org/svo/svl/variable/recording_collection__transcription_report",
+         "schema_requirement_json": {"archived_file": "report.json"}}
+      ]
+    }
+  ]
+}
