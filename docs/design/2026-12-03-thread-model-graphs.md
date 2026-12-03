@@ -707,40 +707,71 @@ like links but are not, and its adapter stages look runnable but never run. The 
 whole map of what we are asking to run."
 
 Scope: replace both pictures with one **Run map** in the Models step. What is drawn solid is exactly what Run graph
-runs. No Ensemble Manager or adapter change: the map writes through the existing `PUT /threads/{id}/graph` (with its
-check-only plan, stale guard and size limit) and reads `GET` and `POST …/plan`.
+runs. No Ensemble Manager, adapter or catalog change: the map writes through the existing `PUT /threads/{id}/graph`
+(check-only plan, stale guard, size limit), reads `GET` and `POST …/plan`, and reads flow settings through the catalog's
+existing `GET /flows/{id}/settings` (already called by `ui-react/src/lib/flow-settings.ts`). The UI keeps two things it
+already loads and drops today: each input's catalog id (`specToVar` returns it; `ModelRow.needs` drops it) and each flow
+step's `pause_after` (one extra field in the Hasura read). Refusals from the server (`GRAPH_*` codes) stay the backstop;
+the UI prevents the known ones up front.
 
-1. **Nodes.** Every model saved on the thread (`thread_models`) is a node. A node in the saved graph is "in the run";
-   one that is not is dimmed and says "not in this run", with an *Add to run* control. Default (user-approved): a model
-   joins the saved graph only when the user links it or adds it; selecting a model never adds it by itself. A graph
-   node whose model left the thread keeps today's "Missing model" card.
-2. **Ports and links.** Each node has a port per input and per linkable flow setting on the left, and per declared
-   output on the right. The user links by choosing an output port then an input or setting port (click-click, keyboard
-   reachable; drag is optional polish). Each add or remove is one PUT; the adapter's check-only answer is shown with
-   `graphCodeMessage` and the link is not kept on refusal. Input port ids are what the adapter takes in
-   `links[].to.input`; setting ports come from the node's settings in the latest plan (a setting port is shown once a
-   plan has been fetched). A link is removed from its edge (a remove control on the label).
-3. **Suggestions.** Where an in-thread model's output matches another in-thread model's input by standard variable
-   (the Model map's `contractMatches` rule: URI equal, else format equal), a dashed edge is drawn. Clicking it saves it
-   as a real link (adding both nodes to the run if needed). Suggestions are never saved without a click.
-4. **Loose ends.** An input with no link says where its data comes from: "from the Data step" when the thread binds
-   it, otherwise "not provided yet". An output whose standard variable is the thread's desired outcome draws into one
-   **Outcome** node at the right edge.
-5. **Adapter conversions are hints.** `findAdapterPath`'s result is a note on the node ("can reach the outcome through
-   2 adapter steps: discover frames, render report"), not boxes. Making a conversion a runnable node is later work.
-6. **Run summary.** Above Run graph: "This run: N models, M links." plus "K selected models are not in this run." when
-   K > 0. Run graph is disabled with a reason when the graph is empty.
-7. **The Model map is removed.** Its per-node detail panel (standard variables, formats, units, ETL contracts) opens
-   on clicking a Run map node.
-8. **Kept from Phase 1/2b.** Reuse select per node, acceptance dialog, edits on links with Remove, run-again offer,
-   edit-and-continue on the run panel. The graph section's "Links are set through the API" line goes.
+1. **Nodes.** Every model saved on the thread (`thread_models`) is a node, including models with no declared outputs. A
+   node in the saved graph is "in the run"; one that is not is dimmed and says "not in this run", with an *Add to run*
+   control. Default (user-approved): a model joins the saved graph only when the user links it or adds it. A node in the
+   run with no links says "runs on its own". A graph node whose model left the thread keeps today's "Missing model" card.
+   *Add to run* is disabled with the reason for: a flow with a step that pauses ("pauses for review; not allowed in a
+   graph"), and a second plain model while one is in the run ("a graph takes one plain model"). New node keys are `n`
+   plus the first free counter (`/^[a-z][a-z0-9]{0,15}$/`); a removed key is not reused in the session.
+2. **Ports.** A flow node has a port per input (keyed by the input's catalog id, what `links[].to.input` takes) and per
+   linkable setting on the left, and a port per declared output on the right. A linkable setting is one the flow
+   settings route reports as a string, not fixed, not hidden, and not filled by the thread; the adapter still decides. A
+   plain model node has no input ports (it cannot be a link target) and, once one of its outputs is linked, its other
+   outputs are disabled ("a plain model feeds the graph from one output").
+3. **Links.** The user links by choosing an output port then an input or setting port (click-click, keyboard reachable:
+   Tab to a port, Enter to pick, Escape to cancel; drag is optional polish). An input that already has a link refuses a
+   second ("remove the existing link first"). Adding a link adds a dimmed endpoint node to the run in the same save. A
+   link is removed from its edge (a remove control on the label). Removing a link also drops an edit on that source
+   output when no other link reads it (the adapter refuses an unread edit). Removing a node removes its links and the
+   edits on its outputs. Removing a link never removes a node. The last node cannot be removed (a saved graph needs one
+   node; there is no delete-graph call): its remove control is disabled with the reason.
+4. **Saving.** One snapshot in state, replaced by each PUT's response (no refetch). PUTs are serialised: controls are
+   busy while one is in flight, so each carries the latest `base_updated_at`. A refusal leaves the map equal to the last
+   saved snapshot and shows `graphCodeMessage`; `409 GRAPH_STALE` reloads the graph and says it changed elsewhere
+   (the pending change is not replayed). Nodes keep `reuse_policy` and edits are carried unchanged across saves.
+5. **Suggestions.** Where an in-thread model's output and another in-thread flow's input share a standard-variable URI,
+   a dashed edge is drawn (no format-only matches: too noisy). No suggestion into a node that could not join (pausing
+   flow, plain model target, second plain model) or into an input that already has a link. Clicking a suggestion saves
+   it as a link. Setting links are never suggested (settings carry no standard variable): they are made by hand.
+6. **Loose ends.** An unlinked input of a node in the run says "not linked: the thread's data supplies it". An output
+   whose standard-variable URI is the thread's desired outcome draws a dotted line into one **Outcome** marker at the
+   right edge, labelled "would satisfy the outcome (not a link)"; when no in-run output reaches it the marker says so.
+7. **Adapter conversions are hints.** `findAdapterPath`'s result is a note on the node naming the stages ("not part of
+   this run: can reach the outcome through discover frames, then render report"), not boxes.
+8. **Legend and summary.** A legend: solid = in the run, dashed = suggestion, dotted = outcome, dimmed = not in the run.
+   Above Run graph: "This run: N models, M links." plus "K selected models are not in this run." when K > 0. Run graph is
+   disabled with a reason when the graph is empty. Run graph still plans before it submits, and a plan refusal (missing
+   data, settings to accept) is shown as today.
+9. **The Model map is removed.** Its per-node detail panel (standard variables, formats, units, ETL contracts) opens on
+   clicking a Run map node, including a "Missing model" node. `contractMatches` and `findAdapterPath` move to a `lib/`
+   module and stay exported.
+10. **Kept from Phase 1/2b.** Reuse select per node, acceptance dialog, edits on links with Remove, run-again offer,
+    edit-and-continue on the run panel. The graph section's "Links are set through the API" line goes.
 
-- **Done when:** on the dev thread, the Run map shows all selected models, the saved Transcribe→Dictionary link solid,
-  the suggested Transcribe→Narrative and Transcribe→Formulation draft links dashed; accepting them and linking Draft's
-  lexicon into Finish's `lexicon_uri` saves a graph that plans; nothing runs without Run graph.
-- **Tests:** unit tests for suggestion matching, port lists, the summary text and PUT payloads (add, remove, refusal
-  rolls back); component tests for dimmed nodes, click-click linking, keyboard linking, suggestion accept, Outcome
-  node, hint note; removal of the Model map tests replaced by detail-panel tests.
+Code layout: pure logic (ports, suggestions, keys, summary text, PUT body builders for add node, add link, remove link,
+remove node) in `ui-react/src/lib/run-map.ts`; the model-map helpers moved out of `ModelsStep.tsx` into a `lib/`
+module; the canvas as a new `ui-react/src/components/modeling/RunMap.tsx` on the same `@xyflow` primitives, with
+per-port handles (`WorkflowCanvas` is not extended; it has one non-connectable handle per side). `ThreadGraphSection`
+hosts the Run map.
+
+- **Done when:** on the dev thread, the Run map shows every selected model; the saved Transcribe→Dictionary link is
+  solid; a Transcribe→Narrative suggestion is dashed and saves on click; the old Formulation shows "pauses" with Add
+  disabled; nothing runs without Run graph. When Formulation draft and finish are registered (needs a fresh token), the
+  check extends to linking Draft's lexicon into Finish's `lexicon_uri` by hand and planning.
+- **Tests:** unit tests for ports (flow, plain model, setting linkability), suggestions (URI only, no suggestion into a
+  refused node or a linked input), keys, summary text, and PUT bodies (add, remove link with and without its edit,
+  remove node cascade, last node). Component tests: dimmed nodes and disabled Add with reasons, click-click and keyboard
+  linking with focus order, second link to an input refused, suggestion accept, refusal leaves the map as saved,
+  serialised saves, `409 GRAPH_STALE` reload, Outcome marker and hint text, legend, detail panel on a node and on a
+  missing node, setting ports before any plan. Model map tests replaced.
 - **Rollback:** revert the UI commit; saved graphs are untouched (same snapshot shape).
 
 ### Later (not in this spec's build)
@@ -1387,6 +1418,14 @@ Dated 2026-12-03. Source of each change is named.
   run only when linked or added; suggested links are dashed and need a click; adapter conversions are hints; the Model
   map is removed. Also approved in the same answer: registering Formulation draft and Formulation finish on dev.
   Rejected: relabelling the two pictures only (leaves the user unable to build the graph in the UI).
+- 2026-12-03, Phase 3 reviews (architect, skeptic: both "revise") folded into the Phase 3 section: input ports keyed by
+  the catalog input id the UI already loads; setting ports from the flow settings route (string, not fixed, not hidden,
+  not thread-filled) so no plan is needed; pausing flows and a second plain model cannot be added; plain models have no
+  input ports and one linked output; one link per input; serialised PUTs with the response as the new snapshot and a
+  reload on `409 GRAPH_STALE`; link and node removal cascade to edits; the last node cannot be removed; suggestions by
+  URI only and never for settings; "from the Data step" replaced by "the thread's data supplies it" (the Models step does
+  not see the thread's bindings); the Outcome marker is dotted and says it is not a link; a new `RunMap` component
+  instead of extending `WorkflowCanvas`; Done-when no longer depends on the Formulation split being registered.
 
 ## User feedback / decisions
 
