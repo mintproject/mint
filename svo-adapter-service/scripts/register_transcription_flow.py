@@ -5,12 +5,12 @@ the payloads. Nothing is sent. ``--live`` sends them, only after ``--yes`` and w
 credential in the environment, in this order (it stops at the first failure):
 
 1. the Tapis app must exist (read with TAPIS_TOKEN)
-2. the piece, upserted into the catalog through Hasura   (MINT_HASURA_ADMIN_SECRET)
-3. the adapter registry synced from the catalog           (SVO_ADAPTER_ADMIN_ROUTE_SECRET).
-   NOTE: /admin/sync-from-mint is a FULL registry sync, not a sync of this piece alone.
-4. the piece's app approved as the signed-in catalog administrator (TAPIS_TOKEN), which pins
-   the app's owner, container image and image digest
-5. the flow, posted to the catalog API as that user (TAPIS_TOKEN), unless a flow with the same
+2. the piece, inserted into the catalog through Hasura as that user (TAPIS_TOKEN; the catalog
+   records the signed-in user as its owner), unless a piece with that id is already there
+3. the piece's app approved as the signed-in catalog administrator (TAPIS_TOKEN). The adapter
+   copies that one piece into its registry if it is not there yet, then pins the app's owner,
+   container image and image digest
+4. the flow, posted to the catalog API as that user (TAPIS_TOKEN), unless a flow with the same
    configuration id is already there. Registering twice is safe.
 
 URLs must be https (localhost excepted). Design: docs/design/2026-12-02-transcription-flow-step.md, Phase 3.
@@ -31,14 +31,20 @@ sys.path.insert(0, str(SERVICE))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("SVO_ADAPTER_DEMO_MODE", "1")  # the checks below are pure; no live settings needed
 
-from register_existing_etl_pieces import MUTATION, to_object  # noqa: E402
+from register_existing_etl_pieces import to_object  # noqa: E402
 
 from app import app_approval, flow_graph  # noqa: E402
 
 EXAMPLES = SERVICE / "examples"
 PIECE_FILE = EXAMPLES / "transcribe_recordings_piece.json"
 FLOW_FILE = EXAMPLES / "transcribe_only_flow.json"
-CREDENTIALS = ("MINT_HASURA_ADMIN_SECRET", "SVO_ADAPTER_ADMIN_ROUTE_SECRET", "TAPIS_TOKEN")
+CREDENTIALS = ("TAPIS_TOKEN",)
+INSERT_PIECE = """mutation InsertPiece($object: modelcatalog_etl_process_insert_input!) {
+  insert_modelcatalog_etl_process_one(object: $object) { id owner_username }
+}"""
+GET_PIECE = """query GetPiece($id: String!) {
+  modelcatalog_etl_process_by_pk(id: $id) { id owner_username version }
+}"""
 
 
 def load() -> tuple[dict, dict]:
@@ -98,6 +104,13 @@ def _send(url: str, method: str, body: dict | None, headers: dict) -> dict:
     return json.loads(text) if text else {}
 
 
+def _graphql(url: str, query: str, variables: dict, headers: dict) -> dict:
+    result = _send(url, "POST", {"query": query, "variables": variables}, headers)
+    if result.get("errors"):
+        raise SendError(None, json.dumps(result["errors"])[:1000])
+    return result.get("data") or {}
+
+
 def _https(name: str, url: str) -> str:
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" and not (parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1")):
@@ -115,7 +128,6 @@ def live(spec: dict, flow: dict, args: argparse.Namespace) -> None:
     hasura, adapter, catalog, tapis = (_https(n, v) for n, v in urls.items())
     print("Targets:\n" + "\n".join(
         f"  {name}: {urllib.parse.urlsplit(url).hostname}" for name, url in urls.items()))
-    print("WARNING: /admin/sync-from-mint is a full registry sync, not a sync of this piece alone.")
     if not args.yes:
         sys.exit("Nothing was sent. Check the targets above and run again with --yes.")
 
@@ -127,18 +139,13 @@ def live(spec: dict, flow: dict, args: argparse.Namespace) -> None:
                       "GET", None, {"X-Tapis-Token": os.environ["TAPIS_TOKEN"]}).get("result") or {}
         print(f"FOUND Tapis app {spec['tapis_app_id']} {spec['app_version']} "
               f"(owner {found.get('owner')}, image {found.get('containerImage')})")
-        result = _send(hasura, "POST", {"query": MUTATION, "variables": {"object": row}},
-                       {"x-hasura-admin-secret": os.environ["MINT_HASURA_ADMIN_SECRET"]})
-        if result.get("errors"):
-            raise SendError(None, json.dumps(result["errors"])[:1000])
-        print(f"REGISTERED piece {row['id']}")
-        synced = _send(f"{adapter}/admin/sync-from-mint", "POST", None,
-                       {"X-Admin-Secret": os.environ["SVO_ADAPTER_ADMIN_ROUTE_SECRET"]})
-        if any(row["id"] in str(w) for w in synced.get("warnings") or []) or not (
-                (synced.get("created") or 0) + (synced.get("updated") or 0)):
-            raise SendError(None, "the sync did not create or update the piece; warnings: "
-                                  + json.dumps(synced.get("warnings"))[:500])
-        print(f"SYNCED adapter registry (created {synced.get('created')}, updated {synced.get('updated')})")
+        existing = _graphql(hasura, GET_PIECE, {"id": row["id"]}, tapis_token)["modelcatalog_etl_process_by_pk"]
+        if existing:
+            print(f"SKIPPED piece {row['id']}: already registered (owner {existing['owner_username']}, "
+                  f"version {existing['version']}); the approval checks it against what is there")
+        else:
+            created = _graphql(hasura, INSERT_PIECE, {"object": row}, tapis_token)["insert_modelcatalog_etl_process_one"]
+            print(f"REGISTERED piece {created['id']} (owner {created['owner_username']})")
         approval = _send(f"{adapter}/transform-specs/{quoted(row['id'], safe='/:')}/app-approval", "PUT", {
             "approved": True, "tapis_app_id": spec["tapis_app_id"], "app_version": spec["app_version"],
             "reason": args.reason}, tapis_token)

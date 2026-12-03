@@ -1576,6 +1576,19 @@ async def set_piece_app_approval(
     admin = get_client(None)
     spec = (await admin.execute(GET_APPROVAL_SPEC_QUERY, {"id": spec_id}))["adapter_transform_spec_by_pk"]
     if not spec:
+        # A piece registered a moment ago may not be in the registry yet. Read it from the
+        # catalog as the approver and put that one piece there (no full registry sync).
+        from .mint_sync import sync_one_etl_process
+        try:
+            process = (await _caller_catalog(token).execute(
+                GET_ETL_PROCESS_QUERY, {"id": spec_id})).get("modelcatalog_etl_process_by_pk")
+            if process:
+                await sync_one_etl_process(admin, process)
+                spec = (await admin.execute(GET_APPROVAL_SPEC_QUERY, {"id": spec_id}))[
+                    "adapter_transform_spec_by_pk"]
+        except Exception as error:  # noqa: BLE001
+            log.warning("could not sync piece %s for app approval: %s", spec_id, safe_error_message(error, limit=200))
+    if not spec:
         raise HTTPException(404, detail={"code": "PIECE_NOT_FOUND", "message": "transform spec not found"})
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     cleared = {key: None for key in (

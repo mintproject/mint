@@ -208,7 +208,7 @@ def test_the_default_is_a_dry_run_that_prints_both_payloads_and_sends_nothing(mo
     assert no_network == []
 
 
-ENV = {"MINT_HASURA_ADMIN_SECRET": "hs", "SVO_ADAPTER_ADMIN_ROUTE_SECRET": "ad", "TAPIS_TOKEN": "tok"}
+ENV = {"TAPIS_TOKEN": "tok"}
 URLS = ["--hasura-endpoint", "https://hasura.example/v1/graphql", "--adapter-url", "https://adapter.example",
         "--catalog-api-url", "https://catalog.example", "--tapis-url", "https://tapis.example"]
 
@@ -251,32 +251,39 @@ def test_localhost_may_be_plain_http():
     assert script._https("x", "http://localhost:8082/v1/graphql") == "http://localhost:8082/v1/graphql"
 
 
-def test_nothing_is_sent_without_yes_and_the_targets_and_the_full_sync_are_named(monkeypatch, capsys, no_network):
+def test_nothing_is_sent_without_yes_and_the_targets_are_named(monkeypatch, capsys, no_network):
     with pytest.raises(SystemExit) as stopped:
         run_live(monkeypatch)
     out = capsys.readouterr().out
     assert "--yes" in str(stopped.value) and no_network == []
-    assert "hasura.example" in out and "adapter.example" in out and "full registry sync" in out
+    assert "hasura.example" in out and "adapter.example" in out
+
+
+def test_no_admin_secret_is_needed_or_sent():
+    assert script.CREDENTIALS == ("TAPIS_TOKEN",)
+    source = Path(script.__file__).read_text()
+    assert "x-hasura-admin-secret" not in source and "sync-from-mint" not in source
 
 
 class Server:
     """A fake for ``_send``: records every call, answers by route, fails where told to."""
 
-    def __init__(self, monkeypatch, flow_exists=False, fail=None):
-        self.calls, self.flow_exists, self.fail = [], flow_exists, fail or {}
+    def __init__(self, monkeypatch, flow_exists=False, piece_exists=False, fail=None):
+        self.calls, self.flow_exists, self.piece_exists, self.fail = [], flow_exists, piece_exists, fail or {}
         monkeypatch.setattr(script, "_send", self)
 
     def __call__(self, url, method, body, headers):
         self.calls.append((method, url, body, headers))
-        step = self.step(method, url)
+        step = self.step(method, url, body)
         if step in self.fail:
             raise script.SendError(self.fail[step], '{"detail": "refused"}')
         if step == "tapis":
             return {"result": {"owner": "wmobley", "containerImage": "docker://ghcr.io/x/y:sha-1"}}
-        if step == "upsert":
-            return {"data": {"insert_modelcatalog_etl_process_one": {"id": "x"}}}
-        if step == "sync":
-            return {"created": 0, "updated": 3, "warnings": []}
+        if step == "piece-lookup":
+            found = {"id": "x", "owner_username": "wmobley", "version": "1.0.0"} if self.piece_exists else None
+            return {"data": {"modelcatalog_etl_process_by_pk": found}}
+        if step == "insert":
+            return {"data": {"insert_modelcatalog_etl_process_one": {"id": "x", "owner_username": "wmobley"}}}
         if step == "approve":
             return {"approved_app_id": "whisper-transcription-folder", "approved_app_version": "0.2.2",
                     "approved_by": "root", "approved_app_digest": "sha256:" + "a" * 64}
@@ -287,13 +294,11 @@ class Server:
         return {"configuration": "created"}
 
     @staticmethod
-    def step(method, url):
+    def step(method, url, body=None):
         if "/v3/apps/" in url:
             return "tapis"
         if "hasura" in url:
-            return "upsert"
-        if url.endswith("/admin/sync-from-mint"):
-            return "sync"
+            return "insert" if "mutation" in (body or {}).get("query", "") else "piece-lookup"
         if url.endswith("/app-approval"):
             return "approve"
         if url.endswith("/settings"):
@@ -301,10 +306,10 @@ class Server:
         return "flow"
 
     def steps(self):
-        return [self.step(m, u) for m, u, *_ in self.calls]
+        return [self.step(m, u, b) for m, u, b, _ in self.calls]
 
 
-ORDER = ["tapis", "upsert", "sync", "approve", "flow-lookup", "flow"]
+ORDER = ["tapis", "piece-lookup", "insert", "approve", "flow-lookup", "flow"]
 
 
 def test_live_runs_in_order_and_approves_with_the_admins_tapis_token(monkeypatch, capsys):
@@ -314,11 +319,13 @@ def test_live_runs_in_order_and_approves_with_the_admins_tapis_token(monkeypatch
     approve_call = server.calls[3]
     assert approve_call[3] == {"Authorization": "Bearer tok"} and approve_call[2]["tapis_app_id"] == "whisper-transcription-folder"
     assert approve_call[1].startswith("https://adapter.example/transform-specs/https://w3id.org/")
-    assert server.calls[2][3] == {"X-Admin-Secret": "ad"}
+    # the piece is written with the user's own token, so the catalog records them as its owner
+    assert server.calls[1][3] == server.calls[2][3] == {"Authorization": "Bearer tok"}
+    assert "owner_username" not in server.calls[2][2]["variables"]["object"]
     assert "tok" not in capsys.readouterr().out.replace("token", "")
 
 
-@pytest.mark.parametrize("failing", ["tapis", "upsert", "sync", "approve"])
+@pytest.mark.parametrize("failing", ["tapis", "piece-lookup", "insert", "approve"])
 def test_live_stops_at_the_first_failure_and_sends_nothing_after_it(monkeypatch, capsys, failing):
     server = Server(monkeypatch, fail={failing: 500})
     with pytest.raises(SystemExit) as stopped:
@@ -328,19 +335,26 @@ def test_live_stops_at_the_first_failure_and_sends_nothing_after_it(monkeypatch,
     assert "Bearer" not in str(stopped.value)
 
 
-def test_a_sync_that_did_not_touch_the_piece_stops_before_the_approval(monkeypatch):
+def test_a_piece_that_exists_is_not_inserted_again(monkeypatch, capsys):
+    server = Server(monkeypatch, piece_exists=True)
+    run_live(monkeypatch, "--yes")
+    assert server.steps() == ["tapis", "piece-lookup", "approve", "flow-lookup", "flow"]
+    assert "SKIPPED piece" in capsys.readouterr().out
+
+
+def test_a_graphql_error_stops_before_the_approval(monkeypatch):
     server = Server(monkeypatch)
     original = server.__call__
 
-    def silent_sync(url, method, body, headers):
-        if url.endswith("/admin/sync-from-mint"):
+    def refused_insert(url, method, body, headers):
+        if "mutation" in (body or {}).get("query", ""):
             server.calls.append((method, url, body, headers))
-            return {"created": 0, "updated": 0, "warnings": []}
+            return {"errors": [{"message": "permission denied"}]}
         return original(url, method, body, headers)
-    monkeypatch.setattr(script, "_send", silent_sync)
+    monkeypatch.setattr(script, "_send", refused_insert)
     with pytest.raises(SystemExit) as stopped:
         run_live(monkeypatch, "--yes")
-    assert "did not create or update" in str(stopped.value)
+    assert "permission denied" in str(stopped.value)
     assert "approve" not in server.steps()
 
 

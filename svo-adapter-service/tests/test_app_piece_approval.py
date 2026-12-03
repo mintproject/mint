@@ -230,6 +230,45 @@ def test_an_unknown_piece_is_a_404(world):
     assert approve("no-such-piece").status_code == 404
 
 
+def _catalog_with(monkeypatch, process):
+    reads = []
+
+    class Catalog:
+        def __init__(self, token):
+            self.token = token
+
+        async def execute(self, query, variables):
+            reads.append((self.token, variables))
+            return {"modelcatalog_etl_process_by_pk": process}
+    monkeypatch.setattr(main_module, "_caller_catalog", Catalog)
+    return reads
+
+
+def test_a_piece_not_yet_in_the_registry_is_copied_from_the_catalog_then_approved(world, monkeypatch):
+    spec_id = catalog_app_piece()
+    row = STORE.transform_spec.pop(spec_id)          # registered in the catalog, not yet synced
+    reads = _catalog_with(monkeypatch, {"id": spec_id})
+    synced = []
+
+    async def sync_one(hasura_client, process):
+        synced.append(process)
+        STORE.transform_spec[spec_id] = row
+        return row
+    import app.mint_sync as mint_sync
+    monkeypatch.setattr(mint_sync, "sync_one_etl_process", sync_one)
+    response = approve(spec_id)
+    assert response.status_code == 200, response.text
+    assert reads == [("tok-root", {"id": spec_id})]   # read as the approver, one piece only
+    assert synced == [{"id": spec_id}]
+    assert STORE.transform_spec[spec_id]["approved_by"] == "root"
+
+
+def test_a_piece_in_neither_the_registry_nor_the_catalog_is_still_a_404(world, monkeypatch):
+    _catalog_with(monkeypatch, None)
+    response = approve("https://w3id.org/okn/i/mint/etl/nothing")
+    assert response.status_code == 404 and response.json()["detail"]["code"] == "PIECE_NOT_FOUND"
+
+
 # --- what lapses an approval ------------------------------------------------------------------------
 
 def test_an_approval_lapses_when_the_piece_moves_to_another_version_or_app(world):
