@@ -124,6 +124,18 @@ describe('Register a piece', () => {
     expect(bodies[1]).not.toHaveProperty('process_id');
   });
 
+  it('shows a format warning from the adapter as a status line, not an error', async () => {
+    const warning = "format 'xyz' on input contract is not a known format; known formats: csv";
+    adapter(() => ({ ...preview, warnings: [warning] }));
+    renderWithProviders(<PieceFromRepositoryPage />);
+    fill();
+    fireEvent.click(screen.getByRole('button', { name: /^preview$/i }));
+    const line = await screen.findByText(warning);
+    expect(line).toHaveAttribute('role', 'status');
+    expect(line).toHaveClass('text-amber-700');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
   it('forgets the preview when the form changes', async () => {
     adapter(() => preview);
     renderWithProviders(<PieceFromRepositoryPage />);

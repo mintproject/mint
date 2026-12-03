@@ -21,6 +21,12 @@ What gets a fingerprint today (``fingerprint``):
   runner's token. A folder, or a failed read: unknown;
 * anything else (an ``https`` resource on another host, a local path): unknown.
 
+A model node (phase 2a) has no flow row or pieces: its identity is made from the job it is submitted
+with (``model_identity``): the configuration, the Tapis app and version (and the approved digest when the
+job carries one), each file input's source and fingerprint, the parameters minus anything that looks like a
+credential, and the output it files. How much to run (``max_minutes``, queue, allocation) is left out. A
+model that takes a secret, or has inputs the run produces, is ``incomplete:``.
+
 The readers are small functions (``catalog_fingerprint``, ``tapis_fingerprint``,
 ``stat_location``) so that a test can replace them. None of them reads a body.
 """
@@ -92,14 +98,29 @@ def is_reused_argument(name: Any) -> bool:
     return bool(_REUSED_ARGUMENT.match(str(name)))
 
 
+def model_node(plan_json: dict[str, Any], key: str) -> dict[str, Any] | None:
+    """The graph record of node ``key`` when it is a model node, else None."""
+    return next((node for node in (plan_json.get("graph") or {}).get("nodes") or []
+                 if node.get("key") == key and node.get("kind") == "model"), None)
+
+
 def declared_outputs(plan_json: dict[str, Any], key: str) -> list[dict[str, Any]]:
-    """A node's declared outputs in the order the run view shows them."""
+    """A node's declared outputs in the order the run view shows them. A model node files the one
+    output its links read (its first output when nothing links from it). The entry carries the
+    output's catalog id as ``output_id`` too, the key under which a flow output is filed."""
+    model = model_node(plan_json, key)
+    if model is not None:
+        index = model.get("output_index")
+        declared = next((item for item in model.get("outputs") or [] if item.get("index") == index), None)
+        return [{"node": key, "output": index, "id": declared.get("id"), "output_id": declared.get("id"),
+                 "label": declared.get("label")}] if declared else []
     return [item for item in plan_json["flow"].get("outputs") or []
             if isinstance(item, dict) and item.get("node") == key and type(item.get("step")) is int]
 
 
 def output_argument(key: str, index: int) -> str:
-    """The argument the ``index``-th (1-based) declared output of a reused node enters under."""
+    """The argument the ``index``-th declared output of a reused node enters under (1-based for a
+    flow node; a model node's one output is 0)."""
     return f"{graph_plan.prefix_of(key)}reused_{index}"
 
 
@@ -209,13 +230,69 @@ def _node_settings(plan_json: dict[str, Any], key: str, steps: list[dict[str, An
     return {name: _resolved(resolved, name) for name in sorted(names)}
 
 
+# A file input the adapter itself supplies to a model job (the system's credential), and so not an input of the node.
+_CREDENTIAL_FILES = frozenset({"earthdata-netrc"})
+_CREDENTIAL_WORDS = ("token", "secret", "password", "credential")
+
+
+def _credential_name(name: Any) -> bool:
+    text = str(name or "").lower()
+    return text in tapis._INPUT_SECRET_PARAMS or any(word in text for word in _CREDENTIAL_WORDS)
+
+
+def _job_parameters(parameter_set: Any) -> dict[str, Any]:
+    """A job's parameter set as far as it decides what the model makes: not how it is scheduled
+    (``schedulerOptions``: allocation, queue), and not an environment variable that carries a credential."""
+    kept: dict[str, Any] = {}
+    for group, value in (parameter_set if isinstance(parameter_set, dict) else {}).items():
+        if group == "schedulerOptions":
+            continue
+        if group == "envVariables" and isinstance(value, list):
+            value = sorted((item for item in value if not (isinstance(item, dict) and _credential_name(item.get("key")))),
+                           key=lambda item: json.dumps(item, sort_keys=True, default=str))
+        kept[group] = value
+    return kept
+
+
+def model_identity(
+    node: dict[str, Any], task: dict[str, Any] | None, fingerprinted: Callable[[Any], str | None],
+    *, binds_secrets: bool,
+) -> str:
+    """The identity of a graph's model node, from the model task it is submitted with. Fails closed:
+    no job, an unpinned app, a file input nobody can vouch for, inputs the run produces, or a secret
+    makes it ``incomplete:``."""
+    job = (task or {}).get("job_definition") or {}
+    complete = bool(task) and not binds_secrets and bool(job.get("appId") and job.get("appVersion")) \
+        and not task.get("input_sources")
+    files = []
+    for item in job.get("fileInputs") or []:
+        if not isinstance(item, dict) or item.get("name") in _CREDENTIAL_FILES:
+            continue
+        marked = fingerprinted(item.get("sourceUrl"))
+        complete = complete and bool(marked)
+        files.append({"name": item.get("name"), "source_url": item.get("sourceUrl"), "fingerprint": marked})
+    digest = _hash({
+        "model": node["configuration_id"],
+        "app": {"id": job.get("appId"), "version": job.get("appVersion"),
+                "digest": (task or {}).get("approved_app_digest")},
+        "file_inputs": sorted(files, key=lambda item: json.dumps(item, sort_keys=True, default=str)),
+        "parameters": _job_parameters(job.get("parameterSet")),
+        "output": {key: (task or {}).get(key) for key in ("output_name", "output_file", "output_format")},
+        "input_sources": (task or {}).get("input_sources")})
+    return digest if complete else INCOMPLETE + digest
+
+
 def node_identities(
     plan_json: dict[str, Any], resolved: dict[str, Any], token: str | None,
     read: Callable[[Any, str | None], str | None] | None = None,
+    *, model_task: dict[str, Any] | None = None, model_secrets: bool = False,
 ) -> dict[str, str]:
     """The identity of each node of a graph plan, as of this submit. ``resolved`` is the run's
     arguments after defaults (``_validate_plan_args``). Reads fingerprints, so it waits on the
-    network. Nodes are in an order a node comes after the nodes linked into it."""
+    network. Nodes are in an order a node comes after the nodes linked into it.
+
+    A model node's identity comes from ``model_task``, the job the run is submitted with, and
+    ``model_secrets`` says whether that model takes a secret."""
     read = read or fingerprint
     graph, flow = plan_json["graph"], plan_json["flow"]
     defined = {parameter["name"]: parameter for parameter in plan_json.get("parameters") or []}
@@ -229,6 +306,9 @@ def node_identities(
     identities: dict[str, str] = {}
     for node in graph["nodes"]:
         key = node["key"]
+        if node.get("kind") == "model":
+            identities[key] = model_identity(node, model_task, fingerprinted, binds_secrets=model_secrets)
+            continue
         steps = [step for step in plan_json["steps"] if step.get("node_key") == key]
         complete = True
         inputs: list[dict[str, Any]] = []
@@ -305,8 +385,11 @@ def usable_outputs(plan_json: dict[str, Any], key: str, earlier: Any) -> list[di
 
 
 def _wire_names(plan_json: dict[str, Any], key: str) -> dict[tuple[int, str, str], str]:
-    """The argument each declared output of a node would enter under, by (step, kind, name)."""
+    """The argument each declared output of a node would enter under, by (step, kind, name).
+    A model node has no steps: it is read by key (``reduce_plan``)."""
     names: dict[tuple[int, str, str], str] = {}
+    if model_node(plan_json, key) is not None:
+        return names
     for index, item in enumerate(declared_outputs(plan_json, key), start=1):
         kind, ident = ("output", item["output"]) if "output" in item else ("value", item.get("value"))
         names[(item["step"], kind, str(ident))] = output_argument(key, index)
@@ -315,6 +398,8 @@ def _wire_names(plan_json: dict[str, Any], key: str) -> dict[tuple[int, str, str
 
 def _consumers_wired(plan_json: dict[str, Any], key: str) -> bool:
     """Whether every wire from another node's step that reads this node's steps reads a declared output."""
+    if model_node(plan_json, key) is not None:
+        return True  # the one output the links read is the one it files
     mine = {step["step"] for step in plan_json["steps"] if step.get("node_key") == key}
     names = _wire_names(plan_json, key)
     for step in plan_json["steps"]:
@@ -390,6 +475,7 @@ def reduce_plan(plan_json: dict[str, Any], reused: dict[str, dict[str, Any]]) ->
     keys = [node["key"] for node in plan["graph"]["nodes"]]
     dropped = {step["step"] for step in plan["steps"] if step.get("node_key") in reused}
     names = {name: argument for key in reused for name, argument in _wire_names(plan, key).items()}
+    models = {key for key in reused if model_node(plan, key) is not None}
     plan["steps"] = [step for step in plan["steps"] if step["step"] not in dropped]
     for step in plan["steps"]:
         step["depends_on"] = [dep for dep in step.get("depends_on") or [] if dep not in dropped]
@@ -398,10 +484,13 @@ def reduce_plan(plan_json: dict[str, Any], reused: dict[str, dict[str, Any]]) ->
             if source.get("step") in dropped:
                 kind = "output" if "output" in source else "value"
                 wire["from"] = {"arg": names[(source["step"], kind, str(source[kind]))]}
+            elif source.get("model") in models:
+                wire["from"] = {"arg": output_argument(source["model"], 0)}
     plan["parameters"] = [parameter for parameter in plan.get("parameters") or []
                           if graph_plan.node_of_argument(parameter["name"], keys) not in reused]
     for key, found in reused.items():
-        for index, item in enumerate(found["outputs"], start=1):
+        # A model node has the one output, numbered from 0; a flow node's are numbered from 1.
+        for index, item in enumerate(found["outputs"], start=0 if key in models else 1):
             plan["parameters"].append({
                 "name": output_argument(key, index), "type": "string", "required": False,
                 "default": item["location"] or item["value"], "managed": True, "managed_source": "reused_output",

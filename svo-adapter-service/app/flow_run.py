@@ -30,6 +30,11 @@ _STATUS = {
 }
 
 
+def task_status(task: dict[str, Any] | None) -> str:
+    """A task's status in the words of a run view: ``pending`` for a task Tapis has no record of."""
+    return _STATUS.get(str((task or {}).get("status") or "").lower(), "pending")
+
+
 def task_id(step: dict[str, Any]) -> str:
     """The pipeline task a plan step became (see tapis.generate_tapis_workflow)."""
     return tapis.step_task_id(step)

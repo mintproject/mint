@@ -18,6 +18,13 @@ status Tapis recorded:
 * once the run is over (``run_finished``), a step Tapis still has as active and that did not
   report is failed, with the message ``task status lost``.
 
+A model node is not steps but the run's one model task (``tapis.MODEL_NODE_TASK_ID``). It is read
+the same way, as one step entry named ``model`` (it reports and exits 0 like a step, see
+``tapis._MODEL_OUTCOME``), and its output is the location the task reported under ``result``.
+The run row says more about the model's job (``health``, ``model_job_uuid``, whether Tapis
+confirmed it), shown with the node as ``job``; a model that signalled its own failure is failed
+before its task has ended.
+
 A location a step reported is taken only when it is a ``tapis://`` location, on a system named in
 ``graph_output_tapis_systems`` when that is set (empty: any system). Confining it to the node's own
 folder is not possible: the outputs of an app piece live in the Tapis job archive, not in the
@@ -28,7 +35,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from . import flow_run, graph_reuse
+from . import flow_run, graph_reuse, run_state, tapis
 from .config import settings
 
 LOST = "task status lost"
@@ -40,6 +47,23 @@ _TAPIS_LOCATION = re.compile(r"^tapis://([A-Za-z0-9][A-Za-z0-9._-]*)/[^\s\x00-\x
 
 def _steps_of(plan_json: dict[str, Any], key: str) -> list[dict[str, Any]]:
     return [step for step in plan_json.get("steps") or [] if step.get("node_key") == key]
+
+
+def _model_entry(node: dict[str, Any], tasks: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """The step entry of a model node: its task, which every consumer's ``depends_on`` names."""
+    task = tasks.get(tapis.MODEL_NODE_TASK_ID)
+    return {"step": tapis.MODEL_NODE_TASK_ID, "name": node.get("name") or "Model",
+            "task_id": tapis.MODEL_NODE_TASK_ID, "depends_on": [],
+            "status": flow_run.task_status(task), "message": (task or {}).get("last_message")}
+
+
+def _model_outputs(plan_json: dict[str, Any], key: str, tasks: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """The output a model node files: the location its task reported, under the declared output's id and label."""
+    reported = flow_run.reported_outputs((tasks.get(tapis.MODEL_NODE_TASK_ID) or {}).get("stdout"))
+    value = reported.get("result")
+    value = value if isinstance(value, str) and len(value) <= flow_run.MAX_VALUE else None
+    return [{**declared, "value": value, "location": flow_run.location(value)}
+            for declared in graph_reuse.declared_outputs(plan_json, key)]
 
 
 def _node_status(statuses: list[str]) -> str:
@@ -109,7 +133,7 @@ def _reused_node(plan_json: dict[str, Any], key: str, row: dict[str, Any]) -> di
 
 def view(
     plan_json: dict[str, Any], detail: dict[str, Any], *, run_finished: bool = False,
-    reused: dict[str, dict[str, Any]] | None = None,
+    reused: dict[str, dict[str, Any]] | None = None, run: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """The nodes of a graph run, or None when the plan is not a graph.
 
@@ -119,6 +143,7 @@ def view(
     or reused. ``reused`` holds the ``graph_run_node`` rows of the nodes this run took from an
     earlier run (see graph_reuse), by node key: they have no tasks, and show as ``reused`` with
     ``reused_from`` (``run_id``, ``node_key``, ``completed_at``) and the outputs they were given.
+    ``run`` is the run's row, for what it knows of a model node's job.
     """
     reused = reused or {}
     graph = plan_json.get("graph")
@@ -132,14 +157,24 @@ def view(
         if key in reused:
             shown_by_key[key] = _reused_node(plan_json, key, reused[key])
             continue
+        if node.get("kind") == "model":
+            shown_by_key[key] = {"steps": [_model_entry(node, tasks)], "outputs": _model_outputs(plan_json, key, tasks)}
+            continue
         shown_by_key[key] = flow_run.view({
             "steps": _steps_of(plan_json, key),
             "flow": {"collections": [item for item in flow.get("collections") or [] if item.get("node") == key],
                      "outputs": [item for item in flow.get("outputs") or []
                                  if isinstance(item, dict) and item.get("node") == key]},
         }, detail) or {"steps": [], "outputs": []}
+    # A step that reads the model waits for its task, as for a step of another node.
+    readers = {step["step"] for step in plan_json.get("steps") or []
+               if any("model" in (wire.get("from") or {}) for wire in step.get("wires") or [])}
+    entries = [entry for shown in shown_by_key.values() for entry in shown["steps"]]
+    for entry in entries:
+        if entry["step"] in readers:
+            entry["depends_on"] = [*entry["depends_on"], tapis.MODEL_NODE_TASK_ID]
     # Settled together: a link makes a step of one node wait for a step of another.
-    _settle([entry for shown in shown_by_key.values() for entry in shown["steps"]], tasks, run_finished)
+    _settle(entries, tasks, run_finished)
     nodes: list[dict[str, Any]] = []
     status_of: dict[str, str] = {}
     for node in graph.get("nodes") or []:
@@ -155,9 +190,21 @@ def view(
             status = "skipped"
         status_of[key] = status
         failed = next((entry for entry in shown["steps"] if entry["status"] == "failed"), None)
+        job = None
+        if node.get("kind") == "model" and run is not None and key not in reused:
+            job = {"uuid": run.get("model_job_uuid"), "verified": bool(run.get("model_job_verified")),
+                   "health": run.get("health")}
+            if status in ("pending", "running") and run.get("health") == run_state.HEALTH_REPORTED_FAILED:
+                # The model said it failed (its last signal) before its task ended.
+                shown["steps"][0].update({"status": "failed", "message": "the model reported a failure"})
+                status, failed = "failed", shown["steps"][0]
         nodes.append({
-            "key": key, "flow_id": node.get("flow_id"), "status": status,
+            "key": key,
+            **({"kind": "model", "configuration_id": node.get("configuration_id")} if node.get("kind") == "model"
+               else {"flow_id": node.get("flow_id")}),
+            "status": status,
             "steps": shown["steps"], "outputs": shown["outputs"],
+            **({"job": job} if job is not None else {}),
             **({"message": failed.get("message") or "task failed"} if failed else {}),
             **({"reused_from": shown["reused_from"]} if key in reused else {}),
         })

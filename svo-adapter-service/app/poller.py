@@ -389,7 +389,8 @@ async def sync_graph_nodes(h, run_id: str, shown: dict[str, Any] | None) -> None
     stamp = datetime.now(tz=timezone.utc).isoformat()
     try:
         await h.execute(UPSERT_GRAPH_RUN_NODES, {"objs": [
-            {"run_id": run_id, "node_key": node["key"], "node_kind": "flow", "configuration_id": node.get("flow_id"),
+            {"run_id": run_id, "node_key": node["key"], "node_kind": node.get("kind") or "flow",
+             "configuration_id": node.get("flow_id") or node.get("configuration_id"),
              "status": node["status"], "outputs_json": node["outputs"], "updated_at": stamp}
             for node in shown["nodes"]]})
     except Exception as exc:  # noqa: BLE001
@@ -437,7 +438,7 @@ async def _reconcile_graph_run(
         detail = {"tasks_error": type(exc).__name__}
     readable = not (detail.get("tasks_error") or detail.get("run_error"))
     reused = await graph_reuse.load_reused(h, run_id)
-    shown = graph_run.view(plan_json, detail, run_finished=terminal, reused=reused) if readable else None
+    shown = graph_run.view(plan_json, detail, run_finished=terminal, reused=reused, run=run) if readable else None
     await sync_graph_nodes(h, run_id, shown)
     if terminal:
         _FINISHED_SEEN.pop(run_id, None)

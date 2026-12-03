@@ -25,6 +25,7 @@ from typing import Any
 from .config import settings
 from . import step_secrets
 from .etl_contract import mint_label_mapping
+from .planner import normalize_format
 
 log = logging.getLogger(__name__)
 
@@ -238,7 +239,7 @@ def _build_contracts(
             contract: dict[str, Any] = {
                 "role": role,
                 "standard_variable_uri": sv_uri,
-                "format": has_format,
+                "format": normalize_format(has_format),
                 "unit": unit,
             }
             # A readable name for the flow form: the presentation's label, else the
@@ -383,6 +384,8 @@ def etl_process_to_spec_row(
             normalized["schema_requirement_json"] = schema or None
         if metadata_json:
             normalized["metadata_json"] = metadata_json
+        if "format" in normalized:
+            normalized["format"] = normalize_format(normalized["format"])
         normalized_contracts.append(normalized)
     # A hosted adapter piece (registered by scripts/register_existing_etl_pieces)
     # records its adapter transform_type and job-shaping hints in runtime_json,

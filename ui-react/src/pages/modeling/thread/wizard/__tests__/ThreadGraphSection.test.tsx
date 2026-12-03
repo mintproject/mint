@@ -327,6 +327,89 @@ describe('ThreadGraphSection', () => {
   });
 });
 
+describe('ThreadGraphSection with a model node', () => {
+  beforeEach(() => setMintConfig({ ENSEMBLE_MANAGER_API: EM }));
+  afterEach(() => {
+    delete (window as { __MINT_CONFIG__?: unknown }).__MINT_CONFIG__;
+  });
+
+  const modelRows: GraphModelRow[] = [
+    { id: 'mod1', name: 'Flow model', isFlow: false, outputLabels: ['head raster'] },
+    { id: 'flowB', name: 'Summarise flow', isFlow: true, outputLabels: [] },
+  ];
+  const modelGraph = {
+    nodes: [
+      { key: 'm', model_id: 'mod1', kind: 'model' },
+      { key: '2', model_id: 'flowB', kind: 'flow' },
+    ],
+    links: [{ from: { node: 'm', output: 0 }, to: { node: '2', input: 'in-1' } }],
+  };
+  const modelPlan = {
+    ...plan,
+    nodes: [
+      {
+        key: 'm',
+        model_id: 'mod1',
+        kind: 'model',
+        configuration_id: 'mod1',
+        output_index: 0,
+        outputs: [{ id: 'head', label: 'head raster' }],
+        settings: { defaults: {}, links: [] },
+      },
+      { key: '2', model_id: 'flowB', kind: 'flow', settings: { defaults: {}, links: [] } },
+    ],
+    parameters: [{ name: 'nm__max_minutes', default: 60 }, { name: 'nm__queue' }],
+  };
+
+  it('badges the model, opens no settings dialog, and sends the run options', async () => {
+    serveGraph(modelGraph);
+    const submitted = vi.fn();
+    server.use(
+      http.post(`${GRAPH_URL}/plan`, () => HttpResponse.json(modelPlan)),
+      http.post(`${GRAPH_URL}/submit`, async ({ request }) => {
+        submitted(await request.json());
+        return HttpResponse.json({ run_id: 'ue_m1', status: 'running' });
+      }),
+      http.get(`${GRAPH_URL}/runs/ue_m1`, () =>
+        HttpResponse.json({ run: { run_id: 'ue_m1', status: 'running' }, nodes: [] }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderSection({ rows: modelRows });
+    expect(await screen.findByTestId('thread-graph-model-badge-m')).toHaveTextContent('Model');
+    expect(screen.getAllByText('Flow')).toHaveLength(1);
+    expect(screen.getByTestId('thread-graph-links')).toHaveTextContent('m → 2: head raster');
+
+    await user.type(screen.getByTestId('run-option-nm__max_minutes'), '120');
+    await user.click(screen.getByTestId('run-graph'));
+    await waitFor(() =>
+      expect(submitted).toHaveBeenCalledWith({
+        plan_id: 'p1',
+        graph_digest: 'digest-1',
+        accepted_nodes: [],
+        parameter_values: { nm__max_minutes: 120 },
+      }),
+    );
+    expect(screen.queryByText(/settings chosen by the flow's author/)).not.toBeInTheDocument();
+  });
+
+  it('explains GRAPH_TOO_MANY_MODELS', async () => {
+    serveGraph(modelGraph);
+    server.use(
+      http.post(`${GRAPH_URL}/plan`, () => HttpResponse.json(modelPlan)),
+      http.post(`${GRAPH_URL}/submit`, () =>
+        HttpResponse.json({ code: 'GRAPH_TOO_MANY_MODELS', message: 'x' }, { status: 422 }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderSection({ rows: modelRows });
+    await user.click(await screen.findByTestId('run-graph'));
+    const problem = await screen.findByTestId('thread-graph-problem');
+    expect(problem).toHaveTextContent('Too many models');
+    expect(problem).toHaveTextContent('only one plain model');
+  });
+});
+
 describe('stripNodePrefix', () => {
   it('removes only the node prefix', () => {
     expect(stripNodePrefix('n1__top_n', '1')).toBe('top_n');

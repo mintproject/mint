@@ -488,8 +488,9 @@ an input of one node read an output of another.
  "links": [{"from": {"node": "a", "output": 0}, "to": {"node": "b", "input": "<flow input id>"}}]}
 ```
 
-- A node's `key` matches `^[a-z][a-z0-9]{0,15}$`. `kind` is `flow`; another kind is refused
-  (`GRAPH_NODE_KIND_UNSUPPORTED`). The other fields are those of `POST /plans/flow`. At most 16
+- A node's `key` matches `^[a-z][a-z0-9]{0,15}$`. `kind` is `flow` or `model` (see "A model node");
+  another kind is refused (`GRAPH_NODE_KIND_UNSUPPORTED`). A flow node's other fields are those of
+  `POST /plans/flow`, and it names its `flow_id` (`GRAPH_NODE_FLOW_ID_REQUIRED`). At most 16
   nodes and 64 links.
 - `from.output` is the index of an entry of the source flow's declared `outputs`. Only a data
   output links, not a value or a published record. `to.input` is a flow input id of the target
@@ -534,6 +535,44 @@ pausing is enabled), `GRAPH_TOO_LARGE` (more steps than `SVO_ADAPTER_GRAPH_MAX_S
 `FLOW_INPUT_NOT_BOUND`) is reported with its own code, the `node`, and the rest of it under
 `detail`.
 
+**A model node** (phase 2a) puts a plain model in the graph as the source of links:
+
+```json
+{"key": "m", "kind": "model", "configuration_id": "<model configuration id>"}
+```
+
+It takes `configuration_id` and none of the flow fields (`flow_id`, `inputs`, `collections`,
+`collection_datasets`, `region`, `allow_unapproved_piece_ids`: `GRAPH_MODEL_NODE_FLOW_FIELDS`
+names the ones sent). The model's job, its datasets and settings arrive at submit as `model_task`,
+as for any composite run. Limits of 2a:
+
+- **One model node per graph** (`GRAPH_TOO_MANY_MODELS`): the run's signals, stall sweep and cancel
+  key on one model job.
+- **A source only.** A link into a model node is `GRAPH_MODEL_LINK_TARGET`: a composite model cannot
+  take another task's output location.
+- **One output.** `from.output` is the index of an entry of the configuration's declared outputs,
+  as listed by `plan_json.graph.nodes[].outputs`, read from the catalog configuration in `position`
+  order (ties by id), as the Ensemble Manager reads them. An entry is `{"index", "id", "name", "label",
+  "contract", "presentations"?}`: `id` is the output's dataset specification id, `name` its label (else its
+  id: the string the Ensemble Manager sends back as `model_task.output_name`), `contract` is
+  `{standard_variable_uri, format, unit}` from the first presentation, and `presentations` lists
+  `{standard_variable_uri, unit}` for all of them when there are several (the output is still one entry). A
+  configuration the catalog lacks, or that declares no output, is `GRAPH_MODEL_UNKNOWN`. A run files one model output, so every link from
+  the model uses the same index (`GRAPH_MODEL_ONE_OUTPUT`). The link is checked like a flow's
+  (`GRAPH_LINK_INCOMPATIBLE`; an index the model lacks is `GRAPH_LINK_UNKNOWN`).
+
+The node's record in `plan_json.graph.nodes` is `{"key", "kind": "model", "configuration_id",
+"task_id": "model", "output_index", "outputs"}` (no `step_range`; `output_index` is null when nothing
+links from it), and a link from it is `{"from": {"node", "output", "task_id": "model"}, "to": {...}}`.
+A model is no step: steps are numbered over the flow nodes only, and a step that reads the model
+has the wire `{"model": "<key>"}`. In the pipeline the model node is the run's one model task
+(task id `model`, the run's signals, keeper and cancel as for a composite run). A step that reads it
+waits for it and takes its `result` (the filed output's `tapis://` URI); the steps after it take the
+token it ends with. The model task follows the outcome protocol (below): it declares an `outcome`
+output and on its own failure signals `finished`, then reports `outcome: error` and exits 0, so the
+steps that read it skip themselves. Its last stdout line is the report
+`{"status", "svo_flow_outputs": {"result": <uri>}}`.
+
 **Submitting a graph plan** (`POST /workflows/submit`) takes three more fields:
 
 - `graph_digest`: the digest the plan returned. A different one is `409 GRAPH_DIGEST_MISMATCH`
@@ -554,13 +593,25 @@ Submit also reads each node's flow again, and resolves its pieces again from the
 refuses a node whose flow row or pieces (code, approval, pin, version) differ from the plan's
 (`409 GRAPH_CHANGED_SINCE_PLAN`, `nodes: [...]`). A value sent as `""` or `null` counts as not
 sent: the default still has to be accepted (this holds for a single flow's submit too). `accept_flow_settings` is refused for a graph
-(`422 GRAPH_ACCEPTANCE_REQUIRED`); a composite `model_task` is refused
-(`GRAPH_MODEL_TASK_UNSUPPORTED`). The fixed, hidden and managed argument checks apply to the
+(`422 GRAPH_ACCEPTANCE_REQUIRED`). A graph with a model node needs its job as `model_task`
+(`422 GRAPH_MODEL_TASK_MISSING`), with `model_task.node` the node's key; a `model_task` for another node,
+or for a graph with no model node, is `422 GRAPH_MODEL_TASK_UNSUPPORTED`, and a `configuration_id` that is
+not the node's is `422 GRAPH_MODEL_TASK_MISMATCH`. The rest is as for a composite run: the
+Ensemble Manager's secret, `execution_id`, arming of signals with the descriptor's `max_minutes`, and the
+token keeper. Submit also compares the model's declared outputs with those recorded at plan
+(`409 GRAPH_CHANGED_SINCE_PLAN`). Arguments the model's chains own (`in<k>_*`, `input_staging_dir`,
+and any `<name>__n<key>`) are the server's, and a flow node's `n<key>__<name>` arguments are not. The fixed, hidden and managed argument checks apply to the
 prefixed names. `accepted_nodes` and `graph_digest` are recorded in the
 `workflow_submit_requested` provenance event.
 
 **The run.** `POST /runs/{run_id}/poll` returns `graph` beside `flow`: `{"digest", "nodes",
-"links"}`, where each node is `{"key", "flow_id", "status", "steps", "outputs", "message"?}`.
+"links"}`, where each node is `{"key", "flow_id", "status", "steps", "outputs", "message"?}`. A model node is
+`{"key", "kind": "model", "configuration_id", "status", "steps", "outputs", "job", "message"?}`: its one
+step is the model task (`step: "model"`, which the steps that read it list in `depends_on`), `outputs`
+holds the declared output the links read (the model's first output when nothing links from it), as
+`{"node", "output", "id", "output_id", "label", "value", "location"}` with the location the task reported
+under `result`, and `job` is `{"uuid", "verified", "health"}` from the run row (a model that signalled its
+own failure shows `failed` before its task ends).
 `status` is `pending`, `running`, `completed`, `failed`, `cancelled`, `skipped` (a node that never
 ran because a task it waits for failed or was skipped) or `reused` (see below; such a node has
 `reused_from: {"run_id", "node_key", "completed_at"}` and no steps). `steps` are the node's own steps and gathers,
@@ -647,6 +698,15 @@ ignored).
   unknown;
 - anything else (an `https` resource on another host, a local path): unknown.
 
+**A model node's identity** is made from the `model_task` the run is submitted with: the configuration
+id, the job's `appId` and `appVersion` (and `approved_app_digest` when the descriptor has one), each
+file input's `sourceUrl` with its fingerprint (not the system's `earthdata-netrc`), the `parameterSet`
+without `schedulerOptions` and without environment variables whose names look like credentials, and
+`output_name`, `output_file`, `output_format`. `max_minutes`, queue and allocation are left out. A model
+with no pinned app version, a file input that has no fingerprint, `input_sources` (inputs the run
+produces), a non-empty `required_secrets` or a secret the catalog declares for the configuration is
+`incomplete`.
+
 **Fail closed.** A node with any unknown fingerprint, a secret binding, or a publishing step, or
 linked from such a node, has identity `incomplete:<hash>` and always runs. So does a node named
 in `force_fresh`, one with no declared outputs, and one that declares a published record.
@@ -662,7 +722,9 @@ A node linked from a node that runs always runs. The newest match wins.
 arguments `n<key>__reused_<i>` (`i` from 1: the position of the output among the node's declared
 outputs, `managed_source: "reused_output"`, not required), whose default is the earlier location; each
 consumer wire that read the dropped step reads that argument, and `depends_on` entries on dropped
-steps are removed. A client value for one of these names is `422 FLOW_ARGUMENT_FIXED`. The node's row
+steps are removed. A reused model node adds no model task: the descriptor is dropped (nothing is
+armed, no model job is recorded), its one output enters as `n<key>__reused_0`, and a `{"model": key}`
+wire reads it. A client value for one of these names is `422 FLOW_ARGUMENT_FIXED`. The node's row
 is written with status `reused`, `reused_from_run_id`, `reused_from_node_key`, `identity_hash` and
 the earlier `outputs_json`; a `graph.node.reused` provenance event records `{node, reason: "identity
 match", identity_hash, reused_from_run_id, reused_from_node_key, age_seconds}`. The poll view
@@ -879,6 +941,10 @@ plans through the existing adapter workflow tables.
 | POST | `/transform-specs/{id}/test` | Generate a one-piece Tapis workflow for dry-run inspection, or submit it when `dry_run` is false. Requires a valid Tapis bearer token (401 `TAPIS_AUTH_REQUIRED`), except in demo mode. |
 | GET | `/standard-variables` | List standard variables known by the registry. |
 | GET | `/reachable/{data_object_id}` | List SVO variables reachable from a registered source. |
+
+#### Contract formats
+
+A contract's `format` is stored as a canonical name, whichever way the author spelled it: `POST /transform-specs`, the catalog sync and `POST /pieces/from-repository` all normalize it (`folder` and `dir` become `directory`; `tif`, `tiff`, `cog` and `image/tiff` become `geotiff`; MIME types and CKAN spellings map the same way). The vocabulary is `csv`, `directory`, `geojson`, `geotiff`, `json`, `netcdf`, `png`. An unknown format is not refused: it is stored lower-cased, and `POST /transform-specs` and `POST /pieces/from-repository` return a `warnings` entry naming it and the known formats. A piece whose input says an unknown word links only to an output that says exactly that word. A refusal for a format mismatch names both declared words, for example `format conversion required (source 'folder', target 'xyz')`.
 
 ### Readiness, planning, and discovery
 

@@ -2,11 +2,13 @@
  * Running a thread's graph of models.
  *
  * A thread may hold a graph: flow models (nodes) whose outputs feed other flows'
- * inputs (links). The SVO adapter compiles the whole graph into one Tapis Workflows
- * pipeline; this module is the thread's side of that, beside `flowExecution.ts`:
- * it keeps the saved graph, binds each node's datasets as `planFlow` does, runs the
- * graph under one lock, and files each node's outputs on that node's own thread
- * model as soon as the node is done.
+ * inputs (links), and at most one plain model, which may only be a source of links.
+ * The SVO adapter compiles the whole graph into one Tapis Workflows pipeline; this
+ * module is the thread's side of that, beside `flowExecution.ts`: it keeps the saved
+ * graph, binds each flow node's datasets as `planFlow` does, runs the graph under one
+ * lock, and files each node's outputs on that node's own thread model as soon as the
+ * node is done. The model node runs as the composite path's model task: its datasets
+ * are the thread's own bindings, read by the composite builder at submit.
  *
  * A graph run is one `unified_execution` record with `model_id` "graph". What is
  * particular to the graph lives in the record's `output_handoff` (a jsonb column no
@@ -22,6 +24,7 @@ import {
     FlowStage,
     FlowThreadContext,
     GRAPH_RUN_MODEL_ID,
+    graphRunModelIds,
     isOpenRun,
     isResultLocation,
     neverStarted,
@@ -43,10 +46,17 @@ const DISPATCH_GRACE_MS = 60 * 1000;
 
 const NODE_KEY = /^[a-z][a-z0-9]{0,15}$/;
 
+/** What the composite path allows a model's job, when the runner names no limit. */
+const DEFAULT_MAX_MINUTES = 60;
+
+export type GraphNodeKind = "flow" | "model";
+
 export interface GraphNode {
     key: string;
     /** The thread model's configuration id. */
     model_id: string;
+    /** What the node is. A snapshot saved before models could be nodes has none: a flow. */
+    kind?: GraphNodeKind;
 }
 
 export interface GraphLink {
@@ -71,6 +81,8 @@ export interface GraphPlan {
     nodes: GraphNode[];
     /** The links as planned, to refuse a submit after the saved graph has changed. */
     links: GraphLink[];
+    /** The model node and the declared output its links take, when the graph has one. */
+    model?: { key: string; output_name: string };
     /**
      * The setting names the adapter keeps run-wide, unprefixed (start_date, publish
      * parameters, ...). The adapter's own list, so submit sends values by the same rule.
@@ -86,8 +98,36 @@ export interface ThreadGraphStore {
     write(threadId: string, snapshot: GraphSnapshot, authorization: string): Promise<void>;
 }
 
+/** The composite path's model task: what the adapter runs for a plain model. */
+export interface ModelTaskDescriptor {
+    execution_id: string;
+    configuration_id: string;
+    required_secrets: unknown[];
+    output_uri: string;
+    output_name: string;
+    output_format?: string;
+    output_file?: string;
+    job_definition: unknown;
+}
+
 export interface GraphDeps extends FlowDeps {
     graphs: ThreadGraphStore;
+    /**
+     * Build a plain model's task as the composite path does: it records the model's
+     * execution and returns the descriptor the adapter submit carries. `workflowPath`
+     * names the run, to give its output a durable place.
+     */
+    buildModelTask?(
+        body: {
+            thread_id: string;
+            model_id: string;
+            output_name: string;
+            max_minutes?: number;
+            queue?: string;
+        },
+        workflowPath: string,
+        authorization: string
+    ): Promise<ModelTaskDescriptor>;
 }
 
 /** The client's request to submit a graph plan. Unvalidated: each field is checked where it is read. */
@@ -114,6 +154,8 @@ export interface GraphRunNode {
     execution_id: string | null;
     /** The outputs the node's flow declares, to file each as a result. */
     declared_outputs: { model_io_id: string; name: string }[];
+    /** Absent on a run recorded before models could be nodes: a flow. */
+    kind?: GraphNodeKind;
     /** The node's status as the adapter's graph view last reported it. */
     status: string;
     steps: unknown[];
@@ -123,6 +165,8 @@ export interface GraphRunNode {
     error_message?: string | null;
     /** Set when the adapter reused an earlier run's result instead of running the node. */
     reused_from?: ReusedFrom;
+    /** A model node's job as the adapter's view reports it: {uuid, verified, health}. */
+    job?: unknown;
 }
 
 interface GraphRunHandoff {
@@ -152,6 +196,8 @@ interface AdapterGraphNodeView {
     error_message?: unknown;
     /** A reused node says which earlier run its outputs came from. */
     reused_from?: unknown;
+    /** A model node's job: {uuid, verified, health}. */
+    job?: unknown;
 }
 
 function problem(status: number, message: string, code: string, details?: unknown) {
@@ -168,7 +214,7 @@ export function readGraphBody(body: unknown): { nodes: GraphNode[]; links: Graph
     const keys = new Set<string>();
     const models = new Set<string>();
     for (const raw of value.nodes) {
-        const node = raw as { key?: unknown; model_id?: unknown } | null;
+        const node = raw as { key?: unknown; model_id?: unknown; kind?: unknown } | null;
         if (typeof node?.key !== "string" || !NODE_KEY.test(node.key)) {
             throw problem(
                 422,
@@ -180,6 +226,12 @@ export function readGraphBody(body: unknown): { nodes: GraphNode[]; links: Graph
         if (typeof node.model_id !== "string" || !node.model_id) {
             throw problem(422, "a node names the thread model it is", "GRAPH_INVALID", {
                 key: node.key
+            });
+        }
+        if (node.kind !== undefined && node.kind !== "flow" && node.kind !== "model") {
+            throw problem(422, 'a node is of kind "flow" or "model"', "GRAPH_INVALID", {
+                key: node.key,
+                kind: node.kind
             });
         }
         if (keys.has(node.key)) {
@@ -197,7 +249,11 @@ export function readGraphBody(body: unknown): { nodes: GraphNode[]; links: Graph
         }
         keys.add(node.key);
         models.add(node.model_id);
-        nodes.push({ key: node.key, model_id: node.model_id });
+        nodes.push({
+            key: node.key,
+            model_id: node.model_id,
+            ...(node.kind ? { kind: node.kind as GraphNodeKind } : {})
+        });
     }
     const links: GraphLink[] = [];
     for (const raw of Array.isArray(value.links) ? value.links : []) {
@@ -224,12 +280,14 @@ export function readGraphBody(body: unknown): { nodes: GraphNode[]; links: Graph
 
 interface NodeContext {
     node: GraphNode;
+    kind: GraphNodeKind;
     context: FlowThreadContext;
 }
 
 /**
  * Read each node's model as the caller. A node that is not a model of this thread, or
- * not a flow, is refused here, before the adapter is asked anything.
+ * is not what it is declared to be, is refused here, before the adapter is asked
+ * anything. A model that is not a flow is a plain model node.
  */
 async function readNodes(
     deps: GraphDeps,
@@ -258,20 +316,107 @@ async function readNodes(
             }
             throw error;
         }
-        if (!context.is_flow) {
+        const kind: GraphNodeKind = context.is_flow ? "flow" : "model";
+        if (node.kind === "flow" && kind !== "flow") {
             throw problem(
                 422,
-                `node ${node.key} is not a flow; a graph holds flows only`,
+                `node ${node.key} is declared a flow but is not one`,
                 "GRAPH_NODE_NOT_A_FLOW",
                 { node: node.key, model_id: node.model_id }
             );
         }
+        if (node.kind === "model" && kind !== "model") {
+            throw problem(
+                422,
+                `node ${node.key} is declared a model but is a flow; declare it kind "flow"`,
+                "GRAPH_INVALID",
+                { node: node.key, model_id: node.model_id }
+            );
+        }
+        if (kind === "model") {
+            context = await readModelNode(deps, threadId, node, authorization, access);
+        }
         if (!context.caller) {
             throw problem(401, "a Tapis token is required to use a graph", "AUTH_REQUIRED");
         }
-        read.push({ node, context });
+        read.push({ node, kind, context });
     }
     return read;
+}
+
+/** A plain model node as a context: no inputs or settings of its own, the model's declared outputs. */
+async function readModelNode(
+    deps: GraphDeps,
+    threadId: string,
+    node: GraphNode,
+    authorization: string,
+    access: "read" | "write"
+): Promise<FlowThreadContext> {
+    try {
+        const model = await deps.flows.modelContext(
+            { thread_id: threadId, model_id: node.model_id },
+            authorization,
+            access
+        );
+        return {
+            is_flow: false,
+            caller: model.caller,
+            thread_bindings: {},
+            inputs: [],
+            parameters: [],
+            outputs: model.outputs
+        };
+    } catch (error) {
+        if (error instanceof NotFoundError) {
+            throw problem(
+                422,
+                `node ${node.key} is not a model of this thread`,
+                "GRAPH_NODE_NOT_IN_THREAD",
+                { node: node.key, model_id: node.model_id }
+            );
+        }
+        throw error;
+    }
+}
+
+/**
+ * The graph's one model node, if it has one, and the output its links take. Refused: a
+ * second model, a model that a link feeds, and links from a model's different outputs.
+ * The adapter checks the same; this is so a saved graph never holds one.
+ */
+function checkModelNode(
+    read: NodeContext[],
+    links: GraphLink[]
+): { key: string; output: number } | null {
+    const models = read.filter((entry) => entry.kind === "model").map((entry) => entry.node.key);
+    if (models.length > 1) {
+        throw problem(422, "a graph holds one plain model at most", "GRAPH_TOO_MANY_MODELS", {
+            nodes: models
+        });
+    }
+    if (!models.length) return null;
+    const [key] = models;
+    const fed = links.find((link) => link.to.node === key);
+    if (fed) {
+        throw problem(
+            422,
+            `node ${key} is a plain model; it can only feed other nodes`,
+            "GRAPH_MODEL_LINK_TARGET",
+            { node: key, input: fed.to.input }
+        );
+    }
+    const outputs = [
+        ...new Set(links.filter((link) => link.from.node === key).map((link) => link.from.output))
+    ];
+    if (outputs.length > 1) {
+        throw problem(
+            422,
+            `links from model node ${key} must all take the same output`,
+            "GRAPH_MODEL_ONE_OUTPUT",
+            { node: key, outputs }
+        );
+    }
+    return { key, output: outputs[0] ?? 0 };
 }
 
 interface BoundNode extends NodeContext {
@@ -288,7 +433,17 @@ async function bindNodes(
     lenient: boolean
 ): Promise<BoundNode[]> {
     const bound: BoundNode[] = [];
-    for (const { node, context } of read) {
+    for (const { node, kind, context } of read) {
+        if (kind === "model") {
+            // Its datasets are the thread's own bindings, which the composite builder reads at submit.
+            bound.push({
+                node,
+                kind,
+                context,
+                request: { key: node.key, kind: "model", configuration_id: node.model_id }
+            });
+            continue;
+        }
         const fed = new Set(
             links.filter((link) => link.to.node === node.key).map((link) => link.to.input)
         );
@@ -298,6 +453,7 @@ async function bindNodes(
         });
         bound.push({
             node,
+            kind,
             context,
             request: {
                 key: node.key,
@@ -332,8 +488,9 @@ export async function getGraph(
 
 /**
  * Save a thread's graph. The caller must be able to change the thread; every node
- * must be a flow model of it; the adapter checks the links with a plan that inserts
- * nothing, and what it finds wrong comes back as a 422 with its problems.
+ * must be a model of it, a flow or (once) a plain model that only feeds others; the
+ * adapter checks the links with a plan that inserts nothing, and what it finds wrong
+ * comes back as a 422 with its problems.
  */
 export async function saveGraph(
     deps: GraphDeps,
@@ -345,6 +502,7 @@ export async function saveGraph(
     const { nodes, links } = readGraphBody(body);
     // A graph may be saved before every dataset is bound: the adapter checks the links.
     const read = await readNodes(deps, threadId, nodes, token, "write");
+    checkModelNode(read, links);
     const bound = await bindNodes(deps, read, links, token, true);
     await deps.adapterRequest(
         "/plans/graph",
@@ -361,7 +519,7 @@ export async function saveGraph(
         token
     );
     const snapshot: GraphSnapshot = {
-        nodes,
+        nodes: read.map(({ node, kind }) => ({ ...node, kind })),
         links,
         updated_by: bound[0].context.caller as string,
         updated_at: new Date().toISOString()
@@ -471,6 +629,62 @@ interface AdapterGraphPlanNode {
     name?: unknown;
     flow_name?: unknown;
     settings?: unknown;
+    /** A model node: the declared outputs (ids and labels) and the one its links take. */
+    outputs?: unknown;
+    output_index?: unknown;
+}
+
+/** The run options of a model node the plan offers, under the plan's `n<key>__` names. */
+function modelRunOptions(key: string): UnifiedParameterDefinition[] {
+    return [
+        {
+            name: `n${key}__max_minutes`,
+            type: "integer",
+            required: false,
+            minimum: 1,
+            default: DEFAULT_MAX_MINUTES,
+            default_source: "model",
+            description: "The longest the model's job may run, in minutes."
+        },
+        {
+            name: `n${key}__queue`,
+            type: "string",
+            required: false,
+            default_source: "model",
+            description: "The Tapis queue the model's job is submitted to; empty for the app's own."
+        }
+    ];
+}
+
+/**
+ * The declared output the model node's links take, by the name the composite path files
+ * it under (`model_output_key`). The adapter's declared list comes first, then the
+ * model's own, both indexed as the links are.
+ */
+function modelOutputName(
+    adapterNode: AdapterGraphPlanNode | undefined,
+    own: { model_io_id: string; name: string }[],
+    index: number
+): string {
+    const listed = Array.isArray(adapterNode?.outputs) ? adapterNode.outputs : [];
+    const declared = listed[index] as
+        { name?: unknown; label?: unknown; id?: unknown } | string | undefined;
+    const fromAdapter =
+        typeof declared === "string"
+            ? declared
+            : [declared?.name, declared?.label, declared?.id].find(
+                  (value): value is string => typeof value === "string" && value !== ""
+              );
+    const name = fromAdapter || own[index]?.name || own[index]?.model_io_id;
+    if (!name) {
+        throw problem(
+            422,
+            `the model has no declared output number ${index}`,
+            "GRAPH_MODEL_OUTPUT_UNKNOWN",
+            { output: index }
+        );
+    }
+    return name;
 }
 
 /**
@@ -492,6 +706,7 @@ export async function planGraph(
     // A thread writer can write the column directly: check its shape as a PUT does.
     const { nodes: savedNodes, links: savedLinks } = readGraphBody(saved);
     const read = await readNodes(deps, threadId, savedNodes, token, "read");
+    const modelNode = checkModelNode(read, savedLinks);
     const bound = await bindNodes(deps, read, savedLinks, token, false);
     const planned = await deps.adapterRequest(
         "/plans/graph",
@@ -525,13 +740,24 @@ export async function planGraph(
     const sharedArguments = readSharedArguments(planned);
     const shared = new Set(sharedArguments);
     const values = mergedValues(bound, shared, false);
-    const nodes = bound.map(({ node, context }) => {
+    const nodes = bound.map(({ node, kind, context }) => {
         const own = nodeValues(node.key, context, shared);
         const adapterNode = adapterNodes.find((item) => item.key === node.key);
+        if (kind === "model") {
+            // No flow author chose anything here: the runner's own options are the parameters.
+            return {
+                key: node.key,
+                model_id: node.model_id,
+                kind,
+                name: typeof adapterNode?.name === "string" ? adapterNode.name : null,
+                settings: { defaults: {}, links: [] }
+            };
+        }
         const names = nodeSettingNames(node.key, parameters, adapterNode?.settings);
         return {
             key: node.key,
             model_id: node.model_id,
+            kind,
             name:
                 typeof adapterNode?.name === "string"
                     ? adapterNode.name
@@ -556,18 +782,31 @@ export async function planGraph(
             }
         };
     });
+    const modelEntry = modelNode && bound.find((entry) => entry.node.key === modelNode.key);
     const plan: GraphPlan = {
         adapter_plan_id: planned.plan_id,
         graph_digest: digest,
         planned_by: bound[0].context.caller as string,
-        nodes: savedNodes,
+        nodes: read.map(({ node, kind }) => ({ ...node, kind })),
         links: savedLinks,
-        shared_arguments: sharedArguments
+        shared_arguments: sharedArguments,
+        ...(modelNode && modelEntry
+            ? {
+                  model: {
+                      key: modelNode.key,
+                      output_name: modelOutputName(
+                          adapterNodes.find((item) => item.key === modelNode.key),
+                          modelEntry.context.outputs,
+                          modelNode.output
+                      )
+                  }
+              }
+            : {})
     };
     return {
         graph: plan,
         nodes,
-        parameters,
+        parameters: modelNode ? [...parameters, ...modelRunOptions(modelNode.key)] : parameters,
         parameter_values: values,
         ...readSecrets(planJson),
         steps: (planJson?.steps || []).map((step) => ({
@@ -599,6 +838,19 @@ async function openRun(
         if (open) return open;
     }
     return undefined;
+}
+
+/** An open run of the thread's graph that has this thread model as a node, if any. */
+export async function openGraphHolding(
+    store: Pick<GraphDeps["store"], "listByThread">,
+    threadId: string,
+    modelId: string,
+    planId: string
+): Promise<UnifiedExecutionRecord | undefined> {
+    if (!store.listByThread) return undefined;
+    return (await store.listByThread(threadId, GRAPH_MODEL_ID)).find(
+        (other) => isOpenRun(other, planId) && graphRunModelIds(other).includes(modelId)
+    );
 }
 
 function handoffOf(record: UnifiedExecutionRecord): GraphRunHandoff | null {
@@ -665,11 +917,54 @@ async function assertGraphUnchanged(
     }
 }
 
+const QUEUE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+
+/**
+ * The model node's run options out of the submitted values (`n<key>__max_minutes`,
+ * `n<key>__queue`), checked as the composite path checks them, and the values left for
+ * the adapter, which knows no such settings.
+ */
+function takeModelOptions(
+    key: string,
+    values: Record<string, unknown>
+): { args: Record<string, unknown>; maxMinutes?: number; queue?: string } {
+    const minutesName = `n${key}__max_minutes`;
+    const queueName = `n${key}__queue`;
+    const empty = (value: unknown) => value === undefined || value === null || value === "";
+    const rawMinutes = values[minutesName];
+    const rawQueue = values[queueName];
+    let maxMinutes: number | undefined;
+    if (!empty(rawMinutes)) {
+        const minutes = Number(rawMinutes);
+        if (
+            (typeof rawMinutes !== "number" && typeof rawMinutes !== "string") ||
+            !/^\d+$/.test(String(rawMinutes)) ||
+            !Number.isSafeInteger(minutes) ||
+            minutes < 1
+        ) {
+            throw problem(422, "max_minutes must be a positive integer", "INVALID_MAX_MINUTES");
+        }
+        maxMinutes = minutes;
+    }
+    if (!empty(rawQueue) && (typeof rawQueue !== "string" || !QUEUE_NAME.test(rawQueue))) {
+        throw problem(422, "queue must be a queue name", "INVALID_QUEUE");
+    }
+    return {
+        args: Object.fromEntries(
+            Object.entries(values).filter(([name]) => name !== minutesName && name !== queueName)
+        ),
+        ...(maxMinutes === undefined ? {} : { maxMinutes }),
+        ...(empty(rawQueue) ? {} : { queue: rawQueue as string })
+    };
+}
+
 /**
  * Start a planned graph: one run record, one execution per node (so each node's
  * outputs file on its own thread model), one pipeline. Only the user who planned it
  * may run it, and they must be able to change the thread. One graph runs at a time
- * per thread, and not while any of its flows has a run open.
+ * per thread, and not while any of its flows, or its plain model, has a run open. The
+ * plain model, if the graph has one, is built as the composite path builds its model
+ * task: that records its execution, and the task goes to the adapter beside the graph.
  */
 export async function submitGraph(
     deps: GraphDeps,
@@ -730,6 +1025,14 @@ export async function submitGraph(
         existing && (refused || (neverStarted(existing) && ageMs(existing) > DISPATCH_GRACE_MS));
     if (existing && !resume) return existing;
     const shared = new Set(plan.graph.shared_arguments || FALLBACK_SHARED_ARGUMENTS);
+    const modelNode = bound.find((entry) => entry.kind === "model");
+    if (modelNode && !plan.graph.model) {
+        throw problem(
+            409,
+            "this graph plan has no model output; plan the graph again",
+            "GRAPH_CHANGED_SINCE_PLAN"
+        );
+    }
     if (!existing || refused) {
         await assertGraphUnchanged(deps, plan, token);
         const open = await openRun(
@@ -756,12 +1059,17 @@ export async function submitGraph(
                   ...mergedValues(bound, shared, true, new Set(Object.keys(given))),
                   ...given
               };
+    // The model node's options are checked before any record is made.
+    const options = modelNode
+        ? takeModelOptions(modelNode.node.key, values)
+        : { args: values, maxMinutes: undefined, queue: undefined };
     const fresh = {
         graph: {
             digest: plan.graph.graph_digest,
-            nodes: bound.map(({ node, context }): GraphRunNode => ({
+            nodes: bound.map(({ node, kind, context }): GraphRunNode => ({
                 key: node.key,
                 model_id: node.model_id,
+                kind,
                 execution_id: null,
                 declared_outputs: context.outputs,
                 status: "queued",
@@ -805,7 +1113,8 @@ export async function submitGraph(
     const handoff = handoffOf(parent) as GraphRunHandoff;
     try {
         for (const node of handoff.graph.nodes) {
-            if (node.execution_id) continue;
+            // The model node's execution is made by its task builder, below.
+            if (node.kind === "model" || node.execution_id) continue;
             node.execution_id = await deps.flows.startFlowExecution(
                 plan.thread_id,
                 node.model_id,
@@ -815,6 +1124,46 @@ export async function submitGraph(
             // Kept at once, so a submission taken up again reuses these records.
             await deps.store.update(parent.id, { output_handoff: handoff });
         }
+        let modelTask: { node: string; descriptor: ModelTaskDescriptor } | undefined;
+        const modelRun = handoff.graph.nodes.find((node) => node.kind === "model");
+        if (modelRun && plan.graph.model) {
+            if (!deps.buildModelTask) {
+                throw problem(
+                    503,
+                    "composite Tapis workflow model task support is unavailable",
+                    "COMPOSITE_WORKFLOW_UNAVAILABLE"
+                );
+            }
+            // A submission taken up again: the earlier build's execution belongs to a task
+            // that was never recorded as sent, so it is closed and the task built anew.
+            if (modelRun.execution_id) {
+                await deps.flows
+                    .finishFlowExecution(
+                        plan.thread_id,
+                        modelRun.model_id,
+                        modelRun.execution_id,
+                        "failed",
+                        []
+                    )
+                    .catch(() => undefined);
+            }
+            const descriptor = await deps.buildModelTask(
+                {
+                    thread_id: plan.thread_id,
+                    model_id: modelRun.model_id,
+                    output_name: plan.graph.model.output_name,
+                    ...(options.maxMinutes === undefined
+                        ? {}
+                        : { max_minutes: options.maxMinutes }),
+                    ...(options.queue === undefined ? {} : { queue: options.queue })
+                },
+                runId,
+                token
+            );
+            modelRun.execution_id = descriptor.execution_id;
+            await deps.store.update(parent.id, { output_handoff: handoff });
+            modelTask = { node: modelRun.key, descriptor };
+        }
         const idempotencyKey = `${runId}:${plan.graph.adapter_plan_id}`;
         const result = await deps.adapterRequest(
             "/workflows/submit",
@@ -822,11 +1171,21 @@ export async function submitGraph(
                 method: "POST",
                 body: {
                     plan_id: plan.graph.adapter_plan_id,
-                    args: values,
+                    args: options.args,
                     graph_digest: plan.graph.graph_digest,
                     accepted_nodes: Array.isArray(accepted) ? accepted : [],
                     ...(Array.isArray(forceFresh) && forceFresh.length
                         ? { force_fresh: forceFresh }
+                        : {}),
+                    ...(modelTask
+                        ? {
+                              execution_id: modelTask.descriptor.execution_id,
+                              model_task: modelTaskBody(
+                                  modelTask.node,
+                                  modelTask.descriptor,
+                                  options.maxMinutes
+                              )
+                          }
                         : {}),
                     idempotency_key: idempotencyKey
                 },
@@ -867,6 +1226,22 @@ export async function submitGraph(
     }
 }
 
+/** The model task as the composite path sends it, with the graph node it is. */
+function modelTaskBody(node: string, task: ModelTaskDescriptor, maxMinutes: number | undefined) {
+    return {
+        node,
+        stage_id: "model",
+        configuration_id: task.configuration_id,
+        required_secrets: task.required_secrets,
+        output_uri: task.output_uri,
+        output_name: task.output_name,
+        output_format: task.output_format || "",
+        ...(task.output_file === undefined ? {} : { output_file: task.output_file }),
+        max_minutes: maxMinutes,
+        job_definition: task.job_definition
+    };
+}
+
 /** What a reused node's view says about the run it came from, or undefined if it says too little. */
 function readReusedFrom(raw: unknown): ReusedFrom | undefined {
     const from = raw as Partial<Record<keyof ReusedFrom, unknown>> | null;
@@ -884,10 +1259,29 @@ function nodeStatus(raw: unknown): string {
     return RUN_STATUS[word] || word;
 }
 
+/**
+ * A node's outputs as a list. The adapter's view gives a list for every node, each entry
+ * with the declared `output_id` and the `location` its step reported (a model node's one
+ * entry is its filed output). A dict by output id, `{id: "tapis://..."}` or `{id: {location}}`,
+ * is read too. Anything else is no report: undefined.
+ */
+function readOutputs(reported: unknown): unknown[] | undefined {
+    if (Array.isArray(reported)) return reported;
+    if (!reported || typeof reported !== "object") return undefined;
+    return Object.entries(reported as Record<string, unknown>).map(([id, found]) => {
+        const where = found as { location?: unknown; uri?: unknown; value?: unknown } | null;
+        return {
+            output_id: id,
+            location:
+                typeof found === "string" ? found : (where?.location ?? where?.uri ?? where?.value)
+        };
+    });
+}
+
 /** A node's outputs worth filing: those it declares and whose step said where they are. */
 function filableOutputs(node: GraphRunNode, reported: unknown) {
     const names = new Map(node.declared_outputs.map((o) => [o.model_io_id, o.name]));
-    return (Array.isArray(reported) ? reported : [])
+    return (readOutputs(reported) || [])
         .filter(
             (output: AdapterFlowOutput | null) =>
                 typeof output?.output_id === "string" &&
@@ -967,7 +1361,8 @@ export async function reconcileGraph(
                 ...node,
                 status: nodeStatus(seen.status),
                 steps: Array.isArray(seen.steps) ? seen.steps : node.steps,
-                outputs: Array.isArray(seen.outputs) ? seen.outputs : node.outputs,
+                outputs: readOutputs(seen.outputs) ?? node.outputs,
+                ...(seen.job === undefined || seen.job === null ? {} : { job: seen.job }),
                 error_message:
                     typeof seen.message === "string"
                         ? seen.message
@@ -986,7 +1381,9 @@ export async function reconcileGraph(
                     next.status = "failed";
                     delete next.reused_from;
                     next.error_message =
-                        "the flow finished but its steps did not report where its outputs are";
+                        next.kind === "model"
+                            ? "the model finished but did not report where its output is"
+                            : "the flow finished but its steps did not report where its outputs are";
                     await closeNode(deps, record, next, "failed", []);
                 } else {
                     await closeNode(deps, record, next, "completed", outputs);
@@ -1072,16 +1469,18 @@ export function graphRunNodes(record: UnifiedExecutionRecord) {
     return (handoffOf(record)?.graph.nodes || []).map((node) => ({
         key: node.key,
         model_id: node.model_id,
+        kind: node.kind || "flow",
         execution_id: node.execution_id,
         status: node.status,
         steps: node.steps,
         outputs: node.outputs,
+        ...(node.job === undefined ? {} : { job: node.job }),
         ...(node.error_message ? { error_message: node.error_message } : {}),
         ...(node.reused_from ? { reused_from: node.reused_from } : {})
     }));
 }
 
-/** One stage per step of each node. A graph has no model stage. */
+/** One stage per step of each node; a model node, which has no steps, is one stage. */
 export function graphStages(record: UnifiedExecutionRecord): FlowStage[] {
     const child = ((record.adapter_run_ids || []) as GraphRunChild[])[0];
     const providerIds: Record<string, string> = {};
@@ -1099,7 +1498,7 @@ export function graphStages(record: UnifiedExecutionRecord): FlowStage[] {
         }[];
         if (!steps.length) {
             stages.push({
-                stage_id: `${node.key}-flow`,
+                stage_id: `${node.key}-${node.kind === "model" ? "model" : "flow"}`,
                 type: "flow_step",
                 depends_on: [],
                 status: node.status === "reused" ? "completed" : node.status,

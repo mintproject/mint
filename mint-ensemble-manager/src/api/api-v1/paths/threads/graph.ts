@@ -89,9 +89,13 @@ export default function (service: GraphRoutes) {
      *     summary: Save the thread's graph of models.
      *     description: >
      *       Replaces the saved graph. The caller must be able to change the thread; every node must be a
-     *       flow model of it (GRAPH_NODE_NOT_IN_THREAD, GRAPH_NODE_NOT_A_FLOW); links are checked by the SVO
-     *       adapter with a plan that inserts nothing, and what it finds wrong comes back as 422
-     *       GRAPH_DOES_NOT_CHECK_OUT with `details.problems`. Answers `{graph}`.
+     *       model of it (GRAPH_NODE_NOT_IN_THREAD): a flow, or one plain (non-flow) model. A node declared
+     *       `kind` "flow" that is not a flow is refused (GRAPH_NODE_NOT_A_FLOW); a flow declared "model" is
+     *       GRAPH_INVALID. A plain model is a source only: a second one is GRAPH_TOO_MANY_MODELS, a link into
+     *       it GRAPH_MODEL_LINK_TARGET, and links from different outputs of it GRAPH_MODEL_ONE_OUTPUT (all 422).
+     *       Links are checked by the SVO adapter with a plan that inserts nothing, and what it finds wrong
+     *       comes back as 422 GRAPH_DOES_NOT_CHECK_OUT with `details.problems`. Answers `{graph}`; each
+     *       saved node carries its `kind`.
      *     operationId: putThreadGraph
      *     tags: [Threads]
      *     security:
@@ -112,13 +116,17 @@ export default function (service: GraphRoutes) {
      *             properties:
      *               nodes:
      *                 type: array
-     *                 description: One entry per flow model of the thread. `key` is lowercase letters and digits, starting with a letter, at most 16 long.
+     *                 description: One entry per model of the thread, flow or plain. `key` is lowercase letters and digits, starting with a letter, at most 16 long.
      *                 items:
      *                   type: object
      *                   required: [key, model_id]
      *                   properties:
      *                     key: { type: string }
      *                     model_id: { type: string, description: The thread model's configuration id. }
+     *                     kind:
+     *                       type: string
+     *                       enum: [flow, model]
+     *                       description: What the node is. Left out, it is read from the model; a graph holds at most one `model`.
      *               links:
      *                 type: array
      *                 items:
@@ -128,7 +136,7 @@ export default function (service: GraphRoutes) {
      *                       type: object
      *                       properties:
      *                         node: { type: string }
-     *                         output: { type: integer, description: Index into the source flow's declared outputs. }
+     *                         output: { type: integer, description: Index into the source's declared outputs. A plain model's links all take the same one. }
      *                     to:
      *                       type: object
      *                       properties:
@@ -173,9 +181,12 @@ export default function (service: GraphRoutes) {
      *     summary: Plan the thread's saved graph as one pipeline.
      *     description: >
      *       Registers each node's datasets and has the SVO adapter compile the graph. Answers
-     *       `{plan_id, plan_hash, adapter_plan_id, graph_digest, nodes: [{key, model_id, name, settings: {defaults, links}}],
+     *       `{plan_id, plan_hash, adapter_plan_id, graph_digest, nodes: [{key, model_id, kind, name, settings: {defaults, links}}],
      *       parameters, parameter_values, required_secrets, secrets_ready, sends_data_to, steps}`. Each node's
-     *       `settings.defaults` are the flow author's settings the runner must accept before running.
+     *       `settings.defaults` are the flow author's settings the runner must accept before running. A plain
+     *       model node has none, and sends `{key, kind: "model", configuration_id}` to the adapter; its datasets
+     *       are the thread's own bindings. Its run options are offered as `parameters` named
+     *       `n<key>__max_minutes` (positive integer, minutes) and `n<key>__queue` (a Tapis queue name).
      *     operationId: planThreadGraph
      *     tags: [Threads]
      *     security:
@@ -199,7 +210,19 @@ export default function (service: GraphRoutes) {
      *             schema:
      *               $ref: '#/components/schemas/UnifiedExecutionError'
      *       422:
-     *         description: A node's input is unbound, or the graph does not check out.
+     *         description: A node's input is unbound, the graph does not check out, or the thread's values for a run-wide setting conflict (GRAPH_SHARED_VALUE_CONFLICT).
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       403:
+     *         description: The caller may not read the thread.
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       502:
+     *         description: The adapter returned an incomplete graph plan (GRAPH_PLAN_INVALID).
      *         content:
      *           application/json:
      *             schema:
@@ -221,9 +244,12 @@ export default function (service: GraphRoutes) {
      *     summary: Run a planned graph.
      *     description: >
      *       Only the user who planned it, and who can change the thread, may run it. One run record with
-     *       `model_id` `graph` and one execution per node. The run's `output_handoff.graph` holds the digest and,
+     *       `model_id` `graph` and one execution per node. A plain model node is built as a composite model
+     *       task (its execution is recorded then) and sent to the adapter as `model_task` with its `node` key
+     *       and `execution_id`; `parameter_values` may carry `n<key>__max_minutes` and `n<key>__queue` for it
+     *       (422 INVALID_MAX_MINUTES, INVALID_QUEUE). The run's `output_handoff.graph` holds the digest and,
      *       per node, its key, thread model, execution id and last seen status. 409 GRAPH_ALREADY_RUNNING when the
-     *       thread's graph or any node's flow has a run open; GRAPH_DIGEST_MISMATCH, GRAPH_CHANGED_SINCE_PLAN or
+     *       thread's graph, or any node's flow or plain model, has a run open; GRAPH_DIGEST_MISMATCH, GRAPH_CHANGED_SINCE_PLAN or
      *       GRAPH_SETTINGS_NOT_ACCEPTED (details `nodes`) from the adapter. 409 GRAPH_NOTHING_TO_RUN (details `reused_from`, node key to the run its outputs would come from) when every node would be reused.
      *     operationId: submitThreadGraph
      *     tags: [Threads]
@@ -256,7 +282,7 @@ export default function (service: GraphRoutes) {
      *               parameter_values:
      *                 type: object
      *                 additionalProperties: true
-     *                 description: Settings keyed by their prefixed names (`n<key>__<name>`).
+     *                 description: Settings keyed by their prefixed names (`n<key>__<name>`), and a model node's `n<key>__max_minutes` and `n<key>__queue`.
      *               idempotency_key: { type: string }
      *     responses:
      *       200:
@@ -270,8 +296,26 @@ export default function (service: GraphRoutes) {
      *           application/json:
      *             schema:
      *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       503:
+     *         description: Graphs, or the composite model task a plain model node needs, are not set up here (GRAPHS_UNAVAILABLE, COMPOSITE_WORKFLOW_UNAVAILABLE).
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
      *       409:
      *         description: A run is open, or the graph changed, or settings were not accepted.
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       404:
+     *         description: The thread has no saved graph, or the plan is unknown.
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       422:
+     *         description: accepted_nodes or force_fresh name a node the plan does not have, or the adapter refused the submission (GRAPH_ACCEPTANCE_REQUIRED, GRAPH_FORCE_FRESH_UNKNOWN).
      *         content:
      *           application/json:
      *             schema:
@@ -298,7 +342,7 @@ export default function (service: GraphRoutes) {
      *     description: >
      *       Follows the run with the SVO adapter. Node status is read only from the adapter's graph view. A node
      *       that is completed has its outputs filed on its own thread model at once; the run is closed when every
-     *       node is. A node the adapter reused from an earlier run has status `reused` and `reused_from` `{run_id, node_key, completed_at}`. Answers `{run, nodes: [{key, model_id, execution_id, status, steps, outputs, reused_from?}]}`.
+     *       node is. A node the adapter reused from an earlier run has status `reused` and `reused_from` `{run_id, node_key, completed_at}`. A plain model node has `kind` "model" and the adapter's `job` `{uuid, verified, health}`. Answers `{run, nodes: [{key, model_id, kind, execution_id, status, steps, outputs, job?, reused_from?}]}`.
      *     operationId: getThreadGraphRun
      *     tags: [Threads]
      *     security:
@@ -321,6 +365,12 @@ export default function (service: GraphRoutes) {
      *             schema: {  type: object, additionalProperties: true }
      *       404:
      *         description: Run not found or not accessible.
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       403:
+     *         description: The caller may not read the thread.
      *         content:
      *           application/json:
      *             schema:

@@ -274,6 +274,39 @@ def output_directory_error(value: Any) -> str | None:
     return None
 
 
+# The model node of a graph plan (a descriptor with a ``node``) follows the outcome protocol of
+# every task of a graph (see stored_source._OUTCOME_HEAD): the engine stops a whole pipeline at the
+# first task that exits non-zero, so a failed model must end with exit 0 and say so in its own
+# output ``outcome`` and on its last line, and the flow steps that read it skip themselves. The
+# liveness signal ``finished`` goes out first, as it does for any model. Each pair is
+# (text of the code above, what replaces it).
+_MODEL_OUTCOME = (
+    ('    raise RuntimeError("%s: %s" % (code, message))\n',
+     '    _ctx_set("outcome", "error")\n'
+     '    # Whoever waits for this task reads the token it ends with; it skips before using it.\n'
+     '    _ctx_set("token", str(((globals().get("_auth") or {}).get("token")) or ""))\n'
+     '    print(json.dumps({"status": "error", "code": code, "message": message[:500], "svo_flow_outputs": {}}))\n'
+     '    raise SystemExit(0)\n'),
+    ('        _ctx.set_output("token", _auth["token"])\n',
+     '        _ctx.set_output("token", _auth["token"])\n'
+     '        _ctx.set_output("outcome", "ok")\n'),
+    ('print(json.dumps(_manifest))\n',
+     'print(json.dumps(_manifest))\n'
+     'print(json.dumps({"status": "ok", "svo_flow_outputs": {"result": _resource_uri}}))\n'),
+    ('_attempts = []\n',
+     '_attempts = []\n'
+     '\n'
+     'def _ctx_set(name, value):\n'
+     '    if _ctx is not None:\n'
+     '        try:\n'
+     '            _ctx.set_output(name, value)\n'
+     '        except Exception:\n'
+     '            pass\n'),
+)
+# The id of the model task of a graph plan. It is the one the run signals under (run_state.SIGNAL_TASK_ID).
+MODEL_NODE_TASK_ID = "model"
+
+
 def _model_execution_code(model_task: dict[str, Any]) -> str:
     """Return the SVO-owned model submit/poll/output-discovery function.
 
@@ -749,6 +782,11 @@ def _model_execution_code(model_task: dict[str, Any]) -> str:
         print(json.dumps(_manifest))
         """
     )
+    if model_task.get("node"):
+        # The model node of a graph: it reports how it went and exits 0 (see _MODEL_OUTCOME).
+        for before, after in _MODEL_OUTCOME:
+            assert source.count(before) == 1, before
+            source = source.replace(before, after, 1)
     stages = model_task.get("input_stages") or []
     # Without produced inputs both placeholders vanish and the code is unchanged.
     source = source.replace(
@@ -883,6 +921,7 @@ def _app_piece_task(
     steps_by_number: dict[int, dict[str, Any]],
     params: dict[str, dict[str, Any]],
     upstream: list[str] | None = None,
+    model_ids_by_node: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """The function task for a flow step whose piece is a Tapis app.
 
@@ -903,7 +942,7 @@ def _app_piece_task(
                      *_APP_PIECE_KEEPER_INPUTS.items()):
         inputs[env] = {"type": "string", "value_from": {"args": arg}}
     _declare_wire_params(step, params)
-    linked, taken_away = _flow_inputs(step, env_map, task_ids_by_step, steps_by_number)
+    linked, taken_away = _flow_inputs(step, env_map, task_ids_by_step, steps_by_number, model_ids_by_node)
     for env in taken_away:
         inputs.pop(env, None)
     inputs.update(linked)
@@ -1021,6 +1060,24 @@ def gather_ids(step: dict[str, Any]) -> list[str]:
     return found
 
 
+def _model_task_id(node: Any, model_ids_by_node: dict[str, str] | None) -> str:
+    """The task that runs the graph's model node ``node``; ValueError when the plan has no such node."""
+    try:
+        return (model_ids_by_node or {})[str(node)]
+    except KeyError:
+        raise ValueError(f"a link reads the model node {node!r}, which the plan does not have") from None
+
+
+def model_wire_ids(step: dict[str, Any], model_ids_by_node: dict[str, str]) -> list[str]:
+    """The model tasks a flow step reads, in the order its links name them."""
+    found: list[str] = []
+    for wire in step.get("wires") or []:
+        node = (wire.get("from") or {}).get("model") if isinstance(wire, dict) else None
+        if node is not None and (task_id := _model_task_id(node, model_ids_by_node)) not in found:
+            found.append(task_id)
+    return found
+
+
 def _gather_task(collection: dict[str, Any]) -> dict[str, Any]:
     """The function task that copies one collection input into a folder."""
     from .gather_piece import GATHER_MAX_EXEC_SECONDS, gather_code
@@ -1088,6 +1145,7 @@ def _flow_inputs(
     env_map: dict[str, Any],
     task_ids_by_step: dict[int, str],
     steps_by_number: dict[int, dict[str, Any]],
+    model_ids_by_node: dict[str, str] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Task inputs for what a flow step receives through its links, and the
     inputs to take away.
@@ -1096,7 +1154,8 @@ def _flow_inputs(
     argument (a flow input) or from an earlier task's output. The first linked
     input is also given under the names a chain uses: the input the piece bound
     to ``source_uri``, and ``SOURCE_RESULT`` when it comes from an earlier task (a
-    step, or the gather task of a collection input).
+    step, the gather task of a collection input, or the model node of a graph, read
+    through its ``result``: the location of the output it filed).
     A step with no linked input is handed no dataset at all, so the input it
     bound to ``source_uri`` is taken away. A linked setting replaces the argument
     the piece would otherwise have read for it.
@@ -1115,6 +1174,9 @@ def _flow_inputs(
             # An edited file's task also hands on the summary it was put into.
             return {"task_output": {
                 "task_id": str(source["gather"]), "output_id": str(source.get("gather_output") or "result")}}
+        if "model" in source:
+            return {"task_output": {"task_id": _model_task_id(source["model"], model_ids_by_node),
+                                    "output_id": "result"}}
         number = int(source["step"])
         ids = flow_output_ids(steps_by_number[number]) or {"outputs": {}, "values": {}}
         output_id = (ids["values"][str(source["value"])] if "value" in source
@@ -1134,7 +1196,7 @@ def _flow_inputs(
         if index == 0:
             for env in source_envs:
                 inputs[env] = dict(bound)
-            if "step" in wire["from"] or "gather" in wire["from"] or "resume" in wire["from"]:
+            if any(kind in wire["from"] for kind in ("step", "gather", "resume", "model")):
                 inputs["SOURCE_RESULT"] = dict(bound)
     for wire in wires:
         if "setting" not in wire["to"]:
@@ -1298,6 +1360,13 @@ def generate_tapis_workflow(
 
     tasks: list[dict[str, Any]] = []
     prev_id: str | None = None
+    model_id: str | None = None
+    # The model of a graph plan carries the key its node has in the graph (``node``). The steps of
+    # a graph read it through their links, so nothing is chained to it, and only the steps that
+    # come after it take the token it ends with.
+    model_node = str(model_task["node"]) if model_task and model_task.get("node") else None
+    model_ids_by_node: dict[str, str] = {}
+    after_model: set[int] = set()
     input_stages: list[dict[str, Any]] = []
     if model_task and model_task.get("input_steps"):
         # Input chains run before the model and never touch prev_id, so the
@@ -1314,14 +1383,17 @@ def generate_tapis_workflow(
             raise ValueError("composite model task requires appId and appVersion")
         job_definition.setdefault("execSystemInputDir", "${JobWorkingDir}")
         job_definition.setdefault("execSystemOutputDir", "${JobWorkingDir}/output")
-        model_id = str(model_task.get("stage_id") or "model")
+        model_id = MODEL_NODE_TASK_ID if model_node else str(model_task.get("stage_id") or "model")
+        if model_node:
+            model_ids_by_node[model_node] = model_id
         tasks.append({
             "id": model_id,
             "type": "function",
             "runtime": "python:3.11",
             "installer": "pip",
             "description": "Run the model and resolve its declared output for adapter stages",
-            "output": {"result": {"type": "string"}, "token": {"type": "string"}},
+            "output": {"result": {"type": "string"}, "token": {"type": "string"},
+                       **({OUTCOME_OUTPUT: {"type": "string"}} if model_node else {})},
             "code": _model_execution_code({
                 **model_task, "job_definition": job_definition, "input_stages": input_stages}),
             "input": {
@@ -1357,7 +1429,7 @@ def generate_tapis_workflow(
                 tasks[-1]["input"][f"INPUT_{k}"] = {"type": "string", "value_from": {
                     "task_output": {"task_id": stage["task_id"], "output_id": "result"}}}
             tasks[-1]["depends_on"] = [{"id": stage["task_id"]} for stage in input_stages]
-        prev_id = model_id
+        prev_id = None if model_node else model_id
     # Keep each transform as its own task. Hosted function tasks publish a
     # named `result` output, and scalar-consuming transforms bind explicitly to
     # that output. Task ordering alone is not a data handoff.
@@ -1376,15 +1448,20 @@ def generate_tapis_workflow(
         declared_dependencies = [int(dep) for dep in (s.get("depends_on") or [])]
         dependency_ids = [
             *gather_ids(s),
+            *model_wire_ids(s, model_ids_by_node),
             *(task_ids_by_step[dep] for dep in declared_dependencies if dep in task_ids_by_step),
         ]
+        # In a graph, the steps that read the model, and those that follow them.
+        reads_model = bool(model_wire_ids(s, model_ids_by_node)) or any(
+            dep in after_model for dep in declared_dependencies)
+        takes_model_token = bool(model_task) and (reads_model or not model_node)
         if app_id and s.get("wires") is not None:
             # A flow step: a Tapis Workflows job task returns nothing a later
             # task can read, so the app runs through a function that submits
             # the job and finds its outputs in the archive.
             task = _app_piece_task(
                 s, pipeline_id, task_id, exec_system, task_ids_by_step, steps_by_number, params,
-                upstream=dependency_ids if s.get("node_key") else None)
+                upstream=dependency_ids if s.get("node_key") else None, model_ids_by_node=model_ids_by_node)
         elif app_id:
             task = {
                 "id": task_id,
@@ -1471,7 +1548,7 @@ def generate_tapis_workflow(
             if s.get("wires") is not None:
                 # A flow step: what it receives is stated link by link.
                 _declare_wire_params(s, params)
-                linked, taken_away = _flow_inputs(s, env_map, task_ids_by_step, steps_by_number)
+                linked, taken_away = _flow_inputs(s, env_map, task_ids_by_step, steps_by_number, model_ids_by_node)
                 for env in taken_away:
                     inputs.pop(env, None)
                 inputs.update(linked)
@@ -1492,24 +1569,23 @@ def generate_tapis_workflow(
             # The model task publishes the verified URI as a named output. A
             # planned source_uri is only a descriptor and must never be passed
             # directly to the first adapter transform.
-            model_task_id = str(model_task.get("stage_id") or "model") if model_task else None
-            if model_task and prev_id == model_task_id:
+            if model_task and prev_id == model_id:
                 inputs["SOURCE_URI"] = {
                     "type": "string",
                     "value_from": {
                         "task_output": {
-                            "task_id": model_task_id,
+                            "task_id": model_id,
                             "output_id": "result",
                         }
                     },
                 }
             # The model stage can outlast the token the run was submitted with, so
             # every hosted stage after it takes the token the model stage ends with.
-            if model_task and "TAPIS_TOKEN" in inputs:
+            if takes_model_token and "TAPIS_TOKEN" in inputs:
                 inputs["TAPIS_TOKEN"] = {
                     "type": "string",
                     "value_from": {
-                        "task_output": {"task_id": model_task_id, "output_id": "token"}
+                        "task_output": {"task_id": model_id, "output_id": "token"}
                     },
                 }
             if s.get("secrets"):
@@ -1536,7 +1612,7 @@ def generate_tapis_workflow(
                 }
         if dependency_ids:
             if (
-                model_task
+                takes_model_token
                 and not app_id
                 and model_id not in dependency_ids
                 and "TAPIS_TOKEN" in (task.get("input") or {})
@@ -1551,6 +1627,8 @@ def generate_tapis_workflow(
             task["depends_on"] = [{"id": prev_id}]
         tasks.append(task)
         task_ids_by_step[int(s["step"])] = task_id
+        if reads_model:
+            after_model.add(int(s["step"]))
         if not app_id:
             function_task_ids_by_step[int(s["step"])] = task_id
         prev_id = task_id

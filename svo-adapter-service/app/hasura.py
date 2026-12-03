@@ -453,6 +453,28 @@ query ListMintConfigurations($limit: Int!, $offset: Int!) {
 }
 """
 
+# One configuration's declared outputs, as the Ensemble Manager reads them (position order, ties by id),
+# with the presentations the sync reads. A graph's model node lists its outputs from this.
+GET_MODEL_OUTPUTS = """
+query GetModelOutputs($id: String!) {
+  modelcatalog_configuration_by_pk(id: $id) {
+    id label
+    outputs {
+      output {
+        id label has_format position
+        presentations {
+          presentation {
+            id
+            standard_variable { id label }
+            unit { id label }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
 # A model configuration and, when it is a flow, its graph. `flow` is null for a model.
 GET_FLOW = """
 query GetFlow($id: String!) {

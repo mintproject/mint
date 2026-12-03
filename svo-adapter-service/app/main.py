@@ -68,6 +68,7 @@ from .hasura import (
     CREATE_ETL_PROCESS_MUTATION,
     DATA_OBJECT_CONTRACT_QUERY,
     GET_APPROVAL_SPEC_QUERY,
+    GET_MODEL_OUTPUTS,
     GET_ETL_PROCESS_QUERY,
     GET_FLOW,
     GET_FLOW_PIECES,
@@ -115,6 +116,8 @@ from .planner import (
     _contract_from_registry,
     find_path,
     first_misfit,
+    format_warning,
+    normalize_format,
     parameter_definitions,
     plan_model_run,
     reachable_variables,
@@ -1154,6 +1157,8 @@ def _contract_insert_obj(c: dict[str, Any]) -> dict[str, Any]:
         meta["standard_variables"] = normalized
     if meta:
         c["metadata_json"] = meta
+    # One spelling per format, so two authors' wordings meet in the registry.
+    c["format"] = normalize_format(c.get("format"))
     return {k: v for k, v in c.items() if k in _CONTRACT_COLUMNS}
 
 
@@ -1169,7 +1174,10 @@ async def list_transform_specs(authorization: str | None = Header(None)):
 async def register_transform_spec(body: TransformSpecIn, authorization: str | None = Header(None)):
     """Register one ETL piece (a transform_spec + its input/output contracts)."""
     h = get_client(_bearer(authorization))
-    obj = _spec_insert_obj(body.model_dump(exclude_none=True))
+    spec = body.model_dump(exclude_none=True)
+    warnings = [w for c in spec.get("contracts") or []
+                if (w := format_warning(c.get("format"), c.get("role", "")))]
+    obj = _spec_insert_obj(spec)
     created = (await h.execute(INSERT_TRANSFORM_SPEC, {"obj": obj}))["insert_adapter_transform_spec_one"]
     await h.execute(INSERT_PROVENANCE, {"obj": {
         "event_type": "transform_spec_registered",
@@ -1179,7 +1187,7 @@ async def register_transform_spec(body: TransformSpecIn, authorization: str | No
     # accelerated BFS without blocking this response.
     if not settings.demo_mode:
         asyncio.create_task(_recompute_edges_bg(), name="recompute-edges")
-    return created
+    return {**created, "warnings": warnings} if warnings else created
 
 
 _EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -3777,21 +3785,109 @@ def _link_misfit(
     return None
 
 
+async def _model_outputs(h: Any, configuration_id: str) -> list[dict[str, Any]]:
+    """The outputs a model configuration declares, read from the catalog the way the Ensemble Manager
+    reads them: in ``position`` order (ties by id), so a link's ``from.output`` index means the same
+    output on both sides. Each entry is ``{index, id, name, label, contract, presentations?}``:
+
+    * ``id`` is the output's dataset specification id and ``name`` its label (else its id), the string
+      the Ensemble Manager sends back as ``model_task.output_name``;
+    * ``contract`` is what the planner compares, from the first presentation as the sync builds it
+      (standard variable, normalized format, unit); ``presentations`` lists them all when there are
+      several (the output stays one entry).
+
+    Empty when the catalog has no such configuration or it declares no output."""
+    from . import mint_sync  # noqa: PLC0415 — deferred, as the other mint_sync imports here are
+
+    row = (await h.execute(GET_MODEL_OUTPUTS, {"id": configuration_id})).get("modelcatalog_configuration_by_pk")
+    declared = sorted((item["output"] for item in (row or {}).get("outputs") or [] if item.get("output")),
+                      key=lambda spec: (spec.get("position") or 0, str(spec.get("id"))))
+    outputs = []
+    for index, spec in enumerate(declared):
+        contracts = mint_sync._build_contracts([{"output": spec}], "output", configuration_id, [])
+        first = {name: contracts[0][name] for name in ("standard_variable_uri", "format", "unit")
+                 if contracts and contracts[0].get(name) is not None}
+        outputs.append({
+            "index": index, "id": spec["id"], "name": spec.get("label") or spec["id"], "label": spec.get("label"),
+            "contract": first,
+            **({"presentations": [{"standard_variable_uri": c.get("standard_variable_uri"), "unit": c.get("unit")}
+                                  for c in contracts]} if len(contracts) > 1 else {})})
+    return outputs
+
+
+def _model_output_source(key: str, output: dict[str, Any]) -> Any:
+    """What a link from a model node's output carries, as the planner compares it. Nothing exists
+    yet to point at, so the output is given a stand-in location, as a flow's outputs are."""
+    return _contract_from_registry(output["contract"]).model_copy(update={"resource_uri": f"flow://model/{key}"})
+
+
+async def _model_node_problems(h: Any, node: Any, models: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """What is wrong with a model node by itself, and its configuration's outputs recorded in
+    ``models`` when it has any. A model node names a configuration and nothing of a flow."""
+    problems: list[dict[str, Any]] = []
+    given = [name for name, value in (
+        ("flow_id", node.flow_id), ("inputs", node.inputs), ("collections", node.collections),
+        ("collection_datasets", node.collection_datasets), ("region", node.region),
+        ("allow_unapproved_piece_ids", node.allow_unapproved_piece_ids)) if value]
+    if given:
+        problems.append(_graph_problem(
+            "GRAPH_MODEL_NODE_FLOW_FIELDS",
+            f"a model node takes none of the flow fields; remove {', '.join(given)} (its datasets and settings "
+            "come with its job when the graph is submitted)", node=node.key, fields=given))
+    if not node.configuration_id:
+        problems.append(_graph_problem(
+            "GRAPH_MODEL_CONFIGURATION_REQUIRED", "a model node names its model configuration (configuration_id)",
+            node=node.key))
+        return problems
+    outputs = await _model_outputs(h, node.configuration_id)
+    if not outputs:
+        problems.append(_graph_problem(
+            "GRAPH_MODEL_UNKNOWN", "the catalog has no such model configuration, or it declares no output",
+            node=node.key, configuration_id=node.configuration_id))
+        return problems
+    models[node.key] = {"configuration_id": node.configuration_id, "outputs": outputs}
+    return problems
+
+
 async def _graph_static_problems(
     h, body: GraphPlanIn, by_id: dict[str, dict[str, Any]], flows: dict[str, dict[str, Any]],
+    models: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str] | None]:
     """What is wrong with the graph before any node is planned: nodes, links, loops, pauses, size.
-    Returns the problems and the nodes in the order they can run in (None with a loop)."""
+    Returns the problems and the nodes in the order they can run in (None with a loop).
+
+    The flows found are put in ``flows`` and the model nodes' declared outputs (read from the
+    catalog) in ``models``, both by node key."""
     problems: list[dict[str, Any]] = []
+    models = {} if models is None else models
     keys = [node.key for node in body.nodes]
     for key in sorted({key for key in keys if keys.count(key) > 1}):
         problems.append(_graph_problem("GRAPH_DUPLICATE_NODE_KEY", f"the key {key} names more than one node", node=key))
+    model_keys = [node.key for node in body.nodes if node.kind == "model"]
+    if len(model_keys) > 1:
+        # One model task and one model job per run: its signals, sweep and cancel key on that one job.
+        problems.append(_graph_problem(
+            "GRAPH_TOO_MANY_MODELS", f"a graph may have one model node; these are models: {', '.join(model_keys)}",
+            nodes=model_keys))
     steps = 0
     for node in body.nodes:
-        if node.kind != "flow":
+        if node.kind not in ("flow", "model"):
             problems.append(_graph_problem(
-                "GRAPH_NODE_KIND_UNSUPPORTED", f"a node of kind {node.kind!r} is not supported: only flows are", node=node.key))
+                "GRAPH_NODE_KIND_UNSUPPORTED",
+                f"a node of kind {node.kind!r} is not supported: only flows and models are", node=node.key))
             continue
+        if node.kind == "model":
+            steps += 1  # its task
+            problems.extend(await _model_node_problems(h, node, models))
+            continue
+        if not node.flow_id:
+            problems.append(_graph_problem(
+                "GRAPH_NODE_FLOW_ID_REQUIRED", "a flow node names its flow (flow_id)", node=node.key))
+            continue
+        if node.configuration_id:
+            problems.append(_graph_problem(
+                "GRAPH_FLOW_NODE_MODEL_FIELDS", "configuration_id belongs to a model node; a flow node names its flow_id",
+                node=node.key))
         if node.key in flows:
             continue
         flow = await _load_flow(h, node.flow_id)
@@ -3812,23 +3908,40 @@ async def _graph_static_problems(
     nodes = {node.key: node for node in body.nodes}
     sources: dict[tuple[str, str], int] = {}
     edges: set[tuple[str, str]] = set()
+    model_outputs: dict[str, set[int]] = {}
     for index, link in enumerate(body.links):
         origin, target = link.source, link.target
         missing = [name for name in (origin.node, target.node) if name not in nodes]
         for name in missing:
             problems.append(_graph_problem("GRAPH_LINK_UNKNOWN", f"the link names a node that is not in the graph: {name}", link=index))
-        if missing or origin.node not in flows or target.node not in flows:
+        if missing or not {origin.node, target.node} <= {*flows, *models}:
             continue
-        outputs = flows[origin.node].get("outputs") or []
-        declared = outputs[origin.output] if origin.output < len(outputs) else None
-        if declared is None:
+        if target.node in models:
+            # A composite model cannot take another task's output location (it takes bound datasets and
+            # inputs it stages itself), so a model is a source here and never a target.
             problems.append(_graph_problem(
-                "GRAPH_LINK_UNKNOWN", f"node {origin.node}'s flow declares no output number {origin.output}",
-                node=origin.node, link=index))
-        elif not (isinstance(declared, dict) and type(declared.get("step")) is int and type(declared.get("output")) is int):
-            problems.append(_graph_problem(
-                "GRAPH_LINK_INCOMPATIBLE", "only a data output links to an input, not a value or a published record",
-                node=origin.node, link=index))
+                "GRAPH_MODEL_LINK_TARGET", f"node {target.node} is a model: a model can only be the source of a link, "
+                "not its target", node=target.node, link=index))
+            continue
+        if origin.node in models:
+            if origin.output >= len(models[origin.node]["outputs"]):
+                problems.append(_graph_problem(
+                    "GRAPH_LINK_UNKNOWN", f"node {origin.node}'s model declares no output number {origin.output}",
+                    node=origin.node, link=index))
+            else:
+                model_outputs.setdefault(origin.node, set()).add(origin.output)
+        else:
+            outputs = flows[origin.node].get("outputs") or []
+            declared = outputs[origin.output] if origin.output < len(outputs) else None
+            if declared is None:
+                problems.append(_graph_problem(
+                    "GRAPH_LINK_UNKNOWN", f"node {origin.node}'s flow declares no output number {origin.output}",
+                    node=origin.node, link=index))
+            elif not (isinstance(declared, dict) and type(declared.get("step")) is int
+                      and type(declared.get("output")) is int):
+                problems.append(_graph_problem(
+                    "GRAPH_LINK_INCOMPATIBLE", "only a data output links to an input, not a value or a published record",
+                    node=origin.node, link=index))
         if target.input not in _used_flow_inputs(_flow_steps(flows[target.node])):
             problems.append(_graph_problem(
                 "GRAPH_LINK_UNKNOWN", f"node {target.node}'s flow has no input {target.input}", node=target.node, link=index))
@@ -3841,6 +3954,13 @@ async def _graph_static_problems(
                 node=target.node, link=index))
         sources.setdefault((target.node, target.input), index)
         edges.add((origin.node, target.node))
+    for key, used in model_outputs.items():
+        if len(used) > 1:
+            # One run files one model output (the run's one ``output_name``).
+            problems.append(_graph_problem(
+                "GRAPH_MODEL_ONE_OUTPUT",
+                f"a run files one output of a model; the links from node {key} use outputs "
+                f"{', '.join(map(str, sorted(used)))}", node=key))
     ordered = graph_plan.order(list(dict.fromkeys(keys)), edges)
     if ordered is None:
         problems.append(_graph_problem("GRAPH_HAS_LOOP", "the links make a loop: a node cannot wait for itself"))
@@ -3861,14 +3981,17 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
     caller = await _require_signed_in(bearer)
     h = get_client(bearer)
     flows: dict[str, dict[str, Any]] = {}
+    models: dict[str, dict[str, Any]] = {}
     registry, by_id = await _registry_and_visible_by_id(h, caller)
-    problems, ordered = await _graph_static_problems(h, body, by_id, flows)
+    problems, ordered = await _graph_static_problems(h, body, by_id, flows, models)
     if problems or ordered is None:
         raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": problems})
 
     nodes = {node.key: node for node in body.nodes}
     planned: dict[str, _PlannedFlow] = {}
     for key in ordered:
+        if key in models:
+            continue  # a model node has no flow to plan: its job arrives at submit
         flow = flows[key]
         rows = _flow_steps(flow)
         specs = [by_id.get(str(step.get("etl_process_id") or "")) for step in rows]
@@ -3877,18 +4000,21 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
         for index, link in enumerate(body.links):
             if link.target.node != key:
                 continue
-            origin = planned.get(link.source.node)
-            if origin is None:
-                blocked = True  # the node it comes from has its own problems
-                continue
-            declared = flows[link.source.node]["outputs"][link.source.output]
-            contract = origin.checked.outputs.get(declared["step"], {}).get(declared["output"])
-            if contract is None:
-                problems.append(_graph_problem(
-                    "GRAPH_LINK_UNKNOWN", f"node {link.source.node}'s piece has no output {declared['output']}",
-                    node=link.source.node, link=index))
-                blocked = True
-                continue
+            if link.source.node in models:
+                contract = _model_output_source(link.source.node, models[link.source.node]["outputs"][link.source.output])
+            else:
+                origin = planned.get(link.source.node)
+                if origin is None:
+                    blocked = True  # the node it comes from has its own problems
+                    continue
+                declared = flows[link.source.node]["outputs"][link.source.output]
+                contract = origin.checked.outputs.get(declared["step"], {}).get(declared["output"])
+                if contract is None:
+                    problems.append(_graph_problem(
+                        "GRAPH_LINK_UNKNOWN", f"node {link.source.node}'s piece has no output {declared['output']}",
+                        node=link.source.node, link=index))
+                    blocked = True
+                    continue
             misfit = _link_misfit(contract, rows, specs, link.target.input)
             if misfit:
                 problems.append(_graph_problem(
@@ -3909,7 +4035,8 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
 
     # A run-wide argument keeps its plain name, so what each flow gave one is kept per node,
     # and two flows may not give it different defaults (the merge would keep one silently).
-    shared_given = {key: graph_plan.shared_defaults(planned[key].plan_json) for key in ordered}
+    flow_keys = [key for key in ordered if key not in models]
+    shared_given = {key: graph_plan.shared_defaults(planned[key].plan_json) for key in flow_keys}
     for name, keys in graph_plan.shared_conflicts(shared_given).items():
         problems.append(_graph_problem(
             "GRAPH_SHARED_SETTING_CONFLICT",
@@ -3922,7 +4049,7 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
     parts: list[dict[str, Any]] = []
     numbers: dict[str, dict[int, int]] = {}
     offset = 0
-    for key in ordered:
+    for key in flow_keys:
         namespaced = graph_plan.namespace(planned[key].plan_json, key)
         numbers[key] = graph_plan.renumber(namespaced, key, offset)
         offset += len(namespaced["steps"])
@@ -3930,6 +4057,13 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
     by_key = {part["key"]: part["plan"] for part in parts}
     links: list[dict[str, Any]] = []
     for link in body.links:
+        if link.source.node in models:
+            # A model is no step: its output is read from the run's model task, which is named here.
+            graph_plan.link_model(by_key[link.target.node], link.target.input, link.source.node)
+            links.append({"from": {"node": link.source.node, "output": link.source.output,
+                                   "task_id": tapis.MODEL_NODE_TASK_ID},
+                          "to": {"node": link.target.node, "input": link.target.input}})
+            continue
         declared = flows[link.source.node]["outputs"][link.source.output]
         source_step = numbers[link.source.node][declared["step"]]
         graph_plan.link(by_key[link.target.node], link.target.input, source_step, declared["output"])
@@ -3938,7 +4072,10 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
                       "to": {"node": link.target.node, "input": link.target.input}})
     plan_json = graph_plan.merge(parts)
     try:
-        tapis.generate_tapis_workflow({"id": "check", "plan_json": plan_json})
+        # The model's job arrives at submit; a stand-in proves now that the links to it build.
+        stand_in = {"model_task": {"node": next(iter(models)), "job_definition": {"appId": "check", "appVersion": "check"}}} \
+            if models else {}
+        tapis.generate_tapis_workflow({"id": "check", "plan_json": {**plan_json, **stand_in}})
     except step_secrets.StepSecretError:
         raise
     except (ValueError, KeyError, TypeError) as error:
@@ -3949,6 +4086,18 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
     records: list[dict[str, Any]] = []
     defaults: dict[str, Any] = {}
     for key in ordered:
+        if key in models:
+            # The one output the links read (checked above to be one), or the first when nothing links
+            # from it: the Ensemble Manager builds the model task for that output.
+            used = sorted({link["from"]["output"] for link in links if link["from"]["node"] == key})
+            output_index = used[0] if used else 0
+            records.append({
+                "key": key, "kind": "model", "configuration_id": models[key]["configuration_id"],
+                "task_id": tapis.MODEL_NODE_TASK_ID,
+                "output_index": output_index, "outputs": models[key]["outputs"]})
+            identity.append({"key": key, "kind": "model", "configuration_id": models[key]["configuration_id"],
+                             "output_index": output_index, "outputs": models[key]["outputs"]})
+            continue
         node_flow = planned[key].plan_json["flow"]
         node_settings = graph_plan.settings_of(plan_json, key, shared_given[key])
         defaults.update(node_settings["defaults"])
@@ -3987,8 +4136,10 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
         "event_type": "plan_generated",
         "payload_json": {"plan_id": created["id"], "steps": len(plan_json["steps"]),
                          "graph_digest": plan_json["graph"]["digest"],
-                         "nodes": [{"key": item["key"], "flow_id": item["flow_id"],
-                                    "row_sha256": item["row_sha256"]} for item in records],
+                         "nodes": [{"key": item["key"], "kind": "model", "configuration_id": item["configuration_id"]}
+                                   if item.get("kind") == "model" else
+                                   {"key": item["key"], "flow_id": item["flow_id"], "row_sha256": item["row_sha256"]}
+                                   for item in records],
                          **({"thread_id": body.thread_id} if body.thread_id else {})},
     }})
     return {"status": "ok", "plan_id": created["id"], "plan_json": plan_json, "graph": shown}
@@ -4556,8 +4707,10 @@ def _composite_task_contains_secret(value: Any) -> bool:
     return isinstance(value, str) and bool(re.search(r"\bbearer\s+", value, flags=re.IGNORECASE))
 
 
-# Server-owned names: an input chain's (in<k>_...), and a graph node's (n<key>__...).
-_RESERVED_INPUT_ARGS = re.compile(r"^(in\d+_.*|input_staging_dir|n[a-z][a-z0-9]{0,15}__.*)$")
+# Server-owned names: an input chain's (in<k>_...), a graph node's (n<key>__...), and a model of a graph
+# that names its own arguments by node (<name>__n<key>, such as input_staging_dir__n<key>).
+_RESERVED_INPUT_ARGS = re.compile(
+    r"^(in\d+_.*|input_staging_dir|n[a-z][a-z0-9]{0,15}__.*|[A-Za-z_][A-Za-z0-9_]*__n[a-z][a-z0-9]{0,15})$")
 _EXECUTION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
@@ -5165,9 +5318,24 @@ async def _check_graph_submit(h, body: SubmitWorkflowIn, plan_json: dict[str, An
         raise HTTPException(422, detail={
             "code": "GRAPH_ACCEPTANCE_REQUIRED",
             "message": "a graph's settings are accepted node by node: send accepted_nodes, not accept_flow_settings"})
-    if body.model_task is not None:
+    models = [node for node in graph["nodes"] if node.get("kind") == "model"]
+    if models and body.model_task is None:
         raise HTTPException(422, detail={
-            "code": "GRAPH_MODEL_TASK_UNSUPPORTED", "message": "a graph plan cannot carry a composite model task"})
+            "code": "GRAPH_MODEL_TASK_MISSING", "node": models[0]["key"],
+            "message": f"this graph has the model node {models[0]['key']}: send its job as model_task, "
+                       f"with node {models[0]['key']!r}"})
+    if body.model_task is not None:
+        # The one model task of the run is the plan's model node and no other (a graph has one).
+        if len(models) != 1 or body.model_task.get("node") != models[0]["key"]:
+            raise HTTPException(422, detail={
+                "code": "GRAPH_MODEL_TASK_UNSUPPORTED",
+                "message": "a graph plan takes one model task, for its model node: set model_task.node to that "
+                           "node's key" if models else "this graph has no model node, so it takes no model task"})
+        configuration = body.model_task.get("configuration_id")
+        if configuration is not None and configuration != models[0]["configuration_id"]:
+            raise HTTPException(422, detail={
+                "code": "GRAPH_MODEL_TASK_MISMATCH", "node": models[0]["key"],
+                "message": "the model task is for another configuration than the one the graph was planned with"})
     # The planner saw every node, piece and setting; a graph is run by the one who planned it.
     submitter = await _caller_or_none(token)
     if plan_json.get("planned_by") != submitter:
@@ -5186,6 +5354,11 @@ async def _check_graph_submit(h, body: SubmitWorkflowIn, plan_json: dict[str, An
     _, by_id = await _registry_and_visible_by_id(h, str(submitter))
     changed = []
     for node in graph["nodes"]:
+        if node.get("kind") == "model":
+            # What the model declares as outputs, as it is now: a link was checked against these.
+            if await _model_outputs(h, node["configuration_id"]) != node["outputs"]:
+                changed.append(node["key"])
+            continue
         flow = await _load_flow(h, node["flow_id"])
         if flow is None or _flow_row_sha256(flow, node["pieces"]) != node["row_sha256"]:
             changed.append(node["key"])
@@ -5198,7 +5371,7 @@ async def _check_graph_submit(h, body: SubmitWorkflowIn, plan_json: dict[str, An
     if changed:
         raise HTTPException(409, detail={
             "code": "GRAPH_CHANGED_SINCE_PLAN", "nodes": changed,
-            "message": "the flow or pieces of these nodes were changed after the graph was planned; "
+            "message": "the flow, pieces or model outputs of these nodes were changed after the graph was planned; "
                        "plan it again"})
     if body.dry_run:
         return
@@ -5225,6 +5398,18 @@ async def _check_graph_submit(h, body: SubmitWorkflowIn, plan_json: dict[str, An
                        "send the node in accepted_nodes to use them, or send your own values"})
 
 
+async def _model_takes_secrets(h, task: dict[str, Any], configuration_id: str) -> bool:
+    """Whether a graph's model job takes a secret, which an identity does not capture: the descriptor's
+    ``required_secrets`` hint, or any secret the catalog declares for the configuration. Fails closed:
+    a declaration that cannot be read counts as one."""
+    if task.get("required_secrets"):
+        return True
+    try:
+        return bool(secrets_store.parse_declarations(await secrets_store.fetch_configuration(h, configuration_id)))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 async def _reuse_completed_nodes(
     h, body: SubmitWorkflowIn, plan: dict[str, Any], token: str | None,
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, dict[str, Any]]]:
@@ -5238,7 +5423,12 @@ async def _reuse_completed_nodes(
     resolved = _validate_plan_args(plan_json, dict(body.args), token, require_required=False)
     identities: dict[str, str] = {}
     try:
-        identities = await run_in_threadpool(graph_reuse.node_identities, plan_json, resolved, token)
+        model = next((node for node in plan_json["graph"]["nodes"] if node.get("kind") == "model"), None)
+        model_secrets = bool(model and body.model_task is not None and await _model_takes_secrets(
+            h, body.model_task, str(model["configuration_id"])))
+        identities = await run_in_threadpool(
+            graph_reuse.node_identities, plan_json, resolved, token,
+            model_task=body.model_task, model_secrets=model_secrets)
 
         async def exists(location: str) -> bool:
             return await run_in_threadpool(graph_reuse.stat_location, token, location) is not None
@@ -5322,6 +5512,10 @@ async def submit_workflow(
             "fixed": refused_settings.get("fixed", []), "hidden": refused_settings.get("hidden", []),
             "message": "the flow's author fixed or hid these settings, so a run cannot change them; "
                        "remove them from the run"})
+    if body.model_task is not None:
+        # Before the descriptor is read for anything (a graph's reuse decision included).
+        _require_internal_service(
+            internal_secret, "composite model descriptors require Ensemble Manager authentication")
     graph_record = (plan.get("plan_json") or {}).get("graph")
     node_identities: dict[str, str] = {}
     reused_nodes: dict[str, dict[str, Any]] = {}
@@ -5330,6 +5524,9 @@ async def submit_workflow(
         if not body.dry_run:
             # From here on this run is the plan without the nodes it takes from earlier runs.
             plan, node_identities, reused_nodes = await _reuse_completed_nodes(h, body, plan, token)
+            if any(node.get("kind") == "model" and node["key"] in reused_nodes for node in graph_record["nodes"]):
+                # A reused model is not run: no model task, no signals, no model job.
+                body.model_task = None
     unaccepted = _unaccepted_flow_settings(plan.get("plan_json") or {}, body.args)
     if (unaccepted["defaults"] or unaccepted["links"]) and not body.accept_flow_settings and not body.dry_run \
             and not isinstance(graph_record, dict):
@@ -5429,8 +5626,6 @@ async def submit_workflow(
 
     derived: dict[str, Any] | None = None
     if body.model_task is not None:
-        _require_internal_service(
-            internal_secret, "composite model descriptors require Ensemble Manager authentication")
         if _composite_task_contains_secret(body.model_task):
             raise HTTPException(422, detail={
                 "code": "COMPOSITE_MODEL_TASK_SECRET",
@@ -5460,8 +5655,11 @@ async def submit_workflow(
         expected_digest = body.model_task.pop("expected_steps_digest", None)
         client_filled = body.model_task.pop("filled_app_inputs", None) or []
         if input_sources:
-            # Server-owned: a caller may not set these through args.
-            for key in [k for k in service_args if _RESERVED_INPUT_ARGS.match(str(k))]:
+            # Server-owned: a caller may not set these through args. (A graph's flow nodes' own
+            # arguments, n<key>__<name>, are not.)
+            node_keys = [node["key"] for node in graph_record["nodes"]] if isinstance(graph_record, dict) else []
+            for key in [k for k in service_args if _RESERVED_INPUT_ARGS.match(str(k))
+                        and graph_plan.node_of_argument(str(k), node_keys) is None]:
                 del service_args[key]
             job = body.model_task.get("job_definition") or {}
             filled = set(map(str, client_filled)) | {
@@ -5629,8 +5827,8 @@ async def submit_workflow(
         # One row for each node, filled in as the poller reads the run.
         stamp = datetime.now(tz=timezone.utc).isoformat()
         await h.execute(UPSERT_GRAPH_RUN_NODES, {"objs": [
-            {"run_id": run["id"], "node_key": node["key"], "node_kind": "flow",
-             "configuration_id": node.get("flow_id"), "status": "queued", "updated_at": stamp,
+            {"run_id": run["id"], "node_key": node["key"], "node_kind": node.get("kind") or "flow",
+             "configuration_id": node.get("flow_id") or node.get("configuration_id"), "status": "queued", "updated_at": stamp,
              **({"identity_hash": node_identities[node["key"]]} if node["key"] in node_identities else {}),
              **({"status": "reused", "reused_from_run_id": reused_nodes[node["key"]]["run_id"],
                  "reused_from_node_key": reused_nodes[node["key"]]["node_key"],
@@ -5938,7 +6136,7 @@ async def poll_run(
         replacement = ((segment or {}).get("segment_json") or {}).get("replacement")
         if replacement:
             response["flow"]["replacement"] = replacement
-    graph_view = graph_run.view(plan_json_now, view_detail, run_finished=tapis_status in _TERMINAL,
+    graph_view = graph_run.view(plan_json_now, view_detail, run_finished=tapis_status in _TERMINAL, run=run,
                                 reused=await graph_reuse.load_reused(h, run_id) if isinstance(plan_json_now.get("graph"), dict) else None)
     if graph_view is not None:
         # Each node of a graph run with its status, steps and outputs, beside the whole run's `flow`.

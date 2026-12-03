@@ -98,6 +98,69 @@ describe('ThreadGraphRunPanel', () => {
     }
   });
 
+  it('shows a running model node with its job state and declared output labels', async () => {
+    server.use(
+      http.get(`${EM}/threads/t1/graph/runs/ue_4`, () =>
+        HttpResponse.json({
+          run: { run_id: 'ue_4', status: 'running' },
+          nodes: [
+            {
+              key: 'm',
+              model_id: 'mod1',
+              kind: 'model',
+              status: 'running',
+              job: { uuid: 'abcdef12-3456', verified: true, health: 'stalled' },
+              outputs: { head: 'tapis://sys/head.tif' },
+            },
+          ],
+        }),
+      ),
+    );
+    render(
+      <ThreadGraphRunPanel
+        ensembleManagerApi={EM}
+        threadId="t1"
+        runId="ue_4"
+        names={{ mod1: 'Flow model' }}
+        outputLabels={{ head: 'head raster' }}
+      />,
+    );
+    expect(await screen.findByTestId('graph-run-model-m')).toHaveTextContent('Model');
+    const job = screen.getByTestId('graph-run-job-m');
+    expect(job).toHaveTextContent('abcdef12');
+    expect(job).toHaveTextContent('verified');
+    expect(screen.getByText('stalled')).toHaveClass('text-amber-800');
+    expect(screen.getByTestId('graph-run-outputs-m')).toHaveTextContent(
+      'head raster: tapis://sys/head.tif',
+    );
+  });
+
+  it('shows a reused model node with the run it came from', async () => {
+    server.use(
+      http.get(`${EM}/threads/t1/graph/runs/ue_5`, () =>
+        HttpResponse.json({
+          run: { run_id: 'ue_5', status: 'completed' },
+          nodes: [
+            {
+              key: 'm',
+              model_id: 'mod1',
+              kind: 'model',
+              status: 'reused',
+              outputs: { head: { location: 'tapis://sys/head.tif' } },
+              reused_from: { run_id: 'ue_old' },
+            },
+          ],
+        }),
+      ),
+    );
+    render(<ThreadGraphRunPanel ensembleManagerApi={EM} threadId="t1" runId="ue_5" />);
+    expect(await screen.findByTestId('graph-run-reused-m')).toHaveTextContent('from run ue_old');
+    expect(screen.getByTestId('graph-run-status-m')).toHaveTextContent('Reused');
+    expect(screen.getByTestId('graph-run-outputs-m')).toHaveTextContent(
+      'head: tapis://sys/head.tif',
+    );
+  });
+
   it('says so when the run cannot be read', async () => {
     server.use(
       http.get(`${EM}/threads/t1/graph/runs/ue_2`, () =>
