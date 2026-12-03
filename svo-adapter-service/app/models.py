@@ -163,6 +163,50 @@ class FlowPlanIn(BaseModel):
     allow_unapproved_piece_ids: list[str] = Field(default_factory=list)
 
 
+GRAPH_NODE_KEY = r"^[a-z][a-z0-9]{0,15}$"
+GRAPH_MAX_NODES = 16
+GRAPH_MAX_LINKS = 64
+
+
+class GraphNodeIn(FlowPlanIn):
+    """One node of a graph plan: a flow, planned as a ``FlowPlanIn`` is. ``kind`` is
+    "flow"; the field is there so other kinds can be named and refused by name."""
+    key: str = Field(pattern=GRAPH_NODE_KEY)
+    kind: str = "flow"
+
+
+class GraphLinkEndIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    node: str = Field(max_length=16)
+
+
+class GraphLinkFromIn(GraphLinkEndIn):
+    # The index of the source flow's declared ``outputs`` entry (a data output).
+    output: int = Field(ge=0)
+
+
+class GraphLinkToIn(GraphLinkEndIn):
+    # A flow input id of the target flow.
+    input: str = Field(min_length=1, max_length=500)
+
+
+class GraphLinkIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # ``from`` is a Python keyword, so the field is aliased.
+    source: GraphLinkFromIn = Field(alias="from")
+    target: GraphLinkToIn = Field(alias="to")
+
+
+class GraphPlanIn(BaseModel):
+    """Plan a graph of flows, linked output to input, as one plan (one pipeline)."""
+    # Recorded with the plan, and nothing more.
+    thread_id: str | None = Field(default=None, max_length=200)
+    # Validate and report, insert nothing.
+    check_only: bool = False
+    nodes: list[GraphNodeIn] = Field(min_length=1, max_length=GRAPH_MAX_NODES)
+    links: list[GraphLinkIn] = Field(default_factory=list, max_length=GRAPH_MAX_LINKS)
+
+
 class PlanIn(BaseModel):
     data_object_id: str
     target_model_configuration_id: str | None = None
@@ -352,6 +396,13 @@ class SubmitWorkflowIn(BaseModel):
     # pauses after. Omitted, a flow whose plan pauses runs up to its pause anyway
     # when pausing is enabled; the rest runs when the run is resumed.
     through_step: int | None = None
+    # A graph plan: the digest the submitter was shown (it must be the stored one), and the
+    # nodes whose defaults and links from their flow's author the submitter accepts.
+    graph_digest: str | None = None
+    accepted_nodes: list[str] = Field(default_factory=list)
+    # A graph plan: nodes to run even if an earlier run of the same graph completed them with the
+    # same identity (see graph_reuse). Reuse is decided by the server; there is no way to name an identity.
+    force_fresh: list[str] = Field(default_factory=list, max_length=GRAPH_MAX_NODES)
 
 
 class ReplacementIn(BaseModel):

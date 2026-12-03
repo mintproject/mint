@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import textwrap
 from typing import Any, Iterable, Iterator
 
 from .config import settings
@@ -75,7 +76,7 @@ if _svo_result is not None:
 # entrypoint may then return {"svo_flow": {"outputs": {position: value}, "values":
 # {name: value}}}; each is set as its own task output so that a later step can
 # read it. Anything else it returns is the first output, as before.
-_SET_FLOW_OUTPUTS = '''
+_COMPUTE_FLOW_OUTPUTS = '''
 _svo_ids = __OUTPUT_IDS__
 _svo_flow = _svo_result.get("svo_flow") if isinstance(_svo_result, dict) else None
 if isinstance(_svo_flow, dict):
@@ -91,12 +92,14 @@ elif _svo_result is not None:
 else:
     _svo_sets = {}
 _svo_sets = {_k: _v if isinstance(_v, str) else _svo_json.dumps(_v) for _k, _v in _svo_sets.items()}
-for _svo_id, _svo_value in _svo_sets.items():
+'''
+_EMIT_FLOW_OUTPUTS = '''for _svo_id, _svo_value in _svo_sets.items():
     _svo_ctx.set_output(_svo_id, _svo_value)
 # Tapis Workflows does not report a task's named outputs, so they are printed here,
 # last, for the adapter to read back from the task's stdout.
 print(_svo_json.dumps({"svo_flow_outputs": _svo_sets}))
 '''
+_SET_FLOW_OUTPUTS = _COMPUTE_FLOW_OUTPUTS + _EMIT_FLOW_OUTPUTS
 _SET_ONE_OUTPUT = '''if _svo_result is not None:
     _svo_ctx.set_output(
         "result", _svo_result if isinstance(_svo_result, str) else _svo_json.dumps(_svo_result))
@@ -193,12 +196,88 @@ _CALL_MASKED = (
     "    _svo_fn, (_svo_inputs,) if _svo_inspect.signature(_svo_fn).parameters else ())")
 
 
+# A step of a graph plan (``outcome`` mode). Its task ends with exit 0 whatever happened
+# and says how it went in its own output ``outcome`` (``ok``, ``error`` or
+# ``skipped_upstream``) and on its last line, so the tasks that wait for it, and the
+# adapter, can tell a failed piece from a finished one. The engine stops a whole pipeline
+# at the first task that exits non-zero, so a failure that must leave the rest of the
+# graph running cannot be an exit code. The ``UPSTREAM_<n>`` inputs are the outcomes of
+# the tasks this one waits for: unless every one is ``ok``, the piece is not run.
+_OUTCOME_HEAD = '''
+import sys as _svo_sys
+
+_svo_upstream = [_svo_inputs.pop(_n) for _n in [_n for _n in _svo_inputs if _n.startswith("UPSTREAM_")]]
+
+
+def _svo_message(_exc):
+    # What went wrong, never a traceback and never a credential the task was handed.
+    _text = ("%s: %s" % (type(_exc).__name__, _exc))[:500]
+    for _name, _value in list(_svo_inputs.items()):
+        if isinstance(_value, str) and len(_value) >= 4 and any(
+                _word in _name.upper() for _word in ("TOKEN", "SECRET", "PASSWORD")):
+            _text = _text.replace(_value, "***")
+    _mask = globals().get("_svo_mask")
+    return _mask(_text) if _mask else _text
+
+
+def _svo_finish(_status, _payload, _sets):
+    for _id, _value in _sets.items():
+        _svo_ctx.set_output(_id, _value)
+    _svo_ctx.set_output("outcome", _status if _status in ("ok", "skipped_upstream") else "error")
+    # Tapis Workflows does not report a task's named outputs, so they are printed here,
+    # last, for the adapter to read back from the task's stdout.
+    print(_svo_json.dumps({**_payload, "status": _status, "svo_flow_outputs": _sets}))
+    _svo_sys.exit(0)
+
+
+if any(_v != "ok" for _v in _svo_upstream):
+    _svo_finish("skipped_upstream", {}, {})
+'''
+_FETCH_FAILED = '''    print(_svo_json.dumps({"status": "error", "code": "STEP_SECRET_FETCH_FAILED", "http_status": _status}))
+    _svo_sys.exit(1)
+'''
+_FETCH_FAILED_OUTCOME = '''    _svo_finish("error", {"code": "STEP_SECRET_FETCH_FAILED", "http_status": _status,
+                          "message": "the step's secrets could not be fetched"}, {})
+'''
+_OUTCOME_FAILED = '''except SystemExit as _svo_exit:
+    if _svo_exit.code not in (None, 0):
+        _svo_finish("error", {"message": "the piece exited with %r" % (_svo_exit.code,)}, {})
+except Exception as _svo_exc:
+    _svo_finish("error", {"message": _svo_message(_svo_exc)}, {})
+_svo_finish("ok", {}, _svo_sets)
+'''
+# For a script with no entrypoint (and built-in code): run as it is, inside the wrapper.
+_OUTCOME_SCRIPT = '''# --- written by the SVO adapter: run the piece's script and report how it went ------
+import json as _svo_json
+from owe_python_sdk.runtime import execution_context as _svo_ctx
+
+_svo_inputs = {_name: _svo_ctx.get_input(_name) for _name in __INPUT_NAMES__}
+''' + _OUTCOME_HEAD + '''
+try:
+    exec(compile(__SOURCE__, "piece.py", "exec"), {"__name__": "__main__"})
+except SystemExit as _svo_exit:
+    if _svo_exit.code not in (None, 0):
+        _svo_finish("error", {"message": "the piece exited with %r" % (_svo_exit.code,)}, {})
+except Exception as _svo_exc:
+    _svo_finish("error", {"message": _svo_message(_svo_exc)}, {})
+_svo_finish("ok", {}, {})
+'''
+
+
+def outcome_script(source: str, input_names: Iterable[str]) -> str:
+    """The code for a graph step that has no entrypoint to call: the script itself, run
+    inside the outcome wrapper (see ``_OUTCOME_HEAD``)."""
+    return _OUTCOME_SCRIPT.replace("__INPUT_NAMES__", json.dumps(sorted(input_names))).replace(
+        "__SOURCE__", repr(source))
+
+
 def runnable_code(
     source: str,
     entrypoint: str | None,
     input_names: Iterable[str],
     output_ids: dict[str, dict[str, str]] | None = None,
     secret_step: int | None = None,
+    outcome: bool = False,
 ) -> str:
     """The code to hand Tapis Workflows for a stored-source step.
 
@@ -211,16 +290,32 @@ def runnable_code(
 
     ``secret_step`` is the step's position when the step is bound to a runner's
     secret: the code then fetches the values before calling the entrypoint.
+
+    ``outcome`` is given for a step of a graph plan: the code then exits 0 whatever
+    happens and reports ``ok``, ``error`` or ``skipped_upstream`` (see ``_OUTCOME_HEAD``).
     """
     if not entrypoint or not entrypoint.isidentifier() or not defines_function(source, entrypoint):
-        return source
+        return outcome_script(source, input_names) if outcome else source
     call = _CALL_ENTRYPOINT.replace(
         "__INPUT_NAMES__", json.dumps(sorted(input_names))).replace("__ENTRYPOINT__", entrypoint)
+    head, marker, tail = call.partition("\n_svo_fn = ")
+    fetch = ""
     if secret_step is not None:
-        head, marker, tail = call.partition("\n_svo_fn = ")
         assert marker and _CALL_UNMASKED in tail
-        call = (head + _FETCH_SECRETS.replace("__STEP__", str(int(secret_step))) + marker
-                + tail.replace(_CALL_UNMASKED, _CALL_MASKED))
+        fetch = _FETCH_SECRETS.replace("__STEP__", str(int(secret_step)))
+        tail = tail.replace(_CALL_UNMASKED, _CALL_MASKED)
+    if outcome:
+        assert tail.endswith(_SET_ONE_OUTPUT) and (not fetch or _FETCH_FAILED in fetch)
+        body = marker.lstrip("\n") + tail[:-len(_SET_ONE_OUTPUT)]
+        compute = _COMPUTE_FLOW_OUTPUTS.lstrip("\n").replace(
+            "__OUTPUT_IDS__", json.dumps(output_ids or {"outputs": {}, "values": {}}, sort_keys=True))
+        # The piece's source runs inside the try, in this module's namespace, so an error at
+        # import time (or a sys.exit there) is reported like one in the entrypoint.
+        load = "exec(compile(%r, \"piece.py\", \"exec\"), globals())\n" % (source,)
+        return (head + _OUTCOME_HEAD + fetch.replace(_FETCH_FAILED, _FETCH_FAILED_OUTCOME)
+                + "\n_svo_sets = {}  # still defined if the piece exits 0 before its entrypoint is called\ntry:\n"
+                + textwrap.indent(load + body + compute, "    ") + _OUTCOME_FAILED)
+    call = head + fetch + marker + tail
     if output_ids:
         assert call.endswith(_SET_ONE_OUTPUT)
         call = call[:-len(_SET_ONE_OUTPUT)] + _SET_FLOW_OUTPUTS.lstrip("\n").replace(

@@ -34,11 +34,18 @@ export interface FlowRunGate {
 
 interface FlowSettingsDialogProps {
   gate: FlowRunGate | null;
+  /** Replaces the heading when there are settings to accept (a graph names the node). */
+  title?: string;
   onConfirm: () => void;
   onCancel: () => void;
 }
 
-export function FlowSettingsDialog({ gate, onConfirm, onCancel }: FlowSettingsDialogProps) {
+export function FlowSettingsDialog({
+  gate,
+  title: titleOverride,
+  onConfirm,
+  onCancel,
+}: FlowSettingsDialogProps) {
   const [acceptedSettings, setAcceptedSettings] = useState(false);
   const [acceptedOutside, setAcceptedOutside] = useState(false);
   useEffect(() => {
@@ -56,7 +63,7 @@ export function FlowSettingsDialog({ gate, onConfirm, onCancel }: FlowSettingsDi
   const title = blocked
     ? 'Saved credentials needed'
     : hasSettings
-      ? "Settings chosen by the flow's author"
+      ? (titleOverride ?? "Settings chosen by the flow's author")
       : 'Before this run';
   const canRun = (!hasSettings || acceptedSettings) && (outside.length === 0 || acceptedOutside);
 

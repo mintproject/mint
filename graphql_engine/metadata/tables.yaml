@@ -1491,6 +1491,7 @@
       - response_variable_id
       - task_id
       - dataset_id
+      - graph_json
       filter:
         _or:
         - permissions:
@@ -1520,6 +1521,7 @@
       - response_variable_id
       - start_date
       - dataset_id
+      - graph_json
       filter:
         _or:
         - permissions:
@@ -5344,6 +5346,13 @@
   - name: data_object
     using:
       foreign_key_constraint_on: data_object_id
+- table:
+    name: graph_run_node
+    schema: adapter
+  object_relationships:
+  - name: workflow_run
+    using:
+      foreign_key_constraint_on: run_id
 - table:
     name: secret
     schema: adapter

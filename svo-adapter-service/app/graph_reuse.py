@@ -1,0 +1,423 @@
+"""Identity of a graph node, and reuse of a node an earlier run completed (design
+2026-12-03-thread-model-graphs.md, sections 3, 4 and 7).
+
+After a graph run fails part way, the same graph can be run again: a node whose identity is
+unchanged, and whose outputs still exist, is not run again. Its earlier outputs enter the new
+pipeline as declared arguments instead.
+
+A node's identity is the hash of a canonical record of everything that decides what it makes:
+its flow row and pieces, each bound dataset (its link and a fingerprint of its content), the
+region, the settings it will run with, and the identities of the nodes linked into it. It is
+written by the server at submit and never read from a client. Anything that cannot be known
+makes the identity ``incomplete:<hash>``, and such a node is always run (fail closed).
+
+What gets a fingerprint today (``fingerprint``):
+
+* an ``https`` resource on the catalog host (``flow_collection_catalog_host``): the catalog's
+  own metadata for the resource (id, last_modified, size, hash), read with the runner's token,
+  when it has a ``last_modified`` or a ``hash``; else the strong ETag of a HEAD request to it.
+  A weak ETag (``W/``), no ETag, or a failed read: unknown;
+* a ``tapis://`` file: its path, size and last-modified time from Tapis Files with the
+  runner's token. A folder, or a failed read: unknown;
+* anything else (an ``https`` resource on another host, a local path): unknown.
+
+The readers are small functions (``catalog_fingerprint``, ``tapis_fingerprint``,
+``stat_location``) so that a test can replace them. None of them reads a body.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import re
+import urllib.parse
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable
+
+import httpx
+
+from . import graph_plan, tapis
+from .config import settings
+from .etl_contract import canonical_key
+
+INCOMPLETE = "incomplete:"
+# The run-wide arguments a piece may read that decide what it makes. The rest of the shared
+# arguments are credentials, the adapter's own addresses, or where a run writes.
+_SHARED_SETTINGS = frozenset({"start_date", "end_date", "aoi_geojson_uri", "lat", "lon"})
+# The runs a node may be taken from: ended ones.
+_ENDED_RUNS = ("completed", "failed", "cancelled")
+_REUSED_ARGUMENT = re.compile(r"^n[a-z][a-z0-9]{0,15}__reused_[0-9]+$")
+_CKAN_RESOURCE = re.compile(r"/dataset/[^/]+/resource/([0-9A-Za-z-]{8,64})(?:/|$)")
+_TAPIS_LOCATION = re.compile(r"^tapis://([A-Za-z0-9][A-Za-z0-9._-]*)/([^\s\x00-\x1f?#]+)$")
+
+GRAPH_REUSE_CANDIDATES = """
+query GraphReuseCandidates($contains: jsonb!, $node: String!, $identity: String!) {
+  adapter_graph_run_node(
+    where: {node_key: {_eq: $node}, identity_hash: {_eq: $identity}, status: {_eq: "completed"},
+            workflow_run: {status: {_in: ["completed", "failed", "cancelled"]},
+                           workflow_plan: {plan_json: {_contains: $contains}}}}
+    order_by: {updated_at: desc}, limit: 5
+  ) {
+    run_id node_key identity_hash status outputs_json updated_at
+    workflow_run {
+      id status completed_at
+      workflow_plan { planned_by: plan_json(path: "planned_by") thread_id: plan_json(path: "graph.thread_id") }
+    }
+  }
+}
+"""
+
+# The nodes of one run that were taken from earlier runs, and when those runs ended.
+GRAPH_REUSED_NODES = """
+query GraphReusedNodes($run: String!) {
+  adapter_graph_run_node(where: {run_id: {_eq: $run}, status: {_eq: "reused"}}) {
+    node_key outputs_json reused_from_run_id reused_from_node_key
+  }
+}
+"""
+GRAPH_REUSED_FROM_RUNS = """
+query GraphReusedFromRuns($ids: [String!]!) {
+  adapter_workflow_run(where: {id: {_in: $ids}}) { id completed_at }
+}
+"""
+
+
+def _hash(value: Any) -> str:
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def is_reused_argument(name: Any) -> bool:
+    """Whether ``name`` is one of the arguments a reused node's outputs enter a run under."""
+    return bool(_REUSED_ARGUMENT.match(str(name)))
+
+
+def declared_outputs(plan_json: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    """A node's declared outputs in the order the run view shows them."""
+    return [item for item in plan_json["flow"].get("outputs") or []
+            if isinstance(item, dict) and item.get("node") == key and type(item.get("step")) is int]
+
+
+def output_argument(key: str, index: int) -> str:
+    """The argument the ``index``-th (1-based) declared output of a reused node enters under."""
+    return f"{graph_plan.prefix_of(key)}reused_{index}"
+
+
+# --- fingerprints: each one a read that a test can replace ---------------------------
+
+def _headers(token: str | None) -> dict[str, str]:
+    return {"Accept": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
+
+
+def _catalog_host() -> str:
+    return (settings.flow_collection_catalog_host or "").strip().lower()
+
+
+def catalog_fingerprint(url: str, token: str | None) -> str | None:
+    """A fingerprint of a resource on the catalog host, or None when it cannot be vouched for."""
+    host = _catalog_host()
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if not host or parts.scheme != "https" or (parts.hostname or "").lower() != host or port not in (None, 443) \
+            or parts.username or parts.password:
+        return None
+    timeout = settings.request_timeout_seconds
+    found = _CKAN_RESOURCE.search(parts.path)
+    try:
+        if found:
+            response = httpx.get(f"https://{host}/api/3/action/resource_show", params={"id": found.group(1)},
+                                 headers=_headers(token), timeout=timeout, follow_redirects=False)
+            meta = (response.json().get("result") or {}) if response.status_code == 200 else {}
+            if meta.get("id") == found.group(1) and (meta.get("hash") or meta.get("last_modified")):
+                return "ckan:" + json.dumps({key: meta.get(key) for key in ("id", "last_modified", "size", "hash")},
+                                            sort_keys=True, separators=(",", ":"))
+        head = httpx.head(url, headers=_headers(token), timeout=timeout, follow_redirects=False)
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, AttributeError):
+        return None
+    etag = head.headers.get("ETag") if head.status_code == 200 else None
+    return f"etag:{etag}" if etag and not etag.startswith("W/") else None
+
+
+def stat_location(token: str | None, location: str) -> list[dict[str, Any]] | None:
+    """What Tapis Files lists at ``location`` with the runner's token (at most one entry), or
+    None when it is not there or cannot be read. A file lists as itself, a folder as its contents."""
+    found = _TAPIS_LOCATION.match(str(location))
+    if not found or not token or ".." in found.group(2).split("/"):
+        return None
+    import requests
+    url = (f"{settings.tapis_base_url.rstrip('/')}/v3/files/ops/{urllib.parse.quote(found.group(1), safe='')}"
+           f"/{urllib.parse.quote(found.group(2), safe='/')}")
+    try:
+        response = requests.get(url, params={"limit": 1}, headers={"X-Tapis-Token": token, "Accept": "application/json"},
+                                timeout=settings.request_timeout_seconds, allow_redirects=False)
+        result = (response.json() or {}).get("result") if response.status_code == 200 else None
+    except (requests.RequestException, ValueError):
+        return None
+    return [item for item in result if isinstance(item, dict)] if isinstance(result, list) else None
+
+
+def tapis_fingerprint(url: str, token: str | None) -> str | None:
+    """A fingerprint of a Tapis file: its path, size and time of last change."""
+    found = _TAPIS_LOCATION.match(url)
+    listed = stat_location(token, url) if found else None
+    if not found or not listed or len(listed) != 1:
+        return None
+    entry = listed[0]
+    modified = entry.get("lastModified") or entry.get("modifyTime")
+    if entry.get("type") == "dir" or str(entry.get("path") or "").strip("/") != found.group(2).strip("/") \
+            or entry.get("size") is None or not modified:
+        return None  # a folder lists its contents, not itself
+    return f"tapis:{found.group(1)}/{found.group(2).strip('/')}:{entry['size']}:{modified}"
+
+
+def fingerprint(url: Any, token: str | None) -> str | None:
+    try:
+        scheme = urllib.parse.urlsplit(str(url or "")).scheme
+    except ValueError:
+        return None
+    if scheme == "tapis":
+        return tapis_fingerprint(str(url), token)
+    if scheme == "https":
+        return catalog_fingerprint(str(url), token)
+    return None
+
+
+# --- identity ----------------------------------------------------------------------
+
+def _resolved(resolved: dict[str, Any], name: str) -> Any:
+    entry = resolved.get(name) or resolved.get(canonical_key(name) or name)
+    return entry.get("value") if isinstance(entry, dict) else entry
+
+
+def _node_settings(plan_json: dict[str, Any], key: str, steps: list[dict[str, Any]],
+                   resolved: dict[str, Any]) -> dict[str, Any]:
+    """The values a node will run with: its own arguments after defaults, and the run-wide
+    ones its steps read. Left out: credentials, keeper and signal arguments, the arguments
+    the adapter fills in, and where this run writes (the run's folder differs every run)."""
+    prefix = graph_plan.prefix_of(key)
+    names = {parameter["name"] for parameter in plan_json.get("parameters") or []
+             if str(parameter.get("name")).startswith(prefix) and not parameter.get("managed")
+             and not parameter.get("run_folder_path") and parameter.get("default_source") != "run_folder"}
+    for step in steps:
+        read = [*(step.get("env_from_args") or {}).values(), *(step.get("app_args") or {}).values(),
+                step.get("max_minutes_arg")]
+        names |= {str(name) for name in read if str(name) in _SHARED_SETTINGS}
+    names -= tapis._INPUT_SECRET_PARAMS
+    return {name: _resolved(resolved, name) for name in sorted(names)}
+
+
+def node_identities(
+    plan_json: dict[str, Any], resolved: dict[str, Any], token: str | None,
+    read: Callable[[Any, str | None], str | None] | None = None,
+) -> dict[str, str]:
+    """The identity of each node of a graph plan, as of this submit. ``resolved`` is the run's
+    arguments after defaults (``_validate_plan_args``). Reads fingerprints, so it waits on the
+    network. Nodes are in an order a node comes after the nodes linked into it."""
+    read = read or fingerprint
+    graph, flow = plan_json["graph"], plan_json["flow"]
+    defined = {parameter["name"]: parameter for parameter in plan_json.get("parameters") or []}
+    seen: dict[Any, str | None] = {}
+
+    def fingerprinted(url: Any) -> str | None:
+        if url not in seen:
+            seen[url] = read(url, token)
+        return seen[url]
+
+    identities: dict[str, str] = {}
+    for node in graph["nodes"]:
+        key = node["key"]
+        steps = [step for step in plan_json["steps"] if step.get("node_key") == key]
+        complete = True
+        inputs: list[dict[str, Any]] = []
+        for item in flow.get("inputs") or []:
+            if item.get("node") != key:
+                continue
+            if item.get("region"):
+                inputs.append({"input_id": item["input_id"], "region": defined.get(item.get("arg"), {}).get("default")})
+                continue
+            if "collection" in item:
+                collection = next((found for found in flow.get("collections") or []
+                                   if found.get("gather") == item["collection"]), {})
+                files = [{"name": resource.get("name"), "url": resource.get("url"),
+                          "fingerprint": fingerprinted(resource.get("url"))}
+                         for resource in collection.get("resources") or []]
+                complete = complete and bool(files) and all(file["fingerprint"] for file in files)
+                inputs.append({"input_id": item["input_id"], "resources": files})
+                continue
+            uri = defined.get(item.get("arg"), {}).get("default")
+            marked = fingerprinted(uri)
+            complete = complete and bool(marked)
+            # The data object id is not part of the identity: the Ensemble Manager registers
+            # a new data object for every plan, so the id would never match across runs. The
+            # resource and its fingerprint are what identify an input.
+            inputs.append({"input_id": item["input_id"], "resource_uri": uri, "fingerprint": marked})
+        upstream = []
+        for link in graph.get("links") or []:
+            if link["to"]["node"] == key:
+                source = identities[link["from"]["node"]]
+                complete = complete and not source.startswith(INCOMPLETE)
+                upstream.append({"input": link["to"]["input"], "output": link["from"]["output"], "identity": source})
+        # An app step with no pinned version runs whatever the latest is at run time.
+        complete = complete and not any(
+            step.get("tapis_app_id") and not step.get("app_version") and not any(
+                piece.get("approved_app_digest") for piece in node["pieces"] if isinstance(piece, dict)
+                and piece.get("tapis_app_id") == step["tapis_app_id"])
+            for step in steps)
+        # Used with a secret, or publishing: neither is captured by what is hashed here.
+        complete = complete and not any(
+            step.get("secrets") or str(step.get("transform_type") or "").lower() == tapis.PUBLISH_STEP_TYPE
+            for step in steps)
+        digest = _hash({
+            "flow": node["row_sha256"], "pieces": node["pieces"], "inputs": sorted(inputs, key=lambda i: i["input_id"]),
+            "sources": [hashlib.sha256(str(step["python_source"]).encode()).hexdigest()
+                        for step in steps if step.get("python_source")],
+            "settings": _node_settings(plan_json, key, steps, resolved),
+            "upstream": sorted(upstream, key=lambda u: (u["input"], u["output"], u["identity"]))})
+        identities[key] = digest if complete else INCOMPLETE + digest
+    return identities
+
+
+# --- the decision --------------------------------------------------------------------
+
+def usable_outputs(plan_json: dict[str, Any], key: str, earlier: Any) -> list[dict[str, Any]] | None:
+    """The outputs an earlier run recorded for a node, when they can stand in for it: every output
+    the node declares is there, a data output as a ``tapis://`` location and a value as a text.
+    None otherwise (a node with no outputs, or one that publishes a record, is run)."""
+    declared = declared_outputs(plan_json, key)
+    earlier = [item for item in earlier or [] if isinstance(item, dict)] if isinstance(earlier, list) else []
+    if not declared or len(declared) != len(earlier):
+        return None
+    usable = []
+    for want, found in zip(declared, earlier):
+        # A fresh consumer reads the reported value; a reused one gets the location. They are the
+        # same only when the value is the plain location (not, say, a JSON summary of it).
+        if "output" in want and _TAPIS_LOCATION.match(str(found.get("location") or "")) \
+                and found.get("value") == found["location"]:
+            usable.append({"kind": "output", "location": found["location"], "value": found.get("value")})
+        elif "value" in want and "output" not in want and isinstance(found.get("value"), str):
+            usable.append({"kind": "value", "location": None, "value": found["value"]})
+        else:
+            return None
+    return usable
+
+
+def _wire_names(plan_json: dict[str, Any], key: str) -> dict[tuple[int, str, str], str]:
+    """The argument each declared output of a node would enter under, by (step, kind, name)."""
+    names: dict[tuple[int, str, str], str] = {}
+    for index, item in enumerate(declared_outputs(plan_json, key), start=1):
+        kind, ident = ("output", item["output"]) if "output" in item else ("value", item.get("value"))
+        names[(item["step"], kind, str(ident))] = output_argument(key, index)
+    return names
+
+
+def _consumers_wired(plan_json: dict[str, Any], key: str) -> bool:
+    """Whether every wire from another node's step that reads this node's steps reads a declared output."""
+    mine = {step["step"] for step in plan_json["steps"] if step.get("node_key") == key}
+    names = _wire_names(plan_json, key)
+    for step in plan_json["steps"]:
+        for wire in step.get("wires") or []:
+            source = wire.get("from") or {}
+            if step.get("node_key") != key and source.get("step") in mine:
+                kind = "output" if "output" in source else "value"
+                if (source["step"], kind, str(source.get(kind))) not in names:
+                    return False
+    return True
+
+
+async def decide(
+    h, plan_json: dict[str, Any], identities: dict[str, str], *, force_fresh: set[str], caller: str,
+    verify: Callable[[str], Awaitable[bool]], now: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """The nodes to take from earlier runs, by key: ``{run_id, node_key, completed_at, outputs, age_seconds}``.
+
+    A candidate is a completed node of an ended run of this adapter, planned by the same person
+    for the same thread, with the same identity, which was not named in ``force_fresh`` and whose
+    outputs are all there still (``verify``, a read with the runner's token). A node linked from a
+    node that runs is run as well: its identity includes the other's, so it would not match anyway,
+    and that is asserted here. Another person's runs are never candidates.
+    """
+    graph = plan_json["graph"]
+    thread = graph.get("thread_id")
+    if not thread:
+        return {}
+    now = now or datetime.now(tz=timezone.utc)
+    reused: dict[str, dict[str, Any]] = {}
+    for node in graph["nodes"]:
+        key, identity = node["key"], identities.get(node["key"]) or ""
+        sources = {link["from"]["node"] for link in graph.get("links") or [] if link["to"]["node"] == key}
+        if key in force_fresh or not identity or identity.startswith(INCOMPLETE) or not sources <= set(reused):
+            continue
+        found = (await h.execute(GRAPH_REUSE_CANDIDATES, {
+            "contains": {"planned_by": caller, "graph": {"thread_id": thread}}, "node": key, "identity": identity}))["adapter_graph_run_node"]
+        for row in found:
+            run = row.get("workflow_run") or {}
+            earlier = run.get("workflow_plan") or {}
+            if row.get("status") != "completed" or row.get("identity_hash") != identity \
+                    or run.get("status") not in _ENDED_RUNS or earlier.get("planned_by") != caller \
+                    or earlier.get("thread_id") != thread:
+                continue
+            outputs = usable_outputs(plan_json, key, row.get("outputs_json"))
+            if outputs is None or not _consumers_wired(plan_json, key):
+                continue
+            if not all([await verify(item["location"]) for item in outputs if item["location"]]):
+                continue
+            ended = run.get("completed_at") or row.get("updated_at")
+            reused[key] = {"run_id": row["run_id"], "node_key": key, "completed_at": ended, "outputs": outputs,
+                           "outputs_json": row.get("outputs_json"), "age_seconds": _age(ended, now)}
+            break
+    return reused
+
+
+def _age(stamp: Any, now: datetime) -> int | None:
+    try:
+        then = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return max(0, int((now - (then if then.tzinfo else then.replace(tzinfo=timezone.utc))).total_seconds()))
+
+
+def reduce_plan(plan_json: dict[str, Any], reused: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """The plan of a run that takes ``reused`` nodes from earlier runs: no steps or gathers for
+    them, their arguments gone, and each of their outputs a declared argument (managed, with the
+    earlier location as its value) that every wire that read the dropped step reads instead.
+    The ``graph`` record is kept whole: the run view lists every node."""
+    if not reused:
+        return plan_json
+    plan = copy.deepcopy(plan_json)
+    keys = [node["key"] for node in plan["graph"]["nodes"]]
+    dropped = {step["step"] for step in plan["steps"] if step.get("node_key") in reused}
+    names = {name: argument for key in reused for name, argument in _wire_names(plan, key).items()}
+    plan["steps"] = [step for step in plan["steps"] if step["step"] not in dropped]
+    for step in plan["steps"]:
+        step["depends_on"] = [dep for dep in step.get("depends_on") or [] if dep not in dropped]
+        for wire in step.get("wires") or []:
+            source = wire["from"]
+            if source.get("step") in dropped:
+                kind = "output" if "output" in source else "value"
+                wire["from"] = {"arg": names[(source["step"], kind, str(source[kind]))]}
+    plan["parameters"] = [parameter for parameter in plan.get("parameters") or []
+                          if graph_plan.node_of_argument(parameter["name"], keys) not in reused]
+    for key, found in reused.items():
+        for index, item in enumerate(found["outputs"], start=1):
+            plan["parameters"].append({
+                "name": output_argument(key, index), "type": "string", "required": False,
+                "default": item["location"] or item["value"], "managed": True, "managed_source": "reused_output",
+                "description": f"An output of node {key} taken from an earlier run; set by the server"})
+    flow = plan["flow"]
+    for field in ("collections", "inputs", "linked_settings"):
+        flow[field] = [item for item in flow.get(field) or [] if item.get("node") not in reused]
+    return plan
+
+
+async def load_reused(h, run_id: str) -> dict[str, dict[str, Any]]:
+    """The ``graph_run_node`` rows of a run's reused nodes, by key, each with the time the run
+    it came from ended (``reused_from_completed_at``). Empty when the run reused nothing."""
+    rows = (await h.execute(GRAPH_REUSED_NODES, {"run": run_id}))["adapter_graph_run_node"]
+    if not rows:
+        return {}
+    ended = {run["id"]: run.get("completed_at") for run in (await h.execute(
+        GRAPH_REUSED_FROM_RUNS, {"ids": sorted({str(row["reused_from_run_id"]) for row in rows})}))["adapter_workflow_run"]}
+    return {row["node_key"]: {**row, "reused_from_completed_at": ended.get(row.get("reused_from_run_id"))} for row in rows}

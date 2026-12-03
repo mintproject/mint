@@ -851,6 +851,40 @@ describe("running a flow from a thread", () => {
             expect(run.run_id).toBe("ue_parent-2");
         });
 
+        it("refuses the flow while an open run of the thread's graph includes it", async () => {
+            const svc = service();
+            const plan = await svc.createPlan(BODY, AUTH);
+            const graphRun = (status: string) =>
+                ({
+                    id: "graph-1",
+                    plan_id: "em_graph",
+                    thread_id: "thread-1",
+                    model_id: "graph",
+                    status,
+                    adapter_run_ids: [{ run_id: "run-g" }],
+                    output_handoff: {
+                        graph: { digest: "d", nodes: [{ key: "a", model_id: "cfg-flow" }] }
+                    }
+                }) as unknown as UnifiedExecutionRecord;
+            records.set("graph-1", graphRun("adapter_running"));
+            await expect(svc.submit({ plan_id: plan.plan_id }, AUTH)).rejects.toMatchObject({
+                statusCode: 409,
+                code: "FLOW_ALREADY_RUNNING",
+                details: { run_id: "ue_graph-1", graph: true }
+            });
+            expect(calls("/workflows/submit")).toHaveLength(0);
+
+            // A graph that does not include this flow does not hold it.
+            records.set("graph-1", {
+                ...graphRun("adapter_running"),
+                output_handoff: {
+                    graph: { digest: "d", nodes: [{ key: "a", model_id: "cfg-other" }] }
+                }
+            });
+            const run = asParent(await svc.submit({ plan_id: plan.plan_id }, AUTH));
+            expect(run.status).toBe("adapter_running");
+        });
+
         it("needs a signed-in caller", async () => {
             const svc = service();
             const plan = await svc.createPlan(BODY, AUTH);

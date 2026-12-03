@@ -58,6 +58,8 @@ import { inputResourceCount } from '@/lib/thread-execution';
 import { secretErrorMessage, userParameters } from '@/lib/secret-parameters';
 import { ExecutionFilesDialog } from './ExecutionFilesDialog';
 import { FlowRunPanel } from './FlowRunPanel';
+import { findGraphRun } from '@/lib/thread-graph';
+import { ThreadGraphRunPanel } from './ThreadGraphRunPanel';
 import { PublishOutputsControl } from './PublishOutputsControl';
 import { RestartRun, type RestartOptions } from './RestartRun';
 import {
@@ -1335,6 +1337,8 @@ export function MintRuns({
   adapterPlanError,
 }: MintRunsProps) {
   const modelIds = Object.keys(threadData.execution_summary ?? {});
+  // A run of the thread's model graph is one run of several models.
+  const graphRunId = findGraphRun(unifiedRuns)?.run_id;
 
   // Determine if params are done: every model has at least one ensemble binding
   const paramsDone =
@@ -1546,6 +1550,19 @@ export function MintRuns({
           </Link>
         )}
       </div>
+
+      {graphRunId && threadId && (
+        <div className="mb-4 rounded border border-gray-200 bg-gray-50 p-3" data-testid="graph-run">
+          <ThreadGraphRunPanel
+            ensembleManagerApi={ensembleManagerApi}
+            threadId={threadId}
+            runId={graphRunId}
+            names={Object.fromEntries(
+              Object.entries(threadData.models).map(([id, model]) => [id, model.name ?? id]),
+            )}
+          />
+        </div>
+      )}
 
       <ul className="space-y-3">
         {modelIds.map((mid) => {

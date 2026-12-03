@@ -155,17 +155,18 @@ def check(
     flow: dict[str, Any],
     *,
     refused_settings: Iterable[str] = (),
+    max_steps: int = MAX_STEPS,
 ) -> Checked:
     """Check a flow against its pieces. Never raises: a flow this module cannot
     read is reported as a problem, not as a server error for whoever plans it."""
     try:
-        return _check(flow, refused_settings)
+        return _check(flow, refused_settings, max_steps)
     except Exception as error:  # noqa: BLE001 — a flow is user-written JSON
         return Checked(problems=[Problem(
             "FLOW_MALFORMED", f"the flow could not be read: {type(error).__name__}")])
 
 
-def _check(flow: dict[str, Any], refused_settings: Iterable[str]) -> Checked:
+def _check(flow: dict[str, Any], refused_settings: Iterable[str], max_steps: int = MAX_STEPS) -> Checked:
     """Check a flow against its pieces.
 
     ``flow`` holds:
@@ -212,8 +213,8 @@ def _check(flow: dict[str, Any], refused_settings: Iterable[str]) -> Checked:
     if not steps:
         problems.append(Problem("FLOW_EMPTY", "a flow needs at least one step"))
         return result
-    if len(steps) > MAX_STEPS:
-        problems.append(Problem("FLOW_TOO_LONG", f"a flow has at most {MAX_STEPS} steps"))
+    if len(steps) > max_steps:
+        problems.append(Problem("FLOW_TOO_LONG", f"a flow has at most {max_steps} steps"))
         return result
 
     by_position: dict[int, dict[str, Any]] = {}
@@ -222,8 +223,8 @@ def _check(flow: dict[str, Any], refused_settings: Iterable[str]) -> Checked:
         if not isinstance(step, dict):
             problems.append(Problem("FLOW_MALFORMED", "a step is an object"))
             continue
-        if not _is_position(position) or not 1 <= position <= MAX_STEPS:
-            problems.append(Problem("FLOW_STEP_POSITION", f"a step position is a whole number from 1 to {MAX_STEPS}"))
+        if not _is_position(position) or not 1 <= position <= max_steps:
+            problems.append(Problem("FLOW_STEP_POSITION", f"a step position is a whole number from 1 to {max_steps}"))
             continue
         if position in by_position:
             problems.append(Problem("FLOW_STEP_POSITION", "two steps share this position", step=position))

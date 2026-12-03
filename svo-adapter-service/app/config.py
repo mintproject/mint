@@ -109,6 +109,15 @@ class Settings(BaseSettings):
     # docs/design/2026-11-20-flow-pause-for-edit.md). Off by default: with it off a
     # flow runs through its pause as it always did, and no run can be resumed.
     flow_pause_enabled: bool = False
+    # A graph of flows is planned as one pipeline: the most steps all its nodes may have together,
+    # and how long a run whose nodes have all finished may stay "running" before the poller closes it.
+    graph_max_steps: int = 48
+    graph_finish_grace_seconds: int = 300
+    # Tapis systems a node of a graph run may report an output location on (comma list; empty: any).
+    graph_output_tapis_systems: str = ""
+    # Write each node's identity at submit and reuse a node an earlier run completed (graph_reuse).
+    # Off: every node runs and no identity is written.
+    graph_reuse_enabled: bool = True
     # The largest edited file a resume accepts, in bytes. The gather step that
     # fetches it holds to this, and counts the bytes itself.
     flow_edit_max_bytes: int = 5 * 1024 * 1024

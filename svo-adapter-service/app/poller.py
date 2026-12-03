@@ -26,12 +26,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from starlette.concurrency import run_in_threadpool
 
-from . import run_state, run_tokens
+from . import graph_reuse, graph_run, run_state, run_tokens
 from .config import settings
 from . import tapis as tapis_mod
 from .result_contract import task_result
@@ -59,6 +60,22 @@ query ListPausedRuns {
   adapter_workflow_run(where: {paused_after_step: {_is_null: false}, status: {_eq: "completed"}}) {
     id status completed_at resumed_run_id
   }
+}
+"""
+
+# Which of these runs are runs of a graph plan: those that have node rows.
+_LIST_GRAPH_RUNS = """
+query ListGraphRuns($ids: [String!]!) {
+  adapter_graph_run_node(where: {run_id: {_in: $ids}}, distinct_on: run_id) { run_id }
+}
+"""
+
+# Written at submit (status queued) and on every poll of a graph run.
+UPSERT_GRAPH_RUN_NODES = """
+mutation UpsertGraphRunNodes($objs: [adapter_graph_run_node_insert_input!]!) {
+  insert_adapter_graph_run_node(objects: $objs, on_conflict: {
+    constraint: graph_run_node_pkey, update_columns: [status, outputs_json, updated_at]
+  }) { affected_rows }
 }
 """
 
@@ -343,14 +360,118 @@ async def _auto_bind_completed_run(
     return {"execution_id": execution_id, "model_io_id": ds_id, "resource_id": do_result["id"]}
 
 
+def graph_terminal(
+    plan_json: dict[str, Any], tapis_status: str, detail: dict[str, Any], *, now: datetime | None = None,
+    reused: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str | None, dict[str, Any]]:
+    """``_terminal_update_set`` for a run of a graph plan: the same, except that a run Tapis
+    reports completed while a node failed (its task reported an error, or is still recorded
+    active and never reported: ``task status lost``) is failed, naming the nodes."""
+    adapter_status, update = _terminal_update_set(tapis_status, detail, now=now)
+    if adapter_status is None:
+        return adapter_status, update
+    # A task of a graph plan that fails exits 0 and says so (see graph_run), so Tapis can call
+    # the run completed with a node failed: the run is failed, and names the nodes.
+    lost = graph_run.failures(graph_run.view(plan_json, detail, run_finished=True, reused=reused))
+    if not lost:
+        return adapter_status, update
+    if adapter_status == "completed":
+        adapter_status, update = _terminal_update_set("FAILED", detail, now=now)
+    update["error_message"] = safe_error_message("; ".join(lost))
+    return adapter_status, update
+
+
+async def sync_graph_nodes(h, run_id: str, shown: dict[str, Any] | None) -> None:
+    """Write each node's status and outputs from the run view. Best effort: the run's
+    own status does not wait on it."""
+    if not shown:
+        return
+    stamp = datetime.now(tz=timezone.utc).isoformat()
+    try:
+        await h.execute(UPSERT_GRAPH_RUN_NODES, {"objs": [
+            {"run_id": run_id, "node_key": node["key"], "node_kind": "flow", "configuration_id": node.get("flow_id"),
+             "status": node["status"], "outputs_json": node["outputs"], "updated_at": stamp}
+            for node in shown["nodes"]]})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("poller: could not write the nodes of run %s: %s", run_id, type(exc).__name__)
+
+
+# Runs of a graph plan whose nodes were all seen finished while Tapis still had the run
+# active, and when (monotonic seconds). In memory: after a restart the wait starts again.
+_FINISHED_SEEN: dict[str, float] = {}
+
+
+async def _close_run(
+    h, run_id: str, tapis_status: str, adapter_status: str, update_set: dict[str, Any], *, inferred: bool = False,
+) -> dict[str, Any] | None:
+    try:
+        await release_run_token(h, run_id, f"terminal:{adapter_status}")
+        await h.execute(_UPDATE_RUN, {"id": run_id, "set": update_set})
+        await h.execute(_INSERT_PROVENANCE, {"obj": {
+            "workflow_run_id": run_id,
+            "event_type": "run_status_polled",
+            "payload_json": {
+                "tapis_status": tapis_status,
+                "adapter_status": adapter_status,
+                **({"inferred": "every node of the graph had finished"} if inferred else {}),
+            },
+        }})
+        log.info("poller: run %s → %s (tapis=%s)", run_id[:12], adapter_status, tapis_status)
+        return {"run_id": run_id, "tapis_status": tapis_status, "adapter_status": adapter_status}
+    except Exception as exc:  # noqa: BLE001
+        log.error("poller: failed to write update for run %s: %s", run_id, exc)
+        return None
+
+
+async def _reconcile_graph_run(
+    h, run: dict[str, Any], read, tapis_status: str, plan_json: dict[str, Any],
+) -> dict[str, Any] | None:
+    """A run of a graph plan: its task detail is read on every pass, since its nodes are
+    written from it, and Tapis's own status is not taken alone as the truth (see graph_run)."""
+    run_id = run["id"]
+    terminal = _TERMINAL.get(tapis_status.upper()) is not None
+    try:
+        detail = await read(tapis_mod.get_run_detail)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("poller: could not fetch task detail for run %s: %s", run_id, exc)
+        detail = {"tasks_error": type(exc).__name__}
+    readable = not (detail.get("tasks_error") or detail.get("run_error"))
+    reused = await graph_reuse.load_reused(h, run_id)
+    shown = graph_run.view(plan_json, detail, run_finished=terminal, reused=reused) if readable else None
+    await sync_graph_nodes(h, run_id, shown)
+    if terminal:
+        _FINISHED_SEEN.pop(run_id, None)
+        adapter_status, update_set = graph_terminal(plan_json, tapis_status, detail, reused=reused)
+        if adapter_status is None:
+            return None
+        return await _close_run(h, run_id, tapis_status, adapter_status, update_set)
+    if not graph_run.finished(shown):
+        _FINISHED_SEEN.pop(run_id, None)
+        return None
+    # Every node has ended but Tapis has not closed the run. Give it a grace period first.
+    first_seen = _FINISHED_SEEN.setdefault(run_id, time.monotonic())
+    if time.monotonic() - first_seen < settings.graph_finish_grace_seconds:
+        return None
+    failed = graph_run.failures(shown)
+    adapter_status, update_set = _terminal_update_set("FAILED" if failed else "COMPLETED", detail)
+    if failed:
+        update_set["error_message"] = safe_error_message("; ".join(failed))
+    closed = await _close_run(h, run_id, tapis_status, adapter_status, update_set, inferred=True)
+    if closed:
+        _FINISHED_SEEN.pop(run_id, None)
+    return closed
+
+
 async def reconcile_run(
     h, run: dict[str, Any], token: str, *, timeout: float | None = None,
+    graph_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Check one active run against Tapis and close it when Tapis says it has ended.
 
     Returns {run_id, tapis_status, adapter_status} when the run was closed, else None
     (still active, no Tapis ids, Tapis unreachable or the task detail unreadable: the
     run is left as it was, never closed on a guess). ``timeout`` bounds each Tapis read.
+    ``graph_plan`` is the plan_json of a run of a graph plan (see _reconcile_graph_run).
     """
     run_id = run["id"]
     pipeline_id = run.get("tapis_workflow_id")
@@ -374,6 +495,9 @@ async def reconcile_run(
         log.debug("poller: no status returned for run %s", run_id)
         return None
 
+    if graph_plan is not None:
+        return await _reconcile_graph_run(h, run, read, tapis_status, graph_plan)
+
     if _TERMINAL.get(tapis_status.upper()) is None:
         return None  # still active — no write needed
 
@@ -389,22 +513,7 @@ async def reconcile_run(
         return None
 
     # --- write ---------------------------------------------------------------
-    try:
-        await release_run_token(h, run_id, f"terminal:{adapter_status}")
-        await h.execute(_UPDATE_RUN, {"id": run_id, "set": update_set})
-        await h.execute(_INSERT_PROVENANCE, {"obj": {
-            "workflow_run_id": run_id,
-            "event_type": "run_status_polled",
-            "payload_json": {
-                "tapis_status": tapis_status,
-                "adapter_status": adapter_status,
-            },
-        }})
-        log.info("poller: run %s → %s (tapis=%s)", run_id[:12], adapter_status, tapis_status)
-        return {"run_id": run_id, "tapis_status": tapis_status, "adapter_status": adapter_status}
-    except Exception as exc:  # noqa: BLE001
-        log.error("poller: failed to write update for run %s: %s", run_id, exc)
-        return None
+    return await _close_run(h, run_id, tapis_status, adapter_status, update_set)
 
 
 # What a credential change spends reconciling the caller's open runs before it is
@@ -447,6 +556,13 @@ async def poll_once(token: str) -> list[dict[str, Any]]:
     if not rows:
         return []
 
+    try:
+        graph_ids = {
+            row["run_id"] for row in
+            (await h.execute(_LIST_GRAPH_RUNS, {"ids": [run["id"] for run in rows]})).get("adapter_graph_run_node") or []}
+    except Exception as exc:  # noqa: BLE001 — a database without the table still has its other runs
+        log.warning("poller: could not tell which runs are graphs: %s", type(exc).__name__)
+        graph_ids = set()
     updates: list[dict[str, Any]] = []
     for run in rows:
         if run.get("execution_id") and not settings.poll_coordinator_runs:
@@ -454,7 +570,11 @@ async def poll_once(token: str) -> list[dict[str, Any]]:
             # and only while someone requests the run. Opt out of the service
             # token reading them (see poll_coordinator_runs in config).
             continue
-        update = await reconcile_run(h, run, token)
+        graph_plan = None
+        if run["id"] in graph_ids:
+            plan = (await h.execute(_GET_PLAN, {"id": run.get("workflow_plan_id")})).get("adapter_workflow_plan_by_pk")
+            graph_plan = (plan or {}).get("plan_json") or None
+        update = await reconcile_run(h, run, token, graph_plan=graph_plan)
         if update:
             updates.append(update)
 

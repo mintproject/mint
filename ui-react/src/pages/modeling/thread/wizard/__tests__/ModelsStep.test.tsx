@@ -840,4 +840,61 @@ describe('ModelsStep', () => {
       expect(fetchMock).not.toHaveBeenCalled();
     });
   });
+  describe('thread graph', () => {
+    beforeEach(() => setMintConfig({ ENSEMBLE_MANAGER_API: 'http://em.test/v1' }));
+    afterEach(() => {
+      delete (window as { __MINT_CONFIG__?: unknown }).__MINT_CONFIG__;
+    });
+
+    const savedThread = () =>
+      makeThread({
+        thread_models: [
+          {
+            __typename: 'thread_model',
+            id: 'tm-a',
+            thread_id: 't1',
+            modelcatalog_configuration_id: 'cfgA',
+          },
+        ],
+      });
+
+    it('shows the graph snapshot above the Model map', async () => {
+      server.use(
+        http.get('http://em.test/v1/threads/t1/graph', () =>
+          HttpResponse.json({
+            graph: { nodes: [{ key: '1', model_id: 'cfgA' }], links: [] },
+          }),
+        ),
+      );
+      renderWithProviders(
+        <ModelsStep
+          thread={savedThread()}
+          onUpdated={vi.fn()}
+          onContinue={vi.fn()}
+          onBack={vi.fn()}
+        />,
+        { apolloMocks: treeMocks },
+      );
+      const section = await screen.findByTestId('thread-graph');
+      expect(section).toHaveTextContent('PIHM Flood A');
+      expect(screen.getByTestId('run-graph')).toBeEnabled();
+    });
+
+    it('adds nothing when the thread has no graph', async () => {
+      server.use(
+        http.get('http://em.test/v1/threads/t1/graph', () => HttpResponse.json({ graph: null })),
+      );
+      renderWithProviders(
+        <ModelsStep
+          thread={savedThread()}
+          onUpdated={vi.fn()}
+          onContinue={vi.fn()}
+          onBack={vi.fn()}
+        />,
+        { apolloMocks: treeMocks },
+      );
+      await screen.findByText('PIHM Flood A');
+      expect(screen.queryByTestId('thread-graph')).not.toBeInTheDocument();
+    });
+  });
 });

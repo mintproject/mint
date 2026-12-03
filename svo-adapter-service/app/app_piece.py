@@ -252,11 +252,36 @@ print(json.dumps({"status": "ok", "job_uuid": _uuid, "svo_flow_outputs": _result
 '''
 
 
+# A step of a graph plan (``spec["outcome"]``) ends with exit 0 whatever happened and says how it
+# went in its output ``outcome``, so the tasks after it run, and skip themselves, instead of the
+# engine stopping the pipeline (see stored_source._OUTCOME_HEAD). Everything else is as above.
+_DIE = '''    print(json.dumps({"status": "error", "code": code, "message": message, **details}))
+    raise SystemExit(1)
+'''
+_DIE_OUTCOME = '''    print(json.dumps({"status": "error", "code": code, "message": message, **details, "svo_flow_outputs": {}}))
+    _ctx.set_output("outcome", "error")
+    raise SystemExit(0)
+'''
+_START = '_base = _in("TAPIS_BASE_URL").rstrip("/")\n'
+_SKIP_OUTCOME = '''for _name in _SPEC.get("upstream") or []:
+    if _in(_name) != "ok":
+        print(json.dumps({"status": "skipped_upstream", "svo_flow_outputs": {}}))
+        _ctx.set_output("outcome", "skipped_upstream")
+        raise SystemExit(0)
+'''
+_DONE = 'print(json.dumps({"status": "ok", "job_uuid": _uuid, "svo_flow_outputs": _results}))\n'
+
+
 def app_piece_code(spec: dict[str, Any]) -> str:
     """The function task's code for one app piece. ``spec`` is plain data built by
     the pipeline generator; it reaches the code as one JSON string, never as
     interpolated source."""
+    template = _TEMPLATE
+    if spec.get("outcome"):
+        assert all(text in template for text in (_DIE, _START, _DONE))
+        template = template.replace(_DIE, _DIE_OUTCOME, 1).replace(_START, _SKIP_OUTCOME + _START, 1).replace(
+            _DONE, '_ctx.set_output("outcome", "ok")\n' + _DONE, 1)
     # The spec goes in last: it is data from the pipeline generator and must never be
     # re-scanned for a placeholder.
-    return _TEMPLATE.replace("__RUN_TOKEN_FETCH__\n", RUN_TOKEN_FETCH_CODE, 1).replace(
+    return template.replace("__RUN_TOKEN_FETCH__\n", RUN_TOKEN_FETCH_CODE, 1).replace(
         "__SPEC__", repr(json.dumps(spec, sort_keys=True)))
