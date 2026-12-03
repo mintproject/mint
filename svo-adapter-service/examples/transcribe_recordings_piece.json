@@ -59,12 +59,12 @@
         {
           "role": "input",
           "format": "folder",
-          "standard_variable_uri": "https://www.geoscienceontology.org/svo/svl/variable/recording_collection__audio"
+          "standard_variable_uri": "https://w3id.org/okn/i/mint/recording_collection__audio"
         },
         {
           "role": "output",
           "format": "folder",
-          "standard_variable_uri": "https://www.geoscienceontology.org/svo/svl/variable/document_collection__text",
+          "standard_variable_uri": "https://w3id.org/okn/i/mint/document_collection__text",
           "schema_requirement_json": {
             "archived_directory": "transcripts"
           }
@@ -72,7 +72,7 @@
         {
           "role": "output",
           "format": "json",
-          "standard_variable_uri": "https://www.geoscienceontology.org/svo/svl/variable/recording_collection__transcription_report",
+          "standard_variable_uri": "https://w3id.org/okn/i/mint/recording_collection__transcription_report",
           "schema_requirement_json": {
             "archived_file": "report.json"
           }

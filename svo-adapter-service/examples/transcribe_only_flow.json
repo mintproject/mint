@@ -17,7 +17,7 @@
       "key": "recordings",
       "label": "Recordings",
       "format": "folder",
-      "standard_variable": "https://www.geoscienceontology.org/svo/svl/variable/recording_collection__audio"
+      "standard_variable": "https://w3id.org/okn/i/mint/recording_collection__audio"
     }
   ],
   "steps": [

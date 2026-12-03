@@ -1149,6 +1149,15 @@ Built in `svo-adapter-service` from this spec. Adapter suite: 4 failed / 1524 pa
 
 ### Phase 3 implementation (2026-12-02, branch `feat/transcription-phase3`, stacked on `feat/transcription-adapter`)
 
+**Verified live 2026-12-02 (read-only):**
+- `app_pinning.resolve_digest` against ghcr.io returns `sha256:0da1e123...` for `sha-36de5ff`, matching GHCR.
+- `fetch_app` reads `whisper-transcription-folder` 0.2.2 (owner `wmobley`, image `sha-36de5ff`) from Tapis.
+
+**Standard variables in the dev catalog** (`mintdevapi`, read-only lookup):
+- `document_collection__text` exists as `https://w3id.org/okn/i/mint/document_collection__text`, the same prefix the Semantic-Sensemaking pieces use. The piece and flow definitions were corrected from the assumed `geoscienceontology.org/svo/svl/variable/` prefix.
+- `recording_collection__audio` and `recording_collection__transcription_report` do **not** exist. They must be registered (a catalog write, with approval) before `--live`.
+
+
 Code only. Nothing is registered, approved, pushed or deployed. Adapter suite: 4 failed / 1651 passed
 before, 4 failed / 1674 passed after (the same 4 `test_demo_api` tests; "before" is the after count less the
 23 new tests). `graphql_engine/tests`: 3 new tests.
