@@ -987,6 +987,7 @@ export function ModelsStep({
           threadId={thread.id}
           rows={threadRows}
           canRun={perm.write}
+          username={user?.username ?? ''}
           hasGraphRun={hasGraphRun}
           onRunStarted={onGraphRunStarted}
         />

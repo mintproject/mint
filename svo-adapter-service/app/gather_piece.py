@@ -33,6 +33,9 @@ from owe_python_sdk.runtime import execution_context as _ctx
 
 _SPEC = json.loads(__SPEC__)
 _READ_TIMEOUT = 120
+# An edited copy in a graph: what is said of a failure names no address, host, file name or token,
+# only what went wrong.
+_EDIT = bool(_SPEC.get("graph_edit"))
 
 
 def _in(name):
@@ -224,6 +227,8 @@ def _gather():
                             attempt, _SPEC.get("backoff_seconds") or 1, _SPEC.get("backoff_cap_seconds") or 60))
                 except GatherError as error:
                     spill.close()
+                    if _EDIT:
+                        _die(error.code, "the edited copy was refused: %s" % error.message, **error.details)
                     _die(error.code, "resource %d at %s: %s" % (index, host, error.message),
                          index=index, host=host, **error.details)
         except BaseException:
@@ -231,8 +236,20 @@ def _gather():
             raise
         if size is None:
             spill.close()
+            if _EDIT:
+                _die("GATHER_RESOURCE_FAILED", "the edited copy was refused: %s" % last.message,
+                     **({"http_status": last.status} if last.status else {}))
             _die("GATHER_RESOURCE_FAILED", "resource %d at %s: %s" % (index, host, last.message),
                  index=index, host=host, http_status=last.status)
+        digest = hashlib.sha256()
+        spill.seek(0)
+        for block in iter(lambda: spill.read(CHUNK), b""):
+            digest.update(block)
+        sha256 = digest.hexdigest()
+        if _SPEC.get("expected_sha256") and sha256 != _SPEC["expected_sha256"]:
+            # The plan recorded the file's content hash: a file with another is not the one that was planned.
+            spill.close()
+            _die("GATHER_FILE_CHANGED", "the edited copy was refused: the file is not the one the plan was made with")
         if _SPEC.get("check"):
             # An edited file is read once more here, before it is stored, so that a
             # file the pieces would refuse stops the run at its first step.
@@ -241,12 +258,9 @@ def _gather():
                 check_edit(_SPEC["check"], spill.read(), names[index])
             except ValueError as error:
                 spill.close()
+                if _EDIT:
+                    _die("GATHER_FILE_INVALID", "the edited copy was refused: %s" % error)
                 _die("GATHER_FILE_INVALID", "%s cannot be used: %s" % (names[index], error), index=index)
-        digest = hashlib.sha256()
-        spill.seek(0)
-        for block in iter(lambda: spill.read(CHUNK), b""):
-            digest.update(block)
-        sha256 = digest.hexdigest()
         try:
             upload(names[index], spill, size)
         finally:

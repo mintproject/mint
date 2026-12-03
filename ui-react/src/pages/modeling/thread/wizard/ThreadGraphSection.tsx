@@ -18,14 +18,25 @@ import { getEnsembleManagerApiUrl } from '@/lib/config';
 import {
   EnsembleManagerError,
   planThreadGraph,
+  putThreadGraph,
   submitThreadGraph,
+  threadGraphLinkTarget,
   type ThreadGraph,
+  type ThreadGraphEdit,
+  type ThreadGraphNode,
+  type ThreadGraphReusePolicy,
   type ThreadGraphPlan,
   type ThreadGraphPlanNode,
   type UnifiedRunSnapshot,
 } from '@/lib/ensemble-manager';
 import { FLOW_LAYOUT_OPTIONS, flowCanvasHeight, layoutFlowGraph } from '@/lib/flow-graph-layout';
-import { unprefixedSettings } from '@/lib/thread-graph';
+import {
+  ageText,
+  editFor,
+  graphCodeMessage,
+  reuseDefaultText,
+  unprefixedSettings,
+} from '@/lib/thread-graph';
 import { cn } from '@/lib/utils';
 import { FlowSettingsDialog, type FlowRunGate } from '../FlowSettingsDialog';
 import { ThreadGraphRunPanel } from '../ThreadGraphRunPanel';
@@ -48,10 +59,16 @@ interface GraphViewNode {
   missing: boolean;
 }
 
+/** Whether the node has anything the runner must accept: settings, outside sends, others' edits. */
 function hasSettings(node: ThreadGraphPlanNode): boolean {
-  if (node.kind === 'model') return false;
+  const outside =
+    (node.settings?.sends_data ?? []).length > 0 || (node.settings?.edits ?? []).length > 0;
+  // A model node has no defaults or links, but can still carry a foreign edit or an outside send.
+  if (node.kind === 'model') return outside;
   return (
-    Object.keys(node.settings?.defaults ?? {}).length > 0 || (node.settings?.links ?? []).length > 0
+    Object.keys(node.settings?.defaults ?? {}).length > 0 ||
+    (node.settings?.links ?? []).length > 0 ||
+    outside
   );
 }
 
@@ -91,7 +108,7 @@ function linkLabels(graph: ThreadGraph, rows: Map<string, GraphModelRow>): strin
   return graph.links.map((link) => {
     const source = byKey.get(link.from.node);
     const label = source ? rows.get(source.model_id)?.outputLabels[link.from.output] : undefined;
-    return label || `output ${link.from.output + 1} → ${link.to.input}`;
+    return label || `output ${link.from.output + 1} → ${threadGraphLinkTarget(link)}`;
   });
 }
 
@@ -172,7 +189,10 @@ function problemFor(error: unknown): Problem {
           title: 'Settings were not accepted',
           lines: ["Accept each flow author's settings to run the graph."],
         };
-      default:
+      default: {
+        const known = graphCodeMessage(error);
+        if (known) return known;
+      }
     }
   }
   return {
@@ -223,22 +243,53 @@ interface Acceptance {
   accepted: string[];
 }
 
+const REUSE_CHOICE_NOTE =
+  'Reuse by your policy: this node calls an external service with your secret, so its result is not guaranteed reproducible; an earlier result with the same inputs will be taken as the accepted one. The first run after this choice still runs.';
+
+/** The node with its reuse choice set, or cleared (back to the default) for an empty one. */
+function withReusePolicy(
+  node: ThreadGraphNode,
+  policy: '' | ThreadGraphReusePolicy,
+): ThreadGraphNode {
+  return Object.fromEntries(
+    Object.entries({ ...node, reuse_policy: policy || undefined }).filter(
+      ([, value]) => value !== undefined,
+    ),
+  ) as unknown as ThreadGraphNode;
+}
+
+/** The graph body as a PUT sends it, from the snapshot with its edits and nodes changed. */
+function graphBody(
+  graph: ThreadGraph,
+  change: { nodes?: ThreadGraph['nodes']; edits?: ThreadGraphEdit[] },
+) {
+  return {
+    nodes: change.nodes ?? graph.nodes,
+    links: graph.links,
+    edits: change.edits ?? graph.edits ?? [],
+    ...(graph.updated_at ? { base_updated_at: graph.updated_at } : {}),
+  };
+}
+
 export function ThreadGraphSection({
   threadId,
   rows,
   canRun = true,
+  username = '',
   hasGraphRun = false,
   onRunStarted,
 }: {
   threadId: string;
   rows: GraphModelRow[];
   canRun?: boolean;
+  /** The signed-in user: needed to upload an edited copy of an output. */
+  username?: string;
   /** The thread already has a graph run among its remembered runs. */
   hasGraphRun?: boolean;
   /** Called with the new run so the Runs step can show it too. */
   onRunStarted?: (run: UnifiedRunSnapshot) => void;
 }) {
-  const { graph } = useThreadGraph(threadId);
+  const { graph, refetch } = useThreadGraph(threadId);
   const api = getEnsembleManagerApiUrl();
   const [busy, setBusy] = useState(false);
   const [acceptance, setAcceptance] = useState<Acceptance | null>(null);
@@ -250,6 +301,9 @@ export function ThreadGraphSection({
   // A model node's run options, typed as text: blank means the plan's default.
   const [runOptions, setRunOptions] = useState<Record<string, string>>({});
   const [outputLabels, setOutputLabels] = useState<Record<string, string>>({});
+  // The latest plan, for the reasons behind each node's default reuse choice.
+  const [lastPlan, setLastPlan] = useState<ThreadGraphPlan | null>(null);
+  const [saving, setSaving] = useState(false);
   const canRunAgain = hasGraphRun || offerRunAgain;
 
   const rowById = useMemo(() => new Map(rows.map((row) => [row.id, row])), [rows]);
@@ -281,7 +335,14 @@ export function ThreadGraphSection({
 
   const current = acceptance?.queue[0];
   const gate = useMemo<FlowRunGate | null>(
-    () => (current ? { settings: unprefixedSettings(current) } : null),
+    () =>
+      current
+        ? {
+            settings: unprefixedSettings(current),
+            sendsDataTo: current.settings?.sends_data,
+            edits: current.settings?.edits,
+          }
+        : null,
     [current],
   );
 
@@ -334,6 +395,28 @@ export function ThreadGraphSection({
     }
   }
 
+  /** Save a changed snapshot (a reuse choice, or an edit taken off); then reload it. */
+  async function saveGraph(
+    base: ThreadGraph,
+    change: { nodes?: ThreadGraph['nodes']; edits?: ThreadGraphEdit[] },
+  ) {
+    setProblem(null);
+    setSaving(true);
+    try {
+      await putThreadGraph(api, threadId, graphBody(base, change));
+      refetch();
+    } catch (error) {
+      setProblem(
+        graphCodeMessage(error) ?? {
+          title: 'The graph could not be saved',
+          lines: [error instanceof Error ? error.message : String(error)],
+        },
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function runGraph() {
     setProblem(null);
     setRunId(null);
@@ -341,6 +424,7 @@ export function ThreadGraphSection({
     let plan: ThreadGraphPlan;
     try {
       plan = await planThreadGraph(api, threadId);
+      setLastPlan(plan);
     } catch (error) {
       setProblem(problemFor(error));
       setBusy(false);
@@ -451,13 +535,85 @@ export function ThreadGraphSection({
       </div>
       {graph.links.length > 0 && (
         <ul className="mt-2 space-y-0.5 text-xs text-gray-700" data-testid="thread-graph-links">
-          {graph.links.map((link, index) => (
-            <li key={index}>
-              {link.from.node} → {link.to.node}: {view.labels[index]}
-            </li>
-          ))}
+          {graph.links.map((link, index) => {
+            const edit = editFor(graph.edits, link.from.node, link.from.output);
+            return (
+              <li key={index}>
+                {link.from.node} → {link.to.node}
+                {'setting' in link.to ? ` (setting ${link.to.setting})` : ''}: {view.labels[index]}
+                {edit && (
+                  <span
+                    className="ml-2 rounded bg-amber-50 px-1.5 py-0.5 text-amber-900"
+                    data-testid={`thread-graph-edit-${link.from.node}-${link.from.output}`}
+                  >
+                    reads <code>{edit.dataset_id}</code>
+                    {edit.recorded_by ? `, recorded by ${edit.recorded_by}` : ''}
+                    {ageText(edit.recorded_at) ? ` ${ageText(edit.recorded_at)}` : ''}
+                    <button
+                      type="button"
+                      className="ml-2 underline disabled:opacity-50"
+                      disabled={!canRun || saving || busy}
+                      onClick={() =>
+                        void saveGraph(graph, {
+                          edits: (graph.edits ?? []).filter((e) => e !== edit),
+                        })
+                      }
+                      data-testid={`thread-graph-edit-remove-${link.from.node}-${link.from.output}`}
+                    >
+                      Remove
+                    </button>
+                  </span>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
+      <ul className="mt-2 space-y-1 text-xs text-gray-700" data-testid="thread-graph-reuse">
+        {graph.nodes.map((node) => {
+          const planNode = lastPlan?.nodes.find((n) => n.key === node.key);
+          const secret = (planNode?.reuse?.reasons ?? []).includes('secret');
+          return (
+            <li key={node.key} className="flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-2">
+                <span>Reuse for {names[node.model_id] ?? node.key}</span>
+                <select
+                  className="h-7 rounded border border-gray-300 bg-white px-1"
+                  value={node.reuse_policy ?? ''}
+                  disabled={!canRun || saving || busy || acceptance !== null}
+                  data-testid={`thread-graph-reuse-${node.key}`}
+                  onChange={(event) => {
+                    const policy = event.target.value as '' | ThreadGraphReusePolicy;
+                    void saveGraph(graph, {
+                      nodes: graph.nodes.map((n) =>
+                        n.key === node.key ? withReusePolicy(n, policy) : n,
+                      ),
+                    });
+                  }}
+                >
+                  <option value="">{reuseDefaultText(planNode?.reuse)}</option>
+                  <option value="if_identical">Reuse if identical</option>
+                  <option value="always_rerun">Always rerun</option>
+                </select>
+              </label>
+              {secret && node.reuse_policy === 'if_identical' && (
+                <span
+                  className="text-amber-800"
+                  data-testid={`thread-graph-reuse-note-${node.key}`}
+                >
+                  {REUSE_CHOICE_NOTE}
+                </span>
+              )}
+              {secret && node.reuse_policy !== 'if_identical' && (
+                <span className="text-gray-600" data-testid={`thread-graph-reuse-note-${node.key}`}>
+                  This node calls an external service with your secret, so it reruns unless you
+                  choose to reuse an identical earlier result.
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
       {problem && (
         <div
           role="alert"
@@ -478,6 +634,9 @@ export function ThreadGraphSection({
             runId={runId}
             names={names}
             outputLabels={outputLabels}
+            canEdit={canRun}
+            username={username}
+            onGraphChanged={refetch}
           />
         </div>
       )}

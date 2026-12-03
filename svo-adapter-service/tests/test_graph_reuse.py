@@ -142,8 +142,10 @@ def test_the_poll_view_shows_the_reused_node_with_where_it_came_from(after_failu
     shown = graph_run.view(plan_json, detail, reused=reused)
     node_a, node_b = shown["nodes"]
     assert node_a["status"] == "reused" and node_a["steps"] == [] and node_b["status"] == "running"
-    assert node_a["reused_from"] == {"run_id": after_failure.first, "node_key": "a",
-                                     "completed_at": "2026-12-03T10:00:00+00:00"}
+    assert {name: node_a["reused_from"][name] for name in ("run_id", "node_key", "completed_at", "reason")} == {
+        "run_id": after_failure.first, "node_key": "a", "completed_at": "2026-12-03T10:00:00+00:00",
+        "reason": "identical"}
+    assert node_a["reused_from"]["age_seconds"] > 0
     assert node_a["outputs"][0]["location"] == OUT_A and node_a["outputs"][0]["node"] == "a"
     done = {"tasks": [{"task_id": "nb__step-2-unit_convert", "status": "COMPLETED",
                        "stdout": '{"status": "ok", "svo_flow_outputs": {"result": "tapis://sys/b"}}'}]}

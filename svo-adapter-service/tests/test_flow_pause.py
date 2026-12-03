@@ -578,6 +578,19 @@ def test_an_edit_that_is_not_a_catalog_file_is_refused_before_anything_is_submit
     assert len(tapis_stub["submits"]) == 1 and "resumed_run_id" not in STORE.run[run_id]
 
 
+def test_the_dataset_in_the_address_must_be_the_dataset_named(monkeypatch, tapis_stub):
+    """A resource id alone is not enough: a record that names one dataset while the address reads another is
+    refused. A dataset name and a dataset id are not comparable, so that pair is let through."""
+    _, run_id, _ = paused(monkeypatch, tapis_stub)
+    refused = resume(run_id, dataset_id="ds-2")
+    assert refused.status_code == 422 and code_of(refused) == "FLOW_REPLACEMENT_REFUSED"
+    assert "dataset_id is not the dataset at that address" in refused.json()["detail"]["message"]
+    assert len(tapis_stub["submits"]) == 1
+    uuid_url = f"https://{CATALOG}/dataset/0f1b6c3e-2a4d-4c1b-9a77-5d6f0a1b2c3d/resource/res-9/download/lexicon.json"
+    assert code_of(resume(run_id, url=uuid_url, dataset_id="11111111-2222-3333-4444-555555555555")) == "FLOW_REPLACEMENT_REFUSED"
+    assert resume(run_id, url=uuid_url, dataset_id="a-name").status_code == 200   # a name against an id: not comparable
+
+
 def test_with_no_catalog_host_set_no_edit_is_accepted(monkeypatch, tapis_stub):
     _, run_id, _ = paused(monkeypatch, tapis_stub)
     monkeypatch.setattr(settings, "flow_collection_catalog_host", "")

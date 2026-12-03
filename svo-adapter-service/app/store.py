@@ -135,10 +135,24 @@ class InMemoryHasura:
                     "workflow_plan": {"planned_by": plan.get("planned_by"), "thread_id": plan["graph"]["thread_id"]}}})
         return {"adapter_graph_run_node": found[::-1][:5]}
 
+    def _op_GraphEditOrigin(self, v):
+        row = STORE.graph_run_node.get((v["run"], v["node"]))
+        if row is None:
+            return {"adapter_graph_run_node": []}
+        run = STORE.run.get(v["run"]) or {}
+        plan = (STORE.plan.get(run.get("workflow_plan_id")) or {}).get("plan_json") or {}
+        return {"adapter_graph_run_node": [{**row, "workflow_run": {"id": v["run"], "workflow_plan": {
+            "planned_by": plan.get("planned_by"), "thread_id": (plan.get("graph") or {}).get("thread_id")}}}]}
+
     def _op_GraphReusedNodes(self, v):
         return {"adapter_graph_run_node": [
             row for (run_id, _), row in STORE.graph_run_node.items()
             if run_id == v["run"] and row.get("status") == "reused"]}
+
+    def _op_GraphReusedEvents(self, v):
+        return {"adapter_provenance_event": [
+            e for e in STORE.provenance
+            if e.get("workflow_run_id") == v["run"] and e.get("event_type") == "graph.node.reused"]}
 
     def _op_GraphReusedFromRuns(self, v):
         return {"adapter_workflow_run": [STORE.run[i] for i in v["ids"] if i in STORE.run]}

@@ -12,7 +12,14 @@ turns those plans into one:
 * a link rewrites the target node's reads of a flow input into reads of the source
   node's output, and makes the consuming step wait for the source step;
 * a model node is no steps at all: it is the run's one model task (``tapis``), and a link
-  from it rewrites the read into ``{"model": <key>}`` (``link_model``).
+  from it rewrites the read into ``{"model": <key>}`` (``link_model``);
+* a link may end at a setting of the target node instead of an input: the steps that take that
+  setting get a setting wire from the source's output (``link_setting``), and the setting is then
+  fixed for the run;
+* an edit stands in for one output of a node: a gather task of its own fetches the edited file
+  (``edit_collection``), and every link from that output reads the gather's result instead
+  (``link_edit`` for an input, ``link_setting`` for a setting). The file's address is a managed
+  pipeline argument (``edit_url_arg``) filled in at submit, never part of the plan's pipeline.
 
 A graph plan keeps a merged ``flow`` record in its plan_json, so the code that reads
 ``plan_json["flow"]`` works on it, and a ``graph`` record that says which node is which.
@@ -25,9 +32,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from typing import Any
 
 from . import flow_settings, tapis
+from .config import settings
 from .etl_contract import normalize_env_from_args
 from .planner import MANAGED_PARAMS
 
@@ -177,6 +186,103 @@ def link_model(plan: dict[str, Any], input_id: str, node_key: str) -> None:
                 wire["from"] = {"model": node_key}
 
 
+class LinkError(ValueError):
+    """A link that cannot be compiled into the plan (the message says why)."""
+
+
+def reads_setting(step: dict[str, Any], argument: str) -> bool:
+    """Whether a step of a namespaced plan reads pipeline argument ``argument`` in any way."""
+    env = normalize_env_from_args(step.get("env_from_args") or {}) or {}
+    return (argument in map(str, env.values()) or argument in map(str, (step.get("app_args") or {}).values())
+            or step.get("max_minutes_arg") == argument
+            or any(declared.get("from_arg") == argument for declared in step.get("file_inputs") or []))
+
+
+def link_setting(plan: dict[str, Any], key: str, name: str, source: dict[str, Any]) -> list[int]:
+    """Make every step of node ``key``'s plan that takes setting ``name`` read it from ``source``
+    (a step's output, the model, or an edit's gather), and wait for that step, in place. The
+    setting is then fixed for the run: its argument is managed, with no default, so a submit that
+    sends it is refused and no flow default needs accepting for it, and each wire is recorded in
+    the node's ``linked_settings`` (what a submitter accepts, by node, as for a flow's own links).
+
+    Returns the steps wired. A setting a step reads other than through its environment (as an app's
+    argument, a time limit or a file input) cannot be wired, and is refused (``LinkError``)."""
+    argument = prefix_of(key) + name
+    wired: list[int] = []
+    for step in plan["steps"]:
+        if not reads_setting(step, argument):
+            continue
+        env = normalize_env_from_args(step.get("env_from_args") or {}) or {}
+        if argument not in map(str, env.values()):
+            raise LinkError(f"step {step['node_step']} reads the setting {name} as an app argument or a file, "
+                            "which a link cannot replace")
+        step.setdefault("wires", []).append({"to": {"setting": argument}, "from": dict(source)})
+        if "step" in source:
+            step["depends_on"] = sorted({*(step.get("depends_on") or []), int(source["step"])})
+        plan["flow"].setdefault("linked_settings", []).append(
+            {"step": step["step"], "setting": argument, "from": dict(source)})
+        wired.append(step["step"])
+    if not wired:
+        raise LinkError(f"no step of the flow takes the setting {name} through its environment")
+    for parameter in plan.get("parameters") or []:
+        if parameter["name"] == argument:
+            parameter.update({
+                "required": False, "managed": True, "managed_source": "graph_link",
+                "description": "Set by a link from another node's output, when the run starts"})
+            parameter.pop("default", None)
+            parameter.pop("default_source", None)
+    return wired
+
+
+# An edit's gather task and the argument that carries its file's address (the key is the source node's).
+_EDIT_ARGUMENT = re.compile(r"^n[a-z][a-z0-9]{0,15}__edit_[0-9]+_url$", re.IGNORECASE)
+
+
+def edit_gather_id(key: str, output: int) -> str:
+    return f"{prefix_of(key)}edit-{output}"
+
+
+def edit_url_arg(key: str, output: int) -> str:
+    return f"{prefix_of(key)}edit_{output}_url"
+
+
+def is_edit_argument(name: Any) -> bool:
+    """Whether ``name`` is one of the arguments an edit's file address enters a run under."""
+    return bool(_EDIT_ARGUMENT.match(str(name).strip()))
+
+
+def edit_collection(edit: dict[str, Any]) -> dict[str, Any]:
+    """The collection the gather task of an edit is built from (``tapis._gather_task``): one file,
+    its address read from a pipeline argument, checked before it is stored, and, when the plan
+    recorded the file's content hash, refused if the fetched file is another. ``edit`` is the plan's
+    edit record."""
+    key, output = edit["node"], edit["output"]
+    return {
+        "input": "edit", "gather": edit_gather_id(key, output), "node": key, "single": True,
+        "label": f"the edited copy of output {output + 1} of node {key}", "resources": [],
+        "max_bytes": int(settings.flow_edit_max_bytes), "check": edit.get("check") or "",
+        "url_arg": edit_url_arg(key, output),
+        **({"expected_sha256": edit["expected_sha256"]} if edit.get("expected_sha256") else {})}
+
+
+def edit_parameter(edit: dict[str, Any]) -> dict[str, Any]:
+    """The managed pipeline argument for an edit's file address: no default, so the address is
+    never part of the registered pipeline, and set by the server at submit from the plan."""
+    return {"name": edit_url_arg(edit["node"], edit["output"]), "type": "string", "required": False,
+            "managed": True, "managed_source": "edit",
+            "description": "The address of the edited copy of a node's output; set by the server"}
+
+
+def link_edit(plan: dict[str, Any], input_id: str, gather_id: str) -> None:
+    """Make the steps of ``plan`` that read flow input ``input_id`` read the result of an edit's
+    gather task instead of an output of another node, in place. They wait for the gather (the
+    pipeline builder makes any step that reads a gather wait for it), not for the source."""
+    for step in plan["steps"]:
+        for wire in step.get("wires") or []:
+            if wire["from"].get("flow_input") == input_id:
+                wire["from"] = {"gather": gather_id, "gather_output": "result"}
+
+
 def shared_defaults(node_plan: dict[str, Any]) -> dict[str, Any]:
     """The run-wide arguments a node's flow gives a default for (in its plan, before it is
     namespaced). They keep their plain names in the graph, so they are recorded per node."""
@@ -253,10 +359,13 @@ def merge(parts: list[dict[str, Any]]) -> dict[str, Any]:
     return plan
 
 
-def digest(nodes: list[dict[str, Any]], links: list[dict[str, Any]], defaults: dict[str, Any]) -> str:
+def digest(nodes: list[dict[str, Any]], links: list[dict[str, Any]], defaults: dict[str, Any],
+           edits: list[dict[str, Any]] | None = None) -> str:
     """A hash of everything the submitter is shown and agrees to: each node's flow (its row's
-    hash), the data and files bound to it, the region, the links, and the settings the flows'
-    authors chose. A submit must name it, so what runs is what was planned."""
-    canonical = json.dumps({"nodes": nodes, "links": links, "settings": defaults},
+    hash), the data and files bound to it, the region, the links (a setting a link ends at
+    included), the settings the flows' authors chose, and the edits (node, output, output id,
+    address, resource and the file's fingerprint). A submit must name it, so what runs is what
+    was planned. A plan with no edits hashes as it did before edits existed."""
+    canonical = json.dumps({"nodes": nodes, "links": links, "settings": defaults, **({"edits": edits} if edits else {})},
                            sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()

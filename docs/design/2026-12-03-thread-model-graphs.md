@@ -2,7 +2,7 @@
 
 ## Status
 
-Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1 (1a, 1b, review fixes, 1c) is built offline on branch `feat/thread-model-graphs-p1` (four commits, not pushed, not deployed); merged as PR #499 and deployed to dev; the dev check found three defects, fixed on PR #500, which also carries Phase 2a (built offline, one model node per graph). Phase 2b remains. Deviations are under Decisions.
+Implementing (2026-12-03). The user approved the spec after the four reviews, with all open questions answered by the recommended defaults. Phase 0 (checks and spike S1) is done and recorded under Decisions. Phase 1 (1a, 1b, review fixes, 1c) is built offline on branch `feat/thread-model-graphs-p1` (four commits, not pushed, not deployed); merged as PR #499 and deployed to dev; the dev check found three defects, fixed on PR #500, which also carries Phase 2a (built offline, one model node per graph). Phase 2b (edit-and-rerun, setting links, reuse policy, E6) is building on `feat/thread-model-graphs-p2b`; its plan is the last Decisions entry. Deviations are under Decisions.
 Built on `develop` of mintproject/monorepo, in worktree `thread-model-graphs` (branch
 `docs/thread-model-graphs`). Code references are to the worktree as checked on 2026-12-03. Items
 marked **UNVERIFIED** were not confirmed in code or live, or could not be checked in this session.
@@ -1092,6 +1092,250 @@ Dated 2026-12-03. Source of each change is named.
   be unambiguous), `SECRET_PIECE_UNSUPPORTED` for a model-plus-secret-piece graph only at submit, and UI messages
   for `COMPOSITE_WORKFLOW_UNAVAILABLE`, `INVALID_MAX_MINUTES`, `INVALID_QUEUE`, `GRAPH_MODEL_UNKNOWN`,
   `GRAPH_MODEL_OUTPUT_UNKNOWN`.
+
+- 2026-12-03, Phase 2b build plan (after architect, security and skeptic reviews of a first draft; the user said "merge it when CI is green and start 2b" after agreeing the dev check of 2a runs in parallel). The plan below is the approved build contract for 2b; it supersedes the Phase 2b block's wording where they differ.
+
+
+  Spec: `docs/design/2026-12-03-thread-model-graphs.md` §4, §5, §6 (E5, E6, E10), §7, Test plan, Phase 2b.
+  Branch `feat/thread-model-graphs-p2b` off `develop` (after #500), worktree `monorepo/.claude/worktrees/p2b`.
+  One PR, two commit groups (2b-1 edits and setting links, 2b-2 reuse policy and E6); the dev check needs both.
+
+  Already in place and not rebuilt: identities and candidate query (same planner, same thread), `force_fresh`,
+  fail-closed `incomplete:`, `graph_reuse_enabled`, `graph_run_node` rows, `reused_from` in the view, the
+  single-flow pause machinery (`flow_segments`, `_gather_task` with `url_arg`/`single`/`check`/`max_bytes`,
+  `_check_replacement_url`, `gather_fetch`), UI `UploadFiles` (`forcePrivate`) and `EditedInputNote`.
+
+  ## Decisions taken from the reviews
+
+  1. **The driving example needs Formulation split, not a pause switch.** On dev, Formulation's draft lexicon
+     (step 2 output 0, editable key `lexicon_uri`, check `lexicon`) is read by step 3 (`setting lexicon_uri`)
+     and its taxonomy (output 1) by step 4 (`setting taxonomy_uri`), inside the same flow. A graph edit rewires
+     links between nodes, so with Formulation as one node the edit is never consumed and node-level reuse
+     cannot skip the draft. The spec's fallback (§5) is used: two flows, **Formulation draft** (ingest, draft
+     lexicon) and **Formulation finish** (ingest, score, map, report; `lexicon_uri` and `taxonomy_uri` as
+     flow settings). Registering them on dev is a catalog write (user approval, dev-check step). No "pause off
+     in a graph": `GRAPH_NODE_PAUSES` stays a refusal, with its message pointing at a split. This also
+     answers security F6 (a dropped pause would remove an author's gate).
+  2. **Graph links may target a flow setting** (spec API: "target node and input or setting"). Needed for
+     draft → finish. Contract check: the setting must be one the flow exposes, string-typed, and marked
+     linkable by the flow (a URI setting); the source must be a declared output. Code `GRAPH_LINK_SETTING_UNKNOWN`,
+     `GRAPH_LINK_SETTING_NOT_LINKABLE`. Compile: a setting wire `{"to": {"setting": name}, "from": {task output}}`
+     on every step of the target node that takes that setting, as the flow planner already does for in-flow
+     setting wires. A linked setting is fixed (`FLOW_ARGUMENT_FIXED` if the run sends it).
+  3. **Edits apply to links** (inter-node). An output no link reads cannot be edited (`GRAPH_EDIT_UNREAD`,
+     message: "no node reads this output; to review an output inside a flow, split the flow at that step").
+  4. **Reuse policy** per the architect's M1: identities carry a *reasons set*; the policy may waive only
+     `secret` (and, reserved for later, `nondeterministic`); never `publishes`, `unpinned_app`,
+     `unfingerprinted_input`, `upstream_incomplete`. The `nondeterministic` declaration is deferred (name
+     reserved). Honest wording per the skeptic and security (below).
+  5. **E5**: no switch. Cross-user reuse stays refused by the existing planner filter; a negative test pins it.
+  6. **E6**: a flat per-node `sends_data` list (service, what, step) in the plan, gated by the existing per-node
+     acceptance (`unaccepted.sends_data`); reused nodes need no acceptance; the `path` aggregate is deferred.
+  7. **Scope**: `original` from the client is a hint only; the original location is recorded from the run.
+     Fetch-time hash verification in the edit task (security F2). Stale-write guard on the graph PUT.
+
+  ## Wire contract
+
+  ### Graph snapshot (EM `thread.graph_json`) and adapter `POST /plans/graph` body
+
+  ```
+  nodes[]: {key, kind, flow_id | configuration_id, reuse_policy?: "if_identical" | "always_rerun"}
+  links[]: {from: {node, output}, to: {node, input} | {node, setting}}
+  edits[]: {node, output, output_id, url, dataset_id, resource_id, from_run_id?}
+  ```
+  - EM PUT: validates shape (`GRAPH_EDIT_INVALID`, `GRAPH_LINK_INVALID`), stamps `recorded_by` and
+    `recorded_at` on a new or changed edit from the caller (client values ignored; "unchanged" = same node,
+    output, output_id, url, resource_id), requires write access (reader → 403, negative test), takes an
+    optional `base_updated_at` and answers `409 GRAPH_STALE` when the saved snapshot is newer. Caps: 8 edits,
+    one per (node, output), 64 KB snapshot. The EM passes `edits[]` to the adapter with `recorded_by` and
+    `recorded_at` (advisory; the adapter re-validates everything).
+  - Adapter plan: `url`, `dataset_id`, `resource_id` obey `_check_replacement_url`, tightened so the dataset
+    in the URL must match `dataset_id` when comparable (refusal `GRAPH_EDIT_REFUSED`, same messages, also
+    applied to the single-flow resume). `output_id` must be the declared output id at `output` of the node's
+    flow row now (`GRAPH_EDIT_OUTPUT_MOVED` otherwise). `GRAPH_EDIT_UNKNOWN_OUTPUT`, `GRAPH_EDIT_UNREAD`,
+    `GRAPH_EDIT_DUPLICATE`, `GRAPH_TOO_MANY_EDITS`, `GRAPH_REUSE_POLICY_INVALID`. The source output must
+    declare `editable.check` or have a contract format that normalises to json, csv or text
+    (`GRAPH_EDIT_UNSUPPORTED` otherwise). A model node's output may be edited only if it is the linked one.
+  - Readability at plan: the resource is fingerprinted with the planner's token in a threadpool with a bounded
+    total timeout; 401, 403 or 404 → `GRAPH_EDIT_UNREADABLE` with one generic message (no existence oracle);
+    a resource without a content `hash` or strong ETag → the edit is allowed but `fingerprint_known: false`
+    and its consumers' identities are `incomplete:edit`.
+
+  ### Adapter plan response `graph`
+
+  ```
+  nodes[]: + reuse: {policy, default, reasons: [..]}      (reasons the default came from: "secret", ...)
+           unaccepted: {defaults, links, + sends_data: [{service, what, step}], + edits: [{node, output, recorded_by}]}
+  edits[]: {node, output, output_id, url, dataset_id, resource_id, recorded_by?, recorded_at?, check,
+            fingerprint_known, stale?: true, original?: {run_id, location}}
+  sends_data[]: {node, service, what, step}
+  ```
+  - `unaccepted.edits` lists an edit whose `recorded_by` differs from the planner (security F3): the planner
+    accepts by node that a file another user bound will be fetched with their token.
+  - `original` is filled when `from_run_id` is a graph run of this thread planned by the caller whose node row
+    holds that output's location. `stale: true` when the source node's identity now differs from the identity
+    stored on that row (the edit was made against an older result).
+  - `planned_by` stays the only adapter-verified person. The view shows "edit recorded by A on T; run by B".
+
+  ### Compile (adapter)
+
+  - Done after `namespace` and `renumber`, in the compose step that resolves cross-node links. Each edit is a
+    collection `{"input": "edit", "gather": "n<key>__edit-<output>", "node": key, "single": true,
+    "max_bytes": flow_edit_max_bytes, "check", "url_arg": "n<key>__edit_<output>_url", "expected_sha256"?}`
+    built through `_gather_task` as is (outcome protocol on, since `node` is set). Every link from
+    `(node, output)` is rewired to `{"gather": that id, "gather_output": "result"}` (input or setting wire).
+    The source node still runs or is reused; `_consumers_wired` is evaluated after the rewire (test that a
+    source whose only consumers read the edit is still reusable).
+  - The URL argument is managed (`managed_source: "edit"`), declared in the plan's parameters, fixed for the
+    run. At submit the server strips any caller value for `n*__edit_*_url`, re-runs `_check_replacement_url`
+    on the stored URL, and sets the value last (security F1; negative test). The URL is never in the
+    registered pipeline. It appears in the run's arguments, which the run's owner can see.
+  - The edit task computes the sha256 of what it fetched and prints it on its report line; when the plan
+    recorded a content hash it refuses a different file (`outcome: error`, consumers skip). The step shows under
+    the source node as `{"step": "edit:<output>", "task_id", "status", "message"}`; a refusal reads "the edited
+    copy was refused: <reason>" with no URL, dataset title or token in it.
+  - The carried-summary case: the edit task hands on `result` only. Setting wires take the location string,
+    which is what the finish flow's `lexicon_uri` takes. No `carried` wiring in 2b (the split flows need none).
+
+  ### Identity and reuse (adapter)
+
+  - `node_identities` returns `(hash, reasons)` per node; `incomplete:` is kept for any reason not waived.
+    A consumer of an edited output gets, in its `upstream` entry for that link, `edit:<fingerprint>`; no
+    fingerprint → `unfingerprinted_input`. The source node's identity is unchanged. `decide()`'s rule "all
+    linked sources reused" excludes edited links (the consumer no longer depends on the source's result).
+  - Frozen plan: the digest covers nodes (with `reuse_policy`), links (with setting targets), and edits (node,
+    output, output_id, url, resource_id, fingerprint). At submit the edit resource is fingerprinted again;
+    a difference or a vanished resource → `409 GRAPH_EDIT_CHANGED`. Everything else unchanged → as today.
+  - `reuse_policy`: default `always_rerun` when the node's reasons include `secret` (a flow step with a
+    secret, or a model node binding one), else `if_identical`. Explicit `always_rerun` → the server adds
+    the node to `force_fresh` (identity still written). Explicit `if_identical` on a `secret` node waives
+    that reason: the digest then includes the waived reason names and the secret *names* (never values; test
+    asserts no value reaches identity input, logs or view). The first run after switching always runs (earlier
+    rows are `incomplete:`); reuse starts the run after. `reused_from` gains `reason` and `age_seconds`:
+    reason `identical` ("same inputs, settings and code") or `policy` ("reused by your policy: this node
+    calls an external service with your secret, so its result is not guaranteed reproducible; the earlier
+    result with the same inputs is taken as the accepted one"). No new columns: computed in the view.
+  - E5 negative test: another user's completed node with an equal identity in the same thread is not a
+    candidate (query filter and Python check both). Secret-waived identities never match cross-user by
+    construction (the filter), asserted.
+  - E6: `sends_data` per node from `step_secrets.sends_data_summary` of the node's steps; in `unaccepted`
+    unless the node is reused; `GRAPH_SETTINGS_NOT_ACCEPTED` names it as today.
+
+  ### Ensemble Manager
+
+  - Snapshot and PUT as above; `GET` returns edits with stamps; `plan` passes `edits`, `reuse_policy`, setting
+    links; returns `edits` (with `original`, `check`, `fingerprint_known`, `stale`), `sends_data`, per-node
+    `reuse`, and `settings.sends_data` / `settings.edits` in each node's acceptance block; `submit` unchanged
+    in body, new 409 `GRAPH_EDIT_CHANGED` passed through; the stored `GraphPlan` carries `edits` so a changed
+    edit after plan is `GRAPH_CHANGED_SINCE_PLAN`; `runs/{id}` passes `edited` on outputs (from the plan
+    record: `{recorded_by, recorded_at, dataset_id, resource_id, url, sha256?}`), `reused_from` extras, the
+    edit step. Route docs and declared responses for every code.
+
+  ### UI
+
+  - Run panel: a completed or reused node output with a location that some link reads shows **Edit this output
+    and continue**; it opens `UploadFiles` (`forcePrivate`, `variableOptional`, one file, notes naming the graph
+    run, node and output). On upload: PUT graph with the edit (`from_run_id` = this run, `output_id` from the
+    plan's declared outputs) and show "Bound: the next run reads your copy of <label>. Run graph to continue."
+    No automatic submit. `GRAPH_STALE` → "the graph changed; reload".
+  - Graph section: an edit shows on its link ("reads <dataset>, recorded by <who> <when>", Remove); the link
+    editor can target a flow setting (the flow's linkable settings listed beside its inputs); the node dialog
+    has a Reuse select: Default (<reasons>), Reuse if identical, Always rerun, with the honest wording for a
+    secret node; the Run graph form lists `sends_data` and foreign edits under each node's acceptance.
+  - Run panel: reused nodes show reason and age; a refused edit shows its message; an edited output shows an
+    `EditedInputNote`-style line naming the recorder and the runner when they differ.
+
+  ## Tests (offline)
+
+  Adapter: every plan code above; setting links compile to setting wires on each taking step and are fixed at
+  submit; compile rewires only the links from the edited output, one task per edit, URL only as a managed
+  argument (golden); F1 negative (caller-supplied URL argument overridden/refused); outcome protocol on the
+  edit task incl. the hash mismatch; identity: edit fingerprint changes only the consumers; after an edit,
+  rerun reuses exactly upstream and siblings; original row untouched; `GRAPH_EDIT_CHANGED`; unreadable
+  resource at plan; weak fingerprint → `incomplete:edit`; edit removed → consumer reuses the unedited run;
+  reuse policy defaults and overrides with reasons, no secret value anywhere, `always_rerun` despite an
+  identical run; E5 negative; E6 list and acceptance, reused node exempt; forged `recorded_by`, forged
+  `original`, `from_run_id` of another user or thread ignored. EM: snapshot validation, stamps, writer-not-
+  reader, `GRAPH_STALE`, pass-through, `GRAPH_CHANGED_SINCE_PLAN` on an edit change, runs view fields. UI:
+  the button and upload-then-bind, the link line and remove, setting targets, the reuse select, reasons and age.
+
+  ## Dev check (live, after merge; each external write needs the user's go-ahead)
+
+  Register Formulation draft and finish on dev; graph Transcribe → {Dictionary, Narrative, Draft}, Draft →
+  Finish (settings); first run; set Dictionary and Narrative to reuse if identical; edit the draft lexicon
+  (upload) and rerun: only Finish runs, the rest reused with reason and age; equivalence test J against the
+  paused single-flow run on the same inputs; a task longer than the token TTL.
+
+  ## Not in 2b
+
+  Pause off in a graph; the `nondeterministic` declaration; a cross-user reuse switch; the E6 `path`;
+  converter suggestions; an editable canvas; editing a model node's inputs; automatic submit after an edit;
+  edits of outputs read only inside their flow.
+
+- 2026-12-03, Phase 2b first half built (commit "edit an output and rerun, links into flow settings"; adapter 1979
+  passed with the 9 known environment failures, Ensemble Manager 732, UI 1818; the Phase 1/2a goldens byte-identical).
+  Deviations from the build plan, by side:
+  - **Adapter.** `graph.unaccepted.edits` is top-level on `graph` (not per node); a foreign edit is accepted by naming
+    its *source* node in `accepted_nodes`, and submit refuses `GRAPH_SETTINGS_NOT_ACCEPTED` with `nodes[<source>].edits`.
+    Plan `edits[]` carries extras the view and digest need: `fingerprint`, `expected_sha256`, `step`, `output_position`.
+    The edit task's generic refusal ("the edited copy was refused: <reason>") covers every failure of a graph edit task,
+    not only a hash mismatch; the single-flow resume gather is untouched. A reader of an edited output no longer waits
+    for the source step (it depends on the edit task), so the source node is not skipped when only the edit is read.
+    A setting is linkable when every piece declaring it has it as a plain string (no enum), it is not managed, secret-
+    looking, shared, author-fixed or hidden, thread-bound or already linked inside the flow, and a step reads it through
+    `env_from_args`. The declared output id for `GRAPH_EDIT_OUTPUT_MOVED` is the flow output's `output_id`, `id` or
+    `name`, else `<step>:<output>`. Only a catalog `hash` or a strong ETag counts as an edit fingerprint (a modification
+    time alone does not, unlike the reuse fingerprint); 401, 403 and 404 all read `GRAPH_EDIT_UNREADABLE`; a slow or
+    failed read is "unknown", not a refusal. `dataset_id` is compared with the URL's dataset segment only when both are
+    UUID-shaped or both are not. Until the second half lands, an incomplete identity is plain `incomplete:<hash>`.
+    `original_location` is recorded from this run's own source output and persisted with the node row's outputs.
+  - **Ensemble Manager.** Too many edits and a duplicate (node, output) both answer `GRAPH_EDIT_INVALID`; a snapshot over
+    64 KB answers `413 GRAPH_TOO_LARGE`; malformed links now answer `GRAPH_LINK_INVALID` (was `GRAPH_INVALID`);
+    `GRAPH_CHANGED_SINCE_PLAN` also fires on a `reuse_policy` change; `age_seconds` is frozen at the first reconcile.
+    `settings.edits` and `settings.sends_data` per node are taken from the adapter's per-node `unaccepted` when present,
+    else derived (edits on that node recorded by someone other than the planner; the node's entries of `sends_data`).
+  - **UI.** The graph section is still Phase 1's read-only view, so there is no link editor: a link into a setting is
+    saved through the API and displayed, not drawn; the Reuse select sits in a per-node row under the link list (no node
+    dialog exists); the default's reasons appear only after a plan has been fetched; the edit button appears on flow-node
+    outputs only (a model node's linked output index is known only from the plan). The "Bound" message has no route to
+    the graph section from the Runs page. The "edit this output" button needs `canEdit` and the username and loads the
+    snapshot itself.
+  - **Cross-check fix.** The Ensemble Manager dropped `original_location` from `edited`; it now passes it and the UI
+    note shows it, so the spec's "the original is never overwritten" is visible to the user.
+
+- 2026-12-03, Phase 2b second half built (reuse policy, reasons, E5 negatives, E6 acceptance; adapter 1999 passed with
+  the 9 known environment failures). Deviations: `node_identities` keeps returning identity strings (the Phase 2a tests
+  index it so); the `(hash, reasons)` form is `node_identity_details`, and `model_identity` returns the tuple. A model
+  node whose secret declaration cannot be read, or whose `required_secrets` hint is malformed, counts as a secret with no
+  names and so cannot be waived (fail closed). The reuse reason and age are not stored on the node row (the poller
+  overwrites `outputs_json`); they are read back from the run's `graph.node.reused` provenance event (`reuse_reason`),
+  and a failed read shows `identical` with no age. The plan response's per-node `unaccepted` carries only `sends_data`
+  (defaults and links stay in `settings`); `unaccepted.edits` stays top-level. Because the E6 acceptance check runs after
+  the reuse decision (a reused node sends nothing), a refusal for `sends_data` can arrive as a second round after a
+  defaults, links or edits refusal; the UI avoids it by accepting nodes with `settings.sends_data` up front.
+
+- 2026-12-03, Phase 2b QA pass (read-only cross-check of the branch; six findings, all fixed before merge):
+  - **Signed edit stamps (Ensemble Manager).** `thread.graph_json` is writable by any thread writer directly, so a
+    saved `recorded_by`/`recorded_at` was not evidence of who recorded an edit, and a writer could forge a stamp in the
+    planner's name to skip acceptance. The PUT now signs each stamp (HMAC-SHA256 over
+    `thread_id|node|output|output_id|url|resource_id|recorded_by|recorded_at`, keyed by the adapter shared secret, else
+    a random per-process key) into `recorded_sig`; every read strips the signature and treats a stamp whose signature is
+    missing or wrong as recorded by nobody (foreign: the runner must accept it). Consequences: edits saved before this
+    change count as foreign until re-saved; without a configured secret every stamp goes untrusted after a restart. The
+    signature never reaches a client or the adapter.
+  - **`from_run_id` mapping (Ensemble Manager).** The UI records the unified run id (`ue_…`); the adapter needs its own
+    run id. At plan and at the PUT's check the Ensemble Manager maps a `ue_` id to the matching graph run's
+    `adapter_run_ids[0].run_id`; an id that matches no graph run of this thread is dropped; any other id passes as is.
+    The snapshot keeps the `ue_` id.
+  - **Filed node freeze (Ensemble Manager).** A filed source node's `steps` and its outputs' `edited` now refresh from
+    the adapter's view on every poll while the run is open (status, error and filing untouched), so the edit step and
+    the fetched `sha256` appear; a failed `edit:<output>` step is named in the run's `error_message`.
+  - **Edit fingerprint (adapter).** Only a 64-hex sha256 catalog `hash` counts as a fingerprint (lower-cased); an ETag
+    or any other hash leaves the edit unfingerprinted, so its readers always run and `expected_sha256` is never a
+    non-sha256 value. The PR body's "strong ETag" wording is superseded.
+  - **UI gates.** The edit button was gated on write rights for the run, not the thread; it now takes `canWrite`. A model
+    node with `sends_data` or foreign edits but no settings was skipped by the acceptance dialog; `hasSettings` now
+    checks those first.
 
 ## User feedback / decisions
 

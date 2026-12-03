@@ -41,8 +41,10 @@ export default function (service: GraphRoutes) {
      *   get:
      *     summary: Get the thread's graph of models.
      *     description: >
-     *       The saved graph as `{graph: {nodes, links, updated_by, updated_at} | null}`.
-     *       The caller must be able to read the thread.
+     *       The saved graph as `{graph: {nodes, links, edits, updated_by, updated_at} | null}`.
+     *       Each edit carries the server's stamps `recorded_by` and `recorded_at`, which are left out of an
+     *       edit whose stamp the server did not sign (a stamp written any other way names no recorder); a graph
+     *       saved before edits existed answers `edits: []`. The caller must be able to read the thread.
      *     operationId: getThreadGraph
      *     tags: [Threads]
      *     security:
@@ -96,6 +98,21 @@ export default function (service: GraphRoutes) {
      *       Links are checked by the SVO adapter with a plan that inserts nothing, and what it finds wrong
      *       comes back as 422 GRAPH_DOES_NOT_CHECK_OUT with `details.problems`. Answers `{graph}`; each
      *       saved node carries its `kind`.
+     *
+     *       A node may carry `reuse_policy` ("if_identical" or "always_rerun"; anything else is 422
+     *       GRAPH_REUSE_POLICY_INVALID). A link ends at one input (`to.input`) or one setting of the target
+     *       flow (`to.setting`), exactly one of the two (422 GRAPH_LINK_INVALID otherwise). `edits` binds a copy
+     *       of a node's output that the links reading it take instead; an edit is
+     *       `{node, output (index), output_id, url, dataset_id, resource_id, from_run_id?}`. A malformed edit,
+     *       more than 8 edits, or two for one (node, output) is 422 GRAPH_EDIT_INVALID. The server stamps
+     *       `recorded_by` and `recorded_at` on a new edit, or one whose node, output, output_id, url or
+     *       resource_id changed; an unchanged edit keeps its saved stamps, and stamps in the request are ignored.
+     *       The stamps are signed (HMAC with the server's key) when saved; the signature is stored with the
+     *       graph and never returned, and a stamp whose signature is missing or wrong counts as recorded by nobody.
+     *       The body is at most 64 KB (413 GRAPH_TOO_LARGE). `base_updated_at` (the `updated_at` of the graph the
+     *       client loaded) makes the save answer 409 GRAPH_STALE, with `details.updated_at` and `updated_by`, when
+     *       the saved graph is newer. The adapter's own checks of edits (GRAPH_EDIT_*) come back as it
+     *       answers them.
      *     operationId: putThreadGraph
      *     tags: [Threads]
      *     security:
@@ -127,6 +144,10 @@ export default function (service: GraphRoutes) {
      *                       type: string
      *                       enum: [flow, model]
      *                       description: What the node is. Left out, it is read from the model; a graph holds at most one `model`.
+     *                     reuse_policy:
+     *                       type: string
+     *                       enum: [if_identical, always_rerun]
+     *                       description: Left out, the adapter's default (always_rerun when the node calls with a secret).
      *               links:
      *                 type: array
      *                 items:
@@ -141,21 +162,57 @@ export default function (service: GraphRoutes) {
      *                       type: object
      *                       properties:
      *                         node: { type: string }
-     *                         input: { type: string, description: The target flow's input id. }
+     *                         input: { type: string, description: The target flow's input id. Exactly one of `input` and `setting`. }
+     *                         setting: { type: string, description: The target flow's linkable setting name. Exactly one of `input` and `setting`. }
+     *               edits:
+     *                 type: array
+     *                 maxItems: 8
+     *                 items:
+     *                   type: object
+     *                   required: [node, output, output_id, url, dataset_id, resource_id]
+     *                   properties:
+     *                     node: { type: string }
+     *                     output: { type: integer, description: Index into the node's declared outputs. }
+     *                     output_id: { type: string, description: The declared output's id. }
+     *                     url: { type: string }
+     *                     dataset_id: { type: string }
+     *                     resource_id: { type: string }
+     *                     from_run_id: { type: string, description: The graph run the output was seen in (a `ue_` run id of this thread); a hint only. }
+     *                     recorded_by: { type: string, readOnly: true, description: Set by the server. }
+     *                     recorded_at: { type: string, readOnly: true, description: Set by the server. }
+     *               base_updated_at: { type: string, description: The `updated_at` of the graph the client loaded. }
      *     responses:
      *       200:
      *         description: The saved graph.
      *         content:
      *           application/json:
      *             schema: {  type: object, additionalProperties: true }
+     *       401:
+     *         description: Authorization required.
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
      *       403:
      *         description: The caller may not change the thread.
      *         content:
      *           application/json:
      *             schema:
      *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       409:
+     *         description: The saved graph is newer than `base_updated_at` (GRAPH_STALE).
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
+     *       413:
+     *         description: The body is over 64 KB (GRAPH_TOO_LARGE).
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/UnifiedExecutionError'
      *       422:
-     *         description: The graph does not check out.
+     *         description: The graph does not check out (GRAPH_INVALID, GRAPH_LINK_INVALID, GRAPH_EDIT_INVALID, GRAPH_REUSE_POLICY_INVALID, GRAPH_DOES_NOT_CHECK_OUT, and the other codes above).
      *         content:
      *           application/json:
      *             schema:
@@ -181,9 +238,19 @@ export default function (service: GraphRoutes) {
      *     summary: Plan the thread's saved graph as one pipeline.
      *     description: >
      *       Registers each node's datasets and has the SVO adapter compile the graph. Answers
-     *       `{plan_id, plan_hash, adapter_plan_id, graph_digest, nodes: [{key, model_id, kind, name, settings: {defaults, links}}],
-     *       parameters, parameter_values, required_secrets, secrets_ready, sends_data_to, steps}`. Each node's
-     *       `settings.defaults` are the flow author's settings the runner must accept before running. A plain
+     *       `{plan_id, plan_hash, adapter_plan_id, graph_digest, nodes: [{key, model_id, kind, name, reuse?, settings: {defaults, links, sends_data, edits}}],
+     *       edits, sends_data, parameters, parameter_values, required_secrets, secrets_ready, sends_data_to, steps}`. Each node's
+     *       `settings.defaults` are the flow author's settings the runner must accept before running. The saved
+     *       `edits` (with `recorded_by`/`recorded_at`, only where signed by this server: otherwise the edit has no recorder and
+     *       counts as another user's), each node's `reuse_policy` and the setting links are sent to the
+     *       adapter. An edit's `from_run_id` goes as the adapter's own run id for that graph run of this thread,
+     *       or not at all. `edits` is the adapter's view of each: `{node, output, output_id, url, dataset_id, resource_id,
+     *       recorded_by, recorded_at, check, fingerprint_known, stale?, original?: {run_id, location}}`. `sends_data` is
+     *       the adapter's `[{node, service, what, step}]`. A node's `reuse` is `{policy, default, reasons}`: the policy
+     *       in force, the default, and what the default came from (`secret`, ...). `settings.sends_data` lists what the
+     *       node sends to outside services and `settings.edits` the edits another user recorded for it, `[{node, output,
+     *       recorded_by}]`: both are what the runner accepts per node, taken from the adapter's `unaccepted` lists
+     *       (a reused node has none). The plan freezes the edits and setting links as it freezes the links. A plain
      *       model node has none, and sends `{key, kind: "model", configuration_id}` to the adapter; its datasets
      *       are the thread's own bindings. Its run options are offered as `parameters` named
      *       `n<key>__max_minutes` (positive integer, minutes) and `n<key>__queue` (a Tapis queue name).
@@ -249,8 +316,12 @@ export default function (service: GraphRoutes) {
      *       and `execution_id`; `parameter_values` may carry `n<key>__max_minutes` and `n<key>__queue` for it
      *       (422 INVALID_MAX_MINUTES, INVALID_QUEUE). The run's `output_handoff.graph` holds the digest and,
      *       per node, its key, thread model, execution id and last seen status. 409 GRAPH_ALREADY_RUNNING when the
-     *       thread's graph, or any node's flow or plain model, has a run open; GRAPH_DIGEST_MISMATCH, GRAPH_CHANGED_SINCE_PLAN or
-     *       GRAPH_SETTINGS_NOT_ACCEPTED (details `nodes`) from the adapter. 409 GRAPH_NOTHING_TO_RUN (details `reused_from`, node key to the run its outputs would come from) when every node would be reused.
+     *       thread's graph, or any node's flow or plain model, has a run open. 409 GRAPH_CHANGED_SINCE_PLAN (details
+     *       `nodes`, `links` or `edits`, each `{planned, current}`) when the saved graph's nodes, reuse policies, links
+     *       (inputs and settings) or edits differ from the plan's. From the adapter: GRAPH_DIGEST_MISMATCH,
+     *       GRAPH_SETTINGS_NOT_ACCEPTED (details `nodes`; a node with `sends_data` or an edit another user recorded
+     *       is accepted like its defaults and links) and GRAPH_EDIT_CHANGED (an edit's file changed or vanished since
+     *       the plan; plan again). 409 GRAPH_NOTHING_TO_RUN (details `reused_from`, node key to the run its outputs would come from) when every node would be reused.
      *     operationId: submitThreadGraph
      *     tags: [Threads]
      *     security:
@@ -303,7 +374,7 @@ export default function (service: GraphRoutes) {
      *             schema:
      *               $ref: '#/components/schemas/UnifiedExecutionError'
      *       409:
-     *         description: A run is open, or the graph changed, or settings were not accepted.
+     *         description: A run is open, or the graph changed (GRAPH_CHANGED_SINCE_PLAN, GRAPH_DIGEST_MISMATCH, GRAPH_EDIT_CHANGED), or settings were not accepted (GRAPH_SETTINGS_NOT_ACCEPTED).
      *         content:
      *           application/json:
      *             schema:
@@ -342,7 +413,12 @@ export default function (service: GraphRoutes) {
      *     description: >
      *       Follows the run with the SVO adapter. Node status is read only from the adapter's graph view. A node
      *       that is completed has its outputs filed on its own thread model at once; the run is closed when every
-     *       node is. A node the adapter reused from an earlier run has status `reused` and `reused_from` `{run_id, node_key, completed_at}`. A plain model node has `kind` "model" and the adapter's `job` `{uuid, verified, health}`. Answers `{run, nodes: [{key, model_id, kind, execution_id, status, steps, outputs, job?, reused_from?}]}`.
+     *       node is. A node the adapter reused from an earlier run has status `reused` and `reused_from` `{run_id, node_key, completed_at, reason?, age_seconds?}`;
+     *       `reason` is `identical` or `policy` and `age_seconds` is the earlier result's age when the node was first seen reused. A plain model node has `kind` "model" and the adapter's `job` `{uuid, verified, health}`. Answers `{run, nodes: [{key, model_id, kind, execution_id, status, steps, outputs, job?, reused_from?}]}`.
+     *       An output the user replaced has `edited` `{recorded_by, recorded_at, dataset_id, resource_id, url, sha256?}` on its entry in `outputs`.
+     *       A node's `steps` include the adapter's `edit:<output>` step (`{step: "edit:<output>", task_id, status, message}`) when an edit feeds from the node.
+     *       While the run is open a node's `steps` and its outputs' `edited` follow the adapter after the node is filed
+     *       (the edit step runs after it); a failed edit step's message is part of the failed run's `error_message`.
      *     operationId: getThreadGraphRun
      *     tags: [Threads]
      *     security:

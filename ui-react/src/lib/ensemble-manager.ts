@@ -587,17 +587,47 @@ export interface ThreadGraphNode {
   model_id: string;
   /** A flow, or a plain model (a link source only; at most one per graph). */
   kind?: 'flow' | 'model';
+  /** Unset means the default: rerun a node that uses a secret, reuse any other identical one. */
+  reuse_policy?: ThreadGraphReusePolicy;
 }
 
-/** An edge: the source flow's declared output (by index) feeds a target flow input. */
+export type ThreadGraphReusePolicy = 'if_identical' | 'always_rerun';
+
+/**
+ * An edge: the source flow's declared output (by index) feeds a target flow input,
+ * or a flow setting (a string setting the flow marks as linkable).
+ */
 export interface ThreadGraphLink {
   from: { node: string; output: number };
-  to: { node: string; input: string };
+  to: { node: string; input: string } | { node: string; setting: string };
+}
+
+/** The name of what a link feeds: the input or the setting. */
+export function threadGraphLinkTarget(link: ThreadGraphLink): string {
+  return 'setting' in link.to ? link.to.setting : link.to.input;
+}
+
+/**
+ * A file the user uploaded in place of one node's output; the links from that output
+ * read it. `recorded_by` and `recorded_at` are stamped by the server, never the client.
+ */
+export interface ThreadGraphEdit {
+  node: string;
+  /** The output's index in the node's declared outputs. */
+  output: number;
+  output_id: string;
+  url: string;
+  dataset_id: string;
+  resource_id: string;
+  from_run_id?: string;
+  recorded_by?: string;
+  recorded_at?: string;
 }
 
 export interface ThreadGraph {
   nodes: ThreadGraphNode[];
   links: ThreadGraphLink[];
+  edits?: ThreadGraphEdit[];
   updated_by?: string;
   updated_at?: string;
 }
@@ -613,7 +643,32 @@ export interface ThreadGraphPlanNode {
   output_index?: number;
   outputs?: Array<{ id?: string; label?: string; name?: string } | string>;
   /** Setting names carry an `n<key>__` prefix. */
-  settings?: { defaults?: Record<string, unknown>; links?: unknown[] };
+  settings?: {
+    defaults?: Record<string, unknown>;
+    links?: unknown[];
+    /** Outside services the node sends data to (a reused node lists none). */
+    sends_data?: ThreadGraphSendsData[];
+    /** Edits another user recorded that this run would fetch with the runner's token. */
+    edits?: Array<{ node: string; output: number | string; recorded_by?: string }>;
+  };
+  /** Why the node reruns or is reused by default, and the policy in force. */
+  reuse?: { policy?: ThreadGraphReusePolicy; default?: ThreadGraphReusePolicy; reasons?: string[] };
+}
+
+export interface ThreadGraphSendsData {
+  node?: string;
+  service: string;
+  what?: string;
+  step?: string;
+}
+
+/** An edit as the plan reads it back. */
+export interface ThreadGraphPlanEdit extends ThreadGraphEdit {
+  check?: string | null;
+  fingerprint_known?: boolean;
+  /** The edit was made against an older result of its source node. */
+  stale?: boolean;
+  original?: { run_id?: string; location?: string };
 }
 
 export interface ThreadGraphPlan {
@@ -622,6 +677,8 @@ export interface ThreadGraphPlan {
   adapter_plan_id?: string;
   graph_digest: string;
   nodes: ThreadGraphPlanNode[];
+  edits?: ThreadGraphPlanEdit[];
+  sends_data?: ThreadGraphSendsData[];
   /** Includes `n<key>__max_minutes` and `n<key>__queue` for a model node's run options. */
   parameters?: Array<{ name?: string; default?: unknown; [key: string]: unknown }>;
 }
@@ -640,6 +697,21 @@ export interface ThreadGraphReusedFrom {
   run_id: string;
   node_key?: string;
   completed_at?: string;
+  /** `identical` (same inputs, settings and code) or `policy` (the user's reuse policy). */
+  reason?: 'identical' | 'policy' | string;
+  age_seconds?: number;
+}
+
+/** The edit a run read in place of an output (from the plan record). */
+export interface ThreadGraphOutputEdit {
+  recorded_by?: string;
+  recorded_at?: string;
+  dataset_id?: string;
+  resource_id?: string;
+  url?: string;
+  sha256?: string;
+  /** Where the node's own result was in this run, which the copy replaced. */
+  original_location?: string;
 }
 
 export interface ThreadGraphNodeJob {
@@ -654,13 +726,21 @@ export interface ThreadGraphRunNode {
   execution_id?: string | null;
   status: ThreadGraphNodeStatus | string;
   steps?: Array<{ step: string | number; name?: string; status?: string; message?: string }>;
-  /** A flow node lists its outputs; a model node keys them by declared output id. */
+  /**
+   * A flow node lists its outputs (each may carry `edited` when a run read an edit in
+   * its place); a model node keys them by declared output id.
+   */
   outputs?: unknown[] | Record<string, unknown>;
   kind?: 'flow' | 'model';
   /** A model node's Tapis job. */
   job?: ThreadGraphNodeJob;
   /** Set when the node was not run again: its outputs are those of an earlier run. */
   reused_from?: ThreadGraphReusedFrom;
+}
+
+/** Whether a node step is the `edit:<output>` step an edit adds under its source node. */
+export function isGraphEditStep(step: { step: string | number }): boolean {
+  return String(step.step).startsWith('edit:');
 }
 
 export interface ThreadGraphRun {
@@ -682,11 +762,19 @@ export function getThreadGraph(
   return unifiedRequest(ensembleManagerApi, threadGraphPath(threadId), 'GET', undefined, signal);
 }
 
-/** Replace the thread's graph (Phase 1: done through the API, not the UI). */
+/**
+ * Replace the thread's graph. `base_updated_at` is the `updated_at` of the snapshot the
+ * body was made from: the server answers `409 GRAPH_STALE` when the saved one is newer.
+ */
 export function putThreadGraph(
   ensembleManagerApi: string,
   threadId: string,
-  body: { nodes: ThreadGraphNode[]; links: ThreadGraphLink[] },
+  body: {
+    nodes: ThreadGraphNode[];
+    links: ThreadGraphLink[];
+    edits?: ThreadGraphEdit[];
+    base_updated_at?: string;
+  },
 ): Promise<{ graph: ThreadGraph }> {
   return unifiedRequest(ensembleManagerApi, threadGraphPath(threadId), 'PUT', body);
 }
