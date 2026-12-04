@@ -172,9 +172,6 @@ class Settings(BaseSettings):
     # needs to exceed the longest expected queue wait plus runtime.
     model_task_max_exec_seconds: int = 172800
     model_task_max_retries: int = 2
-    # How long the model task keeps retrying when Tapis is unreachable while it
-    # polls a job, before it fails the stage. Auth failures end the stage at once.
-    model_poll_outage_seconds: int = 1800
     # Workflows group the generated pipeline is registered into + run from.
     tapis_workflow_group: str = "adapter-ops"
     # Owner placeholder Tapis fills in at registration (matches SUBSIDE's YAML).

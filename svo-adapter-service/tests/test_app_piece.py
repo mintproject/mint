@@ -22,7 +22,7 @@ SPEC = {
     "stage": "run", "env_keys": ["TOP_N", "UNSET"],
     "file_inputs": [{"name": "docs", "target_path": "docs", "task_input": "SOURCE_1"}],
     "outputs": [{"id": "result", "file": "clean_*.csv"}, {"id": "result_2", "file": None}],
-    "job_uuid_output": "value_job_uuid", "outage_seconds": 0, "poll_seconds": 0,
+    "job_uuid_output": "value_job_uuid", "poll_seconds": 0,
 }
 KEEPER = "https://adapter.example/runs/r1/token"
 INPUTS = {"TAPIS_BASE_URL": "https://tapis.example/", "TAPIS_TOKEN": "tok", "ALLOCATION": "ALLOC-1",
@@ -340,3 +340,92 @@ def test_the_listing_runs_when_only_a_directory_is_declared(monkeypatch):
     tapis = _Tapis(archive=DIR_ARCHIVE)
     run(monkeypatch, tapis, spec={**SPEC, "outputs": [{"id": "result", "directory": "transcripts"}]})
     assert any(path.startswith("/v3/jobs/job-1/output/list/") for _, path, _, _ in tapis.calls)
+
+
+class _Outage(_Tapis):
+    """Tapis that cannot answer a status read ``failures`` times, then answers normally."""
+
+    def __init__(self, failures, error, **kwargs):
+        super().__init__(**kwargs)
+        self.failures, self.error = failures, error
+
+    def __call__(self, request, timeout=None):
+        if request.full_url.endswith("/v3/jobs/job-1/status") and self.failures:
+            self.failures -= 1
+            self.calls.append((request.get_method(), "/v3/jobs/job-1/status", None, {}))
+            raise self.error
+        return super().__call__(request, timeout)
+
+
+@pytest.mark.parametrize("error", [
+    urllib.error.HTTPError("https://tapis.example/x", 502, "bad gateway", {}, io.BytesIO(b"")),
+    urllib.error.URLError("timed out"),
+])
+def test_a_long_outage_does_not_end_the_step_and_the_finished_job_is_collected(monkeypatch, error):
+    # 500 failed reads is over two hours at the slowest wait: far past the old 30 minutes.
+    tapis = _Outage(500, error, statuses=("RUNNING", "FINISHED"))
+    outputs = run(monkeypatch, tapis)
+    assert outputs["result"] == "tapis://corral/archive/job-1/clean_2024.csv"
+    assert [p for _, p, _, _ in tapis.calls].count("/v3/jobs/job-1/status") == 502
+
+
+def test_a_job_that_fails_after_an_outage_fails_the_step_with_its_status(monkeypatch, capsys):
+    tapis = _Outage(50, urllib.error.URLError("timed out"), statuses=("RUNNING", "FAILED"))
+    with pytest.raises(SystemExit):
+        run(monkeypatch, tapis)
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report["code"] == "APP_PIECE_JOB_FAILED" and "FAILED" in report["message"]
+
+
+def test_the_wait_grows_during_an_outage_and_resets_after_a_good_read(monkeypatch):
+    waits = []
+    tapis = _Outage(8, urllib.error.URLError("timed out"), statuses=("RUNNING", "RUNNING", "FINISHED"))
+    spec = {**SPEC, "poll_seconds": 15}
+    outputs = {}
+    context = types.SimpleNamespace(get_input=lambda name: INPUTS.get(name),
+                                    set_output=lambda name, value: outputs.__setitem__(name, value))
+    runtime = types.ModuleType("owe_python_sdk.runtime")
+    runtime.execution_context = context
+    monkeypatch.setitem(sys.modules, "owe_python_sdk", types.ModuleType("owe_python_sdk"))
+    monkeypatch.setitem(sys.modules, "owe_python_sdk.runtime", runtime)
+    monkeypatch.setattr("urllib.request.urlopen", tapis)
+    monkeypatch.setattr("time.sleep", waits.append)
+    exec(compile(app_piece_code(spec), "<app piece>", "exec"), {"__name__": "__piece__"})
+    assert waits[:8] == [15, 30, 60, 120, 240, 300, 300, 300]
+    assert waits[8:] == [15, 15]   # back to the normal poll after the job answers
+    assert outputs["value_job_uuid"] == "job-1"
+
+
+def test_an_unknown_job_still_ends_the_step(monkeypatch, capsys):
+    tapis = _Tapis(errors={"/v3/jobs/job-1/status": 404})
+    with pytest.raises(SystemExit):
+        run(monkeypatch, tapis)
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["code"] == "APP_PIECE_REQUEST_FAILED"
+
+
+def test_a_token_near_expiry_is_renewed_while_waiting_before_any_401(monkeypatch):
+    import base64
+    def jwt(seconds):
+        import time as _time
+        claims = base64.urlsafe_b64encode(json.dumps({"exp": int(_time.time()) + seconds}).encode()).decode().rstrip("=")
+        return "h.%s.s" % claims
+    # Valid at the start (no renewal before the submit), then due once the wait begins.
+    tapis = _Tapis(statuses=("RUNNING", "FINISHED"), fresh="tok2")
+    start = jwt(400)
+    clock = {"now": 0}
+    import time as _t
+    real = _t.time
+    monkeypatch.setattr("time.time", lambda: real() + clock["now"])
+    first = {"done": False}
+    original = tapis.__call__
+
+    def call(request, timeout=None):
+        if request.full_url.endswith("/v3/jobs/submit") and not first["done"]:
+            first["done"] = True
+            clock["now"] = 200   # the token is now within five minutes of its end
+        return original(request, timeout)
+
+    run(monkeypatch, call, inputs={**INPUTS, "TAPIS_TOKEN": start})
+    assert len(tapis.keeper_calls) == 1
+    status_tokens = [h.get("X-tapis-token") for _, p, _, h in tapis.calls if p == "/v3/jobs/job-1/status"]
+    assert status_tokens and all(t == "tok2" for t in status_tokens)

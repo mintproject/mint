@@ -654,19 +654,19 @@ def _model_execution_code(model_task: dict[str, Any]) -> str:
                 attached=bool(_attempts and _attempts[-1].get("status") == "existing_job"))
         _status_path = "/v3/jobs/%s/status" % _up.quote(_job_uuid, safe="")
         _terminal = None
-        _last_ok = time.time()
+        _outage_wait = 0
         while True:
             _renew_if_due()
             try:
                 _status_payload = _request(_status_path, tolerate=True)
             except _Transient:
-                # Ride out a Tapis/network outage; give up only if it persists.
-                if time.time() - _last_ok > __OUTAGE_SECONDS__:
-                    _die("Tapis job status was unreachable for over %d seconds" % __OUTAGE_SECONDS__,
-                         "MODEL_PROVIDER_REQUEST_FAILED", {"job_uuid": _job_uuid})
-                time.sleep(15)
+                # A Tapis or network outage says nothing about the job, which keeps running.
+                # Keep asking, less often the longer it lasts, and end the stage only on the
+                # job's own end, a refused token or an unknown job (the _request dies above).
+                _outage_wait = min(300, max(15, _outage_wait * 2))
+                time.sleep(_outage_wait)
                 continue
-            _last_ok = time.time()
+            _outage_wait = 0
             _status_result = ((_status_payload or {}).get("result")
                               if isinstance(_status_payload, dict) else None)
             _status = str(_find(_status_result, {"status", "state", "job_status", "jobStatus"})
@@ -805,7 +805,6 @@ def _model_execution_code(model_task: dict[str, Any]) -> str:
         .replace("__OUTPUT_NAME__", repr(output_name))
         .replace("__OUTPUT_FORMAT__", repr(output_format))
         .replace("__RENEW_TTL__", str(renew_ttl))
-        .replace("__OUTAGE_SECONDS__", str(max(0, int(settings.model_poll_outage_seconds))))
         .replace("__TARGET_PREFIX__", settings.run_token_target_prefix)
         .replace("__OUTPUT_FILE_PATTERN__", repr(OUTPUT_FILE_PATTERN))
         # Last: the value is caller-controlled and must never be re-scanned
@@ -1013,7 +1012,6 @@ def _app_piece_task(
         "approved_app": step.get("approved_app"),
         "outputs": outputs,
         "job_uuid_output": ids["values"].get("job_uuid"),
-        "outage_seconds": max(0, int(settings.model_poll_outage_seconds)),
         "poll_seconds": 15,
     }
     declared_outputs = {output["id"] for output in outputs} | set(ids["values"].values()) or {"result"}

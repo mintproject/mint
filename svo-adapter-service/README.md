@@ -361,10 +361,13 @@ it holds (`POST /v3/tokens`, same TTL as the run token) in the last quarter of t
 token's life, so a wait of any length keeps authenticating. A failed renewal is
 retried every 30 seconds and the current token is used until Tapis rejects it
 (`MODEL_PROVIDER_AUTH_FAILED`). Network errors, timeouts, HTTP 5xx and 429
-while polling are retried every 15 seconds; the stage fails with
-`MODEL_PROVIDER_REQUEST_FAILED` only if Tapis stays unreachable for
-`SVO_ADAPTER_MODEL_POLL_OUTAGE_SECONDS` (default 1800). Auth failures (401/403)
-still end the stage at once. The pipeline task's `max_exec_time` is
+while polling never end the stage: an outage says nothing about the job, so the
+stage keeps asking, waiting 15 s, then 30 s, and so on up to 5 minutes between
+tries, and back to the normal poll once Tapis answers. The stage ends only when
+the job does (FINISHED, or FAILED/CANCELLED with Tapis's status), when Tapis
+refuses the token (401 after a renewal, or 403), or when Tapis does not know the
+job. A flow step that runs a Tapis app polls the same way, and also renews its
+token from the token keeper when it is within five minutes of expiring. The pipeline task's `max_exec_time` is
 `SVO_ADAPTER_MODEL_TASK_MAX_EXEC_SECONDS` (default 172800).
 
 ## Running locally (demo mode)

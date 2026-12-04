@@ -101,9 +101,11 @@ def _request(path, method="GET", payload=None, renew=True):
                     if error.code == 401 else ""),
                  http_status=error.code, path=path, attempts=_attempts[-10:])
         if error.code >= 500 or error.code in (408, 429):
+            _note({"method": method, "path": path, "status": error.code})
             raise _Transient()
         _die("APP_PIECE_REQUEST_FAILED", "Tapis answered HTTP %s" % error.code, path=path)
-    except (_ue.URLError, OSError, ValueError):
+    except (_ue.URLError, OSError, ValueError) as error:
+        _note({"method": method, "path": path, "status": "transport_error", "error": type(error).__name__})
         raise _Transient()
 
 
@@ -196,16 +198,25 @@ def _job_failure(uuid):
 
 
 _status_path = "/v3/jobs/%s/status" % _up.quote(_uuid, safe="")
-_last_ok = time.time()
+_outage_wait = 0
+_renew_after = 0.0
 while True:
+    if _expired_or_due() and time.time() >= _renew_after:
+        # Renew before the token runs out, not after a 401: a job can wait in the queue for
+        # hours. At most once a minute, so a keeper that cannot renew does not use up the
+        # fetches a 401 still needs.
+        _renew_after = time.time() + 60
+        _fetch_token()
     try:
         _status = str((((_request(_status_path) or {}).get("result")) or {}).get("status") or "").upper()
     except _Transient:
-        if time.time() - _last_ok > _SPEC["outage_seconds"]:
-            _die("APP_PIECE_REQUEST_FAILED", "the job's status could not be read for too long", job_uuid=_uuid)
-        time.sleep(_SPEC["poll_seconds"])
+        # A Tapis or network outage says nothing about the job, which keeps running. Keep
+        # asking, less often the longer it lasts. The step ends only when the job does, or
+        # when Tapis refuses the token or does not know the job (_request ends it then).
+        _outage_wait = min(300, max(_SPEC["poll_seconds"], _outage_wait * 2))
+        time.sleep(_outage_wait)
         continue
-    _last_ok = time.time()
+    _outage_wait = 0
     if _status == "FINISHED":
         break
     if _status in ("FAILED", "CANCELLED"):
