@@ -70,16 +70,12 @@ import {
   type PublishRequest,
   type PublishSelection,
 } from '@/lib/publish-outputs';
+import { formatDateTime, serverTimeMs } from '@/lib/datetime';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function toDateTimeString(ts: string | null | undefined): string {
-  if (!ts) return '—';
-  try {
-    return new Date(ts).toLocaleString();
-  } catch {
-    return ts;
-  }
+  return formatDateTime(ts);
 }
 
 function getResourceUrl(res: {
@@ -713,7 +709,7 @@ function runHealth(run: UnifiedRunSnapshot): {
 
 function elapsedSince(iso: string | null | undefined, now = Date.now()): string | null {
   if (!iso) return null;
-  const started = Date.parse(iso);
+  const started = serverTimeMs(iso);
   if (Number.isNaN(started)) return null;
   const minutes = Math.max(0, Math.floor((now - started) / 60000));
   if (minutes < 60) return `${minutes} min`;

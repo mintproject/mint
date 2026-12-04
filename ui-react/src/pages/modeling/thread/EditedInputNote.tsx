@@ -6,6 +6,7 @@
  * catalog dataset it was uploaded to, and the hash of the file the run fetched.
  */
 import type { ThreadGraphOutputEdit, UnifiedRunReplacement } from '@/lib/ensemble-manager';
+import { formatDateTime, serverTimeMs } from '@/lib/datetime';
 
 /** What the edited file is called in a sentence: a lexicon, or just a file. */
 function editedFileKind(replacement: Pick<UnifiedRunReplacement, 'check'>): string {
@@ -13,10 +14,7 @@ function editedFileKind(replacement: Pick<UnifiedRunReplacement, 'check'>): stri
 }
 
 function when(stamp: string | undefined): string {
-  const date = stamp ? new Date(stamp) : null;
-  return date && !Number.isNaN(date.getTime())
-    ? `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`
-    : '';
+  return Number.isNaN(serverTimeMs(stamp)) ? '' : formatDateTime(stamp);
 }
 
 export function EditedInputNote({ replacement }: { replacement: UnifiedRunReplacement }) {
