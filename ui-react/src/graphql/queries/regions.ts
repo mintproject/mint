@@ -33,36 +33,3 @@ export const LIST_REGION_IMPORT_PARENTS = gql`
     }
   }
 `;
-
-/**
- * Registered boundary geometries used by spatial selection. These are the
- * same region records managed from the /regions pages; adapter layer sources
- * remain available as a fallback when a source has not been registered yet.
- */
-export const LIST_REGISTERED_BOUNDARY_REGIONS = gql`
-  query ListRegisteredBoundaryRegions($categoryIds: [String!]!) {
-    region(
-      where: {
-        parent_region_id: { _is_null: false }
-        _or: [
-          { category_id: { _in: $categoryIds } }
-          {
-            region_category: { category_trees: { region_category_parent_id: { _eq: "hydrology" } } }
-          }
-        ]
-      }
-      order_by: { name: asc }
-    ) {
-      id
-      name
-      category_id
-      region_category {
-        id
-        name
-      }
-      geometries {
-        geometry
-      }
-    }
-  }
-`;

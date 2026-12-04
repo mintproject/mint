@@ -7918,7 +7918,8 @@ paths:
         Atomically import shared regions and their GeoJSON geometries. The regions go under an
         existing parent (parent_region_id), under a parent made by the same import (new_parent,
         e.g. a state drawn as the outline of its counties), or, with neither, become top-level
-        regions. category_id is required under a parent and refused without one.
+        regions. category_id is required under a parent; top-level regions may carry one to
+        group the import.
       requestBody:
         required: true
         content:

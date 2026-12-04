@@ -115,8 +115,8 @@ export function RegionPickerDialog({
 
   const subLevels = activeId ? (subCategoryMap[activeId] ?? []) : [];
 
-  // Reuse the generated query the /regions pages use — it applies the
-  // `parent_region_id IS NOT NULL` leaf filter, so container regions aren't pickable.
+  // Reuse the generated query the /regions pages use. Container regions (countries,
+  // states) carry no category, so they are never listed and never pickable.
   const { data: regionData, loading: regionsLoading } = useListRegionsByCategoryQuery({
     variables: { categoryId: activeLevelId ?? '' },
     skip: !open || !activeLevelId,

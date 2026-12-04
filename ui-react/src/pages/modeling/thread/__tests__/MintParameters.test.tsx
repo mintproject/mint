@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { screen, fireEvent, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { renderWithProviders } from '@/test/utils/render';
-import { LIST_REGISTERED_BOUNDARY_REGIONS } from '@/graphql/queries/regions';
+import { boundaryMocks } from '@/test/utils/boundary-mocks';
 import { MintParameters } from '../MintParameters';
 import { SpatialScopeMap } from '../SpatialScopeMap';
 import type { ThreadExecutionData } from '@/graphql/generated/execution';
@@ -188,15 +188,7 @@ describe('MintParameters', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     renderWithProviders(<SpatialScopeMap geometries={[]} label="Texas" scopeId="texas" />, {
-      apolloMocks: [
-        {
-          request: {
-            query: LIST_REGISTERED_BOUNDARY_REGIONS,
-            variables: { categoryIds: ['hydrology'] },
-          },
-          result: { data: { region: [] } },
-        },
-      ],
+      apolloMocks: boundaryMocks([], []),
     });
 
     await waitFor(() =>
@@ -249,81 +241,80 @@ describe('MintParameters', () => {
       }),
     );
 
-    renderWithProviders(<SpatialScopeMap />, {
-      apolloMocks: [
-        {
-          request: {
-            query: LIST_REGISTERED_BOUNDARY_REGIONS,
-            variables: { categoryIds: ['hydrology'] },
-          },
-          result: {
-            data: {
-              region: [
-                {
-                  id: 'ethiopia__12',
-                  name: 'GMA 12',
-                  category_id: 'hydrology',
-                  region_category: { id: 'hydrology', name: 'Hydrology' },
-                  geometries: [
-                    {
-                      geometry: {
-                        type: 'Polygon',
-                        coordinates: [
-                          [
-                            [-98, 29],
-                            [-97, 29],
-                            [-97, 30],
-                            [-98, 30],
-                            [-98, 29],
-                          ],
-                        ],
-                      },
-                    },
-                  ],
-                },
-                {
-                  id: 'ethiopia__gams_12',
-                  name: 'GMA 12',
-                  category_id: 'ground_water_availability_models',
-                  region_category: {
-                    id: 'ground_water_availability_models',
-                    name: 'Ground water Availability Models',
-                  },
-                  geometries: [
-                    {
-                      geometry: {
-                        type: 'Polygon',
-                        coordinates: [
-                          [
-                            [-98, 29],
-                            [-97, 29],
-                            [-97, 30],
-                            [-98, 30],
-                            [-98, 29],
-                          ],
-                        ],
-                      },
-                    },
-                  ],
-                },
-              ],
-            },
-          },
-        },
+    const square = {
+      type: 'Polygon',
+      coordinates: [
+        [
+          [-98, 29],
+          [-97, 29],
+          [-97, 30],
+          [-98, 30],
+          [-98, 29],
+        ],
       ],
+    };
+    renderWithProviders(<SpatialScopeMap />, {
+      apolloMocks: boundaryMocks(
+        [
+          {
+            parent_region_id: 'texas',
+            category_id: 'ground_water_availability_models',
+            parent_region: { name: 'Texas' },
+            region_category: { name: 'Ground water Availability Models' },
+          },
+          {
+            parent_region_id: 'texas',
+            category_id: 'hydrology',
+            parent_region: { name: 'Texas' },
+            region_category: { name: 'Hydrology' },
+          },
+        ],
+        [
+          {
+            parentId: 'texas',
+            categoryId: 'hydrology',
+            regions: [
+              {
+                id: 'texas__12',
+                name: 'GMA 12',
+                category_id: 'hydrology',
+                region_category: { id: 'hydrology', name: 'Hydrology' },
+                geometries: [{ geometry: square }],
+              },
+            ],
+          },
+          {
+            parentId: 'texas',
+            categoryId: 'ground_water_availability_models',
+            regions: [
+              {
+                id: 'texas__gams_12',
+                name: 'GMA 12 model',
+                category_id: 'ground_water_availability_models',
+                region_category: {
+                  id: 'ground_water_availability_models',
+                  name: 'Ground water Availability Models',
+                },
+                geometries: [{ geometry: square }],
+              },
+            ],
+          },
+        ],
+      ),
     });
 
+    const select = await screen.findByLabelText('Spatial boundary layer');
     expect(
-      await screen.findByRole('option', { name: 'MINT registered boundaries' }),
+      await screen.findByRole('option', { name: 'Texas · Hydrology (1)' }),
     ).toBeInTheDocument();
-    expect(
-      await screen.findByRole('option', { name: 'Ground water Availability Models' }),
-    ).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('Spatial boundary layer'), {
-      target: { value: 'mint_registered_ground_water_availability_models' },
+    // Registered sets come before the catalog's feature-service layers, and Texas
+    // hydrology is the default.
+    await waitFor(() => expect(select).toHaveValue('mint_set_texas|hydrology'));
+    fireEvent.change(select, {
+      target: { value: 'mint_set_texas|ground_water_availability_models' },
     });
     fireEvent.click(await screen.findByRole('combobox', { name: 'Spatial boundary feature' }));
-    expect(await screen.findByText('GMA 12')).toBeInTheDocument();
+    expect(await screen.findByText('GMA 12 model')).toBeInTheDocument();
     expect(screen.queryByText(/gams_12/)).not.toBeInTheDocument();
 
     vi.unstubAllGlobals();
