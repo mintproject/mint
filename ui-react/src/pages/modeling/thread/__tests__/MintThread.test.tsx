@@ -623,6 +623,8 @@ describe('MintThread with a flow', () => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     delete (window as { __MINT_CONFIG__?: unknown }).__MINT_CONFIG__;
+    // Saved run snapshots must not leak into the next test.
+    localStorage.clear();
   });
 
   it('plans once and submits that plan straight away when the author set nothing', async () => {
