@@ -270,7 +270,12 @@ describe("a thread's graph of flows", () => {
                 }
                 throw new Error(`unexpected adapter call ${path}`);
             });
-            const { graph, gaps } = await saveGraph(deps, THREAD, { nodes: NODES, links: LINKS }, AUTH);
+            const { graph, gaps } = await saveGraph(
+                deps,
+                THREAD,
+                { nodes: NODES, links: LINKS },
+                AUTH
+            );
             expect(gaps).toEqual([{ node: "a", input: "in-docs" }]);
             expect(saved).toEqual(graph);
         });

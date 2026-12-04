@@ -511,9 +511,7 @@ export function RunMapDetails({ node }: { node: RunMapNodeView }) {
                   {input.varLabels[0] ?? input.name}
                   {input.optional && <span className="text-gray-500"> · optional</span>}
                   {input.varIds[0] && (
-                    <code className="block break-all text-xs text-gray-500">
-                      {input.varIds[0]}
-                    </code>
+                    <code className="block break-all text-xs text-gray-500">{input.varIds[0]}</code>
                   )}
                 </li>
               ))}
