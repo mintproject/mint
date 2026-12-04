@@ -258,6 +258,33 @@ describe("a thread's graph of flows", () => {
             expect(deps.graphs.write).not.toHaveBeenCalled();
         });
 
+        it("saves a graph the check finds gaps in, and answers them", async () => {
+            adapterRequest.mockImplementation(async (path: string) => {
+                if (path === "/data-objects") return { id: "do-1" };
+                if (path === "/plans/graph") {
+                    return {
+                        status: "ok",
+                        plan_id: null,
+                        gaps: [{ node: "a", input: "in-docs" }, { node: 7 }]
+                    };
+                }
+                throw new Error(`unexpected adapter call ${path}`);
+            });
+            const { graph, gaps } = await saveGraph(
+                deps,
+                THREAD,
+                { nodes: NODES, links: LINKS },
+                AUTH
+            );
+            expect(gaps).toEqual([{ node: "a", input: "in-docs" }]);
+            expect(saved).toEqual(graph);
+        });
+
+        it("answers no gaps when the adapter lists none", async () => {
+            const { gaps } = await saveGraph(deps, THREAD, { nodes: NODES, links: LINKS }, AUTH);
+            expect(gaps).toEqual([]);
+        });
+
         it("checks the links without inserting, leaves the linked input out, and records the caller", async () => {
             const { graph } = await saveGraph(deps, THREAD, { nodes: NODES, links: LINKS }, AUTH);
 

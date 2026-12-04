@@ -321,10 +321,11 @@ describe('MintThread', () => {
     await waitFor(() => expect(screen.getByTestId('rail-step-framing')).toBeInTheDocument(), {
       timeout: 3000,
     });
-    expect(screen.getByTestId('rail-step-variables')).toBeInTheDocument();
     expect(screen.getByTestId('rail-step-models')).toBeInTheDocument();
     expect(screen.getByTestId('rail-step-datasets')).toBeInTheDocument();
-    expect(screen.getByTestId('rail-step-summary')).toBeInTheDocument();
+    expect(screen.getByTestId('rail-step-review')).toBeInTheDocument();
+    expect(screen.getByTestId('rail-step-runs')).toBeInTheDocument();
+    expect(screen.queryByTestId('rail-step-summary')).not.toBeInTheDocument();
     // The stand-alone page keeps the rail column.
     expect(
       screen.getByRole('complementary', { name: 'Sub-task step navigation' }),
@@ -391,7 +392,7 @@ describe('MintThread', () => {
   it('marks Datasets done once a binding exists in the database', async () => {
     renderMintThread([getThreadWithModelMock, executionMock, regionsMock, modelTreeMock]);
     const datasets = await screen.findByTestId('rail-step-datasets');
-    await waitFor(() => expect(datasets).toHaveTextContent(/all inputs assigned/i), {
+    await waitFor(() => expect(datasets).toHaveTextContent(/all inputs have data/i), {
       timeout: 3000,
     });
   });
@@ -408,7 +409,7 @@ describe('MintThread', () => {
     try {
       renderMintThread([getThreadWithModelMock, executionFinishedMock, regionsMock, modelTreeMock]);
 
-      const resultsStep = await screen.findByTestId('rail-step-results');
+      const resultsStep = await screen.findByTestId('rail-step-runs');
       await waitFor(() => expect(resultsStep).not.toBeDisabled(), { timeout: 3000 });
       resultsStep.click();
 
@@ -497,9 +498,9 @@ describe('MintThread', () => {
       };
       renderMintThread([writableThread, executionReadyToSendMock, regionsMock, modelTreeMock]);
 
-      const runsStep = await screen.findByTestId('rail-step-runs');
-      await waitFor(() => expect(runsStep).not.toBeDisabled(), { timeout: 3000 });
-      runsStep.click();
+      const reviewStep = await screen.findByTestId('rail-step-review');
+      await waitFor(() => expect(reviewStep).not.toBeDisabled(), { timeout: 3000 });
+      reviewStep.click();
 
       fireEvent.click(await screen.findByTestId('publish-toggle-cfgA'));
       fireEvent.change(await screen.findByTestId('publish-param-cfgA-stac_collection'), {
@@ -610,10 +611,11 @@ describe('MintThread with a flow', () => {
   const bodyOf = (call: unknown[] | undefined) =>
     JSON.parse(String((call?.[1] as RequestInit | undefined)?.body));
 
-  async function openRuns() {
-    const runsStep = await screen.findByTestId('rail-step-runs');
-    await waitFor(() => expect(runsStep).not.toBeDisabled(), { timeout: 3000 });
-    runsStep.click();
+  // Runs are sent from Review & run; the Runs step only monitors them.
+  async function openReview() {
+    const reviewStep = await screen.findByTestId('rail-step-review');
+    await waitFor(() => expect(reviewStep).not.toBeDisabled(), { timeout: 3000 });
+    reviewStep.click();
   }
 
   afterEach(() => {
@@ -632,7 +634,7 @@ describe('MintThread with a flow', () => {
       regionsMock,
       modelTreeMock,
     ]);
-    await openRuns();
+    await openReview();
     fireEvent.click(await screen.findByTestId('submit-runs-cfgA'));
 
     await waitFor(() => expect(posts(fetchMock, '/plans/submit')).toHaveLength(1));
@@ -661,7 +663,7 @@ describe('MintThread with a flow', () => {
       regionsMock,
       modelTreeMock,
     ]);
-    await openRuns();
+    await openReview();
     fireEvent.click(await screen.findByTestId('submit-runs-cfgA'));
 
     expect(
@@ -697,7 +699,7 @@ describe('MintThread with a flow', () => {
       regionsMock,
       modelTreeMock,
     ]);
-    await openRuns();
+    await openReview();
     fireEvent.click(await screen.findByTestId('submit-runs-cfgA'));
     fireEvent.click(await screen.findByRole('button', { name: /^cancel$/i }));
 
@@ -715,7 +717,7 @@ describe('MintThread with a flow', () => {
       regionsMock,
       modelTreeMock,
     ]);
-    await openRuns();
+    await openReview();
     fireEvent.click(await screen.findByTestId('submit-runs-cfgA'));
     return fetchMock;
   }
@@ -821,7 +823,7 @@ describe('MintThread with a flow', () => {
       regionsMock,
       modelTreeMock,
     ]);
-    await openRuns();
+    await openReview();
     fireEvent.click(await screen.findByTestId('submit-runs-cfgA'));
 
     expect(await screen.findByTestId('flow-refusal-cfgA')).toHaveTextContent(
@@ -853,7 +855,7 @@ describe('MintThread with a flow', () => {
       regionsMock,
       modelTreeMock,
     ]);
-    await openRuns();
+    await openReview();
     fireEvent.click(await screen.findByTestId('submit-runs-cfgA'));
     await waitFor(() => expect(posts(fetchMock, '/plans/submit')).toHaveLength(1));
     await waitFor(() => expect(intervals.length).toBeGreaterThan(0));
@@ -907,7 +909,7 @@ describe('MintThread with a flow', () => {
       regionsMock,
       modelTreeMock,
     ]);
-    await openRuns();
+    await openReview();
     fireEvent.click(await screen.findByTestId('submit-runs-cfgA'));
     await waitFor(() => expect(posts(fetchMock, '/plans/submit')).toHaveLength(1));
     expect(bodyOf(posts(fetchMock, '/v1/plans')[0])).toEqual({

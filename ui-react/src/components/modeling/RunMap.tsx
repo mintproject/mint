@@ -85,7 +85,7 @@ function keepKey(event: KeyboardEvent) {
 }
 
 const PORT_BUTTON =
-  'min-w-0 max-w-full truncate rounded border px-1.5 py-0.5 text-left text-[11px] disabled:cursor-not-allowed disabled:opacity-50';
+  'min-w-0 max-w-full truncate rounded border px-1.5 py-0.5 text-left text-xs disabled:cursor-not-allowed disabled:opacity-50';
 
 function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
   const actions = useActions();
@@ -111,7 +111,7 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
       data-in-run={node.inRun ? 'true' : 'false'}
     >
       <div className="overflow-hidden px-3 py-2" style={{ height: RUN_MAP_HEAD_HEIGHT }}>
-        <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">
+        <div className="text-xs font-semibold uppercase tracking-wide text-gray-500">
           {node.missing ? 'Missing model' : 'Model'}
         </div>
         <div className="mt-0.5 flex flex-wrap items-center gap-1 font-medium text-gray-900">
@@ -138,14 +138,14 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
         </div>
         <div className="mt-1 flex items-center gap-2">
           {node.status && !node.missing && (
-            <span className="text-[11px] text-gray-600" data-testid={`run-map-status-${node.id}`}>
+            <span className="text-xs text-gray-600" data-testid={`run-map-status-${node.id}`}>
               {node.status}
             </span>
           )}
           {!node.inRun && (
             <button
               type="button"
-              className="rounded border border-blue-300 bg-white px-1.5 py-0.5 text-[11px] text-blue-800 disabled:cursor-not-allowed disabled:opacity-50"
+              className="rounded border border-blue-300 bg-white px-1.5 py-0.5 text-xs text-blue-800 disabled:cursor-not-allowed disabled:opacity-50"
               disabled={locked || node.addReason !== null}
               aria-label={`Add ${node.name} to run`}
               onClick={() => actions.onAdd(node)}
@@ -158,7 +158,7 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
           {node.inRun && (
             <button
               type="button"
-              className="rounded border border-gray-300 bg-white px-1.5 py-0.5 text-[11px] text-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
+              className="rounded border border-gray-300 bg-white px-1.5 py-0.5 text-xs text-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
               disabled={locked || node.removeReason !== null}
               aria-label={`Remove ${node.name} from run`}
               onClick={() => actions.onRemoveNode(node)}
@@ -194,7 +194,7 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
                 {port.label}
               </button>
               {node.inRun && !port.linked && (
-                <span className="truncate text-[10px] text-gray-500">
+                <span className="truncate text-xs text-gray-500">
                   not linked: the thread&apos;s data supplies it
                 </span>
               )}
@@ -221,7 +221,7 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
               >
                 {port.label}
               </button>
-              <span className="text-[10px] text-gray-500">setting</span>
+              <span className="text-xs text-gray-500">setting</span>
             </li>
           ))}
         </ul>
@@ -252,7 +252,7 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
                   {port.label}
                 </button>
                 {blocked && (
-                  <span className="truncate text-[10px] text-gray-500">{ONE_OUTPUT_REASON}</span>
+                  <span className="truncate text-xs text-gray-500">{ONE_OUTPUT_REASON}</span>
                 )}
                 <Handle
                   type="source"
@@ -266,7 +266,7 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
           })}
         </ul>
       </div>
-      <div className="space-y-0.5 px-3 pb-2 text-[11px]">
+      <div className="space-y-0.5 px-3 pb-2 text-xs">
         {node.hiddenSettings > 0 && !pending && (
           <p className="text-gray-600" data-testid={`run-map-settings-note-${node.id}`}>
             {node.hiddenSettings} {node.hiddenSettings === 1 ? 'setting' : 'settings'} can take a
@@ -308,11 +308,11 @@ function OutcomeNode({ data }: NodeProps<Node<{ label: string; reached: boolean 
         isConnectable={false}
         className="!h-2 !w-2 !border-gray-500 !bg-white"
       />
-      <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">Outcome</div>
+      <div className="text-xs font-semibold uppercase tracking-wide text-gray-500">Outcome</div>
       <div className="font-medium text-gray-900">{data.label}</div>
-      <p className="text-[11px] text-gray-600">would satisfy the outcome (not a link)</p>
+      <p className="text-xs text-gray-600">would satisfy the outcome (not a link)</p>
       {!data.reached && (
-        <p className="mt-1 text-[11px] text-amber-800" data-testid="run-map-outcome-unreached">
+        <p className="mt-1 text-xs text-amber-800" data-testid="run-map-outcome-unreached">
           No model in this run produces it.
         </p>
       )}
@@ -363,7 +363,7 @@ function RunMapEdge({
   const chip = (children: ReactNode) => (
     <EdgeLabelRenderer>
       <div
-        className="nodrag nopan absolute z-10 flex max-w-[200px] items-center gap-1 rounded border border-slate-200 bg-white/95 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 shadow-sm"
+        className="nodrag nopan absolute z-10 flex max-w-[200px] items-center gap-1 rounded border border-slate-200 bg-white/95 px-1.5 py-0.5 text-xs font-medium text-slate-700 shadow-sm"
         style={{
           pointerEvents: 'all',
           transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)`,
@@ -389,7 +389,7 @@ function RunMapEdge({
             </span>
             <button
               type="button"
-              className="rounded border border-gray-300 px-1 text-[10px] disabled:opacity-50"
+              className="rounded border border-gray-300 px-1 text-xs disabled:opacity-50"
               disabled={actions.locked}
               aria-label={`Remove link ${data.label} from ${data.fromName} to ${data.toName}`}
               onClick={() => data.link && actions.onRemoveLink(data.link)}
@@ -408,7 +408,7 @@ function RunMapEdge({
             </span>
             <button
               type="button"
-              className="rounded border border-blue-300 px-1 text-[10px] text-blue-800 disabled:opacity-50"
+              className="rounded border border-blue-300 px-1 text-xs text-blue-800 disabled:opacity-50"
               disabled={actions.locked}
               aria-label={`Add suggested link ${data.label} from ${data.fromName} to ${data.toName}`}
               onClick={() => data.suggestion && actions.onAcceptSuggestion(data.suggestion)}
@@ -467,7 +467,7 @@ function LegendLine({ className, children }: { className: string; children: stri
 export function RunMapLegend() {
   return (
     <div
-      className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-gray-600"
+      className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-600"
       data-testid="run-map-legend"
     >
       <LegendLine className="border-solid border-slate-600">solid = in the run</LegendLine>
@@ -511,9 +511,7 @@ export function RunMapDetails({ node }: { node: RunMapNodeView }) {
                   {input.varLabels[0] ?? input.name}
                   {input.optional && <span className="text-gray-500"> · optional</span>}
                   {input.varIds[0] && (
-                    <code className="block break-all text-[10px] text-gray-500">
-                      {input.varIds[0]}
-                    </code>
+                    <code className="block break-all text-xs text-gray-500">{input.varIds[0]}</code>
                   )}
                 </li>
               ))}
@@ -530,7 +528,7 @@ export function RunMapDetails({ node }: { node: RunMapNodeView }) {
                   {displayVariable(output.id, output.label, output.format)}
                   {output.format && <span className="text-gray-500"> · {output.format}</span>}
                   {output.id && (
-                    <code className="block break-all text-[10px] text-gray-500">{output.id}</code>
+                    <code className="block break-all text-xs text-gray-500">{output.id}</code>
                   )}
                 </li>
               ))}

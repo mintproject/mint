@@ -96,8 +96,10 @@ export default function (service: GraphRoutes) {
      *       GRAPH_INVALID. A plain model is a source only: a second one is GRAPH_TOO_MANY_MODELS, a link into
      *       it GRAPH_MODEL_LINK_TARGET, and links from different outputs of it GRAPH_MODEL_ONE_OUTPUT (all 422).
      *       Links are checked by the SVO adapter with a plan that inserts nothing, and what it finds wrong
-     *       comes back as 422 GRAPH_DOES_NOT_CHECK_OUT with `details.problems`. Answers `{graph}`; each
-     *       saved node carries its `kind`.
+     *       comes back as 422 GRAPH_DOES_NOT_CHECK_OUT with `details.problems`. Answers `{graph, gaps}`; each
+     *       saved node carries its `kind`. A required flow input with neither a link nor a dataset does
+     *       not refuse the save: it is listed in `gaps` as `{node, input}` (empty when none), and the
+     *       graph cannot be planned until it is filled.
      *
      *       A node may carry `reuse_policy` ("if_identical" or "always_rerun"; anything else is 422
      *       GRAPH_REUSE_POLICY_INVALID). A link ends at one input (`to.input`) or one setting of the target

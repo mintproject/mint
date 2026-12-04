@@ -1,4 +1,5 @@
 import { cn } from '@/lib/utils';
+import { Check, Circle, CircleDot, Lock, type LucideIcon } from 'lucide-react';
 import type { StepStateMap } from './deriveStepStates';
 import { WIZARD_STEPS, type StepStatus, type WizardStep, type WizardStepId } from './types';
 
@@ -11,11 +12,11 @@ export interface ThreadStepNav {
 
 type WizardRailProps = ThreadStepNav;
 
-const GLYPH: Record<StepStatus | 'active', string> = {
-  done: '✓',
-  active: '●',
-  upcoming: '○',
-  locked: '🔒',
+const GLYPH: Record<StepStatus | 'active', LucideIcon> = {
+  done: Check,
+  active: CircleDot,
+  upcoming: Circle,
+  locked: Lock,
 };
 
 /** One step row (glyph, label, summary). Shared by the rail and the task tree. */
@@ -27,7 +28,7 @@ export function WizardStepButton({
 }: ThreadStepNav & { step: WizardStep }) {
   const st = states[step.id];
   const isActive = step.id === currentStep;
-  const glyph = isActive ? GLYPH.active : GLYPH[st.status];
+  const Glyph = isActive ? GLYPH.active : GLYPH[st.status];
 
   return (
     <button
@@ -41,24 +42,24 @@ export function WizardStepButton({
         isActive && 'bg-accent/60 font-medium text-accent-foreground',
         !isActive && st.status === 'done' && 'text-gray-800 hover:bg-muted/40',
         !isActive && st.status === 'upcoming' && 'text-gray-700 hover:bg-muted/40',
-        !isActive && st.locked && 'cursor-not-allowed text-gray-300',
+        !isActive && st.locked && 'cursor-not-allowed text-muted-foreground',
       )}
     >
       <span
         className={cn(
-          'mt-0.5 shrink-0 text-sm font-bold',
-          !isActive && st.status === 'done' && 'text-green-600',
+          'mt-0.5 shrink-0',
+          !isActive && st.status === 'done' && 'text-success-foreground',
         )}
         aria-hidden
       >
-        {glyph}
+        <Glyph className="h-4 w-4" />
       </span>
       <span className="min-w-0 flex-1">
         <span className="block text-sm font-medium">{step.label}</span>
         <span
           className={cn(
             'block truncate text-xs',
-            isActive ? 'text-accent-foreground/70' : 'text-gray-400',
+            isActive ? 'text-accent-foreground/70' : 'text-muted-foreground',
           )}
         >
           {st.summary}

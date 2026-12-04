@@ -338,13 +338,11 @@ describe('MintProblemStatement steps in the tree', () => {
 
     for (const label of [
       'Framing',
-      'Variables',
-      'Models',
-      'Datasets',
-      'Parameters',
-      'Runs',
-      'Results',
-      'Summary',
+      'Build the run',
+      'Inputs',
+      'Settings',
+      'Review & run',
+      'Monitor & results',
     ]) {
       expect(within(nav).getByText(label)).toBeInTheDocument();
     }
@@ -352,7 +350,7 @@ describe('MintProblemStatement steps in the tree', () => {
     const row = tree.getByText('Rainfed scenario').closest('[role="treeitem"]');
     expect(row).toContainElement(nav);
     expect(within(nav).getByTestId('rail-step-framing')).toHaveAttribute('aria-current', 'step');
-    expect(within(nav).getByTestId('rail-step-results')).toBeDisabled();
+    expect(within(nav).getByTestId('rail-step-runs')).toBeDisabled();
     expect(
       screen.queryByRole('complementary', { name: 'Sub-task step navigation' }),
     ).not.toBeInTheDocument();
@@ -364,12 +362,12 @@ describe('MintProblemStatement steps in the tree', () => {
     const tree = await openSubTask();
     const nav = await tree.findByRole('navigation', { name: 'Sub-task steps' });
 
-    await userEvent.click(within(nav).getByTestId('rail-step-summary'));
-    expect(within(nav).getByTestId('rail-step-summary')).toHaveAttribute('aria-current', 'step');
+    await userEvent.click(within(nav).getByTestId('rail-step-models'));
+    expect(within(nav).getByTestId('rail-step-models')).toHaveAttribute('aria-current', 'step');
     expect(within(nav).getByTestId('rail-step-framing')).not.toHaveAttribute('aria-current');
 
-    await userEvent.click(within(nav).getByTestId('rail-step-results'));
-    expect(within(nav).getByTestId('rail-step-summary')).toHaveAttribute('aria-current', 'step');
+    await userEvent.click(within(nav).getByTestId('rail-step-runs'));
+    expect(within(nav).getByTestId('rail-step-models')).toHaveAttribute('aria-current', 'step');
   });
 
   it('collapses the steps list', async () => {

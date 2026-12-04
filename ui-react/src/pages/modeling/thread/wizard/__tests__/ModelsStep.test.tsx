@@ -810,7 +810,6 @@ describe('ModelsStep', () => {
       const section = await screen.findByTestId('thread-graph');
       expect(section).toHaveTextContent('Run map');
       expect(section).toHaveTextContent('PIHM Flood A');
-      expect(screen.getByTestId('run-graph')).toBeEnabled();
       expect(screen.queryByTestId('model-map')).not.toBeInTheDocument();
     });
 
@@ -838,7 +837,6 @@ describe('ModelsStep', () => {
       expect(screen.getByTestId('run-map-summary')).toHaveTextContent(
         'This run: 0 models, 0 links. 2 selected models are not in this run.',
       );
-      expect(screen.getByTestId('run-graph')).toBeDisabled();
     });
 
     it('adds nothing when the thread has no models and no graph', async () => {

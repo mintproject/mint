@@ -10,6 +10,8 @@ export interface DeriveOpts {
   runsComplete?: boolean;
   /** >=1 model has a successful run to show; this alone unlocks Results. */
   resultsAvailable?: boolean;
+  /** A run has been sent for at least one model, or for the Run map. */
+  runStarted?: boolean;
   /** Models whose runs have all finished, out of the thread's models. */
   finishedModels?: { finished: number; total: number };
 }
@@ -33,33 +35,56 @@ export function deriveStepStates(thread: Thread, opts: DeriveOpts = {}): StepSta
       : 'Pending';
 
   const region = thread.region_id?.trim() || 'any region';
-  const framingSummary = goalSet ? `${thread.name!.trim()} · ${region}` : 'Not set';
-  // The stored id is a standard variable URI (#106); the label is what a reader
+  // The stored outcome id is a standard variable URI (#106); the label is what a reader
   // recognises, so the summary prefers it.
-  const variablesSummary =
-    thread.response_variable?.label?.trim() ||
-    thread.response_variable_id?.trim() ||
-    'No indicator';
+  const outcome =
+    thread.response_variable?.label?.trim() || thread.response_variable_id?.trim() || null;
+  const framingSummary = goalSet
+    ? [thread.name!.trim(), region, outcome].filter(Boolean).join(' · ')
+    : 'Not set';
 
-  // status helper: locked beats done beats upcoming
-  const state = (done: boolean, locked: boolean, summary: string): StepState => ({
-    status: locked ? 'locked' : done ? 'done' : 'upcoming',
-    locked,
-    summary,
+  // locked beats done beats upcoming; a locked step's summary says what unlocks it.
+  const state = (done: boolean, lockReason: string | null, summary: string): StepState => ({
+    status: lockReason ? 'locked' : done ? 'done' : 'upcoming',
+    locked: Boolean(lockReason),
+    summary: lockReason ?? summary,
   });
 
+  const needsGoal = goalSet ? null : 'Set a goal in Framing first';
+  const needsModel = modelsSet ? null : 'Add a model first';
+  const monitorSummary = runsSet
+    ? 'Complete'
+    : resultsAvailable
+      ? `Results ready · ${runsSummary}`
+      : runsSummary;
+
   return {
-    framing: state(goalSet, false, framingSummary),
-    variables: state(!!thread.response_variable_id, !goalSet, variablesSummary),
+    framing: state(goalSet, null, framingSummary),
     models: state(
       modelsSet,
-      !goalSet,
+      needsGoal,
       modelsSet ? `${modelCount} model${modelCount === 1 ? '' : 's'}` : 'None',
     ),
-    datasets: state(datasetsSet, !modelsSet, datasetsSet ? 'All inputs assigned' : 'Pending'),
-    parameters: state(parametersSet, !datasetsSet, parametersSet ? 'Configured' : 'Pending'),
-    runs: state(runsSet, !parametersSet, runsSummary),
-    results: state(false, !resultsAvailable, 'Pending'),
-    summary: state(false, false, 'Review'),
+    datasets: state(
+      datasetsSet,
+      needsGoal ?? needsModel,
+      datasetsSet ? 'All inputs have data' : 'Pending',
+    ),
+    parameters: state(
+      parametersSet,
+      needsGoal ?? needsModel ?? (datasetsSet ? null : 'Give every input data first'),
+      parametersSet ? 'Configured' : 'Pending',
+    ),
+    // Review & run checks the earlier steps itself, so only a sub-task with no model locks it.
+    review: state(
+      !!opts.runStarted,
+      needsGoal ?? needsModel,
+      opts.runStarted ? 'Run started' : 'Check and start',
+    ),
+    runs: state(
+      runsSet,
+      opts.runStarted || runsSet || resultsAvailable ? null : 'Start a run in Review & run',
+      monitorSummary,
+    ),
   };
 }

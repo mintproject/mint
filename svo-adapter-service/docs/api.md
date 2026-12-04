@@ -527,6 +527,15 @@ the submitter accepts by node), and each link `{"from": {"node", "output", "step
 and `pieces` each tagged with their `node`), so what reads `plan_json["flow"]` also reads a
 graph. With `check_only`, nothing is stored and `plan_id` is null.
 
+**Gaps.** A graph may be checked before every dataset is bound. With `check_only`, a flow input
+that has no data object and no link does not stop the check. It is taken as what the flow's
+author declared for it, the rest of the graph is still checked (its links, edits, settings and
+build), and the answer lists it under `gaps`: `[{"node", "input"}]`. A graph whose only issues
+are gaps answers `200` with `plan_id` null. When anything else is wrong, the answer is `422` as
+below, and each gap is reported in it too, as `FLOW_INPUT_NOT_BOUND` with its `node` and
+`detail.inputs`. Without `check_only` a gap is refused as before, so no stored plan has one.
+`gaps` is always present, and empty when nothing is missing.
+
 Everything wrong is reported together: `422 {"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems":
 [{"code", "message", "node"?, "link"?}]}`. The codes: `GRAPH_DUPLICATE_NODE_KEY`,
 `GRAPH_NODE_KIND_UNSUPPORTED`, `FLOW_NOT_FOUND`, `GRAPH_NODE_PAUSES` (a flow that pauses, while

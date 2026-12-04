@@ -1,4 +1,5 @@
 import { Search } from 'lucide-react';
+import { Target } from 'lucide-react';
 import { gql, useQuery } from '@apollo/client';
 import { useCallback, useMemo, useState } from 'react';
 
@@ -15,7 +16,6 @@ import {
   useSetThreadModelsMutation,
 } from '@/graphql/generated/modeling';
 import { useAuth } from '@/lib/auth/useAuth';
-import type { UnifiedRunSnapshot } from '@/lib/ensemble-manager';
 import { collectionInputsFromFlow } from '@/lib/thread-execution';
 import { diffThreadModels } from '@/lib/thread-models';
 import { slugFromUri } from '@/lib/uri';
@@ -77,10 +77,6 @@ interface ModelsStepProps {
   onEditIndicator?: () => void;
   /** Geometry selected in Problem Framing, used for data-feasibility filtering. */
   regionGeometry?: unknown;
-  /** Called with a graph run once it starts, so the Runs step can show it. */
-  onGraphRunStarted?: (run: UnifiedRunSnapshot) => void;
-  /** The thread already has a graph run among its remembered runs. */
-  hasGraphRun?: boolean;
 }
 
 function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConfigInfo): ModelRow {
@@ -266,8 +262,6 @@ export function ModelsStep({
   onBack,
   onEditIndicator,
   regionGeometry,
-  onGraphRunStarted,
-  hasGraphRun,
 }: ModelsStepProps) {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -535,7 +529,7 @@ export function ModelsStep({
     ? {
         chips: [
           {
-            icon: '🎯',
+            icon: Target,
             label: 'Desired outcome',
             value:
               dataFilteredRows.length === totalCount
@@ -550,7 +544,7 @@ export function ModelsStep({
     : {
         chips: [
           {
-            icon: '🎯',
+            icon: Target,
             label: 'Desired outcome',
             value:
               dataFilteredRows.length === totalCount
@@ -566,8 +560,8 @@ export function ModelsStep({
 
   return (
     <StepShell
-      title="Models"
-      description="Choose one or more calibrated models. Each card shows what it produces and which inputs can become drivers and datasets."
+      title="Build the run"
+      description="Choose the models, then link outputs to inputs on the Run map. Nothing runs from this step: the run starts on Review & run."
       canContinue={canContinue}
       continueHint={
         incompatibleSelectedRows.length > 0
@@ -593,10 +587,7 @@ export function ModelsStep({
           transforms={adapterTransformDetails}
           outcome={indicator}
           outcomeLabel={indicatorLabel}
-          canRun={perm.write}
-          username={user?.username ?? ''}
-          hasGraphRun={hasGraphRun}
-          onRunStarted={onGraphRunStarted}
+          canEdit={perm.write}
         />
       )}
 
@@ -662,7 +653,7 @@ export function ModelsStep({
       )}
 
       <div className="relative mb-3">
-        <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+        <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
         <input
           type="text"
           placeholder="Filter models by name, region or description…"
@@ -686,7 +677,7 @@ export function ModelsStep({
       {!loading && !error && (
         <div className="space-y-2">
           {displayedRows.length === 0 ? (
-            <div className="py-6 text-center text-sm text-gray-400">
+            <div className="py-6 text-center text-sm text-muted-foreground">
               {searchText ? (
                 'No models match your search.'
               ) : indicator && indicatorRows.length === 0 ? (

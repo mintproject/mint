@@ -8,6 +8,8 @@
  * Legacy: ui/src/screens/modeling/thread/mint-runs.ts
  */
 import { ExternalLink, FolderOpen, RefreshCw, X } from 'lucide-react';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 
@@ -384,12 +386,12 @@ function WorkflowGraphNodeView({
       aria-current={node.state === 'running' ? 'step' : undefined}
       aria-label={`${kindLabel}: ${node.label}`}
     >
-      <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10px] font-semibold uppercase tracking-wide opacity-70">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs font-semibold uppercase tracking-wide opacity-70">
         <span>{kindLabel}</span>
         <span>{workflowStageLabel(node.state)}</span>
       </div>
       <div className="break-words font-semibold">{node.label}</div>
-      <div className="mt-1 break-words text-[11px] opacity-80">{node.detail}</div>
+      <div className="mt-1 break-words text-xs opacity-80">{node.detail}</div>
     </button>
   );
 }
@@ -412,7 +414,7 @@ function WorkflowGraphDetails({ node }: { node: WorkflowGraphNode }) {
           {node.contract && (
             <div>
               <div className="font-medium">SVO contract</div>
-              <code className="break-all text-[11px]">{node.contract}</code>
+              <code className="break-all text-xs">{node.contract}</code>
             </div>
           )}
         </div>
@@ -622,11 +624,11 @@ function WorkflowGraph({
       <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
         <div>
           <div className="font-semibold text-blue-950">Execution graph</div>
-          <div className="text-[11px] text-blue-700">
+          <div className="text-xs text-blue-700">
             SVO contracts label the arrows between the model, handoff, and ETL stages.
           </div>
         </div>
-        <div className="text-[11px] text-blue-800">
+        <div className="text-xs text-blue-800">
           Current step:{' '}
           <span className="font-semibold">
             {currentNode
@@ -655,7 +657,7 @@ function WorkflowGraph({
         {selectedNode && <WorkflowGraphDetails node={selectedNode} />}
       </div>
       {sourceContract || targetContract ? (
-        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-dashed border-blue-200 pt-2 text-[11px] text-blue-800">
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-dashed border-blue-200 pt-2 text-xs text-blue-800">
           <span className="font-semibold">SVO contract path</span>
           {sourceContract && (
             <code className="rounded bg-blue-50 px-1.5 py-1">
@@ -1048,9 +1050,13 @@ interface MintRunsProps {
   ) => Promise<void>;
   currentUsername?: string;
   workflowCancelling?: Record<string, boolean>;
-  onContinue: () => void;
+  onContinue?: () => void;
   onFetchRuns: (modelId: string, page: number, pageSize: number) => void;
-  onSubmitRuns: (modelId: string, maxMinutes: number, publish?: PublishRequest) => Promise<void>;
+  onSubmitRuns: (
+    modelId: string,
+    maxMinutes: number,
+    publish?: PublishRequest,
+  ) => Promise<void | boolean>;
   /**
    * Send a model again after it failed. MintThread owns it so a send started
    * from either step shows as in flight in both. Without it, Restart sends
@@ -1072,6 +1078,15 @@ interface MintRunsProps {
   /** Adapter plan discovery must finish before a run can be submitted. */
   adapterPlansLoading?: boolean;
   adapterPlanError?: string | null;
+  /**
+   * 'submit': only the send controls, for Review & run on a sub-task without a Run map.
+   * 'monitor': no send controls; a run starts from Review & run. 'all' (default): both.
+   */
+  mode?: 'all' | 'submit' | 'monitor';
+  /** Models on the saved Run map: in 'monitor' they may still be run alone, after a confirm. */
+  graphModelIds?: string[];
+  /** Open Review & run, from a model that has not started yet. */
+  onOpenReview?: () => void;
 }
 
 // ─── Component ───────────────────────────────────────────────────────────────
@@ -1193,7 +1208,7 @@ function RunsTable({
               <tr>
                 <td
                   colSpan={fixedColumns + inputs.length + params.length}
-                  className="px-2 py-4 text-center text-gray-400"
+                  className="px-2 py-4 text-center text-muted-foreground"
                 >
                   {isFlow ? (
                     <span data-testid={`no-run-records-${modelId}`}>
@@ -1241,7 +1256,7 @@ function RunsTable({
                     </button>
                   </td>
                   {inputs.length + params.length === 0 && (
-                    <td className="px-2 py-1 text-gray-400">No inputs or parameters</td>
+                    <td className="px-2 py-1 text-muted-foreground">No inputs or parameters</td>
                   )}
                   {inputs.map((input) => {
                     const res = execution.bindings[input.id] as {
@@ -1335,7 +1350,13 @@ export function MintRuns({
   onOutputsChanged,
   adapterPlansLoading = false,
   adapterPlanError,
+  mode = 'all',
+  graphModelIds = [],
+  onOpenReview,
 }: MintRunsProps) {
+  // In 'monitor', a model on the Run map may be run alone: confirm first, then send controls.
+  const [aloneAsked, setAloneAsked] = useState<Record<string, boolean>>({});
+  const [aloneConfirmed, setAloneConfirmed] = useState<Record<string, boolean>>({});
   const modelIds = Object.keys(threadData.execution_summary ?? {});
   // A run of the thread's model graph is one run of several models.
   const graphRunId = findGraphRun(unifiedRuns)?.run_id;
@@ -1540,8 +1561,12 @@ export function MintRuns({
   return (
     <div data-testid="mint-runs">
       <div className="mb-4 flex items-center justify-between gap-3">
-        <p className="text-sm text-gray-600">This step is for monitoring model runs.</p>
-        {threadId && (
+        <p className="text-sm text-muted-foreground">
+          {mode === 'submit'
+            ? 'Each model is sent on its own.'
+            : 'This step is for monitoring model runs.'}
+        </p>
+        {threadId && mode !== 'submit' && (
           <Link
             to={`/modeling/thread/${encodeURIComponent(threadId)}/runs`}
             className="rounded border border-blue-200 px-3 py-1.5 text-sm text-blue-700 hover:bg-blue-50"
@@ -1551,7 +1576,7 @@ export function MintRuns({
         )}
       </div>
 
-      {graphRunId && threadId && (
+      {graphRunId && threadId && mode !== 'submit' && (
         <div className="mb-4 rounded border border-gray-200 bg-gray-50 p-3" data-testid="graph-run">
           <ThreadGraphRunPanel
             ensembleManagerApi={ensembleManagerApi}
@@ -1681,10 +1706,11 @@ export function MintRuns({
                 inFlight={Boolean(waiting[mid] || restartingModels?.[mid])}
                 onRestart={
                   onRestartRuns ??
-                  ((modelId, options) =>
-                    options.publish
-                      ? onSubmitRuns(modelId, options.maxMinutes, options.publish)
-                      : onSubmitRuns(modelId, options.maxMinutes))
+                  (async (modelId, options) => {
+                    if (options.publish)
+                      await onSubmitRuns(modelId, options.maxMinutes, options.publish);
+                    else await onSubmitRuns(modelId, options.maxMinutes);
+                  })
                 }
                 onOpenFlowRun={onOpenFlowRun}
               />
@@ -1749,9 +1775,9 @@ export function MintRuns({
                 }
               >
                 {!summary.total_runs ? (
-                  <div className="text-sm text-orange-600">
-                    🚨 No runs configured. Please go back to the Data and Parameters steps.
-                  </div>
+                  <Alert variant="warning" title="No runs configured">
+                    Go back to the Datasets and Parameters steps.
+                  </Alert>
                 ) : !submitted ? (
                   <div className="space-y-2">
                     <p className="text-sm text-gray-600">
@@ -1768,6 +1794,62 @@ export function MintRuns({
                             ? 'Waiting for SVO adapter plan discovery to finish.'
                             : 'Complete the required model and SVO adapter parameters before sending runs.'}
                       </p>
+                    ) : mode === 'monitor' && !aloneConfirmed[mid] ? (
+                      graphModelIds.includes(mid) ? (
+                        <div className="space-y-2" data-testid={`run-alone-${mid}`}>
+                          <p className="text-sm text-muted-foreground">
+                            This model runs as part of the Run map. Start it from Review &amp; run.
+                          </p>
+                          {canExecute && canWrite && !aloneAsked[mid] && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setAloneAsked((c) => ({ ...c, [mid]: true }))}
+                              data-testid={`run-alone-ask-${mid}`}
+                            >
+                              Run this model alone (ignores links)
+                            </Button>
+                          )}
+                          {aloneAsked[mid] && (
+                            <Alert variant="warning" title="Run this model alone?">
+                              <p>
+                                Its links are ignored: an input another model feeds needs its own
+                                dataset, and the models after it do not run.
+                              </p>
+                              <div className="mt-2 flex gap-2">
+                                <Button
+                                  size="sm"
+                                  onClick={() => setAloneConfirmed((c) => ({ ...c, [mid]: true }))}
+                                  data-testid={`run-alone-confirm-${mid}`}
+                                >
+                                  Run alone
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => setAloneAsked((c) => ({ ...c, [mid]: false }))}
+                                >
+                                  Cancel
+                                </Button>
+                              </div>
+                            </Alert>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-3">
+                          <p className="text-sm text-muted-foreground">Not started yet.</p>
+                          {onOpenReview && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={onOpenReview}
+                              data-testid={`open-review-${mid}`}
+                            >
+                              Go to Review &amp; run
+                            </Button>
+                          )}
+                        </div>
+                      )
                     ) : canExecute && canWrite ? (
                       <div className="space-y-2">
                         <div className="flex flex-wrap items-end gap-3">
@@ -1988,7 +2070,7 @@ export function MintRuns({
       </ul>
 
       {/* Continue button */}
-      {allDone && (
+      {allDone && onContinue && (
         <div className="mt-4 flex justify-end">
           <button
             type="button"

@@ -748,6 +748,15 @@ export interface ThreadGraphRun {
   nodes: ThreadGraphRunNode[];
 }
 
+/**
+ * A required flow input with neither a link nor a dataset. A graph saves with gaps; it cannot be
+ * planned until they are filled. An Ensemble Manager that predates gaps answers none.
+ */
+export interface ThreadGraphGap {
+  node: string;
+  input: string;
+}
+
 /** The configured base already ends in `/v1`, as for every other route here. */
 function threadGraphPath(threadId: string, suffix = ''): string {
   return `/threads/${encodeURIComponent(threadId)}/graph${suffix}`;
@@ -775,7 +784,7 @@ export function putThreadGraph(
     edits?: ThreadGraphEdit[];
     base_updated_at?: string;
   },
-): Promise<{ graph: ThreadGraph }> {
+): Promise<{ graph: ThreadGraph; gaps?: ThreadGraphGap[] }> {
   return unifiedRequest(ensembleManagerApi, threadGraphPath(threadId), 'PUT', body);
 }
 

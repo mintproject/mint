@@ -45,6 +45,23 @@ const config: Config = {
           DEFAULT: 'hsl(var(--card))',
           foreground: 'hsl(var(--card-foreground))',
         },
+        // Status meanings (see globals.css). Alpha works on the base, for tints: bg-warning/10.
+        info: {
+          DEFAULT: 'hsl(var(--info) / <alpha-value>)',
+          foreground: 'hsl(var(--info-foreground))',
+        },
+        warning: {
+          DEFAULT: 'hsl(var(--warning) / <alpha-value>)',
+          foreground: 'hsl(var(--warning-foreground))',
+        },
+        success: {
+          DEFAULT: 'hsl(var(--success) / <alpha-value>)',
+          foreground: 'hsl(var(--success-foreground))',
+        },
+        suggested: {
+          DEFAULT: 'hsl(var(--suggested) / <alpha-value>)',
+          foreground: 'hsl(var(--suggested-foreground))',
+        },
       },
       keyframes: {
         'accordion-down': {

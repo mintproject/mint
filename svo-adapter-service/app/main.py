@@ -33,7 +33,7 @@ import re
 import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -3438,12 +3438,14 @@ class _PlannedFlow:
     gathers: dict[str, str]
     region_input: str | None
     bound: dict[str, dict[str, Any]]
+    # Inputs a check left unbound (``allow_unbound``): each a gap, never in a stored plan.
+    gaps: list[str] = field(default_factory=list)
 
 
 async def _plan_flow_node(
     h, bearer: str | None, caller: str, body: FlowPlanIn, flow: dict[str, Any],
     registry: list[dict[str, Any]], by_id: dict[str, dict[str, Any]],
-    *, linked: dict[str, Any] | None = None, graph: bool = False,
+    *, linked: dict[str, Any] | None = None, graph: bool = False, allow_unbound: bool = False,
 ) -> _PlannedFlow:
     """Plan one flow, as /plans/flow does, up to storing it.
 
@@ -3451,6 +3453,8 @@ async def _plan_flow_node(
     contract of what it will receive: no data object is bound to them and no argument is declared.
     ``graph`` leaves a link's reading of such an input for the graph to resolve, so the plan is
     not built into a pipeline here (the graph's plan is), and gives the node a run folder.
+    ``allow_unbound`` (a graph check, never a plan) takes an input with no data object as what
+    the flow's author declared for it and records it as a gap, so the rest is still checked.
     """
     linked = linked or {}
     rows = _flow_steps(flow)
@@ -3465,13 +3469,13 @@ async def _plan_flow_node(
     unbound = [input_id for input_id in used
                if input_id not in body.inputs and input_id != region_input and input_id not in gathers
                and input_id not in linked]
-    if unbound:
+    if unbound and not allow_unbound:
         raise HTTPException(422, detail={
             "code": "FLOW_INPUT_NOT_BOUND", "inputs": unbound,
             "message": "the flow needs a data object for each of these inputs"})
     bound: dict[str, dict[str, Any]] = {}
     for input_id in used:
-        if input_id == region_input or input_id in gathers or input_id in linked:
+        if input_id == region_input or input_id in gathers or input_id in linked or input_id in unbound:
             continue
         found = await _contract_rows(h, body.inputs[input_id])
         if not found:
@@ -3502,6 +3506,9 @@ async def _plan_flow_node(
               for input_id in collection_gathers),
             # What an earlier node of a graph hands over.
             *({"id": input_id, "contract": contract} for input_id, contract in linked.items()),
+            # A gap in a check: taken as what the flow's author declared for it.
+            *({"id": input_id, "contract": _marked_input_contract(input_id, rows, specs, "inline:unbound")}
+              for input_id in unbound),
         ],
         "parameters": flow["parameters"],
         "steps": [{
@@ -3626,7 +3633,7 @@ async def _plan_flow_node(
             plan_json["parameters"].append(definition)
         definition.update({
             "required": False,
-            "default": region_text if input_id == region_input else bound[input_id].get("resource_uri"),
+            "default": region_text if input_id == region_input else bound.get(input_id, {}).get("resource_uri"),
             "managed": True,
             "managed_source": "thread_region" if input_id == region_input else "flow_input",
             "description": ("The thread's region, as GeoJSON text" if input_id == region_input
@@ -3693,7 +3700,8 @@ async def _plan_flow_node(
                        else {"collection": gathers[input_id]} if input_id in collection_gathers
                        else {"collection": gathers[input_id], "data_object_id": body.inputs[input_id]}
                        if input_id in gathers
-                       else {"data_object_id": body.inputs[input_id]})}
+                       else {"data_object_id": body.inputs[input_id]} if input_id in body.inputs
+                       else {"gap": True})}
                    for input_id, arg in args.items()],
         "collections": flow_collections,
         "outputs": flow["outputs"],
@@ -3706,7 +3714,7 @@ async def _plan_flow_node(
                                if value["declared_bytes"]}} if collection_binding else {}),
         "pause_after": [int(step["position"]) for step in rows if step.get("pause_after")],
     }
-    return _PlannedFlow(plan_json, checked, rows, pausing, used, gathers, region_input, bound)
+    return _PlannedFlow(plan_json, checked, rows, pausing, used, gathers, region_input, bound, list(unbound))
 
 
 @app.post("/plans/flow", tags=["Core: Planning"])
@@ -4303,16 +4311,24 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
             continue
         try:
             planned[key] = await _plan_flow_node(
-                h, bearer, caller, nodes[key], flow, registry, by_id, linked=linked, graph=True)
+                h, bearer, caller, nodes[key], flow, registry, by_id, linked=linked, graph=True,
+                allow_unbound=body.check_only)
         except HTTPException as error:
             problems.append(_wrapped_node_error(key, error))
+    # A check plans past an unbound input and names it as a gap; a plan refused it above.
+    gaps = [{"node": key, "input": input_id}
+            for key in ordered if key in planned for input_id in planned[key].gaps]
+    gap_problems = [
+        _graph_problem("FLOW_INPUT_NOT_BOUND", "the flow needs a data object for each of these inputs",
+                       node=key, detail={"inputs": planned[key].gaps})
+        for key in ordered if key in planned and planned[key].gaps]
     if problems:
-        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": problems})
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": [*gap_problems, *problems]})
 
     edit_records, edit_problems = await _graph_edit_records(body, flows, models, planned, bearer)
     problems.extend(edit_problems)
     if problems:
-        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": problems})
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": [*gap_problems, *problems]})
 
     # A run-wide argument keeps its plain name, so what each flow gave one is kept per node,
     # and two flows may not give it different defaults (the merge would keep one silently).
@@ -4324,7 +4340,7 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
             f"nodes {', '.join(keys)} give the run-wide argument {name} different defaults",
             name=name, nodes=keys))
     if problems:
-        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": problems})
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": [*gap_problems, *problems]})
 
     # Join the nodes: their arguments named for them, their steps numbered across the graph.
     parts: list[dict[str, Any]] = []
@@ -4373,7 +4389,7 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
             graph_plan.link(target_plan, link.target.input, source["step"], source["output"])
         links.append({"from": shown_from, "to": {"node": link.target.node, "input": link.target.input}})
     if compile_problems:
-        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": compile_problems})
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": [*gap_problems, *compile_problems]})
     plan_json = graph_plan.merge(parts)
     for edit in edit_records:
         # One gather task per edit, its address a managed argument the server fills in at submit.
@@ -4388,7 +4404,7 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
         raise
     except (ValueError, KeyError, TypeError) as error:
         raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": [
-            _graph_problem("GRAPH_DOES_NOT_BUILD", str(error))]}) from error
+            *gap_problems, _graph_problem("GRAPH_DOES_NOT_BUILD", str(error))]}) from error
 
     identity: list[dict[str, Any]] = []
     records: list[dict[str, Any]] = []
@@ -4449,7 +4465,7 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
         await _describe_edit_origins(h, body, plan_json, bearer, caller)
     shown = {**await _graph_reuse_and_sends_data(h, plan_json), "problems": []}
     if body.check_only:
-        return {"status": "ok", "plan_id": None, "plan_json": plan_json, "graph": shown}
+        return {"status": "ok", "plan_id": None, "plan_json": plan_json, "graph": shown, "gaps": gaps}
     created = (await h.execute(INSERT_PLAN, {"obj": {
         "source_data_object_id": None, "target_model_configuration_id": None,
         "status": "draft", "plan_json": plan_json,
@@ -4464,7 +4480,7 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
                                    for item in records],
                          **({"thread_id": body.thread_id} if body.thread_id else {})},
     }})
-    return {"status": "ok", "plan_id": created["id"], "plan_json": plan_json, "graph": shown}
+    return {"status": "ok", "plan_id": created["id"], "plan_json": plan_json, "graph": shown, "gaps": gaps}
 
 
 @app.post("/plans/discover", tags=["Core: Planning"])
