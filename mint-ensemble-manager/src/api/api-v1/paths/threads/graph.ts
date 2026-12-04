@@ -358,8 +358,8 @@ export default function (service: GraphRoutes) {
      *                 description: Settings keyed by their prefixed names (`n<key>__<name>`), and a model node's `n<key>__max_minutes` and `n<key>__queue`.
      *               idempotency_key: { type: string }
      *     responses:
-     *       200:
-     *         description: The run (as `POST /plans/submit` answers).
+     *       202:
+     *         description: The run, started (as `POST /plans/submit` answers).
      *         content:
      *           application/json:
      *             schema: {  type: object, additionalProperties: true }
