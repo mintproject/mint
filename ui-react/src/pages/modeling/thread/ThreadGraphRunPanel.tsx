@@ -7,6 +7,7 @@
  */
 import { useEffect, useState } from 'react';
 
+import { StatusBadge } from '@/components/ui/status-badge';
 import { useThreadGraph } from '@/hooks/useThreadGraph';
 import type { UploadedDataset } from '@/lib/ckan-upload';
 import {
@@ -124,6 +125,17 @@ export interface ThreadGraphRunPanelProps {
   onGraphChanged?: () => void;
   /** Where the graph can be run; when given, the "Bound" message offers a button to it. */
   onShowGraph?: () => void;
+  /** The models on the Run map now, to say when this run used an earlier map. */
+  currentModelIds?: string[];
+}
+
+/** The run as a whole: still going, or how it ended. */
+function runStateOf(status: string | undefined, ended: boolean) {
+  if (!ended) return { tone: 'running' as const, word: 'In progress' };
+  const state = flowStepState(status);
+  if (state === 'completed') return { tone: 'success' as const, word: 'Completed' };
+  if (state === 'cancelled') return { tone: 'error' as const, word: 'Cancelled' };
+  return { tone: 'error' as const, word: 'Failed' };
 }
 
 /** The edit a new upload makes, replacing any earlier edit of the same output. */
@@ -158,6 +170,7 @@ export function ThreadGraphRunPanel({
   username = '',
   onGraphChanged,
   onShowGraph,
+  currentModelIds,
 }: ThreadGraphRunPanelProps) {
   const { graph, refetch } = useThreadGraph(canEdit && username ? threadId : undefined);
   const [bound, setBound] = useState<string | null>(null);
@@ -167,6 +180,7 @@ export function ThreadGraphRunPanel({
   const [error, setError] = useState<string | null>(null);
   const run = result?.runId === runId ? result.run : null;
   const ended = run ? isUnifiedRunTerminal(run.run) : false;
+  const overall = run ? runStateOf(run.run.status, ended) : null;
 
   useEffect(() => {
     if (!ensembleManagerApi || !runId || ended) return;
@@ -241,9 +255,31 @@ export function ThreadGraphRunPanel({
 
   return (
     <div className="space-y-2 text-xs" data-testid="thread-graph-run">
-      <div className="font-semibold text-gray-900">
-        Graph run <code>{runId}</code>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="font-semibold text-gray-900">
+          Graph run <code>{runId}</code>
+        </div>
+        {overall && (
+          <StatusBadge tone={overall.tone} data-testid="graph-run-overall-status">
+            {overall.word}
+          </StatusBadge>
+        )}
       </div>
+      {run &&
+        currentModelIds &&
+        (() => {
+          const inRun = new Set((run.nodes ?? []).map((node) => node.model_id));
+          const notInRun = currentModelIds.filter((id) => !inRun.has(id));
+          if (notInRun.length === 0) return null;
+          const onMap = new Set(currentModelIds);
+          const shared = [...inRun].filter((id) => onMap.has(id)).length;
+          return (
+            <p className="text-sm text-muted-foreground" data-testid="graph-run-earlier-map">
+              This run used an earlier Run map: {shared} of the {currentModelIds.length} models on
+              it now. Not in this run: {notInRun.map((id) => names[id] ?? id).join(', ')}.
+            </p>
+          );
+        })()}
       {error && (
         <div className="rounded border border-amber-200 bg-amber-50 px-2 py-2 text-amber-800">
           Could not read the graph run: {error}

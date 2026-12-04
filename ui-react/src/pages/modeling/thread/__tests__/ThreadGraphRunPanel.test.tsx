@@ -62,6 +62,63 @@ describe('ThreadGraphRunPanel', () => {
     expect(screen.queryByTestId('graph-run-outputs-2')).not.toBeInTheDocument();
   });
 
+  function serveRun(status: string) {
+    server.use(
+      http.get(`${EM}/threads/t1/graph/runs/ue_1`, () =>
+        HttpResponse.json({
+          run: { run_id: 'ue_1', status },
+          nodes: [
+            { key: 't', model_id: 'flowA', status: 'completed', steps: [], outputs: [] },
+            { key: 'd', model_id: 'flowB', status: 'completed', steps: [], outputs: [] },
+          ],
+        }),
+      ),
+    );
+  }
+
+  it('says how the run as a whole ended, or that it is still going', async () => {
+    serveRun('completed');
+    const first = render(
+      <ThreadGraphRunPanel ensembleManagerApi={EM} threadId="t1" runId="ue_1" />,
+    );
+    expect(await screen.findByTestId('graph-run-overall-status')).toHaveTextContent('Completed');
+    first.unmount();
+
+    serveRun('adapter_running');
+    render(<ThreadGraphRunPanel ensembleManagerApi={EM} threadId="t1" runId="ue_1" />);
+    expect(await screen.findByTestId('graph-run-overall-status')).toHaveTextContent('In progress');
+  });
+
+  it('says when the run used an earlier Run map, and names the models it left out', async () => {
+    serveRun('completed');
+    const names = { flowA: 'Transcribe', flowB: 'Dictionary', flowC: 'Draft', flowD: 'Narrative' };
+    const first = render(
+      <ThreadGraphRunPanel
+        ensembleManagerApi={EM}
+        threadId="t1"
+        runId="ue_1"
+        names={names}
+        currentModelIds={['flowA', 'flowB', 'flowC', 'flowD']}
+      />,
+    );
+    expect(await screen.findByTestId('graph-run-earlier-map')).toHaveTextContent(
+      'This run used an earlier Run map: 2 of the 4 models on it now. Not in this run: Draft, Narrative.',
+    );
+    first.unmount();
+
+    render(
+      <ThreadGraphRunPanel
+        ensembleManagerApi={EM}
+        threadId="t1"
+        runId="ue_1"
+        names={names}
+        currentModelIds={['flowA', 'flowB']}
+      />,
+    );
+    await screen.findByTestId('graph-run-overall-status');
+    expect(screen.queryByTestId('graph-run-earlier-map')).not.toBeInTheDocument();
+  });
+
   it('shows a reused node as Reused, with the run it came from and its age', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-12-03T13:00:00Z'));
