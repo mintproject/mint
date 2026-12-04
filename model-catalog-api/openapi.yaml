@@ -7914,19 +7914,42 @@ paths:
   /regions/import:
     post:
       operationId: custom_regions_import_post
-      description: Atomically import shared regions and their GeoJSON geometries.
+      description: >-
+        Atomically import shared regions and their GeoJSON geometries. The regions go under an
+        existing parent (parent_region_id), under a parent made by the same import (new_parent,
+        e.g. a state drawn as the outline of its counties), or, with neither, become top-level
+        regions. category_id is required under a parent and refused without one.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [parent_region_id, category_id, regions]
+              required: [regions]
               properties:
                 parent_region_id:
                   type: string
+                  nullable: true
                 category_id:
                   type: string
+                  nullable: true
+                new_parent:
+                  type: object
+                  nullable: true
+                  required: [id, name, geometries]
+                  properties:
+                    id:
+                      type: string
+                    name:
+                      type: string
+                    geometries:
+                      type: array
+                      minItems: 1
+                      maxItems: 10
+                      items:
+                        oneOf:
+                          - type: object
+                          - type: string
                 regions:
                   type: array
                   minItems: 1
