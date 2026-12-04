@@ -1083,12 +1083,38 @@ describe('MintRuns graph run edit button', () => {
 
   it('offers no edit button to a reader', async () => {
     renderRuns(false);
+    // The running model is shown first; the finished one is a click on its box away.
+    fireEvent.click(await screen.findByTestId('run-map-select-a'));
     await screen.findByTestId('graph-run-node-a');
     expect(screen.queryByTestId('graph-run-edit-a-0')).not.toBeInTheDocument();
   });
 
+  it('follows a model of the graph run on the run map, not on a card of its own', async () => {
+    serveGraphRun();
+    renderWithProviders(
+      <MintRuns
+        mode="monitor"
+        graphModelIds={['model-1']}
+        threadData={mockThreadDataSubmitted}
+        executions={emptyExecutions}
+        unifiedRuns={{ graph: graphRun }}
+        canWrite
+        canExecute
+        ensembleManagerApi={EM}
+        threadId="thread-1"
+        currentUsername="alice"
+        onContinue={vi.fn()}
+        onFetchRuns={vi.fn()}
+        onSubmitRuns={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId('run-map-run-a')).toBeInTheDocument();
+    expect(screen.queryByTestId('run-card-model-1')).not.toBeInTheDocument();
+  });
+
   it('offers the edit button to a writer', async () => {
     renderRuns(true);
+    fireEvent.click(await screen.findByTestId('run-map-select-a'));
     expect(await screen.findByTestId('graph-run-edit-a-0')).toBeInTheDocument();
   });
 });

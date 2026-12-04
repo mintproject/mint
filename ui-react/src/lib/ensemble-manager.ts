@@ -736,6 +736,8 @@ export interface ThreadGraphRunNode {
   job?: ThreadGraphNodeJob;
   /** Set when the node was not run again: its outputs are those of an earlier run. */
   reused_from?: ThreadGraphReusedFrom;
+  /** Why the node failed, when it did. */
+  error_message?: string | null;
 }
 
 /** Whether a node step is the `edit:<output>` step an edit adds under its source node. */

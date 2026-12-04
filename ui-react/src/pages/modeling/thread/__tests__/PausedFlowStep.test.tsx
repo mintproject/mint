@@ -21,6 +21,7 @@ vi.mock('@/lib/ckan-upload', async (importOriginal) => ({
 import { PausedFlowStep } from '../PausedFlowStep';
 import { FlowRunPanel } from '../FlowRunPanel';
 import { EditedInputNote } from '../EditedInputNote';
+import { formatDateTime } from '@/lib/datetime';
 
 const EDIT_URL = 'https://ckan.example.org/dataset/ds-1/resource/res-9/download/lexicon.json';
 const LEXICON = 'tapis://ls6/scratch/alice/out/lexicon_draft.json';
@@ -287,7 +288,8 @@ describe('FlowRunPanel for a paused run', () => {
     );
     const note = screen.getByTestId('edited-input-note');
     expect(note).toHaveTextContent('This result used an edited lexicon.');
-    expect(note).toHaveTextContent('Edited by alice on 2026-11-20 11:00 UTC');
+    // Shown in the user's own time zone.
+    expect(note).toHaveTextContent(`Edited by alice on ${formatDateTime('2026-11-20T11:00Z')}`);
     expect(note).toHaveTextContent('ds-1');
     expect(note).toHaveTextContent('bbbbbbbbbbbb');
     expect(note).toHaveTextContent('412 bytes');

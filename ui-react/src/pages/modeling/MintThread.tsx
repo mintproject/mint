@@ -1463,6 +1463,7 @@ export function MintThread({
             </div>
             <div className="mt-6 border-t pt-4" data-testid="monitor-results">
               <MintResults
+                graphModelIds={(threadGraph?.nodes ?? []).map((node) => node.model_id)}
                 threadData={execData}
                 executions={modelExecutions}
                 unifiedRuns={unifiedRuns}

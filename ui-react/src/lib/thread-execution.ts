@@ -134,6 +134,7 @@ export function threadModelFromGQL(tm: ThreadModelRow): ThreadModel | null {
       id: o.id,
       name: o.name,
       variables: o.variableIds,
+      variableLabels: o.variableLabels,
       format: o.format,
     })),
     input_parameters: (cfg.parameters ?? [])

@@ -56,6 +56,7 @@ import {
 } from '@/graphql/generated/modeling';
 import { provisionTask } from '@/lib/modeling/provisionTask';
 import { assertDeleted } from '@/lib/modeling/assertDeleted';
+import { formatDateTime } from '@/lib/datetime';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -82,15 +83,6 @@ const EMPTY_FORM: FormValues = {
 function formatDate(iso?: string | null): string {
   if (!iso) return '';
   return iso.split('T')[0] ?? '';
-}
-
-function formatDateTime(iso?: string | null): string {
-  if (!iso) return '';
-  try {
-    return new Date(iso).toLocaleString();
-  } catch {
-    return iso;
-  }
 }
 
 // ─── Region types ─────────────────────────────────────────────────────────────
@@ -613,12 +605,12 @@ function ProblemStatementCard({ ps, currentUserId, onSelect, onEdit, onDelete }:
           </p>
           {createEvent && (
             <p className="text-xs">
-              Created by {createEvent.userid} at {formatDateTime(createEvent.timestamp)}
+              Created by {createEvent.userid} at {formatDateTime(createEvent.timestamp, '')}
             </p>
           )}
           {lastEvent && (
             <p className="text-xs">
-              Last updated by {lastEvent.userid} at {formatDateTime(lastEvent.timestamp)}
+              Last updated by {lastEvent.userid} at {formatDateTime(lastEvent.timestamp, '')}
             </p>
           )}
         </div>

@@ -3,6 +3,7 @@
  */
 
 import { unionBoundingBox, type BoundingBox } from '@/lib/geo/bbox';
+import polygonClipping, { type Polygon } from 'polygon-clipping';
 
 export type { BoundingBox };
 
@@ -103,4 +104,50 @@ export function parseGeoJsonFeatures(
     geometries: feature.geometry ? [JSON.stringify(feature.geometry)] : [],
     featureProperties: (feature.properties ?? {}) as Record<string, unknown>,
   }));
+}
+
+/** The id of a top-level region, from its name alone: `Colorado` → `colorado`. */
+export function topLevelRegionId(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '_')
+    .replace(/[^a-z0-9_-]/g, '');
+}
+
+/** The polygons of a GeoJSON geometry, as polygon-clipping takes them; lines and points have none. */
+function polygonsOf(geometry: GeoJSON.Geometry | null | undefined): Polygon[] {
+  if (!geometry) return [];
+  switch (geometry.type) {
+    case 'Polygon':
+      return [geometry.coordinates as Polygon];
+    case 'MultiPolygon':
+      return geometry.coordinates as Polygon[];
+    case 'GeometryCollection':
+      return geometry.geometries.flatMap(polygonsOf);
+    default:
+      return [];
+  }
+}
+
+/**
+ * The outline of several shapes: every polygon of `geometries` (GeoJSON geometry strings)
+ * merged into one, so shared borders disappear. Counties give their state's outline. Null when
+ * none of them has an area.
+ */
+export function mergedOutline(geometries: string[]): GeoJSON.Polygon | GeoJSON.MultiPolygon | null {
+  const polygons = geometries.flatMap((text) => {
+    try {
+      return polygonsOf(JSON.parse(text) as GeoJSON.Geometry);
+    } catch {
+      return [];
+    }
+  });
+  const [first, ...rest] = polygons;
+  if (!first) return null;
+  const merged = polygonClipping.union(first, ...rest);
+  if (merged.length === 0) return null;
+  return merged.length === 1
+    ? { type: 'Polygon', coordinates: merged[0]! }
+    : { type: 'MultiPolygon', coordinates: merged };
 }

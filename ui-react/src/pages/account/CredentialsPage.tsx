@@ -23,6 +23,7 @@ import {
   validateUserSecret,
   type UserSecret,
 } from '@/lib/user-secrets';
+import { formatDateTime, serverTimeMs } from '@/lib/datetime';
 
 interface FormField {
   key: number;
@@ -40,9 +41,7 @@ let nextKey = 0;
 const blankField = (name = ''): FormField => ({ key: nextKey++, name, value: '' });
 
 function formatTime(iso?: string | null): string {
-  if (!iso) return 'never';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? 'never' : d.toLocaleString();
+  return Number.isNaN(serverTimeMs(iso)) ? 'never' : formatDateTime(iso);
 }
 
 function errorSentence(error: unknown): string {

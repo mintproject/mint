@@ -10,6 +10,7 @@ import {
   type ThreadGraphPlanNode,
   type ThreadGraphReusedFrom,
 } from './ensemble-manager';
+import { serverTimeMs } from '@/lib/datetime';
 
 /** Where a linked input's data comes from: the source node's model and its output index. */
 export interface LinkedInputSource {
@@ -88,7 +89,7 @@ export function findGraphRun(
 
 /** `3 h ago` style age of an ISO time, or an empty string when it is missing or unreadable. */
 export function ageText(time: string | undefined, now: number = Date.now()): string {
-  const then = time ? Date.parse(time) : NaN;
+  const then = serverTimeMs(time);
   if (Number.isNaN(then)) return '';
   return ageSecondsText(Math.max(0, Math.round((now - then) / 1000)));
 }
@@ -116,8 +117,12 @@ export function graphOutputText(output: unknown): string {
       | undefined;
     if (name && where) return `${name}: ${where}`;
     if (name ?? where) return (name ?? where) as string;
+    // A run's entry for an output not made yet: its position, and no location (never "[object Object]").
+    const label = typeof o.output === 'number' ? `Output ${o.output + 1}` : 'Output';
+    const value = typeof o.value === 'string' && o.value ? o.value : undefined;
+    return `${label}: ${value ?? 'not produced yet'}`;
   }
-  return String(output);
+  return output === null || output === undefined ? '' : String(output);
 }
 
 /** The location an output entry carries, if any. */

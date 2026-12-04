@@ -9,7 +9,7 @@ import { ThreadGraphRunPanel } from '../ThreadGraphRunPanel';
 const EM = 'http://em.test/v1';
 
 describe('ThreadGraphRunPanel', () => {
-  it('lists one row per node with status, steps done and outputs', async () => {
+  it('lists one row per node with status and steps done, and leaves the files to Results', async () => {
     server.use(
       http.get(`${EM}/threads/t1/graph/runs/ue_1`, () =>
         HttpResponse.json({
@@ -53,9 +53,7 @@ describe('ThreadGraphRunPanel', () => {
     expect(await screen.findByTestId('graph-run-node-1')).toHaveTextContent('Ingest flow');
     expect(screen.getByTestId('graph-run-status-1')).toHaveTextContent('Completed');
     expect(screen.getByTestId('graph-run-steps-1')).toHaveTextContent('2/2 steps');
-    expect(screen.getByTestId('graph-run-outputs-1')).toHaveTextContent(
-      'transcript: tapis://sys/a.txt',
-    );
+    expect(screen.queryByTestId('graph-run-outputs-1')).not.toBeInTheDocument();
     expect(screen.getByTestId('graph-run-node-2')).toHaveTextContent('Summarise flow');
     expect(screen.getByTestId('graph-run-status-2')).toHaveTextContent('Running');
     expect(screen.getByTestId('graph-run-steps-2')).toHaveTextContent('1/3 steps');
@@ -149,13 +147,12 @@ describe('ThreadGraphRunPanel', () => {
       expect(screen.getByTestId('graph-run-reused-1')).toHaveTextContent(
         'from run ue_old, 3 h ago',
       );
-      expect(screen.getByTestId('graph-run-outputs-1')).toHaveTextContent('transcript');
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('shows a running model node with its job state and declared output labels', async () => {
+  it('shows a running model node with its job state, and leaves its files to Results', async () => {
     server.use(
       http.get(`${EM}/threads/t1/graph/runs/ue_4`, () =>
         HttpResponse.json({
@@ -179,7 +176,6 @@ describe('ThreadGraphRunPanel', () => {
         threadId="t1"
         runId="ue_4"
         names={{ mod1: 'Flow model' }}
-        outputLabels={{ head: 'head raster' }}
       />,
     );
     expect(await screen.findByTestId('graph-run-model-m')).toHaveTextContent('Model');
@@ -187,9 +183,8 @@ describe('ThreadGraphRunPanel', () => {
     expect(job).toHaveTextContent('abcdef12');
     expect(job).toHaveTextContent('verified');
     expect(screen.getByText('stalled')).toHaveClass('text-amber-800');
-    expect(screen.getByTestId('graph-run-outputs-m')).toHaveTextContent(
-      'head raster: tapis://sys/head.tif',
-    );
+    // The files a run made are listed once, under Results.
+    expect(screen.queryByTestId('graph-run-outputs-m')).not.toBeInTheDocument();
   });
 
   it('shows a reused model node with the run it came from', async () => {
@@ -213,9 +208,6 @@ describe('ThreadGraphRunPanel', () => {
     render(<ThreadGraphRunPanel ensembleManagerApi={EM} threadId="t1" runId="ue_5" />);
     expect(await screen.findByTestId('graph-run-reused-m')).toHaveTextContent('from run ue_old');
     expect(screen.getByTestId('graph-run-status-m')).toHaveTextContent('Reused');
-    expect(screen.getByTestId('graph-run-outputs-m')).toHaveTextContent(
-      'head: tapis://sys/head.tif',
-    );
   });
 
   it('says so when the run cannot be read', async () => {

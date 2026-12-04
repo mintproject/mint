@@ -12,11 +12,10 @@ import {
   normalizeRunStatus,
   statusPillClasses,
 } from '@/lib/modeling/run-status';
+import { formatDateTime } from '@/lib/datetime';
 
 function dateValue(value: string | null | undefined): string {
-  if (!value) return 'Not recorded';
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  return formatDateTime(value, 'Not recorded');
 }
 
 function badge(status: string): string {

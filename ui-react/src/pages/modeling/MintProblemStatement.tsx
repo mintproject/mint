@@ -62,6 +62,7 @@ import {
   type Thread,
   type ProblemStatement,
 } from '@/graphql/generated/modeling';
+import { formatDateTime } from '@/lib/datetime';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -105,12 +106,7 @@ function fmtDate(iso?: string | null): string {
 }
 
 function fmtDateTime(iso?: string | null): string {
-  if (!iso) return '';
-  try {
-    return new Date(iso).toLocaleString();
-  } catch {
-    return iso;
-  }
+  return formatDateTime(iso, '');
 }
 
 /** Sub-tasks, most recently touched first (same ordering as tasks). */

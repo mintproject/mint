@@ -30,6 +30,8 @@ import {
   parseGeometry,
   parseGeoJsonFeatures,
   generateRegionId,
+  mergedOutline,
+  topLevelRegionId,
   type NewRegionFromGeoJSON,
 } from './regionUtils';
 import { fetchSpatialLayers, spatialLayersAvailable } from '@/lib/spatial-layers';
@@ -561,6 +563,9 @@ function AddSubcategoryDialog({
 
 // ─── Add Regions Dialog ───────────────────────────────────────────────────────
 
+/** The parent choice for regions that have none: they become top-level regions. */
+const NO_PARENT = '__none__';
+
 interface SubcatItem {
   id: string;
   name: string;
@@ -592,6 +597,12 @@ function AddRegionsDialog({
   const { isAuthenticated } = useAuth();
   const [selectedCategoryId, setSelectedCategoryId] = useState(activeCategoryId);
   const [selectedParentId, setSelectedParentId] = useState(parentRegionId ?? '');
+  const noParent = selectedParentId === NO_PARENT;
+  // With no parent: merge the shapes into one outline that becomes their parent, or make each
+  // a top-level region of its own.
+  const [mergeIntoOutline, setMergeIntoOutline] = useState(true);
+  const [outlineName, setOutlineName] = useState('');
+  const underParent = !noParent || mergeIntoOutline;
   const { data: parentData, loading: parentsLoading } = useQuery<{
     region: Array<{ id: string; name: string }>;
   }>(LIST_REGION_IMPORT_PARENTS, { skip: !open });
@@ -729,17 +740,40 @@ function AddRegionsDialog({
     }
 
     if (!selectedParentId) {
-      setError('Please choose the parent region these regions belong to.');
+      setError('Please choose the parent region these regions belong to, or None.');
       return;
     }
+
+    // The new parent, when the shapes are merged into their outline.
+    let newParent: { id: string; name: string; geometries: string[] } | undefined;
+    if (noParent && mergeIntoOutline) {
+      const name = outlineName.trim();
+      const id = topLevelRegionId(name);
+      if (!id) {
+        setError('Please name the outline region, for example Colorado.');
+        return;
+      }
+      const outline = mergedOutline(selected.flatMap((i) => parsedFeatures[i]!.geometries));
+      if (!outline) {
+        setError('The selected shapes have no area, so they cannot be merged into an outline.');
+        return;
+      }
+      newParent = { id, name, geometries: [JSON.stringify(outline)] };
+    }
+    const parentId = noParent ? (newParent?.id ?? null) : selectedParentId;
 
     const regions = selected.map((i) => {
       const feature = parsedFeatures[i]!;
       const name = names[i] ?? '';
       const sourceId = idProperty ? String(feature.featureProperties[idProperty] ?? '').trim() : '';
-      const id = sourceId
-        ? `${selectedParentId}__${sourceId.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`
-        : generateRegionId(selectedParentId, name);
+      const sourceSlug = sourceId.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+      const id = parentId
+        ? sourceId
+          ? `${parentId}__${sourceSlug}`
+          : generateRegionId(parentId, name)
+        : sourceId
+          ? sourceSlug
+          : topLevelRegionId(name);
       return {
         id,
         name: name.trim(),
@@ -749,11 +783,13 @@ function AddRegionsDialog({
 
     setLoading(true);
     try {
-      await importRegions({
-        parent_region_id: selectedParentId,
-        category_id: selectedCategoryId,
-        regions,
-      });
+      await importRegions(
+        noParent
+          ? newParent
+            ? { new_parent: newParent, category_id: selectedCategoryId, regions }
+            : { regions }
+          : { parent_region_id: selectedParentId, category_id: selectedCategoryId, regions },
+      );
     } catch (err) {
       setError(`Error adding regions: ${err instanceof Error ? err.message : String(err)}`);
       return;
@@ -803,6 +839,7 @@ function AddRegionsDialog({
               <option value="">
                 {parentsLoading ? 'Loading regions…' : 'Choose a parent region'}
               </option>
+              <option value={NO_PARENT}>None: these are new top-level regions</option>
               {parentOptions.map((parent) => (
                 <option key={parent.id} value={parent.id}>
                   {parent.name}
@@ -811,23 +848,76 @@ function AddRegionsDialog({
             </select>
           </div>
 
-          {/* Category selector */}
-          <div>
-            <Label htmlFor="category-select">Category</Label>
-            <select
-              id="category-select"
-              className="mt-1 block w-full rounded border border-input bg-background px-3 py-2 text-sm"
-              value={selectedCategoryId}
-              onChange={(e) => setSelectedCategoryId(e.target.value)}
+          {noParent && (
+            <fieldset
+              className="space-y-2 rounded border border-input p-3 text-sm"
+              data-testid="no-parent-choice"
             >
-              <option value={regionType}>Base regions</option>
-              {subcategories.map((sc) => (
-                <option key={sc.id} value={sc.id}>
-                  {sc.name}
-                </option>
-              ))}
-            </select>
-          </div>
+              <legend className="px-1 text-xs font-medium text-muted-foreground">
+                With no parent
+              </legend>
+              <label className="flex items-start gap-2">
+                <input
+                  type="radio"
+                  name="no-parent-mode"
+                  checked={mergeIntoOutline}
+                  onChange={() => setMergeIntoOutline(true)}
+                  className="mt-1"
+                  data-testid="no-parent-merge"
+                />
+                <span>
+                  Merge the selected shapes into one outline, and put them under it
+                  <span className="block text-xs text-muted-foreground">
+                    For example, Colorado&apos;s counties make Colorado.
+                  </span>
+                </span>
+              </label>
+              {mergeIntoOutline && (
+                <div className="pl-6">
+                  <Label htmlFor="outline-name">Name of the outline region</Label>
+                  <Input
+                    id="outline-name"
+                    className="mt-1"
+                    value={outlineName}
+                    placeholder="Colorado"
+                    onChange={(e) => setOutlineName(e.target.value)}
+                    data-testid="outline-name"
+                  />
+                </div>
+              )}
+              <label className="flex items-start gap-2">
+                <input
+                  type="radio"
+                  name="no-parent-mode"
+                  checked={!mergeIntoOutline}
+                  onChange={() => setMergeIntoOutline(false)}
+                  className="mt-1"
+                  data-testid="no-parent-each"
+                />
+                <span>Make each selected shape a top-level region of its own</span>
+              </label>
+            </fieldset>
+          )}
+
+          {/* Category selector: regions under a parent only; top-level regions have none. */}
+          {underParent && (
+            <div>
+              <Label htmlFor="category-select">Category</Label>
+              <select
+                id="category-select"
+                className="mt-1 block w-full rounded border border-input bg-background px-3 py-2 text-sm"
+                value={selectedCategoryId}
+                onChange={(e) => setSelectedCategoryId(e.target.value)}
+              >
+                <option value={regionType}>Base regions</option>
+                {subcategories.map((sc) => (
+                  <option key={sc.id} value={sc.id}>
+                    {sc.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {/* GeoJSON file upload */}
           <div>
@@ -995,6 +1085,7 @@ function AddRegionsDialog({
               !canImportRegions ||
               loading ||
               !selectedParentId ||
+              (noParent && mergeIntoOutline && !outlineName.trim()) ||
               parsedFeatures.length === 0 ||
               checkedIndices.size === 0
             }

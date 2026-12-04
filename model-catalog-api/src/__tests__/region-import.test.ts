@@ -58,6 +58,48 @@ describe('region import validation', () => {
     })).toThrow('Geometry coordinates cannot be empty')
   })
 
+  it('makes regions top-level when no parent is given, and refuses a category for them', () => {
+    expect(validateRegionImport({
+      regions: [{ id: 'colorado', name: 'Colorado', geometries: [polygon] }],
+    })).toEqual({
+      parent_region_id: null,
+      category_id: null,
+      regions: [{ id: 'colorado', name: 'Colorado', geometries: [polygon] }],
+    })
+    expect(() => validateRegionImport({
+      category_id: 'administrative',
+      regions: [{ id: 'colorado', name: 'Colorado', geometries: [polygon] }],
+    })).toThrow('Top-level regions have no category')
+  })
+
+  it('takes a new parent made by the same import, with a category for the regions under it', () => {
+    expect(validateRegionImport({
+      new_parent: { id: 'colorado', name: 'Colorado', geometries: [polygon] },
+      category_id: 'administrative',
+      regions: [{ id: 'colorado__denver', name: 'Denver', geometries: [polygon] }],
+    })).toEqual({
+      parent_region_id: null,
+      new_parent: { id: 'colorado', name: 'Colorado', geometries: [polygon] },
+      category_id: 'administrative',
+      regions: [{ id: 'colorado__denver', name: 'Denver', geometries: [polygon] }],
+    })
+    expect(() => validateRegionImport({
+      new_parent: { id: 'colorado', name: 'Colorado', geometries: [polygon] },
+      regions: [{ id: 'colorado__denver', name: 'Denver', geometries: [polygon] }],
+    })).toThrow('category_id is required for regions under a parent')
+    expect(() => validateRegionImport({
+      parent_region_id: 'texas',
+      new_parent: { id: 'colorado', name: 'Colorado', geometries: [polygon] },
+      category_id: 'administrative',
+      regions: [{ id: 'x', name: 'X', geometries: [polygon] }],
+    })).toThrow('Give parent_region_id or new_parent, not both')
+    expect(() => validateRegionImport({
+      new_parent: { id: 'colorado', name: 'Colorado', geometries: [polygon] },
+      category_id: 'administrative',
+      regions: [{ id: 'colorado', name: 'Same id', geometries: [polygon] }],
+    })).toThrowError(new RegionImportError(409, 'Duplicate region id: colorado'))
+  })
+
   it('uses the configured request body limit', () => {
     const previous = process.env.REGION_IMPORT_BODY_LIMIT
     process.env.REGION_IMPORT_BODY_LIMIT = '1234'
@@ -130,10 +172,10 @@ describe('region import write', () => {
 
   const curatorRow = { data: { region_curator: [{ tenant_id: 'portals', username: 'curator' }] } }
 
-  async function post(): Promise<ReturnType<typeof fakeReply>> {
+  async function post(payload: object = body): Promise<ReturnType<typeof fakeReply>> {
     const reply = fakeReply()
     await custom_regions_import_post(
-      { body, headers: { authorization: `Bearer ${curatorToken()}` }, log: { error: vi.fn() } },
+      { body: payload, headers: { authorization: `Bearer ${curatorToken()}` }, log: { error: vi.fn() } },
       reply,
     )
     return reply
@@ -158,9 +200,7 @@ describe('region import write', () => {
   })
 
   it('rejects a parent region that does not exist without writing', async () => {
-    mockQuery.mockResolvedValueOnce({
-      data: { region_by_pk: null, region_category_by_pk: { id: 'administrative' } },
-    })
+    mockQuery.mockResolvedValueOnce({ data: { region_by_pk: null } })
     const reply = await post()
     expect(reply.statusCode).toBe(400)
     expect(reply.payload).toEqual({ error: "Parent region 'global' does not exist" })
@@ -168,9 +208,8 @@ describe('region import write', () => {
   })
 
   it('rejects a category that does not exist without writing', async () => {
-    mockQuery.mockResolvedValueOnce({
-      data: { region_by_pk: { id: 'global' }, region_category_by_pk: null },
-    })
+    mockQuery.mockResolvedValueOnce({ data: { region_by_pk: { id: 'global' } } })
+    mockQuery.mockResolvedValueOnce({ data: { region_category_by_pk: null } })
     const reply = await post()
     expect(reply.statusCode).toBe(400)
     expect(reply.payload).toEqual({ error: "Region category 'administrative' does not exist" })
@@ -178,14 +217,54 @@ describe('region import write', () => {
   })
 
   it('reports a foreign key failure as a 400', async () => {
-    mockQuery.mockResolvedValueOnce({
-      data: { region_by_pk: { id: 'global' }, region_category_by_pk: { id: 'administrative' } },
-    })
+    mockQuery.mockResolvedValueOnce({ data: { region_by_pk: { id: 'global' } } })
+    mockQuery.mockResolvedValueOnce({ data: { region_category_by_pk: { id: 'administrative' } } })
     mockMutate.mockRejectedValue(
       new Error('Foreign key violation. insert or update on table "region" violates foreign key constraint "region_parent_region_id_fkey"'),
     )
     const reply = await post()
     expect(reply.statusCode).toBe(400)
     expect(reply.payload).toEqual({ error: 'The parent region or category does not exist' })
+  })
+
+  it('writes a new parent and the regions under it in one mutation', async () => {
+    mockQuery.mockResolvedValueOnce({ data: { region_category_by_pk: { id: 'administrative' } } })
+    mockMutate.mockResolvedValue({
+      data: {
+        insert_region_one: { id: 'colorado', name: 'Colorado' },
+        insert_region: { returning: [{ id: 'colorado__denver', name: 'Denver' }] },
+      },
+    })
+    const reply = await post({
+      new_parent: { id: 'colorado', name: 'Colorado', geometries: [polygon] },
+      category_id: 'administrative',
+      regions: [{ id: 'colorado__denver', name: 'Denver', geometries: [polygon] }],
+    })
+    expect(reply.statusCode).toBe(201)
+    expect(reply.payload).toEqual({
+      count: 1,
+      regions: [{ id: 'colorado__denver', name: 'Denver' }],
+      parent: { id: 'colorado', name: 'Colorado' },
+    })
+    expect(mockMutate).toHaveBeenCalledTimes(1)
+    const { variables } = mockMutate.mock.calls[0]![0]
+    expect(variables.parent).toMatchObject({ id: 'colorado', parent_region_id: null, category_id: null })
+    expect(variables.objects[0]).toMatchObject({
+      id: 'colorado__denver',
+      parent_region_id: 'colorado',
+      category_id: 'administrative',
+    })
+  })
+
+  it('writes top-level regions with no parent and no category', async () => {
+    mockMutate.mockResolvedValue({
+      data: { insert_region: { returning: [{ id: 'colorado', name: 'Colorado' }] } },
+    })
+    const reply = await post({ regions: [{ id: 'colorado', name: 'Colorado', geometries: [polygon] }] })
+    expect(reply.statusCode).toBe(201)
+    // Neither a parent nor a category to look up.
+    expect(mockQuery).toHaveBeenCalledTimes(1)
+    const { variables } = mockMutate.mock.calls[0]![0]
+    expect(variables.objects[0]).toMatchObject({ id: 'colorado', parent_region_id: null, category_id: null })
   })
 })

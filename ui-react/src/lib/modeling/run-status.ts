@@ -1,3 +1,5 @@
+import { formatDateTime } from '@/lib/datetime';
+
 export type RunDisplayStatus =
   | 'waiting'
   | 'running'
@@ -143,7 +145,5 @@ export function aggregateRunStatus({
 }
 
 export function formatDateValue(value: string | null | undefined): string {
-  if (!value) return 'Not recorded';
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  return formatDateTime(value, 'Not recorded');
 }
