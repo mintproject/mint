@@ -304,12 +304,35 @@ def test_model_stage_rides_out_transient_network_errors_while_polling(monkeypatc
     assert state["failures"] == []
 
 
-def test_model_stage_fails_when_tapis_stays_unreachable_past_the_outage_window(monkeypatch, capsys):
-    monkeypatch.setattr("time.sleep", lambda _seconds: None)
-    monkeypatch.setattr(settings, "model_poll_outage_seconds", 0)
-    responder, _state = _flaky_responder([urllib.error.URLError("timed out")] * 50)
+def test_model_stage_waits_out_a_long_outage_and_collects_the_finished_job(monkeypatch, capsys):
+    # 500 failed reads is hours at the slowest wait: the job is fine, so the stage keeps asking.
+    waits = []
+    monkeypatch.setattr("time.sleep", waits.append)
+    responder, state = _flaky_responder([urllib.error.URLError("timed out")] * 500)
 
-    with pytest.raises(RuntimeError, match="MODEL_PROVIDER_REQUEST_FAILED"):
+    result = _run(_model_code(), monkeypatch, capsys, responder)
+
+    assert result["status"] == "ok"
+    assert state["failures"] == []
+    # The wait grows during the outage, up to five minutes.
+    assert waits[:7] == [15, 30, 60, 120, 240, 300, 300]
+
+
+def test_model_stage_fails_when_the_job_fails_after_an_outage(monkeypatch, capsys):
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    failures = [urllib.error.URLError("timed out")] * 40
+
+    def responder(request, _timeout):
+        url = request.full_url
+        if url.endswith("/v3/jobs/submit"):
+            return _Response({"result": {"uuid": "flaky-job"}})
+        if url.endswith("/v3/jobs/flaky-job/status"):
+            if failures:
+                raise failures.pop(0)
+            return _Response({"result": {"status": "FAILED"}})
+        raise AssertionError(url)
+
+    with pytest.raises(RuntimeError, match="MODEL_PROVIDER_JOB_FAILED"):
         _run(_model_code(), monkeypatch, capsys, responder)
 
 
