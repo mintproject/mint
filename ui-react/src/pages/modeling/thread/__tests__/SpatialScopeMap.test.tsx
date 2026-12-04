@@ -1,7 +1,8 @@
 import { fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { LIST_REGISTERED_BOUNDARY_REGIONS } from '@/graphql/queries/regions';
+import type { BoundarySetRow } from '@/lib/boundary-sets';
+import { boundaryMocks } from '@/test/utils/boundary-mocks';
 import { renderWithProviders } from '@/test/utils/render';
 import { SpatialScopeMap } from '../SpatialScopeMap';
 
@@ -41,17 +42,45 @@ const REGIONS = [
   region('3wKEpR6sL8AtkDM8hXAo', 'Alwero', 'hydrology', 'Hydrology', -97),
 ];
 
+const TEXAS_HYDROLOGY: BoundarySetRow = {
+  parent_region_id: 'texas',
+  category_id: 'hydrology',
+  parent_region: { name: 'Texas' },
+  region_category: { name: 'Hydrology' },
+};
+const KENYA_ADMIN: BoundarySetRow = {
+  parent_region_id: 'kenya',
+  category_id: 'administrative',
+  parent_region: { name: 'Kenya' },
+  region_category: { name: 'Administrative' },
+};
+const TOP_LEVEL: BoundarySetRow = { parent_region_id: null, category_id: null };
+
 function mount(props: Parameters<typeof SpatialScopeMap>[0] = {}) {
   return renderWithProviders(<SpatialScopeMap {...props} />, {
-    apolloMocks: [
-      {
-        request: {
-          query: LIST_REGISTERED_BOUNDARY_REGIONS,
-          variables: { categoryIds: ['hydrology'] },
+    apolloMocks: boundaryMocks(
+      [KENYA_ADMIN, TEXAS_HYDROLOGY, TOP_LEVEL],
+      [
+        { parentId: 'texas', categoryId: 'hydrology', regions: REGIONS },
+        {
+          parentId: 'kenya',
+          categoryId: 'administrative',
+          regions: [region('nairobi', 'Nairobi', 'administrative', 'Administrative', 36)],
         },
-        result: { data: { region: REGIONS } },
-      },
-    ],
+        {
+          parentId: null,
+          categoryId: null,
+          regions: [
+            {
+              ...region('colorado', 'Colorado', '', '', -105),
+              id: 'colorado',
+              category_id: null,
+              region_category: null,
+            },
+          ],
+        },
+      ],
+    ),
   });
 }
 
@@ -152,5 +181,44 @@ describe('SpatialScopeMap boundary picker', () => {
     });
     const picker = await screen.findByRole('combobox', { name: 'Spatial boundary feature' });
     await vi.waitFor(() => expect(picker).toHaveTextContent('Alwero'));
+  });
+  it('lists every boundary set with its size, and opens on Texas hydrology', async () => {
+    mount();
+    const select = await screen.findByLabelText('Spatial boundary layer');
+    await vi.waitFor(() =>
+      expect(
+        within(select)
+          .getAllByRole('option')
+          .map((o) => o.textContent),
+      ).toEqual(['Kenya · Administrative (1)', 'Texas · Hydrology (4)', 'Top-level regions (1)']),
+    );
+    expect(select).toHaveValue('mint_set_texas|hydrology');
+  });
+
+  it('loads the shapes of the set the user picks', async () => {
+    const onLayerSelect = vi.fn();
+    mount({ onLayerSelect });
+    const select = await screen.findByLabelText('Spatial boundary layer');
+    await screen.findByRole('option', { name: /Kenya · Administrative/ });
+    fireEvent.change(select, { target: { value: 'mint_set_kenya|administrative' } });
+    expect(onLayerSelect.mock.calls[0]?.[0].uri).toBe('mint://regions/kenya/administrative');
+    await openPicker();
+    expect(await screen.findByText('Nairobi')).toBeInTheDocument();
+    expect(screen.queryByText('Alwero')).not.toBeInTheDocument();
+  });
+
+  it('offers top-level regions, such as an imported state', async () => {
+    mount();
+    const select = await screen.findByLabelText('Spatial boundary layer');
+    await screen.findByRole('option', { name: /Top-level regions/ });
+    fireEvent.change(select, { target: { value: 'mint_set_|' } });
+    await openPicker();
+    expect(await screen.findByText('Colorado')).toBeInTheDocument();
+  });
+
+  it('opens on the set a saved selection names', async () => {
+    mount({ sourceUri: 'mint://regions/kenya/administrative' });
+    const select = await screen.findByLabelText('Spatial boundary layer');
+    await vi.waitFor(() => expect(select).toHaveValue('mint_set_kenya|administrative'));
   });
 });

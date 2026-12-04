@@ -599,10 +599,9 @@ function AddRegionsDialog({
   const [selectedParentId, setSelectedParentId] = useState(parentRegionId ?? '');
   const noParent = selectedParentId === NO_PARENT;
   // With no parent: merge the shapes into one outline that becomes their parent, or make each
-  // a top-level region of its own.
+  // a top-level region of its own. Either way the regions take a category, which groups them.
   const [mergeIntoOutline, setMergeIntoOutline] = useState(true);
   const [outlineName, setOutlineName] = useState('');
-  const underParent = !noParent || mergeIntoOutline;
   const { data: parentData, loading: parentsLoading } = useQuery<{
     region: Array<{ id: string; name: string }>;
   }>(LIST_REGION_IMPORT_PARENTS, { skip: !open });
@@ -787,7 +786,7 @@ function AddRegionsDialog({
         noParent
           ? newParent
             ? { new_parent: newParent, category_id: selectedCategoryId, regions }
-            : { regions }
+            : { category_id: selectedCategoryId, regions }
           : { parent_region_id: selectedParentId, category_id: selectedCategoryId, regions },
       );
     } catch (err) {
@@ -894,30 +893,33 @@ function AddRegionsDialog({
                   className="mt-1"
                   data-testid="no-parent-each"
                 />
-                <span>Make each selected shape a top-level region of its own</span>
+                <span>
+                  Make each selected shape a top-level region of its own
+                  <span className="block text-xs text-muted-foreground">
+                    They stay together as one set under the category you choose below.
+                  </span>
+                </span>
               </label>
             </fieldset>
           )}
 
-          {/* Category selector: regions under a parent only; top-level regions have none. */}
-          {underParent && (
-            <div>
-              <Label htmlFor="category-select">Category</Label>
-              <select
-                id="category-select"
-                className="mt-1 block w-full rounded border border-input bg-background px-3 py-2 text-sm"
-                value={selectedCategoryId}
-                onChange={(e) => setSelectedCategoryId(e.target.value)}
-              >
-                <option value={regionType}>Base regions</option>
-                {subcategories.map((sc) => (
-                  <option key={sc.id} value={sc.id}>
-                    {sc.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+          {/* Category: groups the regions, under a parent or at top level. */}
+          <div>
+            <Label htmlFor="category-select">Category</Label>
+            <select
+              id="category-select"
+              className="mt-1 block w-full rounded border border-input bg-background px-3 py-2 text-sm"
+              value={selectedCategoryId}
+              onChange={(e) => setSelectedCategoryId(e.target.value)}
+            >
+              <option value={regionType}>Base regions</option>
+              {subcategories.map((sc) => (
+                <option key={sc.id} value={sc.id}>
+                  {sc.name}
+                </option>
+              ))}
+            </select>
+          </div>
 
           {/* GeoJSON file upload */}
           <div>

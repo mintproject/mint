@@ -58,7 +58,7 @@ describe('region import validation', () => {
     })).toThrow('Geometry coordinates cannot be empty')
   })
 
-  it('makes regions top-level when no parent is given, and refuses a category for them', () => {
+  it('makes regions top-level when no parent is given, with or without a category', () => {
     expect(validateRegionImport({
       regions: [{ id: 'colorado', name: 'Colorado', geometries: [polygon] }],
     })).toEqual({
@@ -66,10 +66,10 @@ describe('region import validation', () => {
       category_id: null,
       regions: [{ id: 'colorado', name: 'Colorado', geometries: [polygon] }],
     })
-    expect(() => validateRegionImport({
+    expect(validateRegionImport({
       category_id: 'administrative',
-      regions: [{ id: 'colorado', name: 'Colorado', geometries: [polygon] }],
-    })).toThrow('Top-level regions have no category')
+      regions: [{ id: 'denver', name: 'Denver', geometries: [polygon] }],
+    })).toMatchObject({ parent_region_id: null, category_id: 'administrative' })
   })
 
   it('takes a new parent made by the same import, with a category for the regions under it', () => {
@@ -266,5 +266,23 @@ describe('region import write', () => {
     expect(mockQuery).toHaveBeenCalledTimes(1)
     const { variables } = mockMutate.mock.calls[0]![0]
     expect(variables.objects[0]).toMatchObject({ id: 'colorado', parent_region_id: null, category_id: null })
+  })
+
+  it('writes top-level regions grouped under a category, checking the category exists', async () => {
+    mockQuery.mockResolvedValue({ data: { region_category_by_pk: { id: 'administrative' } } })
+    mockMutate.mockResolvedValue({
+      data: { insert_region: { returning: [{ id: 'denver', name: 'Denver' }] } },
+    })
+    const reply = await post({
+      category_id: 'administrative',
+      regions: [{ id: 'denver', name: 'Denver', geometries: [polygon] }],
+    })
+    expect(reply.statusCode).toBe(201)
+    const { variables } = mockMutate.mock.calls[0]![0]
+    expect(variables.objects[0]).toMatchObject({
+      id: 'denver',
+      parent_region_id: null,
+      category_id: 'administrative',
+    })
   })
 })

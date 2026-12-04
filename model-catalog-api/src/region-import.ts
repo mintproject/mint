@@ -81,8 +81,9 @@ interface ImportedRegion {
 /**
  * Regions go under an existing parent (`parent_region_id`), under a parent made in the same
  * import (`new_parent`, e.g. a state drawn as the outline of its counties), or, with neither,
- * become top-level regions themselves. A category applies only under a parent: top-level
- * regions have none.
+ * become top-level regions themselves. A category is required under a parent. Top-level
+ * regions may carry one, which groups an import (Colorado's counties as Administrative) and
+ * keeps it out of the containers an import can be placed under.
  */
 export interface RegionImportPayload {
   parent_region_id: string | null
@@ -324,9 +325,6 @@ export function validateRegionImport(payload: unknown): RegionImportPayload {
   const underParent = Boolean(parentRegionId) || hasNewParent
   if (underParent && !categoryId) {
     throw new RegionImportError(400, 'category_id is required for regions under a parent')
-  }
-  if (!underParent && categoryId) {
-    throw new RegionImportError(400, 'Top-level regions have no category: give a parent, or leave category_id out')
   }
   if (!Array.isArray(regions) || regions.length === 0) {
     throw new RegionImportError(400, 'At least one region is required')

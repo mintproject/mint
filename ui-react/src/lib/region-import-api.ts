@@ -10,7 +10,7 @@ interface ImportedRegion {
 /**
  * Regions go under an existing parent (`parent_region_id`), under a parent this import makes
  * (`new_parent`, e.g. the merged outline of the regions), or, with neither, become top-level
- * regions. `category_id` is required under a parent and refused without one.
+ * regions. `category_id` is required under a parent; top-level regions take one to stay grouped.
  */
 export interface RegionImportRequest {
   parent_region_id?: string;

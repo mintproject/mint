@@ -37033,7 +37033,7 @@ export type ListRegionCategoriesQueryResult = Apollo.QueryResult<ListRegionCateg
 export const ListRegionsByCategoryDocument = gql`
     query ListRegionsByCategory($categoryId: String!) {
   region(
-    where: {category_id: {_eq: $categoryId}, parent_region_id: {_is_null: false}}
+    where: {category_id: {_eq: $categoryId}}
     order_by: {name: asc}
   ) {
     ...RegionFields

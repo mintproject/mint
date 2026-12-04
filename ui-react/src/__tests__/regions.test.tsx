@@ -445,18 +445,19 @@ describe('RegionsEditor add regions dialog', () => {
     ]);
   });
 
-  it('with no parent, can make each shape a top-level region, with no category', async () => {
+  it('with no parent, can make each shape a top-level region, grouped by its category', async () => {
     vi.mocked(importRegions).mockClear();
     const user = await openDialog(<RegionsEditor />);
     await user.selectOptions(screen.getByLabelText('Parent region'), '__none__');
     await loadCounties(user);
     await user.click(screen.getByTestId('no-parent-each'));
-    expect(screen.queryByLabelText('Category')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Category')).toHaveValue('administrative');
     await user.click(screen.getByRole('button', { name: /add 2 regions$/i }));
 
     await waitFor(() => expect(importRegions).toHaveBeenCalledTimes(1));
     const payload = vi.mocked(importRegions).mock.calls[0]![0];
     expect(payload).toEqual({
+      category_id: 'administrative',
       regions: [
         expect.objectContaining({ id: '08001', name: 'West' }),
         expect.objectContaining({ id: '08002', name: 'East' }),

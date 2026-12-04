@@ -6,7 +6,18 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 
 import { parseGeometry } from '@/pages/regions/regionUtils';
-import { LIST_REGISTERED_BOUNDARY_REGIONS } from '@/graphql/queries/regions';
+import {
+  LIST_BOUNDARY_SET_REGIONS,
+  LIST_BOUNDARY_SETS,
+  boundarySetCounts,
+  boundarySetCountsQuery,
+  boundarySetKey,
+  boundarySetUri,
+  boundarySetsFrom,
+  parseRegionUri,
+  regionWhere,
+  type BoundarySetRow,
+} from '@/lib/boundary-sets';
 import { fetchSpatialLayers, spatialLayersAvailable } from '@/lib/spatial-layers';
 import {
   boundaryGroups,
@@ -85,17 +96,42 @@ type RegisteredBoundaryRegion = {
   geometries: Array<{ geometry: unknown }>;
 };
 
-type RegisteredBoundaryRegionsData = {
+type BoundarySetRegionsData = {
   region: RegisteredBoundaryRegion[];
 };
 
-// The Problem Framing map uses hydrology boundaries. Include its registered
-// child categories (for example Ground water Availability Models) without
-// pulling the much larger administrative level datasets into every map.
-const REGISTERED_BOUNDARY_CATEGORY_IDS = ['hydrology'];
+type BoundarySetCountsData = Record<string, { aggregate?: { count?: number | null } | null }>;
+
+/** The set the map opens on when nothing is saved: Texas hydrology, the SUBSIDE default. */
+const DEFAULT_SET_KEY = boundarySetKey('texas', 'hydrology');
 
 /** Sentinel for the category select's "All categories" entry. */
 const ALL_CATEGORIES = '__all__';
+
+/** A registered region as a map feature, keyed by the source's own id. */
+function regionFeatures(regions: RegisteredBoundaryRegion[]): GeoJSON.Feature[] {
+  return regions.flatMap((region) =>
+    region.geometries.flatMap(({ geometry }) => {
+      const parsed = parseGeometry(geometry as string | GeoJSON.Geometry | null | undefined);
+      return parsed
+        ? [
+            {
+              type: 'Feature',
+              properties: {
+                // Imported regions use a parent-prefixed database ID; the suffix preserves
+                // the source's stable filter value (for example GMAnum=12) for ETL arguments.
+                region_id: region.id.split('__').pop() ?? region.id,
+                region_name: region.name,
+                category_id: region.category_id,
+                category_name: region.region_category?.name ?? region.category_id,
+              },
+              geometry: parsed,
+            } as GeoJSON.Feature,
+          ]
+        : [];
+    }),
+  );
+}
 
 /** Cartographic preview of the spatial scope carried by the problem statement. */
 export function SpatialScopeMap({
@@ -112,53 +148,73 @@ export function SpatialScopeMap({
 }: SpatialScopeMapProps) {
   const layersAvailable = spatialLayersAvailable();
   const [catalogLayers, setCatalogLayers] = useState<SpatialLayerCatalogEntry[]>([]);
-  const [selectedLayerId, setSelectedLayerId] = useState('');
-  const [layerFeatures, setLayerFeatures] = useState<GeoJSON.Feature[]>([]);
+  const [chosenLayerId, setChosenLayerId] = useState('');
+  const [fetchedFeatures, setFetchedFeatures] = useState<GeoJSON.Feature[]>([]);
   const [selectedFeatureValue, setSelectedFeatureValue] = useState('');
   const [categoryChoice, setCategoryChoice] = useState('');
-  const [layerLoading, setLayerLoading] = useState(false);
+  const [fetchLoading, setFetchLoading] = useState(false);
   const [layerError, setLayerError] = useState<string | null>(null);
 
-  const { data: registeredBoundaryData } = useQuery<RegisteredBoundaryRegionsData>(
-    LIST_REGISTERED_BOUNDARY_REGIONS,
-    { variables: { categoryIds: REGISTERED_BOUNDARY_CATEGORY_IDS } },
+  // Every registered boundary set, without shapes. Shapes load for the chosen set only.
+  const { data: setData } = useQuery<{ region: BoundarySetRow[] }>(LIST_BOUNDARY_SETS);
+  const boundarySets = useMemo(() => boundarySetsFrom(setData?.region ?? []), [setData]);
+  const countsRequest = useMemo(
+    () => (boundarySets.length > 0 ? boundarySetCountsQuery(boundarySets) : null),
+    [boundarySets],
   );
-  const registeredRegions = useMemo(
-    () => registeredBoundaryData?.region ?? [],
-    [registeredBoundaryData],
+  const { data: countData } = useQuery<BoundarySetCountsData>(
+    countsRequest?.query ?? LIST_BOUNDARY_SETS,
+    { variables: countsRequest?.variables, skip: !countsRequest },
   );
-  const registeredLayers = useMemo<SpatialLayerCatalogEntry[]>(() => {
-    const regionsByCategory = new Map<string, RegisteredBoundaryRegion[]>();
-    for (const region of registeredRegions) {
-      const categoryId = region.category_id?.trim();
-      if (!categoryId) continue;
-      const regions = regionsByCategory.get(categoryId) ?? [];
-      regions.push(region);
-      regionsByCategory.set(categoryId, regions);
-    }
+  const counts = useMemo(
+    () => boundarySetCounts(boundarySets, countData),
+    [boundarySets, countData],
+  );
 
-    return [...regionsByCategory.entries()]
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([categoryId, regions]) => {
-        const categoryName = regions.find((region) => region.region_category?.name)?.region_category
-          ?.name;
-        return {
-          id: `mint_registered_${categoryId}`,
-          label:
-            categoryId === 'hydrology'
-              ? 'MINT registered boundaries'
-              : (categoryName ?? categoryId),
-          uri: `mint://regions/${categoryId}`,
-          source_type: 'mint-regions',
-          geometry_type: 'polygon',
-          default_filter_field: 'region_id',
-          crs: 'EPSG:4326',
-          format: 'geojson',
-          tags: ['mint', 'registered', 'boundary'],
-          registered_category_id: categoryId,
-        };
-      });
-  }, [registeredRegions]);
+  const registeredLayers = useMemo<SpatialLayerCatalogEntry[]>(() => {
+    const regionLayer = (
+      id: string,
+      layerLabel: string,
+      uri: string,
+      categoryId: string | null,
+    ): SpatialLayerCatalogEntry => ({
+      id,
+      label: layerLabel,
+      uri,
+      source_type: 'mint-regions',
+      geometry_type: 'polygon',
+      default_filter_field: 'region_id',
+      crs: 'EPSG:4326',
+      format: 'geojson',
+      tags: ['mint', 'registered', 'boundary'],
+      ...(categoryId ? { registered_category_id: categoryId } : {}),
+    });
+    const setLayers = boundarySets.map((set) => {
+      const count = counts[set.key];
+      return regionLayer(
+        `mint_set_${set.key}`,
+        count === undefined ? set.label : `${set.label} (${count.toLocaleString()})`,
+        boundarySetUri(set),
+        set.categoryId,
+      );
+    });
+    // A selection saved under the older one-category address keeps its layer.
+    const saved = parseRegionUri(sourceUri);
+    const older =
+      saved?.kind === 'category'
+        ? [
+            regionLayer(
+              `mint_registered_${saved.categoryId}`,
+              saved.categoryId === 'hydrology'
+                ? 'MINT registered boundaries'
+                : `Registered ${saved.categoryId} boundaries`,
+              `mint://regions/${saved.categoryId}`,
+              saved.categoryId,
+            ),
+          ]
+        : [];
+    return [...older, ...setLayers];
+  }, [boundarySets, counts, sourceUri]);
   const layers = useMemo(
     () => [...registeredLayers, ...catalogLayers],
     [catalogLayers, registeredLayers],
@@ -169,24 +225,7 @@ export function SpatialScopeMap({
     const controller = new AbortController();
     void fetchSpatialLayers<SpatialLayerCatalogEntry>(controller.signal)
       .then((nextLayers) => {
-        if (controller.signal.aborted) return;
-        setCatalogLayers(nextLayers);
-        setSelectedLayerId((current) => {
-          const availableLayers = [...registeredLayers, ...nextLayers];
-          const sourceMatch = sourceUri?.trim()
-            ? availableLayers.find(
-                (layer) => layer.uri === sourceUri.trim() || layer.source_uri === sourceUri.trim(),
-              )
-            : undefined;
-          if (sourceMatch) return sourceMatch.id;
-          if (current && availableLayers.some((layer) => layer.id === current)) return current;
-          return (
-            registeredLayers[0]?.id ??
-            nextLayers.find((layer) => layer.tags?.includes('gma'))?.id ??
-            nextLayers[0]?.id ??
-            ''
-          );
-        });
+        if (!controller.signal.aborted) setCatalogLayers(nextLayers);
       })
       .catch((reason: unknown) => {
         if ((reason as { name?: string })?.name !== 'AbortError') {
@@ -194,13 +233,55 @@ export function SpatialScopeMap({
         }
       });
     return () => controller.abort();
-  }, [layersAvailable, registeredLayers, sourceUri]);
+  }, [layersAvailable]);
 
+  // The layer shown: the user's choice, else the saved selection's, else the default.
+  const savedSource = sourceUri?.trim();
+  const sourceMatch = savedSource
+    ? layers.find((layer) => layer.uri === savedSource || layer.source_uri === savedSource)
+    : undefined;
+  const defaultLayer =
+    layers.find((layer) => layer.id === `mint_set_${DEFAULT_SET_KEY}`) ??
+    layers.find(
+      (layer) =>
+        layer.source_type === 'mint-regions' && layer.registered_category_id === 'hydrology',
+    ) ??
+    registeredLayers[0] ??
+    catalogLayers.find((layer) => layer.tags?.includes('gma')) ??
+    catalogLayers[0];
+  const selectedLayerId =
+    (chosenLayerId && layers.some((layer) => layer.id === chosenLayerId)
+      ? chosenLayerId
+      : undefined) ??
+    sourceMatch?.id ??
+    defaultLayer?.id ??
+    '';
   const selectedLayer = layers.find((layer) => layer.id === selectedLayerId);
 
   const activeFilterField = filterField?.trim() || selectedLayer?.default_filter_field;
 
   const isRegionLayer = selectedLayer?.source_type === 'mint-regions';
+  const regionAddress = isRegionLayer ? parseRegionUri(selectedLayer?.uri) : null;
+  const { data: setRegionsData, loading: regionsLoading } = useQuery<BoundarySetRegionsData>(
+    LIST_BOUNDARY_SET_REGIONS,
+    {
+      variables: { where: regionAddress ? regionWhere(regionAddress) : {} },
+      skip: !regionAddress,
+    },
+  );
+  const layerFeatures = useMemo(
+    () =>
+      isRegionLayer
+        ? regionAddress
+          ? regionFeatures(setRegionsData?.region ?? [])
+          : []
+        : fetchedFeatures,
+    // regionAddress is derived from selectedLayer.uri, already a dependency.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isRegionLayer, selectedLayer?.uri, setRegionsData, fetchedFeatures],
+  );
+  const layerLoading = isRegionLayer ? regionsLoading : fetchLoading;
+
   const allOptions = useMemo<BoundaryOption[]>(() => {
     if (!activeFilterField) return [];
     return isRegionLayer
@@ -208,8 +289,8 @@ export function SpatialScopeMap({
       : buildLayerOptions(layerFeatures, activeFilterField, selectedLayer);
   }, [activeFilterField, isRegionLayer, layerFeatures, selectedLayer]);
 
-  // Registered regions span several categories. Show one at a time, starting
-  // with the saved selection's category, so the map is not a pile of overlaps.
+  // A layer can span several categories. Show one at a time, starting with the saved
+  // selection's category, so the map is not a pile of overlaps.
   const categories = useMemo(() => boundaryGroups(allOptions), [allOptions]);
   const savedOption = findBoundaryOption(
     allOptions,
@@ -244,59 +325,32 @@ export function SpatialScopeMap({
     );
   }, [allOptions, filterValue]);
 
+  const sourceIsCatalogLayer = layers.some(
+    (layer) => layer.uri === savedSource || layer.source_uri === savedSource,
+  );
+  const fetchUri =
+    !selectedLayer || isRegionLayer
+      ? null
+      : savedSource && !sourceIsCatalogLayer
+        ? savedSource
+        : selectedLayer.uri;
+
   useEffect(() => {
-    if (!selectedLayer) {
-      setLayerFeatures([]);
+    if (!fetchUri) {
+      setFetchedFeatures([]);
+      setFetchLoading(false);
+      if (isRegionLayer) setLayerError(null);
       return;
     }
-    if (selectedLayer.source_type === 'mint-regions') {
-      const categoryId = selectedLayer.registered_category_id;
-      setLayerFeatures(
-        registeredRegions
-          .filter((region) => !categoryId || region.category_id === categoryId)
-          .flatMap((region) =>
-            region.geometries.flatMap(({ geometry }) => {
-              const parsed = parseGeometry(
-                geometry as string | GeoJSON.Geometry | null | undefined,
-              );
-              return parsed
-                ? [
-                    {
-                      type: 'Feature',
-                      properties: {
-                        // Imported regions use a parent-prefixed database ID;
-                        // the suffix preserves the source's stable filter value
-                        // (for example GMAnum=12) for ETL arguments.
-                        region_id: region.id.split('__').pop() ?? region.id,
-                        region_name: region.name,
-                        category_id: region.category_id,
-                        category_name: region.region_category?.name ?? region.category_id,
-                      },
-                      geometry: parsed,
-                    } as GeoJSON.Feature,
-                  ]
-                : [];
-            }),
-          ),
-      );
-      setLayerLoading(false);
-      setLayerError(null);
-      return;
-    }
-    const sourceIsCatalogLayer = layers.some(
-      (layer) => layer.uri === sourceUri?.trim() || layer.source_uri === sourceUri?.trim(),
-    );
-    const activeUri =
-      sourceUri?.trim() && !sourceIsCatalogLayer ? sourceUri.trim() : selectedLayer.uri;
-    const queryUrl = spatialLayerQueryUrl(activeUri);
+    const queryUrl = spatialLayerQueryUrl(fetchUri);
     if (!queryUrl) {
-      setLayerFeatures([]);
+      setFetchedFeatures([]);
       setLayerError('The selected spatial layer does not expose a GeoJSON query endpoint.');
       return;
     }
     const controller = new AbortController();
-    setLayerFeatures([]);
-    setLayerLoading(true);
+    setFetchedFeatures([]);
+    setFetchLoading(true);
     setLayerError(null);
     void fetch(queryUrl, { signal: controller.signal })
       .then(async (response) => {
@@ -304,19 +358,19 @@ export function SpatialScopeMap({
         return (await response.json()) as GeoJSON.FeatureCollection;
       })
       .then((payload) => {
-        if (!controller.signal.aborted) setLayerFeatures(payload.features ?? []);
+        if (!controller.signal.aborted) setFetchedFeatures(payload.features ?? []);
       })
       .catch((reason: unknown) => {
         if ((reason as { name?: string })?.name !== 'AbortError') {
-          setLayerFeatures([]);
+          setFetchedFeatures([]);
           setLayerError(reason instanceof Error ? reason.message : String(reason));
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLayerLoading(false);
+        if (!controller.signal.aborted) setFetchLoading(false);
       });
     return () => controller.abort();
-  }, [layers, registeredRegions, selectedLayer, sourceUri]);
+  }, [fetchUri, isRegionLayer]);
 
   const selectedScopeFeatures = useMemo<GeoJSON.Feature[]>(() => {
     return geometries.flatMap((value) => {
@@ -406,7 +460,7 @@ export function SpatialScopeMap({
               disabled={disabled}
               onChange={(event) => {
                 const nextId = event.target.value;
-                setSelectedLayerId(nextId);
+                setChosenLayerId(nextId);
                 setSelectedFeatureValue('');
                 setCategoryChoice('');
                 const nextLayer = layers.find((layer) => layer.id === nextId);
