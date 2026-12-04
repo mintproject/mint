@@ -1583,6 +1583,7 @@ export function MintRuns({
             ensembleManagerApi={ensembleManagerApi}
             threadId={threadId}
             runId={graphRunId}
+            currentModelIds={graphModelIds}
             canEdit={canWrite}
             username={currentUsername}
             names={Object.fromEntries(
