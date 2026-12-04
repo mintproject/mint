@@ -63,6 +63,7 @@ import { ExecutionFilesDialog } from './ExecutionFilesDialog';
 import { FlowRunPanel } from './FlowRunPanel';
 import { findGraphRun } from '@/lib/thread-graph';
 import { ThreadGraphRunPanel } from './ThreadGraphRunPanel';
+import { runMapModelFromThreadModel } from '@/lib/run-map';
 import { PublishOutputsControl } from './PublishOutputsControl';
 import { RestartRun, type RestartOptions } from './RestartRun';
 import {
@@ -70,16 +71,12 @@ import {
   type PublishRequest,
   type PublishSelection,
 } from '@/lib/publish-outputs';
+import { formatDateTime, serverTimeMs } from '@/lib/datetime';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function toDateTimeString(ts: string | null | undefined): string {
-  if (!ts) return '—';
-  try {
-    return new Date(ts).toLocaleString();
-  } catch {
-    return ts;
-  }
+  return formatDateTime(ts);
 }
 
 function getResourceUrl(res: {
@@ -713,7 +710,7 @@ function runHealth(run: UnifiedRunSnapshot): {
 
 function elapsedSince(iso: string | null | undefined, now = Date.now()): string | null {
   if (!iso) return null;
-  const started = Date.parse(iso);
+  const started = serverTimeMs(iso);
   if (Number.isNaN(started)) return null;
   const minutes = Math.max(0, Math.floor((now - started) / 60000));
   if (minutes < 60) return `${minutes} min`;
@@ -1361,6 +1358,12 @@ export function MintRuns({
   const modelIds = Object.keys(threadData.execution_summary ?? {});
   // A run of the thread's model graph is one run of several models.
   const graphRunId = findGraphRun(unifiedRuns)?.run_id;
+  // A model in the graph run is followed on the run's map, not on a card of its own: its card
+  // would show the whole run's steps under its name, beside a status of an older run.
+  const cardModelIds =
+    graphRunId && mode !== 'submit'
+      ? modelIds.filter((mid) => !graphModelIds.includes(mid))
+      : modelIds;
 
   // Determine if params are done: every model has at least one ensemble binding
   const paramsDone =
@@ -1589,12 +1592,13 @@ export function MintRuns({
             names={Object.fromEntries(
               Object.entries(threadData.models).map(([id, model]) => [id, model.name ?? id]),
             )}
+            models={Object.values(threadData.models).map(runMapModelFromThreadModel)}
           />
         </div>
       )}
 
       <ul className="space-y-3">
-        {modelIds.map((mid) => {
+        {cardModelIds.map((mid) => {
           const summary = threadData.execution_summary[mid]!;
           const model = threadData.models[mid];
           if (!model) return null;

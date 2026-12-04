@@ -19,6 +19,8 @@ import {
   ThreadExecutionData,
 } from '@/graphql/generated/execution';
 import { CollapsibleCard } from '@/components/common/CollapsibleCard';
+import { StatusBadge } from '@/components/ui/status-badge';
+import { findGraphRun } from '@/lib/thread-graph';
 import { RunAnswerCard } from '@/components/modeling/runs/RunAnswerCard';
 import { RunFailureNotice } from '@/components/modeling/runs/RunFailureNotice';
 import { SameForEveryRun } from '@/components/modeling/runs/SameForEveryRun';
@@ -156,6 +158,11 @@ interface MintResultsProps {
   onRestartRuns?: (modelId: string, options: RestartOptions) => Promise<void>;
   /** Models whose restart is in flight, in either step. */
   restartingModels?: Record<string, boolean>;
+  /**
+   * The models on the thread's Run map. While a graph run exists, their state is on the run's
+   * map above: here they show only what they made, with no status or restart of their own.
+   */
+  graphModelIds?: string[];
 }
 
 // ─── Component ────────────────────────────────────────────────────────────────
@@ -177,8 +184,10 @@ export function MintResults({
   onRestartRuns,
   restartingModels,
   unifiedRuns,
+  graphModelIds = [],
 }: MintResultsProps) {
   const modelIds = Object.keys(threadData.execution_summary ?? {});
+  const graphRunId = findGraphRun(unifiedRuns)?.run_id;
 
   // One submitted model is enough to browse: the others show as not run yet.
   const paramsDone =
@@ -344,6 +353,7 @@ export function MintResults({
             );
           }
 
+          const inGraphRun = Boolean(graphRunId) && graphModelIds.includes(mid);
           const status = aggregateRunStatus({
             totalRuns: summary.total_runs,
             submittedRuns,
@@ -397,9 +407,15 @@ export function MintResults({
                 onOpenChange={(next) => setCardOpen((current) => ({ ...current, [mid]: next }))}
                 title={model.name}
                 summary={
-                  <span className={`rounded px-2 py-0.5 ${statusPillClasses(status)}`}>
-                    {displayStatusLabel(status)}
-                  </span>
+                  inGraphRun ? (
+                    <StatusBadge tone="info" data-testid={`result-in-graph-${mid}`}>
+                      In the graph run
+                    </StatusBadge>
+                  ) : (
+                    <span className={`rounded px-2 py-0.5 ${statusPillClasses(status)}`}>
+                      {displayStatusLabel(status)}
+                    </span>
+                  )
                 }
               >
                 <div className="flex flex-wrap items-center gap-2">
@@ -503,7 +519,15 @@ export function MintResults({
                 )}
 
                 {/* A run that has not finished says where it is, and what to do. */}
-                {status === 'paused' && (
+                {inGraphRun && (
+                  <p
+                    className="text-xs text-muted-foreground"
+                    data-testid={`result-graph-note-${mid}`}
+                  >
+                    Its state is on the run map above. Its files appear here when it finishes.
+                  </p>
+                )}
+                {!inGraphRun && status === 'paused' && (
                   <div
                     className="flex flex-wrap items-center gap-2 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950"
                     data-testid={`result-paused-${mid}`}
@@ -521,17 +545,18 @@ export function MintResults({
                     )}
                   </div>
                 )}
-                {(status === 'running' || status === 'completing' || status === 'waiting') && (
-                  <p
-                    className="flex items-center gap-2 text-xs text-gray-700"
-                    data-testid={`result-running-${mid}`}
-                  >
-                    <span className="h-3 w-3 animate-spin rounded-full border-2 border-blue-600 border-t-transparent" />
-                    {status === 'waiting' ? 'Waiting to start' : 'Running'}
-                    {!isSingleRun && ` — ${finishedRuns} of ${summary.total_runs} finished`}
-                  </p>
-                )}
-                {(status === 'failed' || status === 'cancelled') && (
+                {!inGraphRun &&
+                  (status === 'running' || status === 'completing' || status === 'waiting') && (
+                    <p
+                      className="flex items-center gap-2 text-xs text-gray-700"
+                      data-testid={`result-running-${mid}`}
+                    >
+                      <span className="h-3 w-3 animate-spin rounded-full border-2 border-blue-600 border-t-transparent" />
+                      {status === 'waiting' ? 'Waiting to start' : 'Running'}
+                      {!isSingleRun && ` — ${finishedRuns} of ${summary.total_runs} finished`}
+                    </p>
+                  )}
+                {!inGraphRun && (status === 'failed' || status === 'cancelled') && (
                   <RunFailureNotice
                     run={run}
                     cancelled={status === 'cancelled'}

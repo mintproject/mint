@@ -3,6 +3,7 @@
  * compare. Pure functions shared by the Runs and Results steps.
  */
 import type { Execution } from '@/graphql/generated/execution';
+import { serverTimeMs } from '@/lib/datetime';
 
 /** The longest a model job may run unless the person chose another time. */
 export const DEFAULT_MAX_MINUTES = 60;
@@ -79,7 +80,7 @@ export function runDuration(
   end: string | null | undefined,
 ): string | null {
   if (!start || !end) return null;
-  const ms = Date.parse(end) - Date.parse(start);
+  const ms = serverTimeMs(end) - serverTimeMs(start);
   if (!Number.isFinite(ms) || ms < 0) return null;
   const seconds = Math.round(ms / 1000);
   if (seconds < 60) return `${seconds} s`;

@@ -29,6 +29,7 @@ import { createContext, useContext, type KeyboardEvent, type ReactNode } from 'r
 import '@xyflow/react/dist/style.css';
 
 import { FlowBadge } from '@/components/common/FlowBadge';
+import { StatusBadge, type StatusTone } from '@/components/ui/status-badge';
 import { displayVariable } from '@/lib/model-map';
 import {
   ONE_OUTPUT_REASON,
@@ -53,6 +54,35 @@ export interface PendingOutput {
   output: number;
 }
 
+/** How one node of a graph run is doing, for the map drawn in Monitor. */
+export interface RunMapNodeRun {
+  state: 'waiting' | 'running' | 'completed' | 'failed' | 'cancelled' | 'skipped' | 'reused';
+  /** The state in words: "Running", "Failed". */
+  word: string;
+  /** A short second line: "1 of 2 steps". */
+  detail?: string;
+}
+
+const RUN_TONE: Record<RunMapNodeRun['state'], StatusTone> = {
+  waiting: 'neutral',
+  running: 'running',
+  completed: 'success',
+  failed: 'error',
+  cancelled: 'error',
+  skipped: 'neutral',
+  reused: 'linked',
+};
+
+const RUN_BORDER: Record<RunMapNodeRun['state'], string> = {
+  waiting: 'border-gray-300 bg-white',
+  running: 'border-info/60 bg-info/5',
+  completed: 'border-success/60 bg-success/5',
+  failed: 'border-destructive/60 bg-destructive/5',
+  cancelled: 'border-destructive/60 bg-destructive/5',
+  skipped: 'border-gray-300 bg-white',
+  reused: 'border-success/60 bg-success/5',
+};
+
 /** The input or setting a pick lands on. */
 export type TargetPick = { input: string } | { setting: string };
 
@@ -69,6 +99,11 @@ interface RunMapActions {
   onAcceptSuggestion: (item: RunMapSuggestionView) => void;
   onSelect: (id: string) => void;
   selectedId: string | null;
+  /**
+   * Draw a run instead of the map to edit: each node's state by node id, and nothing to add,
+   * remove or link. A node with no entry has not been heard from yet.
+   */
+  monitor?: Record<string, RunMapNodeRun>;
 }
 
 const ActionsContext = createContext<RunMapActions | null>(null);
@@ -97,12 +132,18 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
   );
   const plainFeeding = node.model !== null && !node.isFlow && linkedOutputs.size > 0;
   const rowStyle = { height: RUN_MAP_ROW_HEIGHT };
+  const monitoring = actions.monitor !== undefined;
+  const run = actions.monitor?.[node.id];
 
   return (
     <div
       className={cn(
         'rounded border text-xs',
-        node.missing ? 'border-amber-300 bg-amber-50' : 'border-gray-300 bg-white',
+        node.missing
+          ? 'border-amber-300 bg-amber-50'
+          : run
+            ? RUN_BORDER[run.state]
+            : 'border-gray-300 bg-white',
         !node.inRun && 'border-dashed opacity-60',
         selected && 'ring-2 ring-blue-400',
       )}
@@ -142,7 +183,15 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
               {node.status}
             </span>
           )}
-          {!node.inRun && (
+          {run && (
+            <>
+              <StatusBadge tone={RUN_TONE[run.state]} data-testid={`run-map-run-${node.id}`}>
+                {run.word}
+              </StatusBadge>
+              {run.detail && <span className="text-xs text-muted-foreground">{run.detail}</span>}
+            </>
+          )}
+          {!monitoring && !node.inRun && (
             <button
               type="button"
               className="rounded border border-blue-300 bg-white px-1.5 py-0.5 text-xs text-blue-800 disabled:cursor-not-allowed disabled:opacity-50"
@@ -155,7 +204,7 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
               Add to run
             </button>
           )}
-          {node.inRun && (
+          {!monitoring && node.inRun && (
             <button
               type="button"
               className="rounded border border-gray-300 bg-white px-1.5 py-0.5 text-xs text-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
@@ -387,16 +436,18 @@ function RunMapEdge({
             <span className="truncate" title={data.label}>
               {data.label}
             </span>
-            <button
-              type="button"
-              className="rounded border border-gray-300 px-1 text-xs disabled:opacity-50"
-              disabled={actions.locked}
-              aria-label={`Remove link ${data.label} from ${data.fromName} to ${data.toName}`}
-              onClick={() => data.link && actions.onRemoveLink(data.link)}
-              data-testid={`run-map-remove-link-${data.link.index}`}
-            >
-              Remove
-            </button>
+            {!actions.monitor && (
+              <button
+                type="button"
+                className="rounded border border-gray-300 px-1 text-xs disabled:opacity-50"
+                disabled={actions.locked}
+                aria-label={`Remove link ${data.label} from ${data.fromName} to ${data.toName}`}
+                onClick={() => data.link && actions.onRemoveLink(data.link)}
+                data-testid={`run-map-remove-link-${data.link.index}`}
+              >
+                Remove
+              </button>
+            )}
           </>,
         )}
       {variant === 'suggestion' &&
@@ -682,5 +733,44 @@ export function RunMap(
         </ReactFlow>
       </div>
     </ActionsContext.Provider>
+  );
+}
+
+const ignore = () => {};
+
+/**
+ * The Run map of a run, as Monitor shows it: the same boxes, ports and links as the map the
+ * user built, each box with how its model is doing. Choosing a box reports its id.
+ */
+export function RunMapMonitor({
+  view,
+  runs,
+  selectedId,
+  onSelect,
+  outcomeLabel,
+}: {
+  view: RunMapView;
+  runs: Record<string, RunMapNodeRun>;
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+  outcomeLabel?: string | null;
+}) {
+  return (
+    <RunMap
+      view={view}
+      pending={null}
+      locked
+      monitor={runs}
+      onPickOutput={ignore}
+      onPickTarget={ignore}
+      onAdd={ignore}
+      onRemoveNode={ignore}
+      onRemoveLink={ignore}
+      onAcceptSuggestion={ignore}
+      onSelect={onSelect}
+      selectedId={selectedId}
+      outcomeLabel={outcomeLabel}
+      onCancel={ignore}
+    />
   );
 }

@@ -21,6 +21,7 @@ vi.mock('@/lib/ckan-upload', async (importOriginal) => ({
 }));
 
 import { ThreadGraphRunPanel } from '../ThreadGraphRunPanel';
+import { formatDateTime } from '@/lib/datetime';
 
 const EM = 'http://em.test/v1';
 const GRAPH_URL = `${EM}/threads/t1/graph`;
@@ -377,7 +378,10 @@ describe('ThreadGraphRunPanel: reuse, refused edit and edited outputs', () => {
     });
     render(<ThreadGraphRunPanel ensembleManagerApi={EM} threadId="t1" runId="ue_1" />);
     const note = await screen.findByTestId('graph-run-edited-draft-0');
-    expect(note).toHaveTextContent('recorded by alice on 2026-12-03 10:00 UTC; run by bob');
+    // Shown in the user's own time zone.
+    expect(note).toHaveTextContent(
+      `recorded by alice on ${formatDateTime('2026-12-03T10:00Z')}; run by bob`,
+    );
     expect(note).toHaveTextContent('ds-1');
     expect(note).toHaveTextContent('abcdef012345');
     const same = screen.getByTestId('graph-run-edited-draft-1');
