@@ -65,6 +65,7 @@ function renderStep(overrides: Partial<Parameters<typeof ReviewRunStep>[0]> = {}
       hasGraphRun={false}
       onEdit={vi.fn()}
       onGraphRunStarted={vi.fn()}
+      onFollowRun={vi.fn()}
       perModelControls={<div data-testid="per-model-controls" />}
       {...overrides}
     />,
@@ -124,6 +125,16 @@ describe('ReviewRunStep', () => {
     expect(screen.getByText('1 input needs a dataset first.')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Add datasets' }));
     expect(onEdit).toHaveBeenCalledWith('datasets');
+  });
+
+  it('says a run is in progress, blocks Prepare run, and opens Monitor on it', async () => {
+    const onFollowRun = vi.fn();
+    const user = userEvent.setup();
+    renderStep({ activeGraphRunId: 'ue_busy', onFollowRun });
+    expect(await screen.findByTestId('review-run-in-progress')).toHaveTextContent('ue_busy');
+    expect(screen.getByTestId('prepare-run')).toBeDisabled();
+    await user.click(screen.getByTestId('review-open-monitor'));
+    expect(onFollowRun).toHaveBeenCalledWith('ue_busy');
   });
 
   it('sends each model on its own when the sub-task has no Run map', async () => {

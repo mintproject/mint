@@ -10,6 +10,7 @@
 import type { ReactNode } from 'react';
 
 import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
 import { StatusBadge } from '@/components/ui/status-badge';
 import type { ThreadExecutionData } from '@/graphql/generated/execution';
 import type { ThreadGraph, UnifiedRunSnapshot } from '@/lib/ensemble-manager';
@@ -108,8 +109,10 @@ export function ReviewRunStep({
   api,
   canRun,
   hasGraphRun,
+  activeGraphRunId,
   onEdit,
   onGraphRunStarted,
+  onFollowRun,
   onBack,
   perModelControls,
 }: {
@@ -124,8 +127,12 @@ export function ReviewRunStep({
   api: string;
   canRun: boolean;
   hasGraphRun: boolean;
+  /** A run of this Run map that has not finished, if one is known. */
+  activeGraphRunId?: string;
   onEdit: (step: WizardStepId) => void;
   onGraphRunStarted: (run: UnifiedRunSnapshot) => void;
+  /** Open Monitor & results on a run already in progress. */
+  onFollowRun: (runId: string) => void;
   onBack?: () => void;
   /** The per-model send controls, for a sub-task without a Run map. */
   perModelControls: ReactNode;
@@ -141,8 +148,9 @@ export function ReviewRunStep({
   const assignments = assignmentsFromBindings(threadData.model_ensembles, threadData.data);
   const names = Object.fromEntries(Object.entries(models).map(([id, m]) => [id, m.name ?? id]));
 
-  const blockedReason =
-    missingFromThread.length > 0
+  const blockedReason = activeGraphRunId
+    ? 'A run is still in progress. Wait for it to finish, or cancel it in Monitor & results.'
+    : missingFromThread.length > 0
       ? 'A model on the Run map is no longer on this sub-task. Fix the map first.'
       : gaps.length > 0
         ? `${gaps.length} input${gaps.length === 1 ? ' needs' : 's need'} a dataset first.`
@@ -288,6 +296,24 @@ export function ReviewRunStep({
         )}
 
         <Section title="Start" testId="review-start">
+          {hasGraph && activeGraphRunId && (
+            <Alert
+              variant="info"
+              title="A run is in progress"
+              className="mb-3"
+              data-testid="review-run-in-progress"
+            >
+              <p>Run {activeGraphRunId} has not finished yet.</p>
+              <Button
+                size="sm"
+                className="mt-2"
+                onClick={() => onFollowRun(activeGraphRunId)}
+                data-testid="review-open-monitor"
+              >
+                Watch it in Monitor &amp; results
+              </Button>
+            </Alert>
+          )}
           {!graphLoaded ? (
             <p className="text-sm text-muted-foreground">Reading the Run map…</p>
           ) : hasGraph && graph && api ? (
@@ -300,6 +326,7 @@ export function ReviewRunStep({
               hasGraphRun={hasGraphRun}
               blockedReason={blockedReason}
               onRunStarted={onGraphRunStarted}
+              onFollowRun={onFollowRun}
             />
           ) : (
             perModelControls

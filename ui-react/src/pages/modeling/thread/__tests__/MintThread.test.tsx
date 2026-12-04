@@ -14,6 +14,7 @@ import { mockAuthState } from '@/test/utils/auth-mocks';
 import type { MockedResponse } from '@apollo/client/testing';
 import { makeNetworkErrorMock } from '@/test/utils/apollo-mocks';
 import { MintThread } from '../../MintThread';
+import { saveUnifiedRunSnapshot } from '@/lib/unified-run-storage';
 import { LIST_TOP_REGIONS } from '@/graphql/queries/regions';
 import { GetThreadDocument, GetModelTreeWithRegionsDocument } from '@/graphql/generated/modeling';
 import { GetThreadExecutionDocument } from '@/graphql/generated/thread-execution';
@@ -622,6 +623,8 @@ describe('MintThread with a flow', () => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     delete (window as { __MINT_CONFIG__?: unknown }).__MINT_CONFIG__;
+    // Saved run snapshots must not leak into the next test.
+    localStorage.clear();
   });
 
   it('plans once and submits that plan straight away when the author set nothing', async () => {
@@ -871,6 +874,25 @@ describe('MintThread with a flow', () => {
     await waitFor(() => expect(calls.count).toBe(before + 1));
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(calls.count).toBe(before + 1);
+  });
+
+  it('restores a saved graph run after a reload and refreshes it', async () => {
+    saveUnifiedRunSnapshot('test-user-id-123', 'test-thread-id', 'graph', {
+      run_id: 'ue_graph',
+      status: 'running',
+    });
+    const fetchMock = stubEnsembleManager({ run: { run_id: 'ue_graph', status: 'running' } });
+    renderMintThread([
+      writable,
+      ...executionMocks(withFlow(executionReadyToSendMock), { count: 0 }),
+      regionsMock,
+      modelTreeMock,
+    ]);
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([url]) => String(url).endsWith('/plans/runs/ue_graph')),
+      ).toBe(true),
+    );
   });
 
   it('skips per-input plan discovery for a flow and keeps it for a model', async () => {

@@ -361,8 +361,9 @@ export function MintThread({
     }
     hydratedWorkflowIdentity.current = workflowIdentity;
 
+    // The graph run is kept under its own key, beside one per model.
     const restored = Object.fromEntries(
-      Object.keys(baseThreadExecutionData.models)
+      [...Object.keys(baseThreadExecutionData.models), GRAPH_RUN_KEY]
         .map((modelId) => [modelId, loadUnifiedRunSnapshot(workflowUserKey, threadId, modelId)])
         .filter((entry): entry is [string, UnifiedRunSnapshot] => entry[1] !== null),
     );
@@ -397,6 +398,26 @@ export function MintThread({
         });
     }
   }, [modelExecutions, rememberUnifiedRun, unifiedRuns]);
+
+  // Follow a graph run already in progress: load it, then open Monitor & results on it.
+  const followGraphRun = useCallback(
+    async (runId: string) => {
+      const ensembleManagerApi = window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? '';
+      try {
+        rememberUnifiedRun(GRAPH_RUN_KEY, await fetchUnifiedRun(ensembleManagerApi, runId));
+      } catch {
+        // Show it as running; the Monitor step's refresh fills in the rest.
+        if (findGraphRun(unifiedRuns)?.run_id !== runId) {
+          rememberUnifiedRun(GRAPH_RUN_KEY, { run_id: runId, status: 'running' });
+        }
+      }
+      setCurrentSection('runs');
+    },
+    [rememberUnifiedRun, unifiedRuns],
+  );
+  const graphRun = unifiedRuns[GRAPH_RUN_KEY];
+  const activeGraphRunId =
+    graphRun?.run_id && !isUnifiedRunTerminal(graphRun) ? graphRun.run_id : undefined;
 
   // Keep an open Runs step honest. Ensemble Manager reconciles a unified run
   // against Tapis with this user's token every time it is fetched, so while
@@ -1328,6 +1349,8 @@ export function MintThread({
             api={window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? ''}
             canRun={perm.write}
             hasGraphRun={Boolean(findGraphRun(unifiedRuns))}
+            activeGraphRunId={activeGraphRunId}
+            onFollowRun={(runId) => void followGraphRun(runId)}
             onEdit={setCurrentSection}
             onBack={goBack}
             onGraphRunStarted={(run) => {

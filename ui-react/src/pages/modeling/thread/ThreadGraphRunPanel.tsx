@@ -278,7 +278,7 @@ export function ThreadGraphRunPanel({
       )}
       {run && (
         <ul className="space-y-2">
-          {run.nodes.map((node) => {
+          {(run.nodes ?? []).map((node) => {
             const reused = node.status === 'reused';
             const state = reused ? 'reused' : flowStepState(node.status);
             const age = reusedAgeText(node.reused_from);
