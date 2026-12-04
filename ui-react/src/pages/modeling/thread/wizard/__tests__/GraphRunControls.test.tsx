@@ -84,7 +84,7 @@ describe('GraphRunControls', () => {
     expect(screen.getByText('1 input needs a dataset first.')).toBeInTheDocument();
   });
 
-  it('lists each node to accept without the prefix, then submits the accepted nodes and digest', async () => {
+  it('lists each node to accept without the prefix, asks once for all, then submits the accepted nodes and digest', async () => {
     servePlan(plan);
     const submitted = vi.fn();
     const started = vi.fn();
@@ -105,9 +105,10 @@ describe('GraphRunControls', () => {
     expect(screen.getByTestId('run-accept-2')).toHaveTextContent('tone');
     expect(screen.getByTestId('start-run')).toBeDisabled();
 
-    await user.click(screen.getByTestId('accept-settings-1'));
-    expect(screen.getByTestId('start-run')).toBeDisabled();
-    await user.click(screen.getByTestId('accept-settings-2'));
+    // One box covers both flows' settings; there is no box per flow.
+    expect(screen.getAllByRole('checkbox')).toHaveLength(1);
+    expect(screen.queryByTestId('accept-outside')).not.toBeInTheDocument();
+    await user.click(screen.getByTestId('accept-settings'));
     await user.click(screen.getByTestId('start-run'));
 
     await waitFor(() =>
@@ -150,9 +151,9 @@ describe('GraphRunControls', () => {
     expect(node).toHaveTextContent('edited copy of output 1 of node 1, recorded by alice');
     expect(screen.queryByTestId('run-accept-2')).not.toBeInTheDocument();
 
-    await user.click(screen.getByTestId('accept-outside-1'));
+    await user.click(screen.getByTestId('accept-outside'));
     expect(screen.getByTestId('start-run')).toBeDisabled();
-    await user.click(screen.getByTestId('accept-settings-1'));
+    await user.click(screen.getByTestId('accept-settings'));
     expect(screen.getByTestId('start-run')).toBeEnabled();
   });
 
@@ -180,7 +181,7 @@ describe('GraphRunControls', () => {
     renderControls();
     await user.click(await screen.findByTestId('prepare-run'));
     expect(await screen.findByTestId('run-accept-1')).toHaveTextContent('recorded by alice');
-    await user.click(screen.getByTestId('accept-settings-1'));
+    await user.click(screen.getByTestId('accept-settings'));
     await user.click(screen.getByTestId('start-run'));
     await waitFor(() =>
       expect(submitted).toHaveBeenCalledWith(expect.objectContaining({ accepted_nodes: ['1'] })),
@@ -257,11 +258,15 @@ describe('GraphRunControls', () => {
     );
   });
 
-  async function startWithSubmitError(status: number, body: JsonBodyType) {
+  async function startWithSubmitError(
+    status: number,
+    body: JsonBodyType,
+    overrides: Partial<Parameters<typeof GraphRunControls>[0]> = {},
+  ) {
     servePlan(barePlan);
     server.use(http.post(`${GRAPH_URL}/submit`, () => HttpResponse.json(body, { status })));
     const user = userEvent.setup();
-    renderControls();
+    renderControls(overrides);
     await user.click(await screen.findByTestId('prepare-run'));
     await user.click(await screen.findByTestId('start-run'));
     return user;
@@ -278,14 +283,17 @@ describe('GraphRunControls', () => {
     expect(screen.getByTestId('run-graph-again')).toBeInTheDocument();
   });
 
-  it('says the graph is already running', async () => {
-    await startWithSubmitError(409, {
-      code: 'GRAPH_ALREADY_RUNNING',
-      details: { run_id: 'ue_busy' },
-    });
+  it('says the graph is already running, and follows that run', async () => {
+    const follow = vi.fn();
+    await startWithSubmitError(
+      409,
+      { code: 'GRAPH_ALREADY_RUNNING', details: { run_id: 'ue_busy' } },
+      { onFollowRun: follow },
+    );
     expect(await screen.findByTestId('graph-run-problem')).toHaveTextContent(
       'Run ue_busy is still in progress',
     );
+    expect(follow).toHaveBeenCalledWith('ue_busy');
   });
 
   it.each(['GRAPH_DIGEST_MISMATCH', 'GRAPH_CHANGED_SINCE_PLAN'])(
@@ -298,7 +306,7 @@ describe('GraphRunControls', () => {
     },
   );
 
-  it('unticks the nodes the server says were not accepted', async () => {
+  it('asks again when the server did not take the acceptance', async () => {
     servePlan(plan);
     server.use(
       http.post(`${GRAPH_URL}/submit`, () =>
@@ -311,14 +319,12 @@ describe('GraphRunControls', () => {
     const user = userEvent.setup();
     renderControls();
     await user.click(await screen.findByTestId('prepare-run'));
-    await user.click(await screen.findByTestId('accept-settings-1'));
-    await user.click(screen.getByTestId('accept-settings-2'));
+    await user.click(await screen.findByTestId('accept-settings'));
     await user.click(screen.getByTestId('start-run'));
     expect(await screen.findByTestId('graph-run-problem')).toHaveTextContent(
       'Settings were not accepted',
     );
-    expect(screen.getByTestId('accept-settings-1')).toBeChecked();
-    expect(screen.getByTestId('accept-settings-2')).not.toBeChecked();
+    expect(screen.getByTestId('accept-settings')).not.toBeChecked();
     expect(screen.getByTestId('start-run')).toBeDisabled();
   });
 

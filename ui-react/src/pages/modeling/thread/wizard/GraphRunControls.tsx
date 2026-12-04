@@ -49,8 +49,6 @@ function asksOf(node: ThreadGraphPlanNode): NodeAsks {
   return { outside, settings };
 }
 
-type Ticks = Record<string, NodeAsks>;
-
 /** The plan is stale for any of these: plan again rather than retry. */
 const REPLAN_CODES = new Set([
   'GRAPH_DIGEST_MISMATCH',
@@ -69,6 +67,7 @@ export function GraphRunControls({
   hasGraphRun = false,
   blockedReason = null,
   onRunStarted,
+  onFollowRun,
 }: {
   threadId: string;
   api: string;
@@ -81,9 +80,12 @@ export function GraphRunControls({
   /** Why the run cannot be prepared yet (gaps, a missing model), or null. */
   blockedReason?: string | null;
   onRunStarted: (run: UnifiedRunSnapshot) => void;
+  /** Follow a run already in progress (the server refused with `GRAPH_ALREADY_RUNNING`). */
+  onFollowRun?: (runId: string) => void;
 }) {
   const [plan, setPlan] = useState<ThreadGraphPlan | null>(null);
-  const [ticks, setTicks] = useState<Ticks>({});
+  // One acceptance per kind covers every model in the run; each model's list stays above it.
+  const [ticks, setTicks] = useState<NodeAsks>({ outside: false, settings: false });
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<Problem | null>(null);
   const [runAgain, setRunAgain] = useState(false);
@@ -93,16 +95,16 @@ export function GraphRunControls({
   // A plan belongs to one saved graph: when the graph changes, prepare again.
   useEffect(() => {
     setPlan(null);
-    setTicks({});
+    setTicks({ outside: false, settings: false });
   }, [graph.updated_at]);
 
   const nameOf = (node: ThreadGraphPlanNode) => node.name ?? names[node.model_id] ?? node.key;
   const asking = (plan?.nodes ?? []).filter(hasSettings);
-  const allTicked = asking.every((node) => {
-    const asks = asksOf(node);
-    const ticked = ticks[node.key];
-    return (!asks.outside || ticked?.outside) && (!asks.settings || ticked?.settings);
-  });
+  const needs = {
+    outside: asking.some((node) => asksOf(node).outside),
+    settings: asking.some((node) => asksOf(node).settings),
+  };
+  const allTicked = (!needs.outside || ticks.outside) && (!needs.settings || ticks.settings);
   const modelKeys = graph.nodes.filter((node) => node.kind === 'model').map((node) => node.key);
   const canRunAgain = hasGraphRun || offerRunAgain;
 
@@ -112,10 +114,12 @@ export function GraphRunControls({
     try {
       const planned = await planThreadGraph(api, threadId);
       setPlan(planned);
-      setTicks({});
+      setTicks({ outside: false, settings: false });
     } catch (error) {
       setPlan(null);
-      setProblem(problemFor(error));
+      const next = problemFor(error);
+      setProblem(next);
+      if (next.runId && onFollowRun) onFollowRun(next.runId);
     } finally {
       setBusy(false);
     }
@@ -136,41 +140,35 @@ export function GraphRunControls({
       });
       setOfferRunAgain(true);
       setPlan(null);
-      setTicks({});
+      setTicks({ outside: false, settings: false });
       onRunStarted(run);
     } catch (error) {
       const next = problemFor(error);
       setProblem(next);
       if (next.nothingToRun) setOfferRunAgain(true);
-      if (error instanceof EnsembleManagerError && error.code === 'GRAPH_SETTINGS_NOT_ACCEPTED') {
-        // Untick what the server names (everything that asks, if it names nothing).
-        const named =
-          error.details && typeof error.details === 'object'
-            ? Object.keys((error.details as { nodes?: Record<string, unknown> }).nodes ?? {})
-            : [];
-        setTicks((current) =>
-          Object.fromEntries(
-            Object.entries(current).filter(([key]) => named.length > 0 && !named.includes(key)),
-          ),
-        );
+      if (next.runId && onFollowRun) {
+        onFollowRun(next.runId);
+      } else if (
+        error instanceof EnsembleManagerError &&
+        error.code === 'GRAPH_SETTINGS_NOT_ACCEPTED'
+      ) {
+        // The server did not take the acceptance: ask again.
+        setTicks({ outside: false, settings: false });
       } else if (
         error instanceof EnsembleManagerError &&
         error.code &&
         REPLAN_CODES.has(error.code)
       ) {
         setPlan(null);
-        setTicks({});
+        setTicks({ outside: false, settings: false });
       }
     } finally {
       setBusy(false);
     }
   }
 
-  function tick(key: string, which: keyof NodeAsks, value: boolean) {
-    setTicks((current) => ({
-      ...current,
-      [key]: { outside: false, settings: false, ...current[key], [which]: value },
-    }));
+  function tick(which: keyof NodeAsks, value: boolean) {
+    setTicks((current) => ({ ...current, [which]: value }));
   }
 
   return (
@@ -239,13 +237,6 @@ export function GraphRunControls({
                             </li>
                           ))}
                         </ul>
-                        <Checkbox
-                          label="I accept that this run sends data outside DYNAMO"
-                          checked={ticks[node.key]?.outside ?? false}
-                          onChange={(event) => tick(node.key, 'outside', event.target.checked)}
-                          disabled={busy}
-                          data-testid={`accept-outside-${node.key}`}
-                        />
                       </div>
                     )}
                     {asks.settings && (
@@ -263,19 +254,34 @@ export function GraphRunControls({
                             <li key={`link-${index}`}>{describeFlowLink(link)}</li>
                           ))}
                         </ul>
-                        <Checkbox
-                          label="I accept these settings, chosen by the flow's author, used with my account"
-                          checked={ticks[node.key]?.settings ?? false}
-                          onChange={(event) => tick(node.key, 'settings', event.target.checked)}
-                          disabled={busy}
-                          data-testid={`accept-settings-${node.key}`}
-                        />
                       </div>
                     )}
                   </div>
                 );
               })}
             </div>
+            {(needs.outside || needs.settings) && (
+              <div className="mt-3 space-y-2" data-testid="run-accept-all">
+                {needs.outside && (
+                  <Checkbox
+                    label="I accept that this run sends the data listed above outside DYNAMO"
+                    checked={ticks.outside}
+                    onChange={(event) => tick('outside', event.target.checked)}
+                    disabled={busy}
+                    data-testid="accept-outside"
+                  />
+                )}
+                {needs.settings && (
+                  <Checkbox
+                    label="I accept the settings listed above, chosen by each flow's author, used with my account"
+                    checked={ticks.settings}
+                    onChange={(event) => tick('settings', event.target.checked)}
+                    disabled={busy}
+                    data-testid="accept-settings"
+                  />
+                )}
+              </div>
+            )}
           </div>
 
           {modelKeys.length > 0 && (
@@ -328,7 +334,7 @@ export function GraphRunControls({
             </Button>
             {!allTicked && (
               <span className="text-sm text-muted-foreground">
-                Tick every box above to start the run.
+                Tick the boxes above to start the run.
               </span>
             )}
           </div>
