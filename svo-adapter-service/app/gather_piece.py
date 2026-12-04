@@ -44,7 +44,7 @@ def _in(name):
 
 
 def _die(code, message, **details):
-    print(json.dumps({"status": "error", "code": code, "message": message, **details}))
+    print(json.dumps({**details, "status": "error", "code": code, "message": message}))
     raise SystemExit(1)
 
 
@@ -305,10 +305,10 @@ except BaseException as _error:
 # A gather of a graph plan (``spec["outcome"]``) ends with exit 0 whatever happened and says how it
 # went in its output ``outcome``, so that the steps after it skip themselves instead of the engine
 # stopping the pipeline (see stored_source._OUTCOME_HEAD).
-_DIE = '''    print(json.dumps({"status": "error", "code": code, "message": message, **details}))
+_DIE = '''    print(json.dumps({**details, "status": "error", "code": code, "message": message}))
     raise SystemExit(1)
 '''
-_DIE_OUTCOME = '''    print(json.dumps({"status": "error", "code": code, "message": message, **details, "svo_flow_outputs": {}}))
+_DIE_OUTCOME = '''    print(json.dumps({**details, "status": "error", "code": code, "message": message, "svo_flow_outputs": {}}))
     _ctx.set_output("outcome", "error")
     raise SystemExit(0)
 '''

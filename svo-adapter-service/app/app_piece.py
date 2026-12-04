@@ -35,7 +35,7 @@ def _in(name):
 
 
 def _die(code, message, **details):
-    print(json.dumps({"status": "error", "code": code, "message": message, **details}))
+    print(json.dumps({**details, "status": "error", "code": code, "message": message}))
     raise SystemExit(1)
 
 
@@ -179,6 +179,22 @@ if not _uuid:
     _die("APP_PIECE_SUBMIT_FAILED", "Tapis returned no job id")
 print(json.dumps({"status": "submitted", "job_uuid": _uuid}))
 
+def _job_failure(uuid):
+    # Why Tapis ended the job, from its lastMessage: the lines that name an error, after the
+    # first (Tapis's own wrapper, e.g. "JOBS_WORKER_PROCESSING_ERROR ... SUBMIT_ERROR2"), or else
+    # its start. Best effort and never retried: the job's failure is the report either way.
+    try:
+        with _ur.urlopen(_ur.Request(_base + "/v3/jobs/%s" % _up.quote(uuid, safe=""),
+                                     headers={"X-Tapis-Token": _auth["token"], "Accept": "application/json"}),
+                         timeout=60) as response:
+            _text = str(((json.loads(response.read().decode()) or {}).get("result") or {}).get("lastMessage") or "")
+    except Exception:
+        return ""
+    _lines = [line.strip(" ->\t") for line in _text.splitlines() if line.strip(" ->\t")]
+    _errors = [line for line in _lines[1:] if "error" in line.lower()]
+    return (" ".join(_errors) if _errors else " ".join(_lines))[:400]
+
+
 _status_path = "/v3/jobs/%s/status" % _up.quote(_uuid, safe="")
 _last_ok = time.time()
 while True:
@@ -193,7 +209,9 @@ while True:
     if _status == "FINISHED":
         break
     if _status in ("FAILED", "CANCELLED"):
-        _die("APP_PIECE_JOB_FAILED", "the job ended with status %s" % _status, job_uuid=_uuid, status=_status)
+        _why = _job_failure(_uuid)
+        _die("APP_PIECE_JOB_FAILED", "the job ended with status %s%s" % (_status, ": " + _why if _why else ""),
+             job_uuid=_uuid, job_status=_status)
     time.sleep(_SPEC["poll_seconds"])
 
 _detail = (_read("/v3/jobs/%s" % _up.quote(_uuid, safe="")) or {}).get("result") or {}
@@ -255,10 +273,10 @@ print(json.dumps({"status": "ok", "job_uuid": _uuid, "svo_flow_outputs": _result
 # A step of a graph plan (``spec["outcome"]``) ends with exit 0 whatever happened and says how it
 # went in its output ``outcome``, so the tasks after it run, and skip themselves, instead of the
 # engine stopping the pipeline (see stored_source._OUTCOME_HEAD). Everything else is as above.
-_DIE = '''    print(json.dumps({"status": "error", "code": code, "message": message, **details}))
+_DIE = '''    print(json.dumps({**details, "status": "error", "code": code, "message": message}))
     raise SystemExit(1)
 '''
-_DIE_OUTCOME = '''    print(json.dumps({"status": "error", "code": code, "message": message, **details, "svo_flow_outputs": {}}))
+_DIE_OUTCOME = '''    print(json.dumps({**details, "status": "error", "code": code, "message": message, "svo_flow_outputs": {}}))
     _ctx.set_output("outcome", "error")
     raise SystemExit(0)
 '''

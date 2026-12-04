@@ -73,8 +73,9 @@ class _Tapis:
         return io.BytesIO(json.dumps(answer).encode())
 
 
-def run(monkeypatch, tapis, spec=SPEC, inputs=INPUTS):
-    outputs: dict[str, str] = {}
+def run(monkeypatch, tapis, spec=SPEC, inputs=INPUTS, outputs=None):
+    """Run the piece; ``outputs``, when given, collects what it sets even if it stops early."""
+    outputs = {} if outputs is None else outputs
     context = types.SimpleNamespace(get_input=lambda name: inputs.get(name),
                                     set_output=lambda name, value: outputs.__setitem__(name, value))
     runtime = types.ModuleType("owe_python_sdk.runtime")
@@ -122,7 +123,73 @@ def test_a_job_that_fails_fails_the_step_and_sets_no_output(monkeypatch, capsys,
     with pytest.raises(SystemExit):
         run(monkeypatch, _Tapis(statuses=("RUNNING", status)))
     report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
-    assert (report["code"], report["job_uuid"], report["status"]) == ("APP_PIECE_JOB_FAILED", "job-1", status)
+    # "status" is the step's ("error"), never the job's: the adapter reads it to fail the step.
+    assert (report["status"], report["code"], report["job_uuid"], report["job_status"]) == (
+        "error", "APP_PIECE_JOB_FAILED", "job-1", status)
+
+
+LAUNCH_FAILURE = (
+    "JOBS_WORKER_PROCESSING_ERROR An exception occurred on JobWorker wk2: JOBS_SUBMIT_ERROR2 "
+    "SingularityRunSlurmLauncher received exit code 1. Result:\n\n"
+    "--> Verifying access to desired queue (gpu-a100-small)...OK\n"
+    "--> Error: filesystem /work/06659/someone/ls6 is over 95% allocated. Job aborted\n"
+    "-->        Please, keep /work/06659/someone/ls6 under 90% of quota allocation\n")
+
+
+class _FailedJob(_Tapis):
+    """A job Tapis ended FAILED, with ``last_message`` as its reason."""
+
+    def __init__(self, last_message, **kwargs):
+        super().__init__(statuses=("RUNNING", "FAILED"), **kwargs)
+        self.last_message = last_message
+
+    def __call__(self, request, timeout=None):
+        if request.full_url == "https://tapis.example/v3/jobs/job-1":
+            self.calls.append(("GET", "/v3/jobs/job-1", None, dict(request.header_items())))
+            return io.BytesIO(json.dumps({"result": {"lastMessage": self.last_message}}).encode())
+        return super().__call__(request, timeout)
+
+
+def test_a_failed_job_says_why_tapis_ended_it(monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        run(monkeypatch, _FailedJob(LAUNCH_FAILURE))
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report["status"] == "error"
+    assert report["message"] == ("the job ended with status FAILED: Error: filesystem /work/06659/someone/ls6 "
+                                 "is over 95% allocated. Job aborted")
+
+
+def test_a_failed_job_whose_reason_cannot_be_read_still_fails_the_step(monkeypatch, capsys):
+    class _Unreadable(_FailedJob):
+        def __call__(self, request, timeout=None):
+            if request.full_url == "https://tapis.example/v3/jobs/job-1":
+                raise urllib.error.HTTPError(request.full_url, 500, "down", {}, io.BytesIO(b""))
+            return super().__call__(request, timeout)
+
+    with pytest.raises(SystemExit):
+        run(monkeypatch, _Unreadable(""))
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert (report["status"], report["message"]) == ("error", "the job ended with status FAILED")
+
+
+def test_in_a_graph_a_failed_job_reports_error_and_sets_only_its_outcome(monkeypatch, capsys):
+    # The adapter fails a graph step only on "status": "error". A step that exits 0 without it
+    # was counted as finished with no output, and the job's failure was hidden.
+    outputs: dict[str, str] = {}
+    with pytest.raises(SystemExit) as stopped:
+        run(monkeypatch, _FailedJob(LAUNCH_FAILURE), spec={**SPEC, "outcome": True, "upstream": []}, outputs=outputs)
+    assert stopped.value.code == 0
+    assert outputs == {"outcome": "error"}
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert (report["status"], report["job_status"], report["svo_flow_outputs"]) == ("error", "FAILED", {})
+    assert "over 95% allocated" in report["message"]
+
+
+def test_no_detail_can_replace_the_steps_status_code_or_message():
+    code = app_piece_code(SPEC)
+    assert 'print(json.dumps({**details, "status": "error", "code": code, "message": message}))' in code
+    graph = app_piece_code({**SPEC, "outcome": True, "upstream": []})
+    assert '{**details, "status": "error", "code": code, "message": message, "svo_flow_outputs": {}}' in graph
 
 
 @pytest.mark.parametrize("archive,code", [
