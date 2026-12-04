@@ -26,11 +26,16 @@ const REGION_CURATOR_QUERY = gql`
   }
 `
 
-const IMPORT_TARGETS_QUERY = gql`
-  query RegionImportTargets($parentId: String!, $categoryId: String!) {
+const PARENT_EXISTS_QUERY = gql`
+  query RegionImportParent($parentId: String!) {
     region_by_pk(id: $parentId) {
       id
     }
+  }
+`
+
+const CATEGORY_EXISTS_QUERY = gql`
+  query RegionImportCategory($categoryId: String!) {
     region_category_by_pk(id: $categoryId) {
       id
     }
@@ -48,16 +53,42 @@ const INSERT_REGIONS_MUTATION = gql`
   }
 `
 
+// Two root fields of one mutation run in one transaction, in order: the parent exists before
+// the regions that point at it, and a failure of either leaves neither.
+const INSERT_PARENT_AND_REGIONS_MUTATION = gql`
+  mutation ImportRegionsUnderNewParent($parent: region_insert_input!, $objects: [region_insert_input!]!) {
+    insert_region_one(object: $parent) {
+      id
+      name
+    }
+    insert_region(objects: $objects) {
+      returning {
+        id
+        name
+      }
+    }
+  }
+`
+
 type JsonObject = Record<string, unknown>
 
+interface ImportedRegion {
+  id: string
+  name: string
+  geometries: Array<JsonObject | string>
+}
+
+/**
+ * Regions go under an existing parent (`parent_region_id`), under a parent made in the same
+ * import (`new_parent`, e.g. a state drawn as the outline of its counties), or, with neither,
+ * become top-level regions themselves. A category applies only under a parent: top-level
+ * regions have none.
+ */
 export interface RegionImportPayload {
-  parent_region_id: string
-  category_id: string
-  regions: Array<{
-    id: string
-    name: string
-    geometries: Array<JsonObject | string>
-  }>
+  parent_region_id: string | null
+  new_parent?: ImportedRegion
+  category_id: string | null
+  regions: ImportedRegion[]
 }
 
 interface VerifiedIdentity {
@@ -283,14 +314,19 @@ export function validateRegionImport(payload: unknown): RegionImportPayload {
     throw new RegionImportError(400, 'Import payload must be an object')
   }
   const input = payload as JsonObject
-  const parentRegionId = input.parent_region_id
-  const categoryId = input.category_id
+  const parentRegionId = optionalText(input.parent_region_id, 'parent_region_id')
+  const categoryId = optionalText(input.category_id, 'category_id')
   const regions = input.regions
-  if (typeof parentRegionId !== 'string' || !parentRegionId.trim()) {
-    throw new RegionImportError(400, 'parent_region_id is required')
+  const hasNewParent = input.new_parent !== undefined && input.new_parent !== null
+  if (parentRegionId && hasNewParent) {
+    throw new RegionImportError(400, 'Give parent_region_id or new_parent, not both')
   }
-  if (typeof categoryId !== 'string' || !categoryId.trim()) {
-    throw new RegionImportError(400, 'category_id is required')
+  const underParent = Boolean(parentRegionId) || hasNewParent
+  if (underParent && !categoryId) {
+    throw new RegionImportError(400, 'category_id is required for regions under a parent')
+  }
+  if (!underParent && categoryId) {
+    throw new RegionImportError(400, 'Top-level regions have no category: give a parent, or leave category_id out')
   }
   if (!Array.isArray(regions) || regions.length === 0) {
     throw new RegionImportError(400, 'At least one region is required')
@@ -300,14 +336,14 @@ export function validateRegionImport(payload: unknown): RegionImportPayload {
   }
 
   const ids = new Set<string>()
-  const normalized = regions.map((raw, index) => {
+  const normalizeRegion = (raw: unknown, label: string): ImportedRegion => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new RegionImportError(400, `Region ${index + 1} must be an object`)
+      throw new RegionImportError(400, `${label} must be an object`)
     }
     const region = raw as JsonObject
     const id = typeof region.id === 'string' ? region.id.trim() : ''
     const name = typeof region.name === 'string' ? region.name.trim() : ''
-    if (!id || !name) throw new RegionImportError(400, `Region ${index + 1} requires id and name`)
+    if (!id || !name) throw new RegionImportError(400, `${label} requires id and name`)
     if (ids.has(id)) throw new RegionImportError(409, `Duplicate region id: ${id}`)
     ids.add(id)
 
@@ -323,32 +359,59 @@ export function validateRegionImport(payload: unknown): RegionImportPayload {
       throw new RegionImportError(413, `Region ${id} exceeds the geometry size limit`)
     }
     return { id, name, geometries: normalizedGeometries }
-  })
+  }
+  const newParent = hasNewParent ? normalizeRegion(input.new_parent, 'The new parent region') : undefined
+  const normalized = regions.map((raw, index) => normalizeRegion(raw, `Region ${index + 1}`))
 
   return {
-    parent_region_id: parentRegionId.trim(),
-    category_id: categoryId.trim(),
+    parent_region_id: parentRegionId,
+    ...(newParent ? { new_parent: newParent } : {}),
+    category_id: categoryId,
     regions: normalized,
   }
 }
 
+function optionalText(value: unknown, name: string): string | null {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'string') throw new RegionImportError(400, `${name} must be a string`)
+  return value.trim() || null
+}
+
 /**
- * Imported regions hang off an existing parent region and category. Checking
- * both first turns a missing target into a clear 400 instead of a foreign key
- * failure inside the insert.
+ * The existing parent and the category an import names must exist. Checking first turns a
+ * missing target into a clear 400 instead of a foreign key failure inside the insert. A new
+ * parent is made by the import itself; a top-level import names neither.
  */
 async function assertImportTargetsExist(payload: RegionImportPayload): Promise<void> {
-  const result = await readClient.query({
-    query: IMPORT_TARGETS_QUERY,
-    variables: { parentId: payload.parent_region_id, categoryId: payload.category_id },
-    fetchPolicy: 'no-cache',
-  })
-  const data = result.data as JsonObject
-  if (!data.region_by_pk) {
-    throw new RegionImportError(400, `Parent region '${payload.parent_region_id}' does not exist`)
+  if (payload.parent_region_id) {
+    const result = await readClient.query({
+      query: PARENT_EXISTS_QUERY,
+      variables: { parentId: payload.parent_region_id },
+      fetchPolicy: 'no-cache',
+    })
+    if (!(result.data as JsonObject).region_by_pk) {
+      throw new RegionImportError(400, `Parent region '${payload.parent_region_id}' does not exist`)
+    }
   }
-  if (!data.region_category_by_pk) {
-    throw new RegionImportError(400, `Region category '${payload.category_id}' does not exist`)
+  if (payload.category_id) {
+    const result = await readClient.query({
+      query: CATEGORY_EXISTS_QUERY,
+      variables: { categoryId: payload.category_id },
+      fetchPolicy: 'no-cache',
+    })
+    if (!(result.data as JsonObject).region_category_by_pk) {
+      throw new RegionImportError(400, `Region category '${payload.category_id}' does not exist`)
+    }
+  }
+}
+
+function regionObject(region: ImportedRegion, parentId: string | null, categoryId: string | null) {
+  return {
+    id: region.id,
+    name: region.name,
+    parent_region_id: parentId,
+    category_id: categoryId,
+    geometries: { data: region.geometries.map((geometry) => ({ geometry })) },
   }
 }
 
@@ -376,21 +439,25 @@ export async function custom_regions_import_post(req: any, reply: any): Promise<
     await authorizeCurator(req)
     const payload = validateRegionImport(req.body)
     await assertImportTargetsExist(payload)
-    const objects = payload.regions.map((region) => ({
-      id: region.id,
-      name: region.name,
-      parent_region_id: payload.parent_region_id,
-      category_id: payload.category_id,
-      geometries: { data: region.geometries.map((geometry) => ({ geometry })) },
-    }))
+    const parent = payload.new_parent
+    const parentId = parent?.id ?? payload.parent_region_id
+    const objects = payload.regions.map((region) => regionObject(region, parentId, payload.category_id))
 
-    const result = await readClient.mutate({
-      mutation: INSERT_REGIONS_MUTATION,
-      variables: { objects },
-    })
-    const returning = ((result.data as JsonObject | null)?.insert_region as JsonObject | null)?.returning
+    const result = parent
+      ? await readClient.mutate({
+          mutation: INSERT_PARENT_AND_REGIONS_MUTATION,
+          variables: { parent: regionObject(parent, null, null), objects },
+        })
+      : await readClient.mutate({ mutation: INSERT_REGIONS_MUTATION, variables: { objects } })
+    const data = result.data as JsonObject | null
+    const returning = (data?.insert_region as JsonObject | null)?.returning
     const inserted = Array.isArray(returning) ? returning : []
-    reply.code(201).send({ count: inserted.length, regions: inserted })
+    const madeParent = data?.insert_region_one as JsonObject | null | undefined
+    reply.code(201).send({
+      count: inserted.length,
+      regions: inserted,
+      ...(madeParent ? { parent: madeParent } : {}),
+    })
   } catch (error: any) {
     if (error instanceof RegionImportError) {
       sendRegionImportError(req, reply, error)

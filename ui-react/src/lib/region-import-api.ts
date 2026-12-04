@@ -1,19 +1,29 @@
 import { getModelCatalogApiUrl } from './config';
 import { getAccessToken } from './auth/token-store';
 
+interface ImportedRegion {
+  id: string;
+  name: string;
+  geometries: Array<GeoJSON.Geometry | string>;
+}
+
+/**
+ * Regions go under an existing parent (`parent_region_id`), under a parent this import makes
+ * (`new_parent`, e.g. the merged outline of the regions), or, with neither, become top-level
+ * regions. `category_id` is required under a parent and refused without one.
+ */
 export interface RegionImportRequest {
-  parent_region_id: string;
-  category_id: string;
-  regions: Array<{
-    id: string;
-    name: string;
-    geometries: Array<GeoJSON.Geometry | string>;
-  }>;
+  parent_region_id?: string;
+  new_parent?: ImportedRegion;
+  category_id?: string;
+  regions: ImportedRegion[];
 }
 
 export interface RegionImportResponse {
   count: number;
   regions: Array<{ id: string; name: string }>;
+  /** The parent the import made, when it made one. */
+  parent?: { id: string; name: string };
 }
 
 async function responseError(response: Response): Promise<Error> {
