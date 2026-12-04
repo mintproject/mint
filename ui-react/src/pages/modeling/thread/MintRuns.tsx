@@ -10,6 +10,7 @@
 import { ExternalLink, FolderOpen, RefreshCw, X } from 'lucide-react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
+import { StatusBadge } from '@/components/ui/status-badge';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 
@@ -1759,6 +1760,10 @@ export function MintRuns({
                       >
                         {displayStatusLabel(headerStatus)}
                       </span>
+                    ) : graphRunId && graphModelIds.includes(mid) ? (
+                      <StatusBadge tone="info" data-testid={`run-in-graph-${mid}`}>
+                        In the graph run
+                      </StatusBadge>
                     ) : (
                       summary.total_runs > 0 && (
                         <span className="rounded bg-gray-100 px-2 py-0.5 text-gray-700">
@@ -1798,7 +1803,9 @@ export function MintRuns({
                       graphModelIds.includes(mid) ? (
                         <div className="space-y-2" data-testid={`run-alone-${mid}`}>
                           <p className="text-sm text-muted-foreground">
-                            This model runs as part of the Run map. Start it from Review &amp; run.
+                            {graphRunId
+                              ? 'This model runs as part of the graph run above; follow it there.'
+                              : 'This model runs as part of the Run map. Start it from Review & run.'}
                           </p>
                           {canExecute && canWrite && !aloneAsked[mid] && (
                             <Button

@@ -895,6 +895,51 @@ describe('MintThread with a flow', () => {
     );
   });
 
+  it('finds the latest graph run on the server when the browser has none, and monitors it', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const json = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
+      if (url.endsWith('/threads/test-thread-id/graph')) {
+        return json({
+          graph: {
+            nodes: [{ key: '1', model_id: 'cfgA' }],
+            links: [],
+            updated_at: '2026-12-03T00:00:00Z',
+          },
+        });
+      }
+      if (url.includes('/threads/test-thread-id/runs?')) {
+        return json({
+          schema_version: 1,
+          runs: [{ parent_execution_id: 'ue_server', status: 'running', model_id: 'graph' }],
+          next_cursor: null,
+        });
+      }
+      if (url.endsWith('/plans/runs/ue_server'))
+        return json({ run_id: 'ue_server', status: 'running' });
+      if (url.includes('/graph/runs/ue_server')) {
+        return json({ run: { run_id: 'ue_server', status: 'running' }, nodes: [] });
+      }
+      return json({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    window.__MINT_CONFIG__ = { ENSEMBLE_MANAGER_API: 'http://ensemble/v1' } as never;
+    renderMintThread([
+      writable,
+      ...executionMocks(withFlow(executionReadyToSendMock), { count: 0 }),
+      regionsMock,
+      modelTreeMock,
+    ]);
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([url]) => String(url).includes('runs?model_id=graph&limit=1')),
+      ).toBe(true),
+    );
+    const runsStep = await screen.findByTestId('rail-step-runs');
+    await waitFor(() => expect(runsStep).not.toBeDisabled(), { timeout: 3000 });
+    fireEvent.click(runsStep);
+    expect(await screen.findByTestId('thread-graph-run')).toHaveTextContent('ue_server');
+  });
+
   it('skips per-input plan discovery for a flow and keeps it for a model', async () => {
     const enable = () => {
       window.__MINT_CONFIG__ = {

@@ -50,6 +50,7 @@ import {
   EnsembleManagerError,
   cancelUnifiedRun,
   resumeUnifiedRun,
+  fetchRunHistory,
   fetchUnifiedRun,
   isUnifiedRunTerminal,
   publishExecution,
@@ -373,6 +374,48 @@ export function MintThread({
       void refreshUnifiedRun(modelId, snapshot).catch(() => undefined);
     }
   }, [baseThreadExecutionData, refreshUnifiedRun, threadId, workflowIdentity, workflowUserKey]);
+
+  // The browser may not hold the graph run: another browser, cleared storage, or a run started
+  // before it was saved here. Ask the server for the sub-task's latest graph run, once.
+  const askedGraphRun = useRef<string | null>(null);
+  const graphRunIdRef = useRef<string | undefined>(undefined);
+  graphRunIdRef.current = unifiedRuns[GRAPH_RUN_KEY]?.run_id;
+  useEffect(() => {
+    const ensembleManagerApi = window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? '';
+    if (
+      !ensembleManagerApi ||
+      !threadId ||
+      !workflowIdentity ||
+      !baseThreadExecutionData ||
+      !threadGraphLoaded ||
+      (threadGraph?.nodes?.length ?? 0) === 0 ||
+      // Wait for the saved runs to be restored, so a newer saved copy is not overwritten.
+      hydratedWorkflowIdentity.current !== workflowIdentity ||
+      askedGraphRun.current === workflowIdentity
+    ) {
+      return;
+    }
+    askedGraphRun.current = workflowIdentity;
+    void fetchRunHistory(ensembleManagerApi, threadId, { modelId: GRAPH_RUN_KEY, limit: 1 })
+      .then(async (history) => {
+        const latest = history.runs[0];
+        const runId = latest?.parent_execution_id;
+        if (!latest || !runId || graphRunIdRef.current === runId) return;
+        try {
+          rememberUnifiedRun(GRAPH_RUN_KEY, await fetchUnifiedRun(ensembleManagerApi, runId));
+        } catch {
+          rememberUnifiedRun(GRAPH_RUN_KEY, { run_id: runId, status: latest.status });
+        }
+      })
+      .catch(() => undefined);
+  }, [
+    baseThreadExecutionData,
+    rememberUnifiedRun,
+    threadGraph,
+    threadGraphLoaded,
+    threadId,
+    workflowIdentity,
+  ]);
 
   // Existing executions already retain the Ensemble Manager parent id in
   // Hasura. Recover the workflow snapshot from that durable id when the Runs
