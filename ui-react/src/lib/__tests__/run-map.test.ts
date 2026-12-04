@@ -13,6 +13,7 @@ import {
   adapterHint,
   buildRunMapView,
   dataFlowColumns,
+  graphRunMapView,
   inputPorts,
   linkRefusal,
   nextNodeKey,
@@ -21,6 +22,7 @@ import {
   outputPorts,
   removeLinkBody,
   removeNodeBody,
+  runMapModelFromThreadModel,
   settingPorts,
   suggestions,
   summaryText,
@@ -548,5 +550,84 @@ describe('buildRunMapView', () => {
     const view = buildRunMapView({ graph: null, models: [trans] });
     expect(view.nodes[0]).toMatchObject({ inRun: false, status: 'not in this run' });
     expect(view.links).toEqual([]);
+  });
+});
+
+describe('the Run map of a graph run', () => {
+  const a: RunMapModel = { id: 'a', name: 'A', isFlow: true, outputLabels: ['out'] };
+  const b: RunMapModel = {
+    id: 'b',
+    name: 'B',
+    isFlow: true,
+    outputLabels: [],
+    needs: [{ id: 'in', name: 'in', varIds: ['sv'], varLabels: ['sv'], optional: false }],
+  };
+  const c: RunMapModel = { id: 'c', name: 'C', isFlow: true, outputLabels: [] };
+
+  it('draws the run’s own nodes, and only the links of the map now whose ends did not change', () => {
+    const graph: ThreadGraph = {
+      nodes: [
+        { key: 'x', model_id: 'a' },
+        { key: 'y', model_id: 'b' },
+        { key: 'z', model_id: 'c' },
+      ],
+      links: [
+        { from: { node: 'x', output: 0 }, to: { node: 'y', input: 'in' } },
+        { from: { node: 'x', output: 0 }, to: { node: 'z', input: 'in' } },
+      ],
+    };
+    const view = graphRunMapView({
+      nodes: [
+        { key: 'x', model_id: 'a' },
+        { key: 'y', model_id: 'b' },
+      ],
+      graph,
+      models: [a, b, c],
+    });
+    expect(view.nodes.map((node) => node.id)).toEqual(['x', 'y']);
+    expect(view.links.map((link) => `${link.fromId}>${link.toId}`)).toEqual(['x>y']);
+    expect(view.suggestions).toEqual([]);
+    expect(view.nodes.every((node) => !node.addReason && !node.removeReason && !node.hint)).toBe(
+      true,
+    );
+  });
+
+  it('drops a link when a key now names another model', () => {
+    const view = graphRunMapView({
+      nodes: [
+        { key: 'x', model_id: 'a' },
+        { key: 'y', model_id: 'c' },
+      ],
+      graph: {
+        nodes: [
+          { key: 'x', model_id: 'a' },
+          { key: 'y', model_id: 'b' },
+        ],
+        links: [{ from: { node: 'x', output: 0 }, to: { node: 'y', input: 'in' } }],
+      },
+      models: [a, b, c],
+    });
+    expect(view.links).toEqual([]);
+  });
+
+  it('makes a map row from a thread model, outputs labelled as the Models step labels them', () => {
+    const row = runMapModelFromThreadModel({
+      id: 'm',
+      name: 'Model',
+      isFlow: true,
+      input_parameters: [],
+      input_files: [
+        { id: 'i1', name: 'recordings', variables: ['Audio'], variableIds: ['sv:audio'] },
+      ],
+      output_files: [
+        { id: 'o1', name: 'transcripts', variables: ['sv:text'], variableLabels: ['Transcript'] },
+        { id: 'o2', name: 'report', variables: [] },
+      ],
+    });
+    expect(row.outputLabels).toEqual(['Transcript', 'report']);
+    expect(row.outputVarIds).toEqual([['sv:text'], []]);
+    expect(row.needs).toEqual([
+      { id: 'i1', name: 'recordings', varIds: ['sv:audio'], varLabels: ['Audio'], optional: false },
+    ]);
   });
 });

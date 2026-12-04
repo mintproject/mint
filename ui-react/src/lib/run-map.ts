@@ -16,6 +16,7 @@ import {
   ThreadGraphLink,
   ThreadGraphNode,
 } from '@/lib/ensemble-manager';
+import type { ThreadModel } from '@/graphql/generated/execution';
 import type { FlowSetting, FlowSettings } from '@/lib/flow-settings';
 import { settingTitle } from '@/lib/flow-settings';
 import { findAdapterPath, contractUri, type AdapterTransform } from '@/lib/model-map';
@@ -732,4 +733,77 @@ export function buildRunMapView(args: {
 
 function targetPort(link: ThreadGraphLink): string {
   return 'setting' in link.to ? settingHandleId(link.to.setting) : inputHandleId(link.to.input);
+}
+
+/**
+ * A map row from a model of the thread's execution view. The Monitor step has these, not the
+ * catalog rows of the Models step; both read the configuration through `extractModelIO`, so
+ * inputs and outputs come in the same order, and a link's output index points at the same port.
+ */
+export function runMapModelFromThreadModel(model: ThreadModel): RunMapModel {
+  const outputs = model.output_files ?? [];
+  return {
+    id: model.id,
+    name: model.name ?? model.id,
+    isFlow: Boolean(model.isFlow),
+    outputLabels: outputs.map((output) => output.variableLabels?.[0] ?? output.name),
+    outputVarIds: outputs.map((output) => output.variables ?? []),
+    outputContracts: outputs.flatMap((output) => {
+      const ids = (output.variables ?? []).length > 0 ? (output.variables as string[]) : [''];
+      return ids.map((id, index) => ({
+        id,
+        label: output.variableLabels?.[index] ?? output.variableLabels?.[0] ?? output.name,
+        format: output.format ?? null,
+      }));
+    }),
+    needs: (model.input_files ?? []).map((input) => ({
+      id: input.id,
+      name: input.name,
+      varIds: input.variableIds ?? [],
+      varLabels: input.variables ?? [],
+      optional: Boolean(input.isOptional),
+    })),
+  };
+}
+
+/**
+ * The Run map of one graph run: the run's own nodes, and the links of the map now between
+ * them (a run does not record its links; a link counts only where both ends are still the same
+ * models under the same keys). Nothing to add, remove or suggest: it is a picture of the run.
+ */
+export function graphRunMapView(args: {
+  nodes: ReadonlyArray<{ key: string; model_id: string; kind?: string }>;
+  graph: ThreadGraph | null;
+  models: readonly RunMapModel[];
+  outcome?: string | null;
+}): RunMapView {
+  const modelOf = new Map(args.nodes.map((node) => [node.key, node.model_id]));
+  const same = (key: string) =>
+    modelOf.has(key) &&
+    args.graph?.nodes.find((node) => node.key === key)?.model_id === modelOf.get(key);
+  const graph: ThreadGraph = {
+    nodes: args.nodes.map((node) => ({
+      key: node.key,
+      model_id: node.model_id,
+      ...(node.kind === 'model' ? { kind: 'model' as const } : {}),
+    })),
+    links: (args.graph?.links ?? []).filter((link) => same(link.from.node) && same(link.to.node)),
+  };
+  const inRun = new Set(args.nodes.map((node) => node.model_id));
+  const view = buildRunMapView({
+    graph,
+    models: args.models.filter((model) => inRun.has(model.id)),
+    outcome: args.outcome ?? null,
+  });
+  return {
+    ...view,
+    suggestions: [],
+    nodes: view.nodes.map((node) => ({
+      ...node,
+      status: node.missing ? node.status : null,
+      addReason: null,
+      removeReason: null,
+      hint: null,
+    })),
+  };
 }

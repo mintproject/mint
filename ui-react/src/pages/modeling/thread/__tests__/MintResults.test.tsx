@@ -628,3 +628,50 @@ describe('MintResults input cell', () => {
     expect(screen.queryByRole('link', { name: 'a.csv' })).not.toBeInTheDocument();
   });
 });
+
+describe('MintResults for a model in the graph run', () => {
+  const failed: ThreadExecutionData = {
+    ...mockThreadDataSubmitted,
+    execution_summary: {
+      'model-1': {
+        ...mockThreadDataSubmitted.execution_summary['model-1']!,
+        failed_runs: 2,
+        successful_runs: 0,
+      },
+    },
+  };
+  const graphRun = { graph: { run_id: 'ue_g1', model_id: 'graph', status: 'running' } };
+
+  it('leaves its state to the run map: no status, failure or restart of its own', () => {
+    renderWithProviders(
+      <MintResults
+        threadData={failed}
+        executions={emptyExecutions}
+        canWrite
+        ingestionApiAvailable={false}
+        onFetchRuns={vi.fn()}
+        onRestartRuns={vi.fn()}
+        unifiedRuns={graphRun as never}
+        graphModelIds={['model-1']}
+      />,
+    );
+    expect(screen.getByTestId('result-in-graph-model-1')).toHaveTextContent('In the graph run');
+    expect(screen.getByTestId('result-graph-note-model-1')).toBeInTheDocument();
+    expect(screen.queryByTestId('result-failure-model-1')).not.toBeInTheDocument();
+  });
+
+  it('keeps its own status when there is no graph run', () => {
+    renderWithProviders(
+      <MintResults
+        threadData={failed}
+        executions={emptyExecutions}
+        canWrite
+        ingestionApiAvailable={false}
+        onFetchRuns={vi.fn()}
+        graphModelIds={['model-1']}
+      />,
+    );
+    expect(screen.queryByTestId('result-in-graph-model-1')).not.toBeInTheDocument();
+    expect(screen.getByTestId('result-failure-model-1')).toBeInTheDocument();
+  });
+});

@@ -1,11 +1,14 @@
 /**
- * ThreadGraphRunPanel — one row per model of a thread-graph run.
+ * ThreadGraphRunPanel — a thread-graph run, drawn as the Run map the user built.
  *
- * A graph run is one run of several models. This asks the Ensemble Manager for
- * the run's nodes and shows each one's status, how many of its steps are done,
- * and what it produced. It keeps asking every few seconds until the run ends.
+ * A graph run is one run of several models. This asks the Ensemble Manager for the run's
+ * nodes and draws them with the Run map's boxes and links, each with its state; choosing a box
+ * shows that model's steps, its error and the edits it offers. The files a run made are listed
+ * under Results, not here. It keeps asking every few seconds until the run ends.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+
+import { RunMapMonitor, type RunMapNodeRun } from '@/components/modeling/RunMap';
 
 import { StatusBadge } from '@/components/ui/status-badge';
 import { useThreadGraph } from '@/hooks/useThreadGraph';
@@ -21,9 +24,9 @@ import {
   type ThreadGraphRun,
   type ThreadGraphRunNode,
 } from '@/lib/ensemble-manager';
+import { graphRunMapView, type RunMapModel } from '@/lib/run-map';
 import {
   graphCodeMessage,
-  graphOutputText,
   outputDeclaredId,
   outputLabel,
   outputLocation,
@@ -65,20 +68,19 @@ function stepsDone(node: ThreadGraphRunNode): { done: number; total: number } {
   };
 }
 
-/** A node's outputs as lines; a model node keys them by declared output id. */
-function outputLines(node: ThreadGraphRunNode, labels: Record<string, string>): string[] {
-  const outputs = node.outputs;
-  if (!outputs) return [];
-  if (Array.isArray(outputs)) return outputs.map(graphOutputText);
-  return Object.entries(outputs).map(([id, value]) => {
-    const where =
-      value && typeof value === 'object'
-        ? graphOutputText({
-            uri: (value as { location?: unknown }).location ?? (value as { uri?: unknown }).uri,
-          })
-        : graphOutputText(value);
-    return `${labels[id] ?? id}: ${where}`;
-  });
+/** How a node is doing, for its box on the map. */
+function nodeRunOf(node: ThreadGraphRunNode): RunMapNodeRun {
+  const state = node.status === 'reused' ? 'reused' : flowStepState(node.status);
+  const { done, total } = stepsDone(node);
+  const detail =
+    node.kind === 'model'
+      ? node.job?.health === 'stalled'
+        ? 'job stalled'
+        : undefined
+      : total > 0
+        ? `${done} of ${total} steps`
+        : undefined;
+  return { state, word: STATUS_WORD[state] ?? state, ...(detail ? { detail } : {}) };
 }
 
 /** A model node's Tapis job as one line while it runs: short uuid, verified, health. */
@@ -112,8 +114,6 @@ export interface ThreadGraphRunPanelProps {
   runId: string;
   /** Model names by configuration id, for the node rows. */
   names?: Record<string, string>;
-  /** Declared output labels by output id, for a model node's outputs. */
-  outputLabels?: Record<string, string>;
   /**
    * Offer "Edit this output and continue" on outputs a link reads. The panel loads the
    * thread's graph itself, to bind the edit into it; the server checks write access.
@@ -127,6 +127,14 @@ export interface ThreadGraphRunPanelProps {
   onShowGraph?: () => void;
   /** The models on the Run map now, to say when this run used an earlier map. */
   currentModelIds?: string[];
+  /**
+   * The thread's models as map rows. Given, the run is drawn as the Run map with one box per
+   * model and the chosen box's details under it; without them, each model is one card.
+   */
+  models?: RunMapModel[];
+  /** The thread's desired outcome and its label, drawn as on the Run map. */
+  outcome?: string | null;
+  outcomeLabel?: string | null;
 }
 
 /** The run as a whole: still going, or how it ended. */
@@ -165,14 +173,18 @@ export function ThreadGraphRunPanel({
   threadId,
   runId,
   names = {},
-  outputLabels = {},
   canEdit = false,
   username = '',
   onGraphChanged,
   onShowGraph,
   currentModelIds,
+  models,
+  outcome = null,
+  outcomeLabel = null,
 }: ThreadGraphRunPanelProps) {
-  const { graph, refetch } = useThreadGraph(canEdit && username ? threadId : undefined);
+  // Read for the links the map draws, and for binding an edit.
+  const { graph, refetch } = useThreadGraph(threadId);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [bound, setBound] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<Problem | null>(null);
@@ -181,6 +193,25 @@ export function ThreadGraphRunPanel({
   const run = result?.runId === runId ? result.run : null;
   const ended = run ? isUnifiedRunTerminal(run.run) : false;
   const overall = run ? runStateOf(run.run.status, ended) : null;
+  const rowById = useMemo(() => new Map((models ?? []).map((row) => [row.id, row])), [models]);
+  const runNodes = run?.nodes;
+  const view = useMemo(
+    () =>
+      models && runNodes && runNodes.length > 0
+        ? graphRunMapView({ nodes: runNodes, graph, models, outcome })
+        : null,
+    [models, runNodes, graph, outcome],
+  );
+  const nodeRuns = useMemo(
+    () => Object.fromEntries((runNodes ?? []).map((node) => [node.key, nodeRunOf(node)])),
+    [runNodes],
+  );
+  // The chosen box, else the one most worth a look: a failed model, a running one, the first.
+  const selected =
+    (runNodes ?? []).find((node) => node.key === selectedKey) ??
+    (runNodes ?? []).find((node) => flowStepState(node.status) === 'failed') ??
+    (runNodes ?? []).find((node) => flowStepState(node.status) === 'running') ??
+    runNodes?.[0];
 
   useEffect(() => {
     if (!ensembleManagerApi || !runId || ended) return;
@@ -253,6 +284,177 @@ export function ThreadGraphRunPanel({
     }
   }
 
+  const nameOf = (node: ThreadGraphRunNode) => names[node.model_id] ?? node.model_id;
+  /** What the user sees for output `index` of a node: its declared label, else `output N`. */
+  const labelOf = (node: ThreadGraphRunNode, output: unknown, index: number) => {
+    const position =
+      output &&
+      typeof output === 'object' &&
+      typeof (output as { output?: unknown }).output === 'number'
+        ? (output as { output: number }).output
+        : index;
+    return rowById.get(node.model_id)?.outputLabels[position] ?? outputLabel(output, index);
+  };
+
+  function renderNode(node: ThreadGraphRunNode) {
+    const reused = node.status === 'reused';
+    const state = reused ? 'reused' : flowStepState(node.status);
+    const age = reusedAgeText(node.reused_from);
+    const reason = reusedReasonText(node.reused_from);
+    const editSteps = (node.steps ?? []).filter(isGraphEditStep);
+    const steps = (node.steps ?? []).filter((step) => !isGraphEditStep(step));
+    const finished = node.status === 'completed' || reused;
+    const readIndexes = new Set(
+      (graph?.links ?? [])
+        .filter((link) => link.from.node === node.key)
+        .map((link) => link.from.output),
+    );
+    const { done, total } = stepsDone(node);
+    const isModel = node.kind === 'model';
+    // Only the outputs there is something to do or know about here: one edited, or one a link
+    // reads that the user may replace. The files themselves are listed under Results.
+    const outputs = Array.isArray(node.outputs) ? node.outputs : [];
+    const shownOutputs = outputs
+      .map((output, index) => {
+        const edited = (output as { edited?: ThreadGraphOutputEdit } | null)?.edited;
+        const declared = outputDeclaredId(output);
+        const editable =
+          canEdit &&
+          Boolean(username) &&
+          !isModel &&
+          finished &&
+          Boolean(outputLocation(output)) &&
+          Boolean(declared) &&
+          readIndexes.has(index);
+        return { index, label: labelOf(node, output, index), edited, declared, editable };
+      })
+      .filter((item) => item.edited || item.editable);
+    return (
+      <div
+        key={node.key}
+        className="rounded border border-gray-200 bg-white p-2"
+        data-testid={`graph-run-node-${node.key}`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-medium text-gray-900">
+            {nameOf(node)}
+            {isModel && (
+              <span
+                className="ml-2 rounded bg-sky-100 px-1.5 py-0.5 font-normal text-sky-800"
+                data-testid={`graph-run-model-${node.key}`}
+              >
+                Model
+              </span>
+            )}
+          </span>
+          <span className="flex items-center gap-2">
+            {!isModel && (
+              <span className="text-gray-600" data-testid={`graph-run-steps-${node.key}`}>
+                {done}/{total} steps
+              </span>
+            )}
+            <span
+              className={`rounded px-2 py-0.5 ${STATUS_CLASS[state]}`}
+              data-testid={`graph-run-status-${node.key}`}
+            >
+              {STATUS_WORD[state]}
+            </span>
+          </span>
+        </div>
+        {node.error_message && (
+          <div
+            role="alert"
+            className="mt-1 rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-destructive"
+            data-testid={`graph-run-error-${node.key}`}
+          >
+            {node.error_message}
+          </div>
+        )}
+        {isModel && state === 'running' && <ModelJob node={node} />}
+        {reused && (
+          <div className="mt-1 text-gray-600" data-testid={`graph-run-reused-${node.key}`}>
+            {node.reused_from?.run_id
+              ? `from run ${node.reused_from.run_id}`
+              : 'from an earlier run'}
+            {age ? `, ${age}` : ''}
+            {reason && <div data-testid={`graph-run-reused-reason-${node.key}`}>{reason}</div>}
+          </div>
+        )}
+        {!isModel && steps.length > 0 && (
+          <ol className="mt-2 space-y-1" data-testid={`graph-run-step-list-${node.key}`}>
+            {steps.map((step, index) => {
+              const stepState = flowStepState(step.status);
+              return (
+                <li key={String(step.step)} className="flex flex-wrap items-baseline gap-2">
+                  <span className="text-muted-foreground">{index + 1}.</span>
+                  <span className="text-gray-900">{step.name ?? `Step ${String(step.step)}`}</span>
+                  <span className={`rounded px-1.5 py-0.5 ${STATUS_CLASS[stepState]}`}>
+                    {STATUS_WORD[stepState]}
+                  </span>
+                  {stepState === 'failed' && step.message && (
+                    <span className="basis-full text-destructive">{step.message}</span>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        )}
+        {editSteps.map((step) => (
+          <div
+            key={String(step.step)}
+            className={
+              flowStepState(step.status) === 'failed'
+                ? 'mt-1 rounded border border-red-200 bg-red-50 px-2 py-1 text-red-800'
+                : 'mt-1 text-gray-600'
+            }
+            data-testid={`graph-run-edit-step-${node.key}-${String(step.step).slice(5)}`}
+          >
+            {step.message || `Edit step ${String(step.step).slice(5)}: ${step.status ?? ''}`}
+          </div>
+        ))}
+        {shownOutputs.length > 0 && (
+          <ul
+            className="mt-2 space-y-1 text-gray-700"
+            data-testid={`graph-run-outputs-${node.key}`}
+          >
+            {shownOutputs.map(({ index, label, edited, declared, editable }) => (
+              <li key={index}>
+                <span className="font-medium">{label}</span>
+                {edited && (
+                  <EditedOutputNote
+                    edited={edited}
+                    runner={run?.run.started_by}
+                    testId={`graph-run-edited-${node.key}-${index}`}
+                  />
+                )}
+                {editable && (
+                  <div data-testid={`graph-run-edit-${node.key}-${index}`}>
+                    <UploadFiles
+                      flowName="Edited graph output"
+                      inputName={label}
+                      variables={[]}
+                      variableOptional
+                      forcePrivate
+                      multiple={false}
+                      username={username}
+                      buttonLabel="Edit this output and continue"
+                      hint={`One file: your edited copy of ${label}.`}
+                      datasetNotes={`The user's edited copy of ${label} (node ${node.key}), from graph run ${runId}, uploaded through DYNAMO to continue a graph.`}
+                      disabled={saving}
+                      onUploaded={(dataset) =>
+                        void bind(node.key, index, declared as string, label, dataset)
+                      }
+                    />
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-2 text-xs" data-testid="thread-graph-run">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -312,151 +514,22 @@ export function ThreadGraphRunPanel({
           ))}
         </div>
       )}
-      {run && (
-        <ul className="space-y-2">
-          {(run.nodes ?? []).map((node) => {
-            const reused = node.status === 'reused';
-            const state = reused ? 'reused' : flowStepState(node.status);
-            const age = reusedAgeText(node.reused_from);
-            const reason = reusedReasonText(node.reused_from);
-            const editSteps = (node.steps ?? []).filter(isGraphEditStep);
-            const finished = node.status === 'completed' || reused;
-            const readIndexes = new Set(
-              (graph?.links ?? [])
-                .filter((link) => link.from.node === node.key)
-                .map((link) => link.from.output),
-            );
-            const { done, total } = stepsDone(node);
-            const outputs = outputLines(node, outputLabels);
-            const isModel = node.kind === 'model';
-            return (
-              <li
-                key={node.key}
-                className="rounded border border-gray-200 bg-white p-2"
-                data-testid={`graph-run-node-${node.key}`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-medium text-gray-900">
-                    {names[node.model_id] ?? node.model_id}
-                    {isModel && (
-                      <span
-                        className="ml-2 rounded bg-sky-100 px-1.5 py-0.5 font-normal text-sky-800"
-                        data-testid={`graph-run-model-${node.key}`}
-                      >
-                        Model
-                      </span>
-                    )}
-                  </span>
-                  <span className="flex items-center gap-2">
-                    {!isModel && (
-                      <span className="text-gray-600" data-testid={`graph-run-steps-${node.key}`}>
-                        {done}/{total} steps
-                      </span>
-                    )}
-                    <span
-                      className={`rounded px-2 py-0.5 ${STATUS_CLASS[state]}`}
-                      data-testid={`graph-run-status-${node.key}`}
-                    >
-                      {STATUS_WORD[state]}
-                    </span>
-                  </span>
-                </div>
-                {isModel && state === 'running' && <ModelJob node={node} />}
-                {reused && (
-                  <div className="mt-1 text-gray-600" data-testid={`graph-run-reused-${node.key}`}>
-                    {node.reused_from?.run_id
-                      ? `from run ${node.reused_from.run_id}`
-                      : 'from an earlier run'}
-                    {age ? `, ${age}` : ''}
-                    {reason && (
-                      <div data-testid={`graph-run-reused-reason-${node.key}`}>{reason}</div>
-                    )}
-                  </div>
-                )}
-                {editSteps.map((step) => (
-                  <div
-                    key={String(step.step)}
-                    className={
-                      flowStepState(step.status) === 'failed'
-                        ? 'mt-1 rounded border border-red-200 bg-red-50 px-2 py-1 text-red-800'
-                        : 'mt-1 text-gray-600'
-                    }
-                    data-testid={`graph-run-edit-step-${node.key}-${String(step.step).slice(5)}`}
-                  >
-                    {step.message ||
-                      `Edit step ${String(step.step).slice(5)}: ${step.status ?? ''}`}
-                  </div>
-                ))}
-                {Array.isArray(node.outputs) && node.outputs.length > 0 && (
-                  <ul
-                    className="mt-1 space-y-1 text-gray-700"
-                    data-testid={`graph-run-outputs-${node.key}`}
-                  >
-                    {node.outputs.map((output, index) => {
-                      const edited = (output as { edited?: ThreadGraphOutputEdit } | null)?.edited;
-                      const where = outputLocation(output);
-                      const label = outputLabel(output, index);
-                      const declared = outputDeclaredId(output);
-                      const editable =
-                        canEdit &&
-                        Boolean(username) &&
-                        !isModel &&
-                        finished &&
-                        Boolean(where) &&
-                        Boolean(declared) &&
-                        readIndexes.has(index);
-                      return (
-                        <li key={index} className="break-all">
-                          {graphOutputText(output)}
-                          {edited && (
-                            <EditedOutputNote
-                              edited={edited}
-                              runner={run.run.started_by}
-                              testId={`graph-run-edited-${node.key}-${index}`}
-                            />
-                          )}
-                          {editable && (
-                            <div data-testid={`graph-run-edit-${node.key}-${index}`}>
-                              <UploadFiles
-                                flowName="Edited graph output"
-                                inputName={label}
-                                variables={[]}
-                                variableOptional
-                                forcePrivate
-                                multiple={false}
-                                username={username}
-                                buttonLabel="Edit this output and continue"
-                                hint={`One file: your edited copy of ${label}.`}
-                                datasetNotes={`The user's edited copy of ${label} (node ${node.key}), from graph run ${runId}, uploaded through DYNAMO to continue a graph.`}
-                                disabled={saving}
-                                onUploaded={(dataset) =>
-                                  void bind(node.key, index, declared as string, label, dataset)
-                                }
-                              />
-                            </div>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-                {!Array.isArray(node.outputs) && outputs.length > 0 && (
-                  <ul
-                    className="mt-1 space-y-0.5 text-gray-700"
-                    data-testid={`graph-run-outputs-${node.key}`}
-                  >
-                    {outputs.map((line, index) => (
-                      <li key={index} className="break-all">
-                        {line}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </li>
-            );
-          })}
-        </ul>
+      {run && view && (
+        <>
+          <RunMapMonitor
+            view={view}
+            runs={nodeRuns}
+            selectedId={selected?.key ?? null}
+            onSelect={setSelectedKey}
+            outcomeLabel={outcomeLabel}
+          />
+          <p className="text-muted-foreground">
+            Choose a box to see its steps. What the run made is listed under Results below.
+          </p>
+          {selected && renderNode(selected)}
+        </>
       )}
+      {run && !view && <ul className="space-y-2">{(run.nodes ?? []).map(renderNode)}</ul>}
     </div>
   );
 }

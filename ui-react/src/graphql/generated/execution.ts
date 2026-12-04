@@ -55,6 +55,8 @@ export interface ModelOutputFile {
   name: string;
   description?: string | null;
   variables?: string[];
+  /** The standard-variable labels parallel to `variables`, when the catalog gives them. */
+  variableLabels?: string[];
   format?: string | null;
 }
 
