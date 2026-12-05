@@ -367,7 +367,11 @@ tries, and back to the normal poll once Tapis answers. The stage ends only when
 the job does (FINISHED, or FAILED/CANCELLED with Tapis's status), when Tapis
 refuses the token (401 after a renewal, or 403), or when Tapis does not know the
 job. A flow step that runs a Tapis app polls the same way, and also renews its
-token from the token keeper when it is within five minutes of expiring. The pipeline task's `max_exec_time` is
+token from the token keeper when it is within five minutes of expiring. It ends by
+handing the keeper's live token on as its `token` output, and every hosted step
+after it takes that token instead of the run's starting `tapis_token`, which a
+long queue outlives (the steps after a model stage take the model's token the same
+way). The pipeline task's `max_exec_time` is
 `SVO_ADAPTER_MODEL_TASK_MAX_EXEC_SECONDS` (default 172800).
 
 ## Running locally (demo mode)

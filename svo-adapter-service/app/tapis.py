@@ -1025,13 +1025,62 @@ def _app_piece_task(
         "runtime": "python:3.11",
         "installer": "pip",
         "description": step.get("name"),
+        # ``token``: the run's token as this step ends, renewed while it waited. The steps
+        # after it take this one (_hand_on_app_tokens), not the run's starting token.
         "output": {output_id: {"type": "string"}
-                   for output_id in sorted(declared_outputs | ({OUTCOME_OUTPUT} if upstream is not None else set()))},
+                   for output_id in sorted(declared_outputs | {APP_TOKEN_OUTPUT}
+                                           | ({OUTCOME_OUTPUT} if upstream is not None else set()))},
         # The job may queue for hours. One attempt: a retry would submit it again.
         "execution_profile": {"max_retries": 0, "max_exec_time": int(settings.model_task_max_exec_seconds)},
         "input": inputs,
         "code": app_piece_code(spec),
     }
+
+
+APP_TOKEN_OUTPUT = "token"
+
+
+def _hand_on_app_tokens(tasks: list[dict[str, Any]], app_piece_ids: set[str]) -> None:
+    """Give each hosted task that runs after an app step the token that step ended with.
+
+    An app step's job can queue and run for longer than the run token lives. The step
+    renews its own copy from the token keeper while it waits, but a task after it reads
+    ``tapis_token``, the token minted at submit, and would start with it expired. So a
+    function task that takes the run's starting token and runs after an app step takes
+    the ``token`` output of the nearest app step before it instead, as the steps after a
+    composite model stage take the model's. App steps are left alone: each fetches a live
+    token from the keeper when it starts late.
+    """
+    by_id = {task["id"]: task for task in tasks}
+    nearest: dict[str, str | None] = {}
+
+    def app_step_before(task_id: str) -> str | None:
+        if task_id not in nearest:
+            found = None
+            for dependency in by_id.get(task_id, {}).get("depends_on") or []:
+                dep_id = dependency.get("id")
+                found = dep_id if dep_id in app_piece_ids else app_step_before(dep_id)
+                if found:
+                    break
+            nearest[task_id] = found
+        return nearest[task_id]
+
+    for task in tasks:
+        if task.get("type") != "function" or task["id"] in app_piece_ids:
+            continue
+        token_input = (task.get("input") or {}).get("TAPIS_TOKEN") or {}
+        if token_input.get("value_from") != {"args": "tapis_token"}:
+            continue
+        source = app_step_before(task["id"])
+        if not source:
+            continue
+        task["input"]["TAPIS_TOKEN"] = {
+            "type": "string",
+            "value_from": {"task_output": {"task_id": source, "output_id": APP_TOKEN_OUTPUT}},
+        }
+        # The step is already upstream; name it, as the model-token handoff does.
+        if all(dependency.get("id") != source for dependency in task.get("depends_on") or []):
+            task.setdefault("depends_on", []).append({"id": source})
 
 
 def _declare_wire_params(step: dict[str, Any], params: dict[str, dict[str, Any]]) -> None:
@@ -1438,6 +1487,7 @@ def generate_tapis_workflow(
     from . import task_code as _task_code
     task_ids_by_step: dict[int, str] = {}
     function_task_ids_by_step: dict[int, str] = {}
+    app_piece_ids: set[str] = set()
     steps_by_number = {int(s["step"]): s for s in steps}
     # Flow inputs that take a collection are gathered before the steps that read them.
     for collection in (plan_json.get("flow") or {}).get("collections") or []:
@@ -1464,6 +1514,7 @@ def generate_tapis_workflow(
             task = _app_piece_task(
                 s, pipeline_id, task_id, exec_system, task_ids_by_step, steps_by_number, params,
                 upstream=dependency_ids if s.get("node_key") else None, model_ids_by_node=model_ids_by_node)
+            app_piece_ids.add(task_id)
         elif app_id:
             task = {
                 "id": task_id,
@@ -1657,6 +1708,7 @@ def generate_tapis_workflow(
                 if f"args.{name}" in value:
                     referenced_args.add(name)
 
+    _hand_on_app_tokens(tasks, app_piece_ids)
     collect_arg_references(tasks)
     for name in FRAMING_PARAMS:
         if name in params and name not in referenced_args and params[name].get("required"):

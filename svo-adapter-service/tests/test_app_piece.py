@@ -107,6 +107,7 @@ def test_each_output_is_found_in_the_jobs_archive(monkeypatch):
         "result": "tapis://corral/archive/job-1/clean_2024.csv",   # the file the piece named
         "result_2": "tapis://corral/archive/job-1",                # no file named: the archive folder
         "value_job_uuid": "job-1",
+        "token": "tok2",                                           # the keeper's live copy, for the steps after
     }
 
 
@@ -172,14 +173,14 @@ def test_a_failed_job_whose_reason_cannot_be_read_still_fails_the_step(monkeypat
     assert (report["status"], report["message"]) == ("error", "the job ended with status FAILED")
 
 
-def test_in_a_graph_a_failed_job_reports_error_and_sets_only_its_outcome(monkeypatch, capsys):
+def test_in_a_graph_a_failed_job_reports_error_and_sets_only_its_outcome_and_token(monkeypatch, capsys):
     # The adapter fails a graph step only on "status": "error". A step that exits 0 without it
     # was counted as finished with no output, and the job's failure was hidden.
     outputs: dict[str, str] = {}
     with pytest.raises(SystemExit) as stopped:
         run(monkeypatch, _FailedJob(LAUNCH_FAILURE), spec={**SPEC, "outcome": True, "upstream": []}, outputs=outputs)
     assert stopped.value.code == 0
-    assert outputs == {"outcome": "error"}
+    assert outputs == {"outcome": "error", "token": "tok"}   # the token, so the tasks after can skip
     report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert (report["status"], report["job_status"], report["svo_flow_outputs"]) == ("error", "FAILED", {})
     assert "over 95% allocated" in report["message"]
@@ -222,7 +223,7 @@ def test_a_token_that_expires_during_the_wait_is_renewed_once_and_the_step_compl
     tapis = Aging()
     outputs = run(monkeypatch, tapis)
     assert outputs["value_job_uuid"] == "job-1"
-    assert len(tapis.keeper_calls) == 1
+    assert len(tapis.keeper_calls) == 2   # the renewal, then the copy handed on at the end
     assert tapis.keeper_calls[0]["X-run-token-credential"] == "cred"
     assert tapis.keeper_calls[0]["X-run-token-expires"] == "9999999999"
     assert [path for _, path, _, _ in tapis.calls].count("/v3/jobs/submit") == 1  # never submitted twice
@@ -281,7 +282,7 @@ def test_a_token_already_near_expiry_is_replaced_before_the_job_is_submitted(mon
     old = "h.%s.s" % claims
     tapis = _Tapis()
     run(monkeypatch, tapis, inputs={**INPUTS, "TAPIS_TOKEN": old})
-    assert len(tapis.keeper_calls) == 1
+    assert len(tapis.keeper_calls) == 2   # the renewal, then the copy handed on at the end
     assert tapis.calls[0][1] == "/v3/jobs/submit" and tapis.calls[0][3]["X-tapis-token"] == "tok2"
 
 
@@ -291,7 +292,7 @@ def test_a_submit_refused_as_expired_is_renewed_and_sent_once_more(monkeypatch):
     outputs = run(monkeypatch, tapis)
     submits = [(p, h["X-tapis-token"]) for _, p, _, h in tapis.calls if p == "/v3/jobs/submit"]
     assert submits == [("/v3/jobs/submit", "tok"), ("/v3/jobs/submit", "tok2")]
-    assert len(tapis.keeper_calls) == 1 and outputs["value_job_uuid"] == "job-1"
+    assert len(tapis.keeper_calls) == 2 and outputs["value_job_uuid"] == "job-1"
 
 
 def test_a_submit_that_keeps_being_refused_as_expired_ends_the_step(monkeypatch, capsys):
@@ -426,6 +427,20 @@ def test_a_token_near_expiry_is_renewed_while_waiting_before_any_401(monkeypatch
         return original(request, timeout)
 
     run(monkeypatch, call, inputs={**INPUTS, "TAPIS_TOKEN": start})
-    assert len(tapis.keeper_calls) == 1
+    assert len(tapis.keeper_calls) == 2   # the renewal, then the copy handed on at the end
     status_tokens = [h.get("X-tapis-token") for _, p, _, h in tapis.calls if p == "/v3/jobs/job-1/status"]
     assert status_tokens and all(t == "tok2" for t in status_tokens)
+
+
+def test_the_token_handed_on_is_the_keepers_live_copy_and_is_never_printed(monkeypatch, capsys):
+    outputs = run(monkeypatch, _Tapis(fresh="tok-live"))
+    assert outputs["token"] == "tok-live"
+    assert "tok-live" not in capsys.readouterr().out
+
+
+def test_a_graph_step_skipped_for_its_upstream_still_sets_a_token(monkeypatch):
+    outputs: dict[str, str] = {}
+    with pytest.raises(SystemExit):
+        run(monkeypatch, _Tapis(), spec={**SPEC, "outcome": True, "upstream": ["UPSTREAM_0"]},
+            inputs={**INPUTS, "UPSTREAM_0": "error"}, outputs=outputs)
+    assert outputs == {"outcome": "skipped_upstream", "token": "tok"}

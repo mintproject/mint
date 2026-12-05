@@ -275,6 +275,11 @@ if _SPEC.get("job_uuid_output"):
     _results[_SPEC["job_uuid_output"]] = _uuid
 for _id, _value in _results.items():
     _ctx.set_output(_id, _value)
+# The steps after this one take the token it ends with, not the run's starting token, which
+# a long queue outlives. Hand on the keeper's live copy (renewed when a quarter of its life
+# is left). Set as an output only, never printed.
+_fetch_token()
+_ctx.set_output("token", _auth["token"])
 # Tapis Workflows does not report a task's named outputs: print them, last, for the
 # adapter to read back from the task's stdout.
 print(json.dumps({"status": "ok", "job_uuid": _uuid, "svo_flow_outputs": _results}))
@@ -289,6 +294,8 @@ _DIE = '''    print(json.dumps({**details, "status": "error", "code": code, "mes
 '''
 _DIE_OUTCOME = '''    print(json.dumps({**details, "status": "error", "code": code, "message": message, "svo_flow_outputs": {}}))
     _ctx.set_output("outcome", "error")
+    # The tasks after this one read its token even to skip themselves.
+    _ctx.set_output("token", str((globals().get("_auth") or {}).get("token") or _in("TAPIS_TOKEN")))
     raise SystemExit(0)
 '''
 _START = '_base = _in("TAPIS_BASE_URL").rstrip("/")\n'
@@ -296,6 +303,7 @@ _SKIP_OUTCOME = '''for _name in _SPEC.get("upstream") or []:
     if _in(_name) != "ok":
         print(json.dumps({"status": "skipped_upstream", "svo_flow_outputs": {}}))
         _ctx.set_output("outcome", "skipped_upstream")
+        _ctx.set_output("token", _in("TAPIS_TOKEN"))
         raise SystemExit(0)
 '''
 _DONE = 'print(json.dumps({"status": "ok", "job_uuid": _uuid, "svo_flow_outputs": _results}))\n'
