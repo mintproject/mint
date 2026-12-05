@@ -524,7 +524,7 @@ def test_a_piece_that_runs_as_a_tapis_app_hands_its_archived_files_to_a_later_st
     tasks = {task["id"]: task for task in pipeline["tasks"]}
     app, report = tasks["step-1-custom"], tasks["step-2-unit_convert"]
     # A function that runs the job, not a job task: a job task returns nothing.
-    assert app["type"] == "function" and set(app["output"]) == {"result", "result_2", "value_job_uuid"}
+    assert app["type"] == "function" and set(app["output"]) == {"result", "result_2", "value_job_uuid", "token"}
     assert app["input"]["SOURCE_1"]["value_from"] == {"args": "source_uri"}
     assert app["input"]["TOP_N"]["value_from"] == {"args": "top_n"}
     assert report["input"]["SOURCE_1"]["value_from"] == {
