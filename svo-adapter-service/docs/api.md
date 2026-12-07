@@ -15,7 +15,10 @@ registry (listing, readiness, planning, discovery) reads it as the caller: the b
 token is sent to Hasura without the adapter's admin secret, and Hasura returns only
 public pieces, shared pieces and the caller's own. A request with no token is anonymous
 and sees public pieces only. The setting is off by default, in which case every caller
-sees every piece.
+sees every piece. The step-secret fetch (`GET /runs/{run_id}/steps/{step}/secrets`) is
+called by a running task, not with a token the adapter reads Hasura with: it takes the
+runner Tapis names for the task's token and keeps the pieces that runner may see by the
+same rule (public, shared, their own), whatever the setting.
 
 ### Run parameters and framing
 
@@ -665,6 +668,14 @@ values are `ok`, `error` and `skipped_upstream`. A task also takes an input `UPS
 task it waits for, the outcome of the n-th entry (from 0) of its `depends_on`; unless all are `ok`
 it does no work, sets `outcome` to `skipped_upstream` and exits 0. A failure anywhere upstream skips
 exactly the tasks downstream of it (through the node's own steps and through links), and nothing else.
+Tapis Workflows refuses to start a task whose input reads an output that was never set ("No output
+found for task ..."), and that refusal stops the pipeline. A task that fails or skips sets `outcome`
+and not its data outputs, so when a task of a graph plan reports an outcome other than `ok`, every
+output it declares and has not set is set to an empty value (one it sets afterwards, such as the token
+a failed model hands on, keeps its value). A task reading an output of a failed or skipped task then
+starts, receives no value for that input, and skips on its `UPSTREAM_<n>`. A task that reports `ok`
+without setting a declared output is not filled in: its reader is refused and the pipeline stops, so
+a missing value is never handed on as an empty one.
 The last stdout line stays the report line and gains `status`:
 `{"status": "ok"|"error"|"skipped_upstream", "svo_flow_outputs": {...}}`; an error also carries
 `message` (the exception type and message, no traceback, the run's tokens masked) or `code`. A piece
@@ -1374,6 +1385,9 @@ receives (`inputs["MODEL_API_KEY"]`); do not take a key as a run argument. Befor
 function is called, the wrapper fetches the values with the runner's token and the step's
 credential, and fails the step with one line,
 `{"status": "error", "code": "STEP_SECRET_FETCH_FAILED", "http_status": N}`, when it cannot.
+When the adapter refused the fetch, the line also carries its refusal code as `reason`
+(`SECRET_PIECE_NOT_TRUSTED`, say), and a graph step's `message` names it; nothing else from
+the response is printed, and a code that is not a short upper-case name is left out.
 As a best-effort guard, the wrapper replaces each fetched value found in what you print or
 return with `***`; it cannot find a value you split or transform, so never print or return a
 key. Approval is a person reading your code: send a key only to the address in the same

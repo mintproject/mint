@@ -759,6 +759,54 @@ def test_a_piece_that_is_no_longer_approved_gets_nothing(bound):
     no_value(response)
 
 
+@pytest.fixture
+def hasura_scopes_reads(monkeypatch):
+    """registry_user_scoped on, with the demo store answering a read made as a user the way
+    Hasura's select permission on adapter.transform_spec does: public pieces, plus shared
+    ones and the user's own for a signed-in caller, and only public ones for no token."""
+    from app.store import InMemoryHasura
+
+    class AsUser:
+        def __init__(self, inner):
+            self._inner = inner
+            self._bearer = inner._bearer
+
+        async def execute(self, query, variables=None):
+            data = await self._inner.execute(query, variables)
+            user = USERS.get(self._bearer or "")
+            if "adapter_transform_spec" in data:
+                data = {**data, "adapter_transform_spec": [
+                    row for row in data["adapter_transform_spec"]
+                    if (row.get("visibility") or "public") == "public"
+                    or (user and (row.get("visibility") == "shared" or row.get("owner_username") == user))]}
+            return data
+
+    monkeypatch.setattr(settings, "registry_user_scoped", True)
+    monkeypatch.setattr(InMemoryHasura, "as_user", lambda self: AsUser(self))
+
+
+def test_the_runners_own_private_piece_is_trusted_when_reads_are_scoped(monkeypatch, captured, hasura_scopes_reads):
+    # The fetch's client holds no user token: an anonymous read would leave the runner's
+    # own private piece out and refuse the step it was approved for at submit.
+    _, run_id = planned_and_submitted(monkeypatch, owner="alice", visibility="private")
+    credential = captured["submits"][0]["args"]["step_secret_token_1"]["value"]
+    response = fetch(run_id, credential)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"inputs": {"MODEL_API_KEY": VALUE, "CHAT_BASE_URL": BASE}}
+
+
+@pytest.mark.parametrize("scoped", [True, False])
+def test_a_piece_that_became_another_users_private_piece_gets_nothing(bound, monkeypatch, scoped):
+    if scoped:
+        monkeypatch.setattr(settings, "registry_user_scoped", True)
+    piece_id = next(iter(STORE.transform_spec))
+    STORE.transform_spec[piece_id].update(owner_username="bob", visibility="private")
+    response = fetch(bound["run"], bound["credential"])
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "SECRET_PIECE_NOT_TRUSTED"
+    no_value(response)
+
+
 def test_a_piece_that_changed_its_declaration_gets_nothing(bound):
     piece_id = next(iter(STORE.transform_spec))
     row = STORE.transform_spec[piece_id]
@@ -933,6 +981,42 @@ def test_a_failed_fetch_fails_the_step_with_the_code_and_nothing_else(task, caps
     printed = capsys.readouterr()
     assert printed.out.strip() == '{"status": "error", "code": "STEP_SECRET_FETCH_FAILED", "http_status": 409}'
     assert printed.err == "" and "BODY-TEXT" not in printed.out and "SECRET-REASON" not in printed.out
+
+
+def refused_with(code_value):
+    def refuse(request):
+        body = json.dumps({"detail": {"code": code_value, "step": 1, "message": "text " + VALUE}}).encode()
+        raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, io.BytesIO(body))
+    return refuse
+
+
+def test_a_refused_fetch_names_the_adapters_refusal_code_and_nothing_else(task, capsys):
+    code = runnable_code(WRAPPED, "run", INPUT_NAMES, secret_step=1)
+    with pytest.raises(SystemExit) as caught:
+        task(code, answer=refused_with("SECRET_PIECE_NOT_TRUSTED"))
+    assert caught.value.code == 1
+    printed = capsys.readouterr()
+    assert json.loads(printed.out) == {"status": "error", "code": "STEP_SECRET_FETCH_FAILED",
+                                       "http_status": 403, "reason": "SECRET_PIECE_NOT_TRUSTED"}
+    assert VALUE not in printed.out + printed.err
+
+
+@pytest.mark.parametrize("code_value", ["lower_case", "HAS SPACE", "_LEADING", "X" * 65, "", 7, None])
+def test_a_refusal_code_that_is_not_a_short_upper_case_name_is_left_out(task, capsys, code_value):
+    with pytest.raises(SystemExit):
+        task(runnable_code(WRAPPED, "run", INPUT_NAMES, secret_step=1), answer=refused_with(code_value))
+    assert "reason" not in json.loads(capsys.readouterr().out)
+
+
+def test_a_graph_step_reports_the_refusal_code_in_its_message_and_exits_zero(task, capsys):
+    code = runnable_code(WRAPPED, "run", INPUT_NAMES, secret_step=1, outcome=True)
+    with pytest.raises(SystemExit) as caught:
+        task(code, answer=refused_with("SECRET_PIECE_NOT_TRUSTED"))
+    assert caught.value.code == 0
+    last = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert last["status"] == "error" and last["reason"] == "SECRET_PIECE_NOT_TRUSTED"
+    assert last["message"] == "the step's secrets could not be fetched (SECRET_PIECE_NOT_TRUSTED)"
+    assert VALUE not in json.dumps(last)
 
 
 @pytest.mark.parametrize("answer,status", [
