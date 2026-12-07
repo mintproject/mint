@@ -1300,7 +1300,7 @@ async def test_transform_spec(spec_id: str, body: TestTransformIn, authorization
 
 
 async def _registry(h: Any, *, plannable: bool = True,
-                    opt_in: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+                    opt_in: tuple[str, ...] = (), seen_by: str | None = None) -> list[dict[str, Any]]:
     """The transform registry as the caller may see it, and by default only the
     pieces the planner may choose for them (see stored_source.decision).
     ``plannable=False`` returns every visible piece, for listing.
@@ -1308,12 +1308,20 @@ async def _registry(h: Any, *, plannable: bool = True,
     With ``registry_user_scoped`` on, the read goes to Hasura with the caller's
     own token (or none), so its select permissions return only public pieces,
     shared pieces and the caller's own. Otherwise every piece is returned.
+
+    ``seen_by`` is a caller Tapis has already named, for a client that holds no
+    token to read with (the step-secret fetch, whose client has none). The read
+    then goes through ``h`` as it is and keeps what that caller may see, by the
+    same rule (_visible_pieces). Read through ``as_user`` it would be anonymous:
+    public pieces only.
     """
-    client = h.as_user() if hasattr(h, "as_user") else h
+    client = h if seen_by else (h.as_user() if hasattr(h, "as_user") else h)
     registry = (await client.execute(TRANSFORM_REGISTRY_QUERY))["adapter_transform_spec"]
+    if seen_by:
+        registry = _visible_pieces(registry, seen_by)
     if not plannable or not any(stored_source.stored_source(s) for s in registry):
         return registry
-    username = await _caller_or_none(getattr(h, "_bearer", None))
+    username = seen_by or await _caller_or_none(getattr(h, "_bearer", None))
     return stored_source.plannable(registry, username, opt_in)
 
 
@@ -6968,7 +6976,10 @@ async def fetch_step_secrets(
     plan_step = next((st for st in plan_json.get("steps") or [] if st.get("step") == step), None)
     if plan_step is None or not plan_step.get("secrets"):
         raise _refuse(404, "STEP_SECRET_NOT_BOUND")
-    registry = await _registry(h, plannable=False)
+    # The pieces the runner may see, as the submit-time check saw them. ``h`` holds no
+    # token, so without ``seen_by`` a scoped read was anonymous, saw only public pieces,
+    # and refused every run holding a private piece of the runner's own.
+    registry = await _registry(h, plannable=False, seen_by=caller)
     try:
         # Checked now, not as it was at submit: the trust rule over every step of the
         # run, the piece's declaration, and the destination rule on what the step

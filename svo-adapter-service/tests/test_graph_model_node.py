@@ -221,6 +221,18 @@ def test_the_model_task_reports_how_it_went_and_exits_zero(world):
     assert 'print(json.dumps({"status": "ok", "svo_flow_outputs": {"result": _resource_uri}}))' in code
 
 
+def test_a_failed_model_task_fills_its_outputs_so_its_readers_skip(world):
+    # A failed model sets outcome and token but no result: the flow reading result must
+    # still start, to skip itself, rather than stop the pipeline. The token it hands on
+    # after reporting the error keeps its value (test_graph_outcome).
+    _, tasks = pipeline_of(planned()["plan_json"])
+    for task_id, task in tasks.items():
+        assert task["code"].startswith(tapis._FILL_OUTPUTS_UNLESS_OK.replace(
+            "__OUTPUT_IDS__", json.dumps(sorted(task["output"])))), task_id
+        compile(task["code"], task_id, "exec")
+    assert '["outcome", "result", "token"]' in tasks["model"]["code"]
+
+
 def test_a_plain_composite_run_is_unchanged(world):
     """Golden: made by the builder before model nodes, so a composite run without a node stays byte-identical."""
     source = "def run(inputs):\n    return 'tapis://sys/out'\n"

@@ -145,6 +145,63 @@ def test_a_script_with_no_entrypoint_is_wrapped_too(run):
     assert run(text, {"UPSTREAM_0": "error"})[1] == {"outcome": "skipped_upstream"}
 
 
+# --- a task that fails or skips sets every output, so what reads it can start and skip -----
+
+DECLARED = {"result": {"type": "string"}, "frames_uri": {"type": "string"}, "outcome": {"type": "string"}}
+HEADER = "# --- written by the SVO adapter: a task that fails or skips still sets every output it declares ---"
+
+
+def graph_task(text):
+    task = {"id": "t", "type": "function", "output": dict(DECLARED), "code": text}
+    tapis._fill_outputs_unless_ok([task])
+    return task
+
+
+def test_a_failed_or_skipped_graph_task_still_sets_every_output_it_declares(run):
+    # Workflows refuses to start a task whose input reads an output that was never set, and
+    # one refused task stops the whole pipeline: the reader must get an empty value instead.
+    exit_code, outputs, last = run(graph_task(code(BOOM))["code"], {"UPSTREAM_0": "ok"})
+    assert exit_code == 0 and outputs == {"frames_uri": "", "result": "", "outcome": "error"}
+    assert last["status"] == "error" and last["svo_flow_outputs"] == {}
+    _, outputs, _ = run(graph_task(code(BOOM))["code"], {"UPSTREAM_0": "error"})
+    assert outputs == {"frames_uri": "", "result": "", "outcome": "skipped_upstream"}
+
+
+def test_a_task_that_reports_ok_without_an_output_is_not_given_an_empty_one(run):
+    # Its reader is left to stop the pipeline, as before: a missing value is never handed on as "".
+    exit_code, outputs, last = run(graph_task(code(OK))["code"], {"UPSTREAM_0": "ok"})
+    assert exit_code == 0 and outputs == {"result": "tapis://sys/out", "outcome": "ok"}
+    assert last == {"status": "ok", "svo_flow_outputs": {"result": "tapis://sys/out"}}
+
+
+def test_an_output_set_after_the_failure_is_reported_keeps_its_value(run):
+    # The model task reports its error first and then hands on the token it ends with.
+    text = ("from owe_python_sdk.runtime import execution_context as _ctx\n"
+            "_ctx.set_output('outcome', 'error')\n_ctx.set_output('frames_uri', 'live')\n"
+            "print('{\"status\": \"error\"}')\nraise SystemExit(0)\n")
+    _, outputs, _ = run(graph_task(text)["code"], {})
+    assert outputs == {"outcome": "error", "result": "", "frames_uri": "live"}
+
+
+def test_every_graph_task_carries_the_fill_and_reads_only_outputs_that_exist(monkeypatch, pieces):
+    tasks, _ = tasks_of(four_nodes(monkeypatch, pieces))
+    for task_id, task in tasks.items():
+        first = tapis._FILL_OUTPUTS_UNLESS_OK.replace("__OUTPUT_IDS__", json.dumps(sorted(task["output"])))
+        assert task["code"].startswith(first) and task["code"].count(HEADER) == 1, task_id
+        compile(task["code"], task_id, "exec")
+        for value in task["input"].values():
+            source = (value.get("value_from") or {}).get("task_output")
+            if source:
+                assert source["output_id"] in tasks[source["task_id"]]["output"], (task_id, source)
+
+
+def test_a_pipeline_of_one_flow_is_left_to_stop_at_a_failed_task():
+    from test_graph_plan import GOLDEN
+    plan = json.loads(GOLDEN.read_text())
+    pipeline = tapis.generate_tapis_workflow({"id": "p", "plan_json": plan["plan_json"]})
+    assert not any(HEADER in task.get("code", "") for task in pipeline["tasks"])
+
+
 def test_without_outcome_the_wrapper_is_the_one_it_was():
     assert "_svo_finish" not in runnable_code(OK, "run", ["SOURCE_1"], IDS)
     assert "_svo_finish" not in runnable_code(OK, "run", ["SOURCE_1"], IDS, secret_step=2)

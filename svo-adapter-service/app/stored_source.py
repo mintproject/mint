@@ -109,8 +109,9 @@ _SET_ONE_OUTPUT = '''if _svo_result is not None:
 # Inserted before the entrypoint is called when the step is bound to a runner's
 # secret (design 2026-11-19-user-secrets-for-flows.md, section 8). The wrapper trades
 # the runner's token and the step's own fetch credential for the secret values. It
-# never prints them: a failed fetch is one line with a code and a status, no
-# response body and no exception text. Masking what the piece prints or returns is
+# never prints them: a failed fetch is one line with a code, a status and the
+# adapter's refusal code when it sent one (a short upper-case name, checked as
+# such), no other text from the response and no exception text. Masking what the piece prints or returns is
 # a best-effort guard, not a guarantee (a value split across writes, or transformed
 # by the piece, is not found).
 _FETCH_SECRETS = '''
@@ -118,9 +119,23 @@ import sys as _svo_sys
 import urllib.request as _svo_request
 
 
-def _svo_fetch_failed(_status):
-    print(_svo_json.dumps({"status": "error", "code": "STEP_SECRET_FETCH_FAILED", "http_status": _status}))
+def _svo_fetch_failed(_status, _reason=""):
+    print(_svo_json.dumps({"status": "error", "code": "STEP_SECRET_FETCH_FAILED", "http_status": _status,
+                           **({"reason": _reason} if _reason else {})}))
     _svo_sys.exit(1)
+
+
+def _svo_refusal(_exc):
+    # The adapter's refusal code (SECRET_PIECE_NOT_TRUSTED, say) and nothing else from
+    # the answer: only a short upper-case name passes.
+    try:
+        _code = _svo_json.loads(_exc.read(4096).decode("utf-8"))["detail"]["code"]
+    except Exception:
+        return ""
+    if isinstance(_code, str) and 0 < len(_code) <= 64 and _code[0].isalpha() and all(
+            _c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for _c in _code):
+        return _code
+    return ""
 
 
 class _SvoNoRedirect(_svo_request.HTTPRedirectHandler):
@@ -129,7 +144,7 @@ class _SvoNoRedirect(_svo_request.HTTPRedirectHandler):
 
 
 def _svo_fetch_secrets(_values):
-    _status = 0
+    _status, _reason = 0, ""
     try:
         _url = "%s/runs/%s/steps/__STEP__/secrets" % (
             str(_values.get("SVO_ADAPTER_URL") or "").rstrip("/"), _values.get("SVO_RUN_ID"))
@@ -145,7 +160,8 @@ def _svo_fetch_secrets(_values):
     except Exception as _exc:
         _code = getattr(_exc, "code", 0)
         _status = _code if isinstance(_code, int) and _code else _status
-    _svo_fetch_failed(_status)
+        _reason = _svo_refusal(_exc)
+    _svo_fetch_failed(_status, _reason)
 
 
 _svo_fetched = _svo_fetch_secrets(_svo_inputs)
@@ -233,11 +249,14 @@ def _svo_finish(_status, _payload, _sets):
 if any(_v != "ok" for _v in _svo_upstream):
     _svo_finish("skipped_upstream", {}, {})
 '''
-_FETCH_FAILED = '''    print(_svo_json.dumps({"status": "error", "code": "STEP_SECRET_FETCH_FAILED", "http_status": _status}))
+_FETCH_FAILED = '''    print(_svo_json.dumps({"status": "error", "code": "STEP_SECRET_FETCH_FAILED", "http_status": _status,
+                           **({"reason": _reason} if _reason else {})}))
     _svo_sys.exit(1)
 '''
 _FETCH_FAILED_OUTCOME = '''    _svo_finish("error", {"code": "STEP_SECRET_FETCH_FAILED", "http_status": _status,
-                          "message": "the step's secrets could not be fetched"}, {})
+                          **({"reason": _reason} if _reason else {}),
+                          "message": "the step's secrets could not be fetched"
+                                     + (" (%s)" % _reason if _reason else "")}, {})
 '''
 _OUTCOME_FAILED = '''except SystemExit as _svo_exit:
     if _svo_exit.code not in (None, 0):

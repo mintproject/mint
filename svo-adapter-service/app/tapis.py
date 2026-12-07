@@ -1083,6 +1083,51 @@ def _hand_on_app_tokens(tasks: list[dict[str, Any]], app_piece_ids: set[str]) ->
             task.setdefault("depends_on", []).append({"id": source})
 
 
+# Put first in the code of every task of a graph plan. Tapis Workflows fails a task whose
+# input reads an output the task before it never set ("No output found for task ..."), and
+# one failed task stops the whole pipeline. A graph task that fails or skips sets ``outcome``
+# but not its data outputs, so the task reading them could not start, never got to skip
+# itself, and every other branch of the run stopped with it. So the moment a task reports
+# an outcome other than ``ok``, each output it declares and has not set is set empty; the
+# task reading one gets None (the SDK's get_input) and skips on its upstream outcome. A
+# task that reports ``ok`` without setting an output is left to stop the pipeline as
+# before, so a missing value is never passed on as an empty one.
+_FILL_OUTPUTS_UNLESS_OK = '''# --- written by the SVO adapter: a task that fails or skips still sets every output it declares ---
+from owe_python_sdk.runtime import execution_context as _svo_declared_ctx
+
+
+def _svo_declared_outputs(_set_output, _declared):
+    _done = set()
+
+    def _set_and_fill(_id, _value, *_args, **_kwargs):
+        _result = _set_output(_id, _value, *_args, **_kwargs)
+        _done.add(_id)
+        if _id == "outcome" and _value != "ok":
+            for _other in _declared:
+                if _other not in _done:
+                    _set_output(_other, "")
+                    _done.add(_other)
+        return _result
+    return _set_and_fill
+
+
+_svo_declared_ctx.set_output = _svo_declared_outputs(_svo_declared_ctx.set_output, __OUTPUT_IDS__)
+del _svo_declared_ctx, _svo_declared_outputs
+
+'''
+
+
+def _fill_outputs_unless_ok(tasks: list[dict[str, Any]]) -> None:
+    """Have each task of a graph plan (one that reports an ``outcome``) set every output it
+    declares and has not set when it reports a failure or a skip (see ``_FILL_OUTPUTS_UNLESS_OK``).
+    A pipeline of a single flow is left as it is: there a failed task is meant to stop it."""
+    for task in tasks:
+        output_ids = sorted(task.get("output") or {})
+        if task.get("type") != "function" or OUTCOME_OUTPUT not in output_ids or not task.get("code"):
+            continue
+        task["code"] = _FILL_OUTPUTS_UNLESS_OK.replace("__OUTPUT_IDS__", json.dumps(output_ids)) + task["code"]
+
+
 def _declare_wire_params(step: dict[str, Any], params: dict[str, dict[str, Any]]) -> None:
     """Declare the pipeline arguments a flow step's links read: a flow input, or a
     value an earlier segment of the run reported."""
@@ -1709,6 +1754,7 @@ def generate_tapis_workflow(
                     referenced_args.add(name)
 
     _hand_on_app_tokens(tasks, app_piece_ids)
+    _fill_outputs_unless_ok(tasks)
     collect_arg_references(tasks)
     for name in FRAMING_PARAMS:
         if name in params and name not in referenced_args and params[name].get("required"):
