@@ -179,7 +179,99 @@ describe('GuidedModelSetup', () => {
       expect(screen.getByLabelText('End date *')).toHaveValue('2020-12-31');
       expect(screen.getByRole('combobox', { name: 'Region' })).toHaveTextContent('Texas');
     });
-    expect(screen.getByText(/prefilled from the selected dataset metadata/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/region and dates were prefilled from the selected dataset/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/no listed region overlaps/i)).not.toBeInTheDocument();
+  });
+
+  const texasRegionsMock = {
+    request: { query: LIST_TOP_REGIONS },
+    result: {
+      data: {
+        region: [
+          {
+            id: 'texas',
+            name: 'Texas',
+            model_catalog_uri: null,
+            geometries: [
+              {
+                geometry: {
+                  type: 'Polygon',
+                  coordinates: [
+                    [
+                      [-106, 25],
+                      [-93, 25],
+                      [-93, 37],
+                      [-106, 37],
+                      [-106, 25],
+                    ],
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+
+  function datasetDetail(overrides: Record<string, unknown>) {
+    return {
+      id: 'dataset-1',
+      name: 'Corpus',
+      region: '',
+      variables: [],
+      datatype: 'CSV',
+      time_period: {
+        start_date: new Date('2012-01-01T00:00:00Z'),
+        end_date: new Date('2020-12-31T00:00:00Z'),
+      },
+      description: '',
+      version: '',
+      limitations: '',
+      source: { name: '', url: '', type: '' },
+      resources: [],
+      ...overrides,
+    };
+  }
+
+  it('says only the dates were prefilled when no listed region overlaps the dataset', async () => {
+    // Brazil, from the 2026-12-07 walkthrough (#523).
+    fetchDatasetDetail.mockResolvedValue(
+      datasetDetail({
+        spatial_coverage: {
+          type: 'BoundingBox',
+          value: { xmin: -73.31, xmax: -29.75, ymin: -31.59, ymax: 0.77 },
+        },
+      }),
+    );
+
+    renderWithProviders(<GuidedModelSetup initialDatasetId="dataset-1" />, {
+      initialEntries: ['/modeling/problem-statements/start?datasetId=dataset-1'],
+      apolloMocks: [texasRegionsMock],
+    });
+
+    expect(
+      await screen.findByText(/no listed region overlaps the area of the selected dataset/i),
+    ).toHaveTextContent('W −73.31, S −31.59, E −29.75, N 0.77');
+    expect(
+      screen.getByText(/^dates were prefilled from the selected dataset/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/region and dates were prefilled/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Region' })).toHaveTextContent('Choose a region');
+  });
+
+  it('says the dataset has no spatial coverage instead of claiming a region', async () => {
+    fetchDatasetDetail.mockResolvedValue(datasetDetail({ spatial_coverage: undefined }));
+
+    renderWithProviders(<GuidedModelSetup initialDatasetId="dataset-1" />, {
+      initialEntries: ['/modeling/problem-statements/start?datasetId=dataset-1'],
+      apolloMocks: [texasRegionsMock],
+    });
+
+    expect(await screen.findByText(/has no spatial coverage/i)).toBeInTheDocument();
+    expect(screen.queryByText(/region and dates were prefilled/i)).not.toBeInTheDocument();
   });
 
   describe('opened from an upload', () => {

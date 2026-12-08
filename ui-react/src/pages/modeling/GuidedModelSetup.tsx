@@ -114,6 +114,18 @@ function combinedDatasetCoverage(datasets: Dataset[]): BoundingBox | null {
   }));
 }
 
+function formatCoordinate(value: number): string {
+  // A true minus sign, so a negative coordinate does not read as a hyphenated range.
+  return value.toFixed(2).replace('-', '−');
+}
+
+/** The box as the walkthroughs quote it: W, S, E, N. */
+function formatBoundingBox(box: BoundingBox): string {
+  return `W ${formatCoordinate(box.xmin)}, S ${formatCoordinate(box.ymin)}, E ${formatCoordinate(
+    box.xmax,
+  )}, N ${formatCoordinate(box.ymax)}`;
+}
+
 function regionForDatasetCoverage(datasets: Dataset[], regions: Region[]): string | null {
   const datasetBox = combinedDatasetCoverage(datasets);
   if (!datasetBox) return null;
@@ -205,6 +217,8 @@ export function GuidedModelSetup({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const framingEdits = useRef({ region: false, startDate: false, endDate: false });
+  // What the dataset metadata actually filled in, so the note under the form claims no more.
+  const [prefilled, setPrefilled] = useState({ region: false, dates: false });
 
   useEffect(() => {
     if (!startingDatasetIds.length) {
@@ -256,17 +270,24 @@ export function GuidedModelSetup({
     // has no common interval, leave the editable defaults in place rather than
     // creating an invalid start/end pair.
     if (derivedStart && derivedEnd && derivedStart < derivedEnd) {
+      let filledDates = false;
       if (!framingEdits.current.startDate && startDate === '2000-01-01') {
         setStartDate(derivedStart);
+        filledDates = true;
       }
       if (!framingEdits.current.endDate && endDate === new Date().toISOString().slice(0, 10)) {
         setEndDate(derivedEnd);
+        filledDates = true;
       }
+      if (filledDates) setPrefilled((previous) => ({ ...previous, dates: true }));
     }
 
     if (!framingEdits.current.region && !regionId) {
       const derivedRegionId = regionForDatasetCoverage(selectedDatasetMetadata, regions);
-      if (derivedRegionId) setRegionId(derivedRegionId);
+      if (derivedRegionId) {
+        setRegionId(derivedRegionId);
+        setPrefilled((previous) => ({ ...previous, region: true }));
+      }
     }
   }, [endDate, regionId, regions, selectedDatasetMetadata, startDate]);
 
@@ -275,6 +296,35 @@ export function GuidedModelSetup({
   }, [goal, problemStatementName]);
 
   const selectedRegion = regions.find((region) => region.id === regionId);
+  const datasetCoverage = useMemo(
+    () => combinedDatasetCoverage(selectedDatasetMetadata),
+    [selectedDatasetMetadata],
+  );
+  // Computed apart from the prefill, which does not run when a region came in the URL.
+  const overlappingRegionId = useMemo(
+    () => regionForDatasetCoverage(selectedDatasetMetadata, regions),
+    [regions, selectedDatasetMetadata],
+  );
+  const datasetNoun =
+    selectedDatasetMetadata.length > 1 ? 'the selected datasets' : 'the selected dataset';
+  const prefillNote =
+    prefilled.region && prefilled.dates
+      ? `Region and dates were prefilled from ${datasetNoun}. Review them before continuing.`
+      : prefilled.region
+        ? `Region was prefilled from ${datasetNoun}. Review it before continuing.`
+        : prefilled.dates
+          ? `Dates were prefilled from ${datasetNoun}. Review them before continuing.`
+          : null;
+  let regionNote: string | null = null;
+  if (selectedDatasetMetadata.length > 0 && !prefilled.region) {
+    if (!datasetCoverage) {
+      regionNote = `The metadata of ${datasetNoun} has no spatial coverage, so no region was prefilled.`;
+    } else if (regionData && !overlappingRegionId) {
+      regionNote = `No listed region overlaps the area of ${datasetNoun} (${formatBoundingBox(
+        datasetCoverage,
+      )}), so no region was prefilled.`;
+    }
+  }
   const problemStatements = (statementsData?.problem_statement ?? []) as ProblemStatement[];
   const visibleModelRecommendations = useMemo(() => {
     if (!recommendations || !selectedSvoId) return recommendations?.models ?? [];
@@ -615,11 +665,11 @@ export function GuidedModelSetup({
             </div>
           </div>
         </div>
-        {selectedDatasetMetadata.length > 0 && (
-          <p className="mt-3 text-xs text-muted-foreground">
-            Region and dates were prefilled from the selected dataset metadata. Review them before
-            continuing.
-          </p>
+        {(prefillNote || regionNote) && (
+          <div className="mt-3 space-y-1 text-xs text-muted-foreground" data-testid="prefill-note">
+            {prefillNote && <p>{prefillNote}</p>}
+            {regionNote && <p>{regionNote}</p>}
+          </div>
         )}
         {!datesValid && (
           <p className="mt-3 text-sm text-destructive">End date must be after start date.</p>
