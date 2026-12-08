@@ -268,11 +268,20 @@ describe("the piece owner's credential routes", () => {
             .delete("/v1/piece-secrets/acme/private-lib/github_read")
             .set("Authorization", BEARER)
             .expect(200);
+        await agent
+            .delete("/v1/piece-secrets/acme/private-lib/github_read?revoke=true")
+            .set("Authorization", BEARER)
+            .expect(200);
         expect(forward.mock.calls).toEqual([
             ["/piece-secrets", {}, BEARER],
             ["/piece-secrets/acme/private-lib/github_read", {}, BEARER],
             ["/piece-secrets/acme/private-lib/github_read", { method: "PUT", body }, BEARER],
-            ["/piece-secrets/acme/private-lib/github_read", { method: "DELETE" }, BEARER]
+            ["/piece-secrets/acme/private-lib/github_read", { method: "DELETE" }, BEARER],
+            [
+                "/piece-secrets/acme/private-lib/github_read?revoke=true",
+                { method: "DELETE" },
+                BEARER
+            ]
         ]);
     });
 

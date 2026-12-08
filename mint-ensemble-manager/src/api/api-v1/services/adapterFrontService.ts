@@ -268,11 +268,20 @@ export function createAdapterFrontService(
             );
         },
 
-        deletePieceSecret(githubOwner: string, repo: string, name: string, authorization?: string) {
+        /** `revoke` deletes the credential even while runs are bound to it (the owner's way out). */
+        deletePieceSecret(
+            githubOwner: string,
+            repo: string,
+            name: string,
+            authorization?: string,
+            revoke = false
+        ) {
             return (
                 requireTokenAnswer(authorization) ||
                 forward(
-                    `/piece-secrets/${enc(githubOwner)}/${enc(repo)}/${enc(name)}`,
+                    `/piece-secrets/${enc(githubOwner)}/${enc(repo)}/${enc(name)}${
+                        revoke ? "?revoke=true" : ""
+                    }`,
                     { method: "DELETE" },
                     authorization
                 )

@@ -330,8 +330,8 @@ export function piecesRouter(service: AdapterFrontService) {
  *     summary: The credentials the caller provides for their own pieces.
  *     description: >
  *       A piece owner stores one read-only credential per private repository; the steps
- *       of every approved run of the owner's pieces use it, and no runner stores or sees
- *       it. Returns repository, name, field names, dates, expiry and how many runs are
+ *       of every approved run of the owner's pieces use it, and no runner stores it (anyone
+ *       who runs the pieces could obtain it). Returns repository, name, field names, dates, expiry and how many runs are
  *       bound to each, never a value. Served by the SVO adapter with the caller's own
  *       token; its status codes and bodies are returned as they came.
  *     operationId: listPieceSecrets
@@ -382,8 +382,10 @@ export function piecesRouter(service: AdapterFrontService) {
  *     description: >
  *       The adapter checks the token reads the repository and records its expiry. The
  *       body confirms the token is read-only and, the first time, acknowledges that
- *       other people's runs hold it while their steps run. A replacement is never
- *       blocked by a run; runs already planned keep the version they bound.
+ *       anyone who runs the owner's approved pieces could obtain it. A classic token is
+ *       refused. A replacement is refused while the caller has a run of their own in
+ *       progress, never by other people's runs; runs already planned keep the version
+ *       they bound.
  *     operationId: putPieceSecret
  *     security:
  *       - BearerAuth: []
@@ -430,12 +432,20 @@ export function piecesRouter(service: AdapterFrontService) {
  *               additionalProperties: true
  *   delete:
  *     summary: Delete the caller's credential.
- *     description: Refused with 409 while any run, by anyone, is bound to it.
+ *     description: >
+ *       Refused with 409 while the caller has a run of their own in progress, or while any run,
+ *       by anyone, is bound to it. With revoke=true it is deleted at once, even while runs are
+ *       bound to it; their steps then fail.
  *     operationId: deletePieceSecret
  *     security:
  *       - BearerAuth: []
  *       - oauth2: []
  *     parameters:
+ *       - in: query
+ *         name: revoke
+ *         required: false
+ *         schema:
+ *           type: boolean
  *       - in: path
  *         name: githubOwner
  *         required: true
@@ -501,7 +511,8 @@ export function pieceSecretsRouter(service: AdapterFrontService) {
                 req.params.githubOwner,
                 req.params.repo,
                 req.params.name,
-                req.headers.authorization
+                req.headers.authorization,
+                req.query.revoke === "true"
             )
         )
     );
