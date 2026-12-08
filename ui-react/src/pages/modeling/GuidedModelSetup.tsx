@@ -35,6 +35,7 @@ import {
   useUpdateThreadMutation,
   type ProblemStatement,
 } from '@/graphql/generated/modeling';
+import { ensureDatasetAreaRegion } from '@/lib/ensemble-manager';
 import { provisionTask } from '@/lib/modeling/provisionTask';
 import {
   recommendProblemStatement,
@@ -114,6 +115,61 @@ function combinedDatasetCoverage(datasets: Dataset[]): BoundingBox | null {
   }));
 }
 
+function formatCoordinate(value: number): string {
+  // A true minus sign, so a negative coordinate does not read as a hyphenated range.
+  return value.toFixed(2).replace('-', '−');
+}
+
+/** The box as the walkthroughs quote it: W, S, E, N. */
+function formatBoundingBox(box: BoundingBox): string {
+  return `W ${formatCoordinate(box.xmin)}, S ${formatCoordinate(box.ymin)}, E ${formatCoordinate(
+    box.xmax,
+  )}, N ${formatCoordinate(box.ymax)}`;
+}
+
+/** Region select value for a dataset's own area. It cannot collide with a region id. */
+const DATASET_AREA_PREFIX = 'dataset-area:';
+
+interface DatasetArea {
+  datasetId: string;
+  title: string;
+  box: BoundingBox;
+  /** The select value. */
+  value: string;
+}
+
+function datasetAreas(datasets: Dataset[]): DatasetArea[] {
+  return datasets.flatMap((dataset) => {
+    const box = spatialCoverageBoundingBox(dataset.spatial_coverage);
+    return box
+      ? [
+          {
+            datasetId: dataset.id,
+            title: dataset.name,
+            box,
+            value: DATASET_AREA_PREFIX + dataset.id,
+          },
+        ]
+      : [];
+  });
+}
+
+/** The box as a closed GeoJSON Polygon, for the dataset search. */
+function boxPolygon(box: BoundingBox) {
+  return {
+    type: 'Polygon',
+    coordinates: [
+      [
+        [box.xmin, box.ymin],
+        [box.xmax, box.ymin],
+        [box.xmax, box.ymax],
+        [box.xmin, box.ymax],
+        [box.xmin, box.ymin],
+      ],
+    ],
+  };
+}
+
 function regionForDatasetCoverage(datasets: Dataset[], regions: Region[]): string | null {
   const datasetBox = combinedDatasetCoverage(datasets);
   if (!datasetBox) return null;
@@ -165,6 +221,7 @@ export function GuidedModelSetup({
   // An upload hands over what it already knows. These only seed the fields;
   // the user still edits them and confirms.
   const uploadedVariable = searchParams.get('variable');
+  const uploadedVariableId = searchParams.get('variableId');
   const closeModelIds = useMemo(
     () => initialIds(null, searchParams.get('closeModelIds')),
     [searchParams],
@@ -177,6 +234,17 @@ export function GuidedModelSetup({
     (id) => !recommendedForData.includes(id) && !closeModelIds.includes(id),
   );
   const nameOf = (id: string) => displayLabel(id, modelNames[id]);
+  const uploadSectionShown = Boolean(
+    uploadedVariable && (recommendedForData.length > 0 || closeModelIds.length > 0),
+  );
+  // Models chosen before the page opened (by an upload, or from a model's page) already
+  // answer the question the suggestions ask, so suggestions become optional.
+  const modelsSettled = startingModelIds.length > 0;
+  // Offered on this page already, so the suggestions leave them out.
+  const offeredModelIds = useMemo(
+    () => new Set([...startingModelIds, ...(uploadSectionShown ? closeModelIds : [])]),
+    [closeModelIds, startingModelIds, uploadSectionShown],
+  );
 
   const [goal, setGoal] = useState(() => searchParams.get('goal') ?? '');
   const [outcome, setOutcome] = useState('');
@@ -205,6 +273,8 @@ export function GuidedModelSetup({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const framingEdits = useRef({ region: false, startDate: false, endDate: false });
+  // What the dataset metadata actually filled in, so the note under the form claims no more.
+  const [prefilled, setPrefilled] = useState({ region: false, dates: false, area: false });
 
   useEffect(() => {
     if (!startingDatasetIds.length) {
@@ -256,49 +326,115 @@ export function GuidedModelSetup({
     // has no common interval, leave the editable defaults in place rather than
     // creating an invalid start/end pair.
     if (derivedStart && derivedEnd && derivedStart < derivedEnd) {
+      let filledDates = false;
       if (!framingEdits.current.startDate && startDate === '2000-01-01') {
         setStartDate(derivedStart);
+        filledDates = true;
       }
       if (!framingEdits.current.endDate && endDate === new Date().toISOString().slice(0, 10)) {
         setEndDate(derivedEnd);
+        filledDates = true;
       }
+      if (filledDates) setPrefilled((previous) => ({ ...previous, dates: true }));
     }
 
     if (!framingEdits.current.region && !regionId) {
       const derivedRegionId = regionForDatasetCoverage(selectedDatasetMetadata, regions);
-      if (derivedRegionId) setRegionId(derivedRegionId);
+      if (derivedRegionId) {
+        setRegionId(derivedRegionId);
+        setPrefilled((previous) => ({ ...previous, region: true }));
+      } else if (regionData) {
+        // Only once the list has loaded: a listed region that overlaps must still win.
+        const areas = datasetAreas(selectedDatasetMetadata);
+        const only = areas.length === 1 ? areas[0] : undefined;
+        if (only) {
+          setRegionId(only.value);
+          setPrefilled((previous) => ({ ...previous, region: true, area: true }));
+        }
+      }
     }
-  }, [endDate, regionId, regions, selectedDatasetMetadata, startDate]);
+  }, [endDate, regionData, regionId, regions, selectedDatasetMetadata, startDate]);
 
   useEffect(() => {
     if (!problemStatementName && goal.trim()) setProblemStatementName(goal.trim());
   }, [goal, problemStatementName]);
 
-  const selectedRegion = regions.find((region) => region.id === regionId);
+  const areas = useMemo(() => datasetAreas(selectedDatasetMetadata), [selectedDatasetMetadata]);
+  const selectedArea = areas.find((area) => area.value === regionId);
+  const selectedRegion = selectedArea
+    ? undefined
+    : regions.find((region) => region.id === regionId);
+  const datasetCoverage = useMemo(
+    () => combinedDatasetCoverage(selectedDatasetMetadata),
+    [selectedDatasetMetadata],
+  );
+  // Computed apart from the prefill, which does not run when a region came in the URL.
+  const overlappingRegionId = useMemo(
+    () => regionForDatasetCoverage(selectedDatasetMetadata, regions),
+    [regions, selectedDatasetMetadata],
+  );
+  const datasetNoun =
+    selectedDatasetMetadata.length > 1 ? 'the selected datasets' : 'the selected dataset';
+  // A prefilled dataset area has its own note; it names no listed region.
+  const regionPrefilled = prefilled.region && !prefilled.area;
+  const prefillNote =
+    regionPrefilled && prefilled.dates
+      ? `Region and dates were prefilled from ${datasetNoun}. Review them before continuing.`
+      : regionPrefilled
+        ? `Region was prefilled from ${datasetNoun}. Review it before continuing.`
+        : prefilled.dates
+          ? `Dates were prefilled from ${datasetNoun}. Review them before continuing.`
+          : null;
+  let regionNote: string | null = null;
+  if (prefilled.area && selectedArea) {
+    regionNote = `No listed region overlaps the area of ${selectedArea.title}, so its own area was selected.`;
+  } else if (selectedDatasetMetadata.length > 0 && !prefilled.region) {
+    if (!datasetCoverage) {
+      regionNote = `The metadata of ${datasetNoun} has no spatial coverage, so no region was prefilled.`;
+    } else if (regionData && !overlappingRegionId && areas.length > 1 && !regionId) {
+      regionNote = `No listed region overlaps the areas of ${datasetNoun}. Choose one of their areas or a listed region.`;
+    } else if (regionData && !overlappingRegionId) {
+      regionNote = `No listed region overlaps the area of ${datasetNoun} (${formatBoundingBox(
+        datasetCoverage,
+      )}), so no region was prefilled.`;
+    }
+  }
   const problemStatements = (statementsData?.problem_statement ?? []) as ProblemStatement[];
   const visibleModelRecommendations = useMemo(() => {
-    if (!recommendations || !selectedSvoId) return recommendations?.models ?? [];
+    const models = (recommendations?.models ?? []).filter(
+      (model) => !offeredModelIds.has(model.id),
+    );
+    if (!recommendations || !selectedSvoId) return models;
 
     // Keep models with incomplete output metadata visible. A missing catalog
     // relationship is unknown, not proof that the model cannot produce the
     // selected outcome.
-    const modelsWithOutputMetadata = recommendations.models.filter((model) =>
+    const modelsWithOutputMetadata = models.filter((model) =>
       (model.standard_variables ?? []).some((variable) => variable.role === 'output'),
     );
-    if (modelsWithOutputMetadata.length === 0) return recommendations.models;
+    if (modelsWithOutputMetadata.length === 0) return models;
 
-    return recommendations.models.filter((model) => {
+    return models.filter((model) => {
       const outputs = (model.standard_variables ?? []).filter(
         (variable) => variable.role === 'output',
       );
       return outputs.length === 0 || outputs.some((variable) => variable.id === selectedSvoId);
     });
-  }, [recommendations, selectedSvoId]);
+  }, [offeredModelIds, recommendations, selectedSvoId]);
   const datesValid = Boolean(startDate && endDate && startDate < endDate);
   const framingValid = Boolean(goal.trim() && regionId && datesValid);
-  const canConfirm = Boolean(
-    recommendations && framingValid && selectedModelIds.size > 0 && !saving,
-  );
+  const areaVisibilityNote = selectedArea
+    ? "The area's coordinates are visible to other signed-in users."
+    : null;
+  const showSaveStep = Boolean(recommendations) || modelsSettled;
+  const canConfirm = Boolean(showSaveStep && framingValid && selectedModelIds.size > 0 && !saving);
+  const settledNote = !modelsSettled
+    ? null
+    : uploadSectionShown && recommendedForData.length > 0
+      ? `Your upload already chose the models that take ${uploadedVariable}. Finding more models is optional.`
+      : `You started with ${
+          startingModelIds.length === 1 ? 'a model' : 'models'
+        } already chosen. Finding more models is optional.`;
 
   function toggle(setter: Dispatch<SetStateAction<Set<string>>>, id: string) {
     setter((previous) => {
@@ -321,27 +457,34 @@ export function GuidedModelSetup({
         title: goal.trim(),
         description: outcome.trim() || goal.trim(),
         goals: outcome.trim() ? [outcome.trim()] : [],
-        region_id: regionId,
-        region_name: selectedRegion?.name ?? null,
+        region_id: selectedArea ? null : regionId,
+        region_name: selectedArea ? null : (selectedRegion?.name ?? null),
+        selected_variable_ids: uploadedVariableId ? [uploadedVariableId] : [],
         selected_model_configuration_ids: startingModelIds,
         start_date: startDate,
         end_date: endDate,
-        spatial_conditions: {
-          spatial_scope_type: 'custom',
-          spatial_scope_id: regionId,
-          ...(selectedRegion?.name ? { spatial_scope_name: selectedRegion.name } : {}),
-          spatial_resolution: 'region',
-        },
+        spatial_conditions: selectedArea
+          ? {
+              spatial_scope_type: 'dataset',
+              dataset_id: selectedArea.datasetId,
+              bbox: [
+                selectedArea.box.xmin,
+                selectedArea.box.ymin,
+                selectedArea.box.xmax,
+                selectedArea.box.ymax,
+              ],
+            }
+          : {
+              spatial_scope_type: 'custom',
+              spatial_scope_id: regionId,
+              ...(selectedRegion?.name ? { spatial_scope_name: selectedRegion.name } : {}),
+              spatial_resolution: 'region',
+            },
         limit: 10,
       });
       setRecommendations({
         svo: response.results.svo,
         models: response.results.model_configuration,
-      });
-      setSelectedModelIds((previous) => {
-        const next = new Set(previous);
-        startingModelIds.forEach((id) => next.add(id));
-        return next;
       });
 
       const variableLabels = [
@@ -356,7 +499,9 @@ export function GuidedModelSetup({
         try {
           const datasets = await findDatasetsByVariables({
             variableNames: [...new Set(variableLabels)],
-            regionGeometry: selectedRegion?.geometries.map((geometry) => geometry.geometry),
+            regionGeometry: selectedArea
+              ? boxPolygon(selectedArea.box)
+              : selectedRegion?.geometries.map((geometry) => geometry.geometry),
             startDate: new Date(startDate),
             endDate: new Date(endDate),
           });
@@ -388,6 +533,11 @@ export function GuidedModelSetup({
     setSaving(true);
     setError(null);
     try {
+      // The area row is made only now, so an abandoned form leaves nothing behind. If this
+      // throws, nothing below runs and nothing is written.
+      const savedRegionId = selectedArea
+        ? (await ensureDatasetAreaRegion(selectedArea.datasetId)).region_id
+        : regionId;
       let problemStatementId = existingProblemStatementId;
       if (destination === 'new') {
         problemStatementId = generateModelingId('problem_statement');
@@ -395,7 +545,7 @@ export function GuidedModelSetup({
           variables: {
             id: problemStatementId,
             name: problemStatementName.trim() || goal.trim(),
-            regionId,
+            regionId: savedRegionId,
             startDate,
             endDate,
           },
@@ -418,7 +568,7 @@ export function GuidedModelSetup({
           taskName: goal.trim(),
           startDate,
           endDate,
-          regionId,
+          regionId: savedRegionId,
           userId: user.username,
         },
       );
@@ -429,7 +579,7 @@ export function GuidedModelSetup({
           name: goal.trim(),
           startDate,
           endDate,
-          regionId,
+          regionId: savedRegionId,
           responseVariableId: selectedSvoId,
           drivingVariableId: null,
         },
@@ -503,7 +653,7 @@ export function GuidedModelSetup({
         </section>
       )}
 
-      {uploadedVariable && (recommendedForData.length > 0 || closeModelIds.length > 0) && (
+      {uploadSectionShown && (
         <section className="rounded-lg border p-5" aria-label="Models for your uploaded data">
           <h2 className="mb-1 font-semibold">Models that can use your data</h2>
           <p className="mb-4 text-sm text-muted-foreground">
@@ -580,6 +730,11 @@ export function GuidedModelSetup({
                 <SelectValue placeholder="Choose a region" />
               </SelectTrigger>
               <SelectContent>
+                {areas.map((area) => (
+                  <SelectItem key={area.value} value={area.value}>
+                    {`Area of ${area.title} (${formatBoundingBox(area.box)})`}
+                  </SelectItem>
+                ))}
                 {regions.map((region) => (
                   <SelectItem key={region.id} value={region.id}>
                     {region.name}
@@ -615,17 +770,19 @@ export function GuidedModelSetup({
             </div>
           </div>
         </div>
-        {selectedDatasetMetadata.length > 0 && (
-          <p className="mt-3 text-xs text-muted-foreground">
-            Region and dates were prefilled from the selected dataset metadata. Review them before
-            continuing.
-          </p>
+        {(prefillNote || regionNote || areaVisibilityNote) && (
+          <div className="mt-3 space-y-1 text-xs text-muted-foreground" data-testid="prefill-note">
+            {prefillNote && <p>{prefillNote}</p>}
+            {regionNote && <p>{regionNote}</p>}
+            {areaVisibilityNote && <p>{areaVisibilityNote}</p>}
+          </div>
         )}
         {!datesValid && (
           <p className="mt-3 text-sm text-destructive">End date must be after start date.</p>
         )}
         <Button
           className="mt-5"
+          variant={modelsSettled ? 'outline' : 'default'}
           onClick={loadRecommendations}
           disabled={!framingValid || loadingRecommendations}
         >
@@ -634,8 +791,17 @@ export function GuidedModelSetup({
           ) : (
             <Sparkles className="mr-2 h-4 w-4" />
           )}
-          {loadingRecommendations ? 'Finding recommendations…' : 'Find recommendations'}
+          {loadingRecommendations
+            ? 'Finding recommendations…'
+            : modelsSettled
+              ? 'Find more models (optional)'
+              : 'Find recommendations'}
         </Button>
+        {settledNote && (
+          <p className="mt-2 text-xs text-muted-foreground" data-testid="models-settled-note">
+            {settledNote}
+          </p>
+        )}
       </section>
 
       {recommendations && (
@@ -671,7 +837,9 @@ export function GuidedModelSetup({
               empty={
                 selectedSvoId
                   ? 'No returned model declares this response variable as an output.'
-                  : 'No models suggested.'
+                  : modelsSettled
+                    ? 'No other models suggested.'
+                    : 'No models suggested.'
               }
             >
               {visibleModelRecommendations.map((item) => (
@@ -705,9 +873,11 @@ export function GuidedModelSetup({
         </section>
       )}
 
-      {recommendations && (
+      {showSaveStep && (
         <section className="rounded-lg border p-5">
-          <h2 className="mb-4 font-semibold">3. Choose where to save this setup</h2>
+          <h2 className="mb-4 font-semibold">
+            {recommendations ? '3' : '2'}. Choose where to save this setup
+          </h2>
           <div className="grid gap-3 md:grid-cols-2">
             <label
               className={`cursor-pointer rounded border p-3 ${destination === 'new' ? 'border-blue-500 bg-blue-50' : ''}`}
@@ -782,6 +952,11 @@ export function GuidedModelSetup({
             )}
             {saving ? 'Starting setup…' : 'Confirm and start setup'}
           </Button>
+          {!framingValid && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              Add a goal, a region and a valid time period above to confirm.
+            </p>
+          )}
           {selectedModelIds.size === 0 && (
             <p className="mt-2 text-xs text-amber-700">Select at least one model to continue.</p>
           )}

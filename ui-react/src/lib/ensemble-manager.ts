@@ -11,6 +11,7 @@
  * with no error (#85).
  */
 import { getAccessToken } from './auth/token-store';
+import { getEnsembleManagerApiUrl } from './config';
 
 /**
  * A failed Ensemble Manager response, carrying the machine-readable `code` the
@@ -122,6 +123,26 @@ export async function submitRuns(
   if (!resp.ok) {
     throw new Error(`Ensemble manager returned ${resp.status}`);
   }
+}
+
+/**
+ * The region that stands for a CKAN dataset's own extent.
+ *
+ * The server reads the dataset as the caller, takes the box from CKAN (never from this request),
+ * and makes the region if it is not there yet. The same dataset and extent always give the same
+ * `region_id`, so calling it again is safe. Errors (401, 404, 409, 422, 500) carry the server's
+ * message, which names what to fix.
+ */
+export async function ensureDatasetAreaRegion(
+  datasetId: string,
+): Promise<{ region_id: string; created: boolean }> {
+  const resp = await fetch(`${getEnsembleManagerApiUrl()}/regions`, {
+    method: 'POST',
+    headers: ensembleManagerHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ kind: 'dataset_area', dataset_id: datasetId }),
+  });
+  if (!resp.ok) throw await toEnsembleManagerError(resp);
+  return (await resp.json()) as { region_id: string; created: boolean };
 }
 
 export type UnifiedExecutor = 'ensemble_manager' | 'svo_adapter';

@@ -14,6 +14,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { useGetModelTreeWithRegionsQuery } from '@/graphql/generated/modeling';
+import { withoutDatasetAreaCategory } from '@/graphql/queries/regions';
 import {
   useListRegionCategoriesQuery,
   useListRegionsByCategoryQuery,
@@ -25,19 +26,20 @@ import {
   defaultLicenseId,
   formatFromName,
   listLicenses,
-  listUploadOrganizations,
   regionToSpatial,
   uploadFilesToCatalog,
   type UploadLicense,
-  type UploadOrganization,
   type UploadProgress,
   type UploadedDataset,
 } from '@/lib/ckan-upload';
+import { UploadAccessNotice } from '@/components/datasets/UploadAccessNotice';
+import { useUploadOrganizations, resolveOrganization } from '@/hooks/useUploadOrganizations';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useSemanticSearch, useSimilarVariables } from '@/hooks/useSemanticSearch';
 import {
   closeConsumers,
   consumersOfVariable,
+  fileFamilyQuery,
   guidedSetupLink,
   rankSuggestionsByUse,
   suggestionUseText,
@@ -100,8 +102,10 @@ function parseGeometry(value: unknown): unknown {
 /** Standalone "Upload a dataset": files into CKAN, annotated so DYNAMO can run them. */
 export function DatasetUploadPage() {
   const { user } = useAuth();
-  const [orgs, setOrgs] = useState<UploadOrganization[] | null>(null);
-  const [orgId, setOrgId] = useState('');
+  const { orgs, error: orgsError, checking, recheck } = useUploadOrganizations();
+  const [chosenOrgId, setOrgId] = useState('');
+  const orgId = resolveOrganization(chosenOrgId, orgs);
+  const orgsReady = orgs !== null || orgsError !== null;
   const [isPublic, setIsPublic] = useState(false);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -127,24 +131,6 @@ export function DatasetUploadPage() {
   const [progress, setProgress] = useState<UploadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<UploadedDataset | null>(null);
-
-  useEffect(() => {
-    let live = true;
-    listUploadOrganizations()
-      .then((list) => {
-        if (!live) return;
-        setOrgs(list);
-        if (list.length === 1) setOrgId(list[0]!.id);
-      })
-      .catch((err) => {
-        if (!live) return;
-        setOrgs([]);
-        setError(err instanceof UploadError ? err.message : String(err));
-      });
-    return () => {
-      live = false;
-    };
-  }, []);
 
   useEffect(() => {
     let live = true;
@@ -174,8 +160,9 @@ export function DatasetUploadPage() {
   const wantsSuggestions = aboutText.length >= SUGGEST_MIN_CHARS;
   // The model tree ranks the suggestions as well as listing who can use the
   // chosen variable, so it loads as soon as either is needed.
+  const familyQuery = useMemo(() => fileFamilyQuery(files), [files]);
   const { data: tree, loading: treeLoading } = useGetModelTreeWithRegionsQuery({
-    skip: !variable && !wantsSuggestions,
+    skip: !variable && !wantsSuggestions && !familyQuery,
   });
 
   const formats = useMemo(
@@ -192,17 +179,29 @@ export function DatasetUploadPage() {
     limit: 20,
     minLength: SUGGEST_MIN_CHARS,
   });
-  // Ranked by whether a registered flow or model takes these files under the
-  // variable, then by how close it is to the text.
-  const suggestions = useMemo(
-    () =>
-      rankSuggestionsByUse(
-        tree,
-        (suggested.results ?? []).filter((r) => r.label?.trim()),
-        files,
-      ),
-    [tree, suggested.results, files],
-  );
+  // The title and description may not name the data at all ("airport resilience
+  // to flooding interviews"), so the kind of file is searched too.
+  const familySuggested = useSemanticSearch(familyQuery ?? '', {
+    target: 'svo',
+    limit: 10,
+    minLength: 2,
+  });
+  // File-type matches first, then the text matches, one row per variable. Ranked
+  // by whether a registered flow or model takes these files under the variable
+  // (stable, so file-type matches lead within each group), then by closeness.
+  // When files are chosen, a variable no input takes them under is left out.
+  const suggestions = useMemo(() => {
+    const seen = new Set<string>();
+    const candidates = [...(familySuggested.results ?? []), ...(suggested.results ?? [])].filter(
+      (r) => {
+        if (!r.label?.trim() || seen.has(r.id)) return false;
+        seen.add(r.id);
+        return true;
+      },
+    );
+    const ranked = rankSuggestionsByUse(tree, candidates, files);
+    return files.length > 0 ? ranked.filter((r) => r.fit !== 2) : ranked;
+  }, [tree, familySuggested.results, suggested.results, files]);
   const suggestionIds = useMemo(() => suggestions.map((r) => r.item.id), [suggestions]);
   const shownSuggestions = suggestions
     .filter((r) => r.item.id !== variable?.id)
@@ -334,7 +333,6 @@ export function DatasetUploadPage() {
                 variable,
                 exact: consumers,
                 close: closeMatches,
-                title,
                 startDate,
                 endDate,
                 regionId: mode === 'region' ? regionId : undefined,
@@ -432,10 +430,10 @@ export function DatasetUploadPage() {
             id="upload-org"
             className={selectClass}
             value={orgId}
-            disabled={!orgs || busy}
+            disabled={!orgsReady || busy}
             onChange={(e) => setOrgId(e.target.value)}
           >
-            <option value="">{orgs ? 'Choose an organisation' : 'Loading…'}</option>
+            <option value="">{orgsReady ? 'Choose an organisation' : 'Loading…'}</option>
             {(orgs ?? []).map((org) => (
               <option key={org.id} value={org.id}>
                 {org.title}
@@ -443,10 +441,11 @@ export function DatasetUploadPage() {
             ))}
           </select>
           {orgs && orgs.length === 0 && (
-            <p className="text-sm text-amber-800">
-              You cannot create datasets in any catalog organisation. Ask a CKAN admin to add you to
-              one.
-            </p>
+            <UploadAccessNotice
+              username={user?.username}
+              checking={checking}
+              onCheckAgain={recheck}
+            />
           )}
         </div>
         <div className="space-y-1">
@@ -551,6 +550,9 @@ export function DatasetUploadPage() {
         <h3 className="font-semibold">What makes it ready for DYNAMO</h3>
         <div className="space-y-1">
           <Label htmlFor="upload-variable">Standard variable</Label>
+          <p className="text-sm text-muted-foreground">
+            The standard variable decides which flows and models can read this data.
+          </p>
           <StandardVariableCombobox
             id="upload-variable"
             value={variable}
@@ -662,7 +664,7 @@ export function DatasetUploadPage() {
               }}
             >
               <option value="">Choose a category</option>
-              {(categories?.region_category ?? []).map((c) => (
+              {withoutDatasetAreaCategory(categories?.region_category).map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
                 </option>
@@ -807,9 +809,9 @@ export function DatasetUploadPage() {
           ))}
         </ul>
       )}
-      {error && (
+      {(error ?? orgsError) && (
         <p role="alert" className="text-sm text-red-700">
-          {error}
+          {error ?? orgsError}
         </p>
       )}
       {busy && progress && (

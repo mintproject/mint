@@ -1,0 +1,6 @@
+query get_region_category($id: String!) {
+    region_by_pk(id: $id) {
+        id
+        category_id
+    }
+}

@@ -87,6 +87,7 @@ ui-react/
         DatasetsBrowse.tsx        # /datasets/browse
         DatasetsSearch.tsx        # /datasets/search
         DatasetUploadPage.tsx     # /datasets/upload
+        CatalogAccessPage.tsx     # /datasets/access
         DatasetDetail.tsx         # /datasets/detail/:id
       regions/
         RegionsHome.tsx           # /regions
@@ -193,6 +194,9 @@ Keys:
   preset in `src/lib/branding.ts`; the logo files, link targets and alt text are
   not configurable. Defaults to `'none'` — an unbranded deployment must be a
   default, not an accident
+- `SUPPORT_CONTACT` — email address a user is told to ask for catalog upload access;
+  shown in the upload notice and used as its `mailto:` link. Defaults to
+  `dso@tacc.utexas.edu`
 - `AUTH_CALLBACK_ORIGIN`, `AUTH_PREVIEW_ORIGIN_ALLOWLIST`
 
 Each key accepts a bare or `VITE_`-prefixed env var name; empty string is
@@ -320,6 +324,7 @@ All routes are declared in `src/App.tsx`. Current routes:
 | `/datasets/browse` | DatasetsBrowse |
 | `/datasets/search` | DatasetsSearch |
 | `/datasets/upload` | DatasetUploadPage (protected) |
+| `/datasets/access` | CatalogAccessPage (protected) |
 | `/datasets/detail/:id` | DatasetDetail |
 | `/regions` | RegionsHome |
 | `/regions/editor` | RegionsEditor |

@@ -1416,7 +1416,12 @@
       - parent_region_id
       - category_id
       - model_catalog_uri
-      filter: {}
+      filter:
+        _or:
+        - category_id:
+            _is_null: true
+        - category_id:
+            _neq: dataset_area
       allow_aggregations: true
   - role: user
     permission:
@@ -1505,7 +1510,13 @@
       - id
       - region_id
       - geometry
-      filter: {}
+      filter:
+        region:
+          _or:
+          - category_id:
+              _is_null: true
+          - category_id:
+              _neq: dataset_area
   - role: user
     permission:
       columns:

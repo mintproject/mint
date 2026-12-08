@@ -3,4 +3,7 @@ target-branch: develop
 chart-dirs:
   - charts
 helm-extra-args: --timeout 600s
+# release-please sets the chart version at each release (release-please-config.json,
+# charts/mint), so a pull request that changes the chart does not bump it.
+check-version-increment: false
 #helm-extra-set-args: --set=arm_support=true --set components.data_catalog.enabled=false

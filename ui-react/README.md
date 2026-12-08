@@ -160,6 +160,7 @@ is treated as unset):
 | `MODEL_CATALOG_API` | `http://api.models.mint.local/v2.0.0` (version prefix included; serves the Tapis application proxy) |
 | `EXECUTION_ENGINE` | `localex` (`tapis` / `localex` / `wings` — the backend that Ensemble Manager runs) |
 | `BRANDING` | `none` (`tacc` shows the TACC + UT Austin strip; the preset lives in `src/lib/branding.ts`) |
+| `SUPPORT_CONTACT` | `dso@tacc.utexas.edu` (the email address a user is told to ask for catalog upload access) |
 | `AUTH_CALLBACK_ORIGIN` | omitted when unset |
 | `AUTH_PREVIEW_ORIGIN_ALLOWLIST` | omitted when unset |
 | `WELCOME_MESSAGE` | omitted when unset |
@@ -173,6 +174,25 @@ indicator selections remain hard filters. If the service is unavailable, the
 dataset browse page falls back to CKAN name search. Dataset results are then
 matched against exact MINT Standard Variable annotations on CKAN resources.
 Unit lookup remains local and exact.
+
+## Catalog access
+
+**Datasets, Catalog access** (`/datasets/access`) lets a catalog organisation admin
+see who is in their organisation and give people the Editor role (can upload and
+edit datasets) or the Member role (can read the organisation's private datasets).
+It can also change an editor's or member's role and remove them.
+
+- Who can use it: CKAN organisation admins, and CKAN sysadmins (who see every
+  organisation). An admin of a parent organisation also manages the organisations
+  under it (CKAN's rule). Everyone else sees that they manage no organisation.
+- Every call goes from the browser to the catalog (CKAN) with the signed-in
+  person's own token, and CKAN enforces every change. DYNAMO stores nothing.
+- Admins are managed in CKAN: the page lists them read-only and cannot give the
+  Admin role. The signed-in person's own row is read-only too.
+- A person can be added only once they have a catalog account, which they get by
+  opening Datasets, Upload in DYNAMO.
+- DYNAMO's pages send `frame-ancestors 'self'` and `X-Frame-Options: SAMEORIGIN`
+  (`docker/nginx.conf`, `vercel.json`) so no other site can frame this page.
 
 ## Previous runs and provenance
 

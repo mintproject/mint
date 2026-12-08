@@ -258,3 +258,8 @@ Resolved in rev 2/3 against code: identity (tapis/username), region storage and 
   statement invisible to them. Ownership is now the CREATE event: the scenario path stamps the caller on the statement, task
   and thread, and `GET /plans/runs` and idempotency reuse list only threads whose CREATE event names the caller. Everyone can
   read every run in the MINT UI; SUBSIDE's "Your past runs" still shows only the caller's.
+
+**Addendum (2026-12-08).** `POST /v1/regions` gained `kind: "dataset_area"`. Given a CKAN dataset id, it
+reads the dataset's extent with the caller's token and stores it as a region in the hidden category
+`dataset_area`. Requests without `kind` (SUBSIDE AOIs) are unchanged. See
+[2026-12-08-guided-setup-dataset-area-region.md](2026-12-08-guided-setup-dataset-area-region.md).

@@ -9,6 +9,10 @@ const DEFAULT_MAX_REGIONS = 500
 const DEFAULT_MAX_GEOMETRIES = 10
 const DEFAULT_MAX_REGION_BYTES = 2 * 1024 * 1024
 const JWKS_CACHE_MS = 5 * 60 * 1000
+// Dataset areas are made only by the ensemble manager, from a CKAN dataset's own extent
+// (docs/design/2026-12-08-guided-setup-dataset-area-region.md, section 3).
+const DATASET_AREA_CATEGORY = 'dataset_area'
+const DATASET_AREA_ID_PREFIX = 'dataset-area-'
 
 const REGION_CURATOR_QUERY = gql`
   query RegionCuratorAccess($tenantId: String!, $username: String!) {
@@ -319,6 +323,9 @@ export function validateRegionImport(payload: unknown): RegionImportPayload {
   const categoryId = optionalText(input.category_id, 'category_id')
   const regions = input.regions
   const hasNewParent = input.new_parent !== undefined && input.new_parent !== null
+  if (categoryId === DATASET_AREA_CATEGORY) {
+    throw new RegionImportError(400, `Category '${DATASET_AREA_CATEGORY}' is reserved for dataset areas`)
+  }
   if (parentRegionId && hasNewParent) {
     throw new RegionImportError(400, 'Give parent_region_id or new_parent, not both')
   }
@@ -342,6 +349,9 @@ export function validateRegionImport(payload: unknown): RegionImportPayload {
     const id = typeof region.id === 'string' ? region.id.trim() : ''
     const name = typeof region.name === 'string' ? region.name.trim() : ''
     if (!id || !name) throw new RegionImportError(400, `${label} requires id and name`)
+    if (id.startsWith(DATASET_AREA_ID_PREFIX)) {
+      throw new RegionImportError(400, `Region ids starting '${DATASET_AREA_ID_PREFIX}' are reserved for dataset areas`)
+    }
     if (ids.has(id)) throw new RegionImportError(409, `Duplicate region id: ${id}`)
     ids.add(id)
 

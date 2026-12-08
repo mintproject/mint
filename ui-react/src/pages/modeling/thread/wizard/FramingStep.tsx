@@ -11,6 +11,7 @@ import {
   StandardVariableCombobox,
   type StandardVariableOption,
 } from '@/components/autocomplete/StandardVariableCombobox';
+import { useProducedVariables } from '@/hooks/useProducedVariables';
 import { useAuth } from '@/lib/auth/useAuth';
 import { useToast } from '@/components/ui/use-toast';
 import { recommendProblemStatement } from '@/lib/modeling/problemStatementRecommendations';
@@ -78,6 +79,8 @@ export function FramingStep({
   const [driver, setDriver] = useState<StandardVariableOption | null>(
     optionFromId(thread.driving_variable_id, thread.driving_variable?.label),
   );
+  // Set once the person picks or clears the outcome here, so a preselection never overrides them.
+  const [outcomeTouched, setOutcomeTouched] = useState(false);
   const [recommendedOutcomeIds, setRecommendedOutcomeIds] = useState<string[]>([]);
   // A driver only matters to a plain model; one already saved stays visible.
   const showDriver = hasPlainModel || Boolean(thread.driving_variable_id);
@@ -154,6 +157,24 @@ export function FramingStep({
     setOutcome(optionFromId(thread.response_variable_id, thread.response_variable?.label));
     setDriver(optionFromId(thread.driving_variable_id, thread.driving_variable?.label));
   }, [thread]);
+
+  const { variables: producedVariables } = useProducedVariables(selectedModelConfigurationIds);
+  const producedIds = useMemo(() => producedVariables.map((v) => v.id), [producedVariables]);
+  const onlyProduced = producedVariables.length === 1 ? producedVariables[0] : undefined;
+
+  // With no saved outcome and one obvious candidate, start from it. State only: it is saved
+  // on Continue, like any other choice. A reader who cannot save sees what is stored.
+  useEffect(() => {
+    if (!perm.write || thread.response_variable_id || outcomeTouched || !onlyProduced) return;
+    setOutcome(
+      (current) =>
+        current ?? {
+          id: onlyProduced.id,
+          label: onlyProduced.label,
+          description: onlyProduced.description,
+        },
+    );
+  }, [perm.write, thread, outcomeTouched, onlyProduced]);
 
   const [updateThread] = useUpdateThreadMutation();
   const [insertProvenance] = useInsertThreadProvenanceMutation();
@@ -237,13 +258,23 @@ export function FramingStep({
           <StandardVariableCombobox
             id="response-variable"
             value={outcome}
-            onChange={setOutcome}
+            onChange={(next) => {
+              setOutcomeTouched(true);
+              setOutcome(next);
+            }}
             disabled={readOnly}
             placeholder="Choose an outcome…"
             scope="indicator"
             scopeLabel="a model produces"
             preferredIds={recommendedOutcomeIds}
+            pinnedIds={producedIds}
+            pinnedHeading="Produced by the selected models"
           />
+          {producedIds.length > 0 && (
+            <p className="text-xs text-muted-foreground">
+              Outcomes the selected models produce are listed first.
+            </p>
+          )}
           {outcome && (
             <p className="text-xs text-muted-foreground" role="status">
               Build the run lists the models that produce <strong>{outcome.label}</strong> first.

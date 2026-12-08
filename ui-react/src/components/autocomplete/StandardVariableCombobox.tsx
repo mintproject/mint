@@ -82,6 +82,13 @@ export interface StandardVariableComboboxProps {
   /** IDs to place first before the alphabetical catalog order. */
   preferredIds?: ReadonlyArray<string>;
   /**
+   * With no search text, these options (in this order, only those in the list)
+   * are listed first under `pinnedHeading`; the rest follow under "Other".
+   */
+  pinnedIds?: ReadonlyArray<string>;
+  /** Heading for the `pinnedIds` group. */
+  pinnedHeading?: string;
+  /**
    * Leave out variables that have no label. For callers that record the label
    * as the variable's name, where an unlabeled row could not be matched later.
    */
@@ -91,6 +98,65 @@ export interface StandardVariableComboboxProps {
    * find-before-create dialog, then select the new one. For signed-in callers.
    */
   allowCreate?: boolean;
+}
+
+/** Most name matches pinned above the semantic results. */
+const NAME_MATCH_LIMIT = 8;
+
+/** Lower case, with the joiners used in variable names turned into single spaces. */
+function normalizeName(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[_~—-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * 0 the name equals the search, 1 it starts with it, 2 a word in it does, null
+ * when it does not match. The raw label and the readable title are both tried.
+ */
+function nameMatchTier(option: StandardVariableOption, search: string): number | null {
+  let best: number | null = null;
+  for (const name of [normalizeName(option.label), normalizeName(standardVariableTitle(option))]) {
+    const tier =
+      name === search
+        ? 0
+        : name.startsWith(search)
+          ? 1
+          : name.split(' ').some((word) => word.startsWith(search))
+            ? 2
+            : null;
+    if (tier !== null && (best === null || tier < best)) best = tier;
+  }
+  return best;
+}
+
+function nameMatches(
+  options: ReadonlyArray<StandardVariableOption>,
+  rawSearch: string,
+): StandardVariableOption[] {
+  const search = normalizeName(rawSearch);
+  if (search.length < 2) return [];
+  const tiered: Array<{ option: StandardVariableOption; tier: number }> = [];
+  for (const option of options) {
+    const tier = nameMatchTier(option, search);
+    if (tier !== null) tiered.push({ option, tier });
+  }
+  return tiered
+    .sort(
+      (a, b) =>
+        a.tier - b.tier ||
+        a.option.label.length - b.option.label.length ||
+        a.option.label.localeCompare(b.option.label),
+    )
+    .slice(0, NAME_MATCH_LIMIT)
+    .map(({ option }) => option);
+}
+
+interface OptionGroup {
+  heading: string | null;
+  items: StandardVariableOption[];
 }
 
 export function StandardVariableCombobox({
@@ -106,6 +172,8 @@ export function StandardVariableCombobox({
   driverOutcomeLabel,
   driverConfigurationIds = [],
   preferredIds = [],
+  pinnedIds = [],
+  pinnedHeading = 'Suggested',
   requireLabel = false,
   allowCreate = false,
 }: StandardVariableComboboxProps) {
@@ -190,6 +258,40 @@ export function StandardVariableCombobox({
     return [value, ...ordered];
   }, [rankedOptions, options, preferredIds, value, requireLabel]);
 
+  /**
+   * While searching, names that match the text lead under "Matching names" and
+   * the semantic results follow under "Related". With no search, `pinnedIds`
+   * lead under `pinnedHeading`. With nothing to pin, one list with no headings.
+   */
+  const groups = React.useMemo((): OptionGroup[] => {
+    const trimmed = search.trim();
+    let pinned: StandardVariableOption[] = [];
+    let pinnedTitle = '';
+    let restTitle = '';
+    if (trimmed) {
+      const candidates = dedupeStandardVariables(options);
+      pinned = nameMatches(
+        requireLabel ? candidates.filter((o) => !isUnlabeledStandardVariable(o)) : candidates,
+        trimmed,
+      );
+      pinnedTitle = 'Matching names';
+      restTitle = 'Related';
+    } else if (pinnedIds.length > 0) {
+      const byId = new Map(visibleOptions.map((o) => [o.id, o]));
+      pinned = [...new Set(pinnedIds)]
+        .map((pinnedId) => byId.get(pinnedId))
+        .filter((o): o is StandardVariableOption => Boolean(o));
+      pinnedTitle = pinnedHeading;
+      restTitle = 'Other';
+    }
+    if (pinned.length === 0) return [{ heading: null, items: visibleOptions }];
+    const pinnedSet = new Set(pinned.map((o) => o.id));
+    return [
+      { heading: pinnedTitle, items: pinned },
+      { heading: restTitle, items: visibleOptions.filter((o) => !pinnedSet.has(o.id)) },
+    ];
+  }, [search, options, requireLabel, pinnedIds, pinnedHeading, visibleOptions]);
+
   const handleSelect = React.useCallback(
     (selectedId: string) => {
       if (value?.id === selectedId) {
@@ -197,21 +299,28 @@ export function StandardVariableCombobox({
         onChange(null);
       } else {
         const found =
-          visibleOptions.find((o) => o.id === selectedId) ??
+          groups.flatMap((g) => g.items).find((o) => o.id === selectedId) ??
           all.find((o) => o.id === selectedId) ??
           null;
         onChange(found);
       }
       setOpen(false);
     },
-    [value, visibleOptions, all, onChange],
+    [value, groups, all, onChange],
   );
 
   const triggerLabel = !value ? placeholder : standardVariableTitle(value);
 
   return (
     <>
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover
+        open={open}
+        onOpenChange={(next) => {
+          // The search box starts empty each time, so the list must too.
+          if (next) setSearch('');
+          setOpen(next);
+        }}
+      >
         <PopoverTrigger asChild>
           <Button
             id={id}
@@ -253,45 +362,51 @@ export function StandardVariableCombobox({
                   </>
                 )}
               </CommandEmpty>
-              <CommandGroup>
-                {visibleOptions.map((sv) => (
-                  <CommandItem
-                    key={sv.id}
-                    // cmdk identifies items by `value`, which must be UNIQUE. Standard
-                    // variables frequently share a label (and many have no description),
-                    // so a label-derived value collides across items and breaks click
-                    // selection in the browser. Key by the unique id; keep label and
-                    // description searchable via `keywords`.
-                    value={sv.id}
-                    keywords={[sv.label, sv.description ?? ''].filter(Boolean)}
-                    onSelect={() => handleSelect(sv.id)}
-                  >
-                    <Check
-                      className={cn(
-                        'mr-2 h-4 w-4 shrink-0',
-                        value?.id === sv.id ? 'opacity-100' : 'opacity-0',
-                      )}
-                    />
-                    <div className="flex min-w-0 flex-col">
-                      <span className="line-clamp-1 font-medium">{standardVariableTitle(sv)}</span>
-                      {standardVariableDescription(sv) && (
-                        <span className="line-clamp-1 text-xs text-muted-foreground">
-                          {standardVariableDescription(sv)}
-                        </span>
-                      )}
-                      {!!sv.models?.length && (
-                        <span className="line-clamp-1 text-[11px] text-muted-foreground/80">
-                          {sv.models
-                            .slice(0, 2)
-                            .map((model) => `${model.label} (${model.role})`)
-                            .join(' · ')}
-                          {sv.models.length > 2 ? ` · +${sv.models.length - 2} more` : ''}
-                        </span>
-                      )}
-                    </div>
-                  </CommandItem>
+              {groups
+                .filter((group) => group.items.length > 0)
+                .map((group) => (
+                  <CommandGroup key={group.heading ?? 'all'} heading={group.heading ?? undefined}>
+                    {group.items.map((sv) => (
+                      <CommandItem
+                        key={sv.id}
+                        // cmdk identifies items by `value`, which must be UNIQUE. Standard
+                        // variables frequently share a label (and many have no description),
+                        // so a label-derived value collides across items and breaks click
+                        // selection in the browser. Key by the unique id; keep label and
+                        // description searchable via `keywords`.
+                        value={sv.id}
+                        keywords={[sv.label, sv.description ?? ''].filter(Boolean)}
+                        onSelect={() => handleSelect(sv.id)}
+                      >
+                        <Check
+                          className={cn(
+                            'mr-2 h-4 w-4 shrink-0',
+                            value?.id === sv.id ? 'opacity-100' : 'opacity-0',
+                          )}
+                        />
+                        <div className="flex min-w-0 flex-col">
+                          <span className="line-clamp-1 font-medium">
+                            {standardVariableTitle(sv)}
+                          </span>
+                          {standardVariableDescription(sv) && (
+                            <span className="line-clamp-1 text-xs text-muted-foreground">
+                              {standardVariableDescription(sv)}
+                            </span>
+                          )}
+                          {!!sv.models?.length && (
+                            <span className="line-clamp-1 text-[11px] text-muted-foreground/80">
+                              {sv.models
+                                .slice(0, 2)
+                                .map((model) => `${model.label} (${model.role})`)
+                                .join(' · ')}
+                              {sv.models.length > 2 ? ` · +${sv.models.length - 2} more` : ''}
+                            </span>
+                          )}
+                        </div>
+                      </CommandItem>
+                    ))}
+                  </CommandGroup>
                 ))}
-              </CommandGroup>
             </CommandList>
             {narrowed && (
               // Outside CommandList so cmdk's filter never hides the escape.

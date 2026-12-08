@@ -59,6 +59,7 @@ const NAV_GROUPS: NavGroup[] = [
         items: [
           { href: '/datasets/browse', label: 'Browse' },
           { href: '/datasets/upload', label: 'Upload a dataset' },
+          { href: '/datasets/access', label: 'Catalog access' },
         ],
       },
       {

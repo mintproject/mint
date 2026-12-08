@@ -24,6 +24,7 @@ export function getRuntimeConfig() {
       MODEL_CATALOG_API: import.meta.env.VITE_MODEL_CATALOG_API ?? 'http://localhost:3002/v2.0.0',
       SEMANTIC_SEARCH_API: import.meta.env.VITE_SEMANTIC_SEARCH_API ?? 'http://localhost:8091',
       SVO_ADAPTER_API: import.meta.env.VITE_SVO_ADAPTER_API ?? '',
+      SUPPORT_CONTACT: import.meta.env.VITE_SUPPORT_CONTACT ?? 'dso@tacc.utexas.edu',
     }
   );
 }
@@ -95,4 +96,12 @@ export function getDataCatalogBrowseUrl(): string {
     getRuntimeConfig().DATA_CATALOG_API ??
     'https://ckan.tacc.utexas.edu';
   return url.replace(/\/$/, '');
+}
+
+/**
+ * Returns the email address a user is told to ask for catalog access (an upload
+ * organisation). Falls back to the DSO team's mailbox when the key is unset.
+ */
+export function getSupportContact(): string {
+  return getRuntimeConfig().SUPPORT_CONTACT || 'dso@tacc.utexas.edu';
 }

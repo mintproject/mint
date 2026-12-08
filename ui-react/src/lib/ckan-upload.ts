@@ -10,16 +10,21 @@
  * Nothing falls back to another route: if the browser cannot reach the catalog
  * from this site (CORS or the network), the upload stops and says so.
  */
-import { getAccessToken } from './auth/token-store';
-import { getDataCatalogApiUrl } from './config';
+import {
+  CatalogError,
+  UPLOAD_UNREACHABLE_MESSAGE,
+  actionUrl,
+  ckanMessage,
+  parseJson,
+  requireToken as requireCatalogToken,
+} from './ckan-api';
 import type { DataCatalogResource } from './data-catalog';
 import { resourceStandardVariables, showPackage } from './datasets/ckan';
 import { geoJsonBoundingBox, unionBoundingBox, type BoundingBox } from './geo/bbox';
 
 export const UPLOAD_FILE_CAP = 500;
 export const UPLOAD_BYTES_CAP = 2 * 1024 * 1024 * 1024;
-export const UPLOAD_UNREACHABLE_MESSAGE =
-  'Your browser could not send files to the catalog from this site.';
+export { UPLOAD_UNREACHABLE_MESSAGE };
 
 /** The longest file name kept (the gather task's limit). */
 const MAX_NAME = 200;
@@ -52,13 +57,13 @@ export interface UploadProgress {
 }
 
 /** The upload stopped for a reason a person can act on. */
-export class UploadError extends Error {
+export class UploadError extends CatalogError {
   constructor(
     message: string,
     /** True when the browser never reached the catalog (CORS or network). */
     readonly unreachable = false,
   ) {
-    super(message);
+    super(unreachable ? 'unreachable' : 'failed', message);
     this.name = 'UploadError';
   }
 }
@@ -240,36 +245,7 @@ export function formatFromName(name: string): string {
 }
 
 function requireToken(): string {
-  const token = getAccessToken();
-  if (!token) throw new UploadError('Sign in to upload files.');
-  return token;
-}
-
-function actionUrl(action: string, query = ''): string {
-  return `${getDataCatalogApiUrl()}/api/3/action/${action}${query}`;
-}
-
-/** The message CKAN gave for a failed action, or '' when it gave none. */
-function ckanMessage(body: unknown): string {
-  const error = (body as { error?: Record<string, unknown> } | null)?.error;
-  if (!error) return '';
-  if (typeof error['message'] === 'string') return error['message'];
-  const parts = Object.entries(error)
-    .filter(([key]) => key !== '__type')
-    .map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join(', ') : String(value)}`);
-  return parts.join('; ');
-}
-
-interface CkanResult {
-  result?: { id?: string; name?: string; url?: string };
-}
-
-function parseJson(text: string): CkanResult | null {
-  try {
-    return JSON.parse(text) as CkanResult;
-  } catch {
-    return null;
-  }
+  return requireCatalogToken(() => new UploadError('Sign in to upload files.'));
 }
 
 /** The organisations the signed-in user may create datasets in. */

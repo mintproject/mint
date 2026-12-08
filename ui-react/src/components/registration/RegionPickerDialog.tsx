@@ -25,6 +25,7 @@ import {
   useListRegionCategoriesQuery,
   useListRegionsByCategoryQuery,
 } from '@/graphql/generated/graphql';
+import { withoutDatasetAreaCategory } from '@/graphql/queries/regions';
 import type { PickerRegion } from '@/graphql/region-picker';
 import { RegionSelectMap } from './RegionSelectMap';
 import {
@@ -63,8 +64,13 @@ export function RegionPickerDialog({
 }: RegionPickerDialogProps) {
   const { data, loading: catsLoading } = useListRegionCategoriesQuery({ skip: !open });
 
+  const regionCategories = React.useMemo(
+    () => withoutDatasetAreaCategory(data?.region_category),
+    [data],
+  );
+
   const topCategories = React.useMemo(() => {
-    const cats = data?.region_category ?? [];
+    const cats = regionCategories;
     const subIds = new Set<string>();
     cats.forEach((c) => c.sub_categories.forEach((s) => subIds.add(s.region_category_id)));
     const tops = cats.filter((c) => !subIds.has(c.id));
@@ -73,23 +79,23 @@ export function RegionPickerDialog({
       const ib = CATEGORY_ORDER.indexOf(b.id);
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     });
-  }, [data]);
+  }, [regionCategories]);
 
   const subCategoryMap = React.useMemo(() => {
     const map: Record<string, string[]> = {};
-    (data?.region_category ?? []).forEach((c) => {
+    regionCategories.forEach((c) => {
       map[c.id] = c.sub_categories.map((s) => s.region_category_id);
     });
     return map;
-  }, [data]);
+  }, [regionCategories]);
 
   const categoryById = React.useMemo(() => {
     const map: Record<string, string> = {};
-    (data?.region_category ?? []).forEach((c) => {
+    regionCategories.forEach((c) => {
       map[c.id] = c.name;
     });
     return map;
-  }, [data]);
+  }, [regionCategories]);
 
   // `activeId` is the selected top-level category; `activeLevelId` is the actual
   // category queried — either the top category itself or one of its subcategory

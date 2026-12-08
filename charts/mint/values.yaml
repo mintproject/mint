@@ -508,6 +508,10 @@ components:
       # Leave empty to inherit the image's own default, which is unbranded. Set
       # this only on a deployment entitled to show that institution's marks.
       branding: ""
+      # -- Email address the React UI tells a user to ask for catalog upload
+      # access: shown in the upload notice and used as its `mailto:` link.
+      # Leave empty to inherit the image's own default, `dso@tacc.utexas.edu`.
+      support_contact: ""
       # -- Overrides the execution engine the React UI submits runs to. Leave
       # empty to inherit
       # `components.ensemble_manager.config.execution_engine.type`, which is
