@@ -2380,7 +2380,12 @@ export function createUnifiedExecutionService(
                     // stored with the adapter; what each step sends to whom. No value.
                     required_secrets: plannedFlow.required_secrets,
                     secrets_ready: plannedFlow.secrets_ready,
-                    sends_data_to: plannedFlow.sends_data_to
+                    sends_data_to: plannedFlow.sends_data_to,
+                    // Credentials a step takes from the piece's owner: whether each is
+                    // provided (no name, no value). Undefined, so left out of the JSON,
+                    // when no step uses one.
+                    owner_credentials: plannedFlow.owner_credentials,
+                    owner_credentials_ready: plannedFlow.owner_credentials_ready
                 };
             }
             const { tokens: publish, offered: offeredPublishers } = await validatedPublishTokens(

@@ -18,6 +18,7 @@ export interface AdapterPlanJson {
     steps?: AdapterPlanStep[];
     secrets?: unknown;
     secrets_ready?: unknown;
+    owner_credentials?: unknown;
     sends_data_to?: unknown;
     flow?: {
         collections?: unknown;
