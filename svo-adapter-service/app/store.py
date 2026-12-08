@@ -412,7 +412,7 @@ class InMemoryHasura:
             return any(all(item.get(k) == w for k, w in wanted.items())
                        for step in steps or [] for item in step.get("secrets") or [])
         return {"adapter_workflow_run": [
-            {"id": r["id"]} for r in STORE.run.values()
+            {k: r.get(k) for k in ("id", "tapis_workflow_id", "tapis_run_id")} for r in STORE.run.values()
             if r.get("status") in ("submitting", "running") and bound(r)][:v["limit"]]}
 
     def _op_ListSecretIssued(self, v):

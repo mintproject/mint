@@ -345,6 +345,69 @@ def test_the_poller_sweep_purges(running):
     assert asyncio.run(poller.sweep_superseded_secrets()) == 1
 
 
+def _owners_own_run(status="running"):
+    STORE.run["bobs-run"] = {"id": "bobs-run", "status": status, "submitted_by": "bob",
+                             "tapis_workflow_id": None, "tapis_run_id": None}
+
+
+def test_the_owner_cannot_replace_or_delete_while_they_have_a_run_of_their_own(github):
+    put_owner()
+    _owners_own_run()
+    for refused in (put_owner(token=TOKEN.replace("SENTINEL", "ROTATED00")),
+                    client.delete(f"/piece-secrets/{REPO}/github_read", headers=BOB)):
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "SECRET_LOCKED_BY_RUN"
+    assert next(iter(STORE.secret.values()))["version"] == 1
+    STORE.run["bobs-run"]["status"] = "completed"
+    assert put_owner(token=TOKEN.replace("SENTINEL", "ROTATED00")).status_code == 200
+
+
+def test_the_owners_own_run_is_reconciled_first_so_a_finished_one_does_not_block(github, monkeypatch):
+    from app import poller
+    put_owner()
+    _owners_own_run()
+
+    async def finished(h, runs, token):
+        for run in runs:
+            STORE.run[run["id"]]["status"] = "completed"
+        return []
+    monkeypatch.setattr(poller, "reconcile_open_runs", finished)
+    assert put_owner(token=TOKEN.replace("SENTINEL", "ROTATED00")).status_code == 200
+
+
+def test_other_peoples_runs_never_block_a_replacement(running):
+    # running: alice's run is bound to bob's credential.
+    assert put_owner(token=TOKEN.replace("SENTINEL", "ROTATED00")).status_code == 200
+
+
+def test_delete_reconciles_the_runs_bound_to_it_before_counting(running, monkeypatch):
+    from app import poller
+    seen = []
+
+    async def finished(h, runs, token):
+        seen.append([run["id"] for run in runs])
+        for run in runs:
+            STORE.run[run["id"]]["status"] = "completed"
+        return []
+    monkeypatch.setattr(poller, "reconcile_open_runs", finished)
+    done = client.delete(f"/piece-secrets/{REPO}/github_read", headers=BOB)
+    assert done.status_code == 200 and seen == [[running["run"]]] and not STORE.secret
+
+
+def test_revoke_deletes_the_credential_and_its_versions_even_while_runs_are_bound(running):
+    put_owner(token=TOKEN.replace("SENTINEL", "ROTATED00"))
+    assert STORE.secret_version  # version 1 is kept for the bound run
+    refused = client.delete(f"/piece-secrets/{REPO}/github_read", headers=BOB)
+    assert refused.status_code == 409 and "revoke" in refused.json()["detail"]["message"]
+    assert client.delete(f"/piece-secrets/{REPO}/github_read?revoke=true", headers=ALICE).status_code == 404
+    revoked = client.delete(f"/piece-secrets/{REPO}/github_read?revoke=true", headers=BOB)
+    assert revoked.status_code == 200, revoked.text
+    assert revoked.json()["revoked"] is True and revoked.json()["runs_cut_off"] == 1
+    assert not STORE.secret and not STORE.secret_version
+    gone = fetch(running["run"], running["credential"])
+    assert gone.status_code != 200 and "SECRET_REMOVED" in gone.text
+    no_token(revoked.text, gone.text)
+
+
 # --- plan ---------------------------------------------------------------------------
 def test_a_plan_tells_the_runner_the_owner_provides_it_and_names_no_secret(monkeypatch, github):
     spec_id = owner_flow(monkeypatch)

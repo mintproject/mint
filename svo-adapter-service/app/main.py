@@ -7583,6 +7583,12 @@ async def _guard_secret_change(h, username: str, token: str | None) -> None:
     any reason, stays open and blocks it: this never fails open."""
     if not _secret_change_rate_ok(username, time.time()):
         raise HTTPException(429, detail={"code": "SECRET_RATE_LIMITED"}, headers=_NO_STORE)
+    await _refuse_while_own_run(h, username, token)
+
+
+async def _refuse_while_own_run(h, username: str, token: str | None) -> None:
+    """409 SECRET_LOCKED_BY_RUN while ``username`` has a run Tapis still reports active
+    (their open runs are reconciled first; one that cannot be checked blocks)."""
     runs = await secrets_store.user_active_runs(h, username)
     if runs and token:
         from . import poller  # noqa: PLC0415 — deferred, as in lifespan
@@ -7706,6 +7712,9 @@ async def put_piece_owner_secret(
         raise HTTPException(422, detail={
             "code": "PIECE_OWNER_TOKEN_INVALID",
             "message": f"the credential needs a {piece_secrets.TOKEN_FIELD!r} field holding a GitHub token"})
+    if piece_secrets.is_classic_token(token):
+        raise HTTPException(422, detail={
+            "code": "PIECE_OWNER_TOKEN_CLASSIC", "message": piece_secrets.CLASSIC_TOKEN_MESSAGE})
     if not body.read_only_confirmed:
         raise HTTPException(422, detail={
             "code": "PIECE_OWNER_CONFIRMATION_REQUIRED",
@@ -7717,8 +7726,12 @@ async def put_piece_owner_secret(
     if existing is None and not body.acknowledged:
         raise HTTPException(422, detail={
             "code": "PIECE_OWNER_ACKNOWLEDGEMENT_REQUIRED",
-            "message": "acknowledge that every approved run of your pieces holds this token while its "
-                       "steps run"})
+            "message": "acknowledge that anyone who runs your approved pieces could obtain this token, "
+                       "and that every such run holds it while its steps run"})
+    # A step of the owner's own run holds the owner's Tapis token and could swap what is
+    # stored, so the credential changes only while the owner has no run in progress. Other
+    # people's runs never block a replacement: they keep the version they bound.
+    await _refuse_while_own_run(h, username, _bearer(authorization))
     try:
         checked = await run_in_threadpool(piece_authoring.probe_repository, repository, token.strip())
         saved = await store.put(
@@ -7764,10 +7777,17 @@ async def get_piece_owner_secret(
 
 @app.delete("/piece-secrets/{github_owner}/{repo}/{name}", tags=["Integrations"])
 async def delete_piece_owner_secret(
-    github_owner: str, repo: str, name: str, authorization: str | None = Header(None),
+    github_owner: str, repo: str, name: str, revoke: bool = False,
+    authorization: str | None = Header(None),
 ):
-    """Delete the caller's credential. Refused while any run, by anyone, is bound to any
-    version of it; the answer carries a count, never who."""
+    """Delete the caller's credential.
+
+    Refused while the caller has a run of their own in progress, and while any other run is
+    bound to any version of it (open runs are reconciled with Tapis first, so a run that has
+    ended does not block); the answer carries a count, never who. ``revoke=true`` is the
+    owner's way out when the token has leaked: it deletes the credential and every retained
+    version at once, whatever is bound, and the steps of runs that were bound then fail
+    closed with SECRET_REMOVED."""
     username = await _secret_caller(authorization)
     repository, name = _piece_secret_target(github_owner, repo, name)
     if not _secret_change_rate_ok(username, time.time()):
@@ -7777,14 +7797,26 @@ async def delete_piece_owner_secret(
     row = await store.find(secrets_store.SCOPE_PIECE_OWNER, username, name, repository)
     if not row:
         raise HTTPException(404, detail={"code": "SECRET_NOT_FOUND"}, headers=_NO_STORE)
-    bound = await secrets_store.active_runs_bound(h, row["id"])
-    if bound:
-        raise HTTPException(409, detail={
-            "code": "PIECE_OWNER_CREDENTIAL_IN_USE", "active_runs": len(bound),
-            "message": f"{len(bound)} run(s) are using this credential; delete it when they have finished"},
-            headers=_NO_STORE)
+    stopped = 0
+    if revoke:
+        stopped = len(await secrets_store.active_runs_bound(h, row["id"]))
+    else:
+        await _refuse_while_own_run(h, username, _bearer(authorization))
+        bound = await secrets_store.active_run_rows_bound(h, row["id"])
+        if bound:
+            from . import poller  # noqa: PLC0415 — deferred, as in lifespan
+            await poller.reconcile_open_runs(h, bound, _bearer(authorization))
+            bound = await secrets_store.active_run_rows_bound(h, row["id"])
+        if bound:
+            raise HTTPException(409, detail={
+                "code": "PIECE_OWNER_CREDENTIAL_IN_USE", "active_runs": len(bound),
+                "message": f"{len(bound)} run(s) are using this credential; delete it when they have "
+                           "finished, or revoke it to stop them using it now"},
+                headers=_NO_STORE)
     await store.delete(row, actor=username)
-    return JSONResponse(jsonable_encoder(piece_secrets.summary(row)), headers=_NO_STORE)
+    return JSONResponse(jsonable_encoder({
+        **piece_secrets.summary(row), **({"revoked": True, "runs_cut_off": stopped} if revoke else {})}),
+        headers=_NO_STORE)
 
 
 _TOKEN_FETCH_RATE: dict[str, list[float]] = {}

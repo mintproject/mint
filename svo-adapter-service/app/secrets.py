@@ -329,13 +329,18 @@ def _bound_filter(secret_id: str, version: int | None) -> dict[str, Any]:
     return {"steps": [{"secrets": [item]}]}
 
 
+async def active_run_rows_bound(hasura, secret_id: str, version: int | None = None) -> list[dict[str, Any]]:
+    """The runs, by anyone, still active whose steps are bound to this secret (to one
+    version when given): id and Tapis ids, enough to reconcile them. Stored status, not
+    live: a run that finished in Tapis counts until the poller closes it."""
+    return (await hasura.execute(ACTIVE_RUNS_BOUND, {
+        "contains": _bound_filter(secret_id, version), "limit": ACTIVE_RUN_LIMIT}))["adapter_workflow_run"]
+
+
 async def active_runs_bound(hasura, secret_id: str, version: int | None = None) -> list[str]:
     """Ids of the runs, by anyone, still active whose steps are bound to this secret
-    (to one version when given). Stored status, not live: a run that finished in Tapis
-    counts until the poller closes it."""
-    rows = (await hasura.execute(ACTIVE_RUNS_BOUND, {
-        "contains": _bound_filter(secret_id, version), "limit": ACTIVE_RUN_LIMIT}))["adapter_workflow_run"]
-    return [r["id"] for r in rows]
+    (to one version when given). Stored status, see ``active_run_rows_bound``."""
+    return [r["id"] for r in await active_run_rows_bound(hasura, secret_id, version)]
 
 
 async def issued_events(hasura, secret_id: str, limit: int = 50) -> list[dict[str, Any]]:

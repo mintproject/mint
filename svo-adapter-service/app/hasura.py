@@ -686,7 +686,7 @@ query ActiveRunsBound($contains: jsonb!, $limit: Int!) {
   adapter_workflow_run(
     where: {status: {_in: ["submitting", "running"]}, bound_secrets: {_contains: $contains}}
     limit: $limit
-  ) { id }
+  ) { id tapis_workflow_id tapis_run_id }
 }
 """
 
