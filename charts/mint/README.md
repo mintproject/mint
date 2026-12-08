@@ -249,7 +249,7 @@ A Helm chart for MINT
 | components.semantic_search.environment.webhook_url | string | `""` | Webhook URL that the Hasura event triggers call. Defaults to internal service DNS (http://<prefix>-semantic-search:8091/events/catalog) |
 | components.semantic_search.image.pullPolicy | string | `"Always"` | Image pull policy for the semantic search service |
 | components.semantic_search.image.repository | string | `"ghcr.io/mintproject/semantic-search"` | Docker image repository for the semantic search service |
-| components.semantic_search.image.tag | string | `"sha-5009a52"` | Docker image tag for the semantic search service. This image has no 40-character SHA tag, so `global.imageTag` cannot name it. CI builds this image only when `semantic-search-service` changes. `sha-5009a52` is the newest develop build, and its source matches `global.imageTag`. |
+| components.semantic_search.image.tag | string | `"sha-5c471e5"` | Docker image tag for the semantic search service. This image has no 40-character SHA tag, so `global.imageTag` cannot name it. CI builds this image only when `semantic-search-service` changes. `sha-5c471e5` is the newest develop build (mintproject/mint#519). Its saved-statement recommendations check access through Hasura (`HASURA_GRAPHQL_URL`). |
 | components.semantic_search.resources | object | `{}` | Resource specifications for the semantic search service |
 | components.ui.config.airflow_api | string | `""` |  |
 | components.ui.config.airflow_dag_download_thread_id | string | `""` |  |
