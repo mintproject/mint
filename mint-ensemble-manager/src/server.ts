@@ -40,6 +40,7 @@ import regionsRouter from "@/api/api-v1/paths/regions";
 import adminRunGroupRouter from "@/api/api-v1/paths/adminRunGroup";
 import {
     adapterForwardRouter,
+    pieceSecretsRouter,
     piecesRouter,
     secretsRouter,
     spatialRouter
@@ -127,6 +128,7 @@ warnIfAdapterSecretMissing(console);
 const adapterFrontService = createAdapterFrontService();
 app.use(`/${version}/spatial`, spatialRouter(adapterFrontService));
 app.use(`/${version}/secrets`, secretsRouter(adapterFrontService));
+app.use(`/${version}/piece-secrets`, pieceSecretsRouter(adapterFrontService));
 app.use(`/${version}/etl-pieces`, piecesRouter(adapterFrontService));
 app.use(`/${version}/adapter`, adapterForwardRouter(adapterFrontService));
 const unifiedExecutionStore = createHasuraUnifiedExecutionStore();

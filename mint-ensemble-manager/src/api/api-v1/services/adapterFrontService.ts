@@ -56,7 +56,7 @@ export async function adapterForward(
         noRedirect?: boolean;
     },
     authorization?: string
-): Promise<AdapterAnswer> {
+) {
     const base = adapterBaseUrl();
     if (!base) {
         return adapterError(503, "SVO_ADAPTER_UNAVAILABLE", "SVO adapter is not configured");
@@ -135,7 +135,7 @@ export function createAdapterFrontService(
             query: Record<string, unknown>,
             body: unknown,
             authorization?: string
-        ): Promise<AdapterAnswer> {
+        ) {
             if (!isForwardable(method, path)) {
                 return adapterError(
                     404,
@@ -171,31 +171,27 @@ export function createAdapterFrontService(
         },
 
         /** Register (or preview) a piece from a repository commit. */
-        async registerPiece(body: unknown, authorization?: string): Promise<AdapterAnswer> {
+        async registerPiece(body: unknown, authorization?: string) {
             return (
                 requireTokenAnswer(authorization) ||
                 forward("/pieces/from-repository", { method: "POST", body }, authorization)
             );
         },
 
-        async listPieceApprovals(authorization?: string): Promise<AdapterAnswer> {
+        async listPieceApprovals(authorization?: string) {
             return (
                 requireTokenAnswer(authorization) || forward("/pieces/approvals", {}, authorization)
             );
         },
 
-        async getPieceApproval(specId: string, authorization?: string): Promise<AdapterAnswer> {
+        async getPieceApproval(specId: string, authorization?: string) {
             return (
                 requireTokenAnswer(authorization) ||
                 forward(`/transform-specs/${enc(specId)}/approval`, {}, authorization)
             );
         },
 
-        async setPieceApproval(
-            specId: string,
-            body: unknown,
-            authorization?: string
-        ): Promise<AdapterAnswer> {
+        async setPieceApproval(specId: string, body: unknown, authorization?: string) {
             return (
                 requireTokenAnswer(authorization) ||
                 forward(
@@ -229,6 +225,57 @@ export function createAdapterFrontService(
                 `/secrets/${encodeURIComponent(name)}`,
                 { method: "DELETE" },
                 requireToken(authorization)
+            );
+        },
+
+        /**
+         * A piece owner's credential for the repository their pieces' code lives in
+         * (one per repository and name). Relayed as the adapter answers, so the page
+         * can read its codes and counts. The adapter returns names, dates and counts,
+         * never a value.
+         */
+        listPieceSecrets(authorization?: string) {
+            return (
+                requireTokenAnswer(authorization) || forward("/piece-secrets", {}, authorization)
+            );
+        },
+
+        getPieceSecret(githubOwner: string, repo: string, name: string, authorization?: string) {
+            return (
+                requireTokenAnswer(authorization) ||
+                forward(
+                    `/piece-secrets/${enc(githubOwner)}/${enc(repo)}/${enc(name)}`,
+                    {},
+                    authorization
+                )
+            );
+        },
+
+        putPieceSecret(
+            githubOwner: string,
+            repo: string,
+            name: string,
+            body: unknown,
+            authorization?: string
+        ) {
+            return (
+                requireTokenAnswer(authorization) ||
+                forward(
+                    `/piece-secrets/${enc(githubOwner)}/${enc(repo)}/${enc(name)}`,
+                    { method: "PUT", body },
+                    authorization
+                )
+            );
+        },
+
+        deletePieceSecret(githubOwner: string, repo: string, name: string, authorization?: string) {
+            return (
+                requireTokenAnswer(authorization) ||
+                forward(
+                    `/piece-secrets/${enc(githubOwner)}/${enc(repo)}/${enc(name)}`,
+                    { method: "DELETE" },
+                    authorization
+                )
             );
         }
     };
