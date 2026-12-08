@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import userEvent from '@testing-library/user-event';
-import { renderWithProviders, screen, waitFor } from '@/test/utils/render';
+import { renderWithProviders, screen, waitFor, within } from '@/test/utils/render';
 import type { Thread } from '@/graphql/generated/modeling';
 import type { ModelEnsembleMap, ThreadModel } from '@/graphql/generated/execution';
 import { setMintConfig } from '@/test/utils/mint-config';
@@ -230,13 +230,35 @@ describe('DatasetsStep upload', () => {
     expect(created).toEqual([]);
   });
 
-  it('tells a user in no organisation to ask a CKAN admin', async () => {
+  it('tells a user in no organisation who to ask, and picks up access on Check again', async () => {
     orgs = [];
     renderStep({ cfgF: flow });
     await screen.findByText('Sensemaking flow');
     await openPanel(0);
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'You cannot create datasets in any catalog organisation. Ask a CKAN admin to add you to one.',
-    );
+    const notice = await screen.findByTestId('upload-access');
+    expect(notice).toHaveTextContent('You cannot upload to the catalog yet');
+    expect(notice).toHaveTextContent('Ask dso@tacc.utexas.edu to add you as an editor');
+    expect(notice).toHaveTextContent('Your username is testuser.');
+    expect(
+      within(notice).getByRole('link', { name: 'Email dso@tacc.utexas.edu' }).getAttribute('href'),
+    ).toMatch(/^mailto:dso@tacc\.utexas\.edu\?subject=DYNAMO%20catalog%20access&body=/);
+
+    orgs = [{ id: 'org-1', name: 'a', title: 'A org' }];
+    await userEvent.click(within(notice).getByRole('button', { name: 'Check again' }));
+    await waitFor(() => expect(screen.queryByTestId('upload-access')).not.toBeInTheDocument());
+    expect(screen.getByLabelText('Organisation')).toHaveValue('org-1');
+  });
+
+  it('picks up access when the window regains focus', async () => {
+    orgs = [];
+    renderStep({ cfgF: flow });
+    await screen.findByText('Sensemaking flow');
+    await openPanel(0);
+    await screen.findByTestId('upload-access');
+    orgs = [{ id: 'org-1', name: 'a', title: 'A org' }];
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 20_000);
+    window.dispatchEvent(new Event('focus'));
+    await waitFor(() => expect(screen.queryByTestId('upload-access')).not.toBeInTheDocument());
+    expect(screen.getByLabelText('Organisation')).toHaveValue('org-1');
   });
 });

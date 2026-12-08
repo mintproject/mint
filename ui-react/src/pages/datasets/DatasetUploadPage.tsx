@@ -25,14 +25,14 @@ import {
   defaultLicenseId,
   formatFromName,
   listLicenses,
-  listUploadOrganizations,
   regionToSpatial,
   uploadFilesToCatalog,
   type UploadLicense,
-  type UploadOrganization,
   type UploadProgress,
   type UploadedDataset,
 } from '@/lib/ckan-upload';
+import { UploadAccessNotice } from '@/components/datasets/UploadAccessNotice';
+import { useUploadOrganizations, resolveOrganization } from '@/hooks/useUploadOrganizations';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useSemanticSearch, useSimilarVariables } from '@/hooks/useSemanticSearch';
 import {
@@ -100,8 +100,10 @@ function parseGeometry(value: unknown): unknown {
 /** Standalone "Upload a dataset": files into CKAN, annotated so DYNAMO can run them. */
 export function DatasetUploadPage() {
   const { user } = useAuth();
-  const [orgs, setOrgs] = useState<UploadOrganization[] | null>(null);
-  const [orgId, setOrgId] = useState('');
+  const { orgs, error: orgsError, checking, recheck } = useUploadOrganizations();
+  const [chosenOrgId, setOrgId] = useState('');
+  const orgId = resolveOrganization(chosenOrgId, orgs);
+  const orgsReady = orgs !== null || orgsError !== null;
   const [isPublic, setIsPublic] = useState(false);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -127,24 +129,6 @@ export function DatasetUploadPage() {
   const [progress, setProgress] = useState<UploadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<UploadedDataset | null>(null);
-
-  useEffect(() => {
-    let live = true;
-    listUploadOrganizations()
-      .then((list) => {
-        if (!live) return;
-        setOrgs(list);
-        if (list.length === 1) setOrgId(list[0]!.id);
-      })
-      .catch((err) => {
-        if (!live) return;
-        setOrgs([]);
-        setError(err instanceof UploadError ? err.message : String(err));
-      });
-    return () => {
-      live = false;
-    };
-  }, []);
 
   useEffect(() => {
     let live = true;
@@ -432,10 +416,10 @@ export function DatasetUploadPage() {
             id="upload-org"
             className={selectClass}
             value={orgId}
-            disabled={!orgs || busy}
+            disabled={!orgsReady || busy}
             onChange={(e) => setOrgId(e.target.value)}
           >
-            <option value="">{orgs ? 'Choose an organisation' : 'Loading…'}</option>
+            <option value="">{orgsReady ? 'Choose an organisation' : 'Loading…'}</option>
             {(orgs ?? []).map((org) => (
               <option key={org.id} value={org.id}>
                 {org.title}
@@ -443,10 +427,11 @@ export function DatasetUploadPage() {
             ))}
           </select>
           {orgs && orgs.length === 0 && (
-            <p className="text-sm text-amber-800">
-              You cannot create datasets in any catalog organisation. Ask a CKAN admin to add you to
-              one.
-            </p>
+            <UploadAccessNotice
+              username={user?.username}
+              checking={checking}
+              onCheckAgain={recheck}
+            />
           )}
         </div>
         <div className="space-y-1">
@@ -807,9 +792,9 @@ export function DatasetUploadPage() {
           ))}
         </ul>
       )}
-      {error && (
+      {(error ?? orgsError) && (
         <p role="alert" className="text-sm text-red-700">
-          {error}
+          {error ?? orgsError}
         </p>
       )}
       {busy && progress && (

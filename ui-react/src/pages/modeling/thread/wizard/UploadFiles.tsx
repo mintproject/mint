@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 
+import { UploadAccessNotice } from '@/components/datasets/UploadAccessNotice';
+import { resolveOrganization, useUploadOrganizations } from '@/hooks/useUploadOrganizations';
 import {
   UPLOAD_FILE_CAP,
   UploadError,
-  listUploadOrganizations,
   uploadFilesToCatalog,
-  type UploadOrganization,
   type UploadProgress,
   type UploadedDataset,
 } from '@/lib/ckan-upload';
@@ -43,8 +43,6 @@ export const UPLOAD_CATALOG_NOTICE =
   'Your files go into the catalog dataset you choose. Private files can be read only by members of that organisation, and by your own runs.';
 export const UPLOAD_MODEL_PUBLIC_NOTE =
   'A model reads its files directly, so uploads for a model must be public. Private uploads are for flows.';
-export const UPLOAD_NO_ORGANIZATION_MESSAGE =
-  'You cannot create datasets in any catalog organisation. Ask a CKAN admin to add you to one.';
 
 /**
  * "Upload files" beside the catalog search, for an input of a flow that takes a
@@ -72,29 +70,15 @@ export function UploadFiles({
   onUploaded,
 }: UploadFilesProps) {
   const [open, setOpen] = useState(false);
-  const [orgs, setOrgs] = useState<UploadOrganization[] | null>(null);
-  const [orgId, setOrgId] = useState('');
+  const { orgs, error: orgsError, checking, recheck } = useUploadOrganizations(open);
+  const [chosenOrgId, setOrgId] = useState('');
+  const orgId = resolveOrganization(chosenOrgId, orgs);
   const [isPublic, setIsPublic] = useState(false);
   const [chosen, setChosen] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<UploadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notes, setNotes] = useState<string[]>([]);
-
-  useEffect(() => {
-    if (!open || orgs) return;
-    let live = true;
-    listUploadOrganizations()
-      .then((list) => {
-        if (!live) return;
-        setOrgs(list);
-        if (list.length === 1) setOrgId(list[0]!.id);
-      })
-      .catch((err) => live && setError(err instanceof UploadError ? err.message : String(err)));
-    return () => {
-      live = false;
-    };
-  }, [open, orgs]);
 
   async function handleUpload() {
     setBusy(true);
@@ -154,9 +138,7 @@ export function UploadFiles({
       {open && (
         <div className="space-y-2 rounded border border-blue-200 bg-blue-50 p-2">
           {orgs && orgs.length === 0 ? (
-            <p role="alert" className="text-amber-800">
-              {UPLOAD_NO_ORGANIZATION_MESSAGE}
-            </p>
+            <UploadAccessNotice username={username} checking={checking} onCheckAgain={recheck} />
           ) : (
             <>
               <label className="flex flex-wrap items-center gap-2">
@@ -227,9 +209,9 @@ export function UploadFiles({
           {note}
         </p>
       ))}
-      {error && (
+      {(error ?? orgsError) && (
         <p role="alert" className="text-red-700">
-          {error}
+          {error ?? orgsError}
         </p>
       )}
       <p className="text-slate-500" data-testid="upload-catalog-notice">

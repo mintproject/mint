@@ -193,6 +193,9 @@ Keys:
   preset in `src/lib/branding.ts`; the logo files, link targets and alt text are
   not configurable. Defaults to `'none'` — an unbranded deployment must be a
   default, not an accident
+- `SUPPORT_CONTACT` — email address a user is told to ask for catalog upload access;
+  shown in the upload notice and used as its `mailto:` link. Defaults to
+  `dso@tacc.utexas.edu`
 - `AUTH_CALLBACK_ORIGIN`, `AUTH_PREVIEW_ORIGIN_ALLOWLIST`
 
 Each key accepts a bare or `VITE_`-prefixed env var name; empty string is

@@ -45,6 +45,11 @@ interface MintConfig {
    * link targets and alt text live in `src/lib/branding.ts`, not here.
    */
   BRANDING?: 'tacc' | 'none';
+  /**
+   * Email address a user is told to ask for catalog access (upload
+   * organisation). Defaults to dso@tacc.utexas.edu when absent.
+   */
+  SUPPORT_CONTACT?: string;
 }
 
 interface Window {
