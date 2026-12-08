@@ -73,7 +73,7 @@ function sendError(res: Response, error: unknown) {
  *     description: >
  *       Admins only. Adds the user as a plain member. Refused when they are already in
  *       the group. Codes: RUN_GROUP_INVALID_USERNAME 400, RUN_GROUP_ACTOR_UNVERIFIED 401,
- *       RUN_GROUP_ADMIN_REQUIRED 403, RUN_GROUP_UNKNOWN_USER 404, RUN_GROUP_ALREADY_MEMBER
+ *       RUN_GROUP_ADMIN_REQUIRED 403, RUN_GROUP_UNKNOWN_USER 404 (no Tapis account), RUN_GROUP_ALREADY_MEMBER
  *       409, RUN_GROUP_RATE_LIMITED 429, RUN_GROUP_UNAVAILABLE 503.
  *     operationId: addRunGroupMember
  *     security:
@@ -157,6 +157,8 @@ function sendError(res: Response, error: unknown) {
  *       them back as a member if that fails (RUN_GROUP_PROMOTE_FAILED 502, still a
  *       member; RUN_GROUP_MEMBER_LOST 502, no longer in the group). Never demotes.
  *       An admin or the owner is refused (RUN_GROUP_ADMIN_TARGET, RUN_GROUP_OWNER_TARGET 409).
+ *       The target must be a CKAN sysadmin, read with the caller's own token
+ *       (RUN_GROUP_NOT_SYSADMIN 403).
  *     operationId: makeRunGroupAdmin
  *     security:
  *       - BearerAuth: []

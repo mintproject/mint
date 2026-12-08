@@ -32,6 +32,10 @@ function makeTapis(initial: FakeUser[], over: Record<string, any> = {}) {
         userinfoOk: true,
         groupStatus: 200,
         profileStatus: 200,
+        ckan: { status: 200, json: { success: true, result: { sysadmin: true } } } as {
+            status: number;
+            json: unknown;
+        },
         calls: [] as { method: string; path: string; headers: any; body?: any }[],
         ...over
     };
@@ -49,6 +53,9 @@ function makeTapis(initial: FakeUser[], over: Record<string, any> = {}) {
             body: init.body ? JSON.parse(init.body) : undefined
         };
         tapis.calls.push(call);
+        if (path.startsWith("https://ckan.test/api/3/action/user_show")) {
+            return reply(tapis.ckan.status, tapis.ckan.json);
+        }
         if (path === "/v3/oauth2/userinfo") {
             return tapis.userinfoOk
                 ? reply(200, { result: { username: tapis.caller } })
@@ -92,6 +99,8 @@ function setup(
 ) {
     (getConfiguration as jest.Mock).mockReturnValue({
         tapis: { basePath: "https://tapis.test" },
+        data_catalog_api: "https://ckan.test",
+        data_catalog_key: "SERVICE-KEY",
         ...config
     });
     const { tapis, fetchImpl } = makeTapis(initial, over);
@@ -136,7 +145,7 @@ describe("reading the group", () => {
         const view = await service.get(AUTH);
         expect(view.role).toBe("admin");
         expect(view.group).toBe(GROUP);
-        expect(view.verifies_usernames).toBe(false);
+        expect(view.verifies_usernames).toBe(true);
         expect(view.members).toEqual([
             { username: "boss", is_admin: true, owner: true },
             { username: "alice", is_admin: true, owner: false },
@@ -160,7 +169,7 @@ describe("reading the group", () => {
         const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined);
         const { service } = setup(admin, { groupStatus: 403 });
         const view = await service.get(AUTH);
-        expect(view).toEqual({ group: GROUP, role: "none", verifies_usernames: false });
+        expect(view).toEqual({ group: GROUP, role: "none", verifies_usernames: true });
         expect(errorSpy).not.toHaveBeenCalled();
     });
 
@@ -169,11 +178,11 @@ describe("reading the group", () => {
             admin,
             { caller: "boss" },
             {},
-            { run_group: { verify_usernames: true } }
+            { run_group: { verify_usernames: false } }
         );
         const view = await service.get(AUTH);
         expect(view.role).toBe("owner");
-        expect(view.verifies_usernames).toBe(true);
+        expect(view.verifies_usernames).toBe(false);
     });
 
     it("takes the actor from userinfo and refuses when it fails", async () => {
@@ -363,28 +372,36 @@ describe("add member", () => {
         expect(tapis.calls.some((c) => c.method === "POST")).toBe(false);
     });
 
-    it("does not look the profile up when the setting is off", async () => {
-        const { tapis, service } = setup(admin);
+    it("does not look the profile up when the setting is explicitly off", async () => {
+        const { tapis, service } = setup(admin, {}, {}, { run_group: { verify_usernames: false } });
         await service.addMember(AUTH, "carol");
         expect(tapis.calls.some((c) => c.path.includes("/profiles/"))).toBe(false);
     });
 
-    it("looks the profile up when on: 404 refuses, another failure is unavailable", async () => {
-        const cfg = { run_group: { verify_usernames: true } };
-        const ok = setup(admin, {}, {}, cfg);
-        await ok.service.addMember(AUTH, "carol");
-        expect(
-            ok.tapis.calls.find((c) => c.path.includes("/profiles/"))!.headers["X-Tapis-Token"]
-        ).toBe(TOKEN);
-        const missing = setup(admin, { profileStatus: 404 }, {}, cfg);
-        const error = await failure(missing.service.addMember(AUTH, "ghost"));
+    it("looks the profile up by default, with the caller's token", async () => {
+        const { tapis, service } = setup(admin);
+        await service.addMember(AUTH, "carol");
+        const lookup = tapis.calls.find((c) => c.path.includes("/profiles/"))!;
+        expect(lookup.path).toBe("/v3/oauth2/profiles/carol");
+        expect(lookup.headers["X-Tapis-Token"]).toBe(TOKEN);
+    });
+
+    it.each([400, 404])("refuses a name Tapis answers %s for as unknown", async (status) => {
+        const { tapis, service } = setup(admin, { profileStatus: status });
+        const error = await failure(service.addMember(AUTH, "ghost"));
         expect(error.code).toBe("RUN_GROUP_UNKNOWN_USER");
         expect(error.statusCode).toBe(404);
-        expect(missing.tapis.calls.some((c) => c.method === "POST")).toBe(false);
-        const broken = setup(admin, { profileStatus: 500 }, {}, cfg);
-        expect((await failure(broken.service.addMember(AUTH, "ghost"))).code).toBe(
-            "RUN_GROUP_UNAVAILABLE"
-        );
+        expect(tapis.calls.some((c) => c.method === "POST")).toBe(false);
+    });
+
+    it("treats any other lookup failure as unavailable, never as an existing user", async () => {
+        for (const profileStatus of [500, 401, 403]) {
+            const { tapis, service } = setup(admin, { profileStatus });
+            expect((await failure(service.addMember(AUTH, "ghost"))).code).toBe(
+                "RUN_GROUP_UNAVAILABLE"
+            );
+            expect(tapis.calls.some((c) => c.method === "POST")).toBe(false);
+        }
     });
 
     it("reports a failed add as unavailable and logs the Tapis status", async () => {
@@ -584,7 +601,7 @@ describe("the routes", () => {
         const res = await request(server).get("/v1/admin/run-group").set("Authorization", AUTH);
         expect(res.status).toBe(200);
         expect(res.headers["cache-control"]).toBe("no-store");
-        expect(res.body).toMatchObject({ group: GROUP, role: "admin", verifies_usernames: false });
+        expect(res.body).toMatchObject({ group: GROUP, role: "admin", verifies_usernames: true });
     });
 
     it("uses the contract statuses and the error shape", async () => {
@@ -822,5 +839,96 @@ describe("the Tapis response cap", () => {
         expect(error.code).toBe("RUN_GROUP_ACTOR_UNVERIFIED");
         expect(reads).toBe(2);
         expect(cancel).toHaveBeenCalled();
+    });
+});
+
+describe("the sysadmin guard rail on make run admin", () => {
+    const ckanCalls = (tapis: { calls: { path: string; headers: any }[] }) =>
+        tapis.calls.filter((c) => c.path.includes("/api/3/action/user_show"));
+    const writes = (tapis: { calls: { method: string; path: string }[] }) =>
+        tapis.calls.filter((c) => c.method !== "GET");
+
+    it("reads user_show with the caller's token as a Bearer, never the service key", async () => {
+        const { tapis, service } = setup(admin);
+        await service.makeRunAdmin(AUTH, "Carol");
+        const [call] = ckanCalls(tapis);
+        expect(call.path).toBe("https://ckan.test/api/3/action/user_show?id=carol");
+        expect(call.headers.Authorization).toBe(AUTH);
+        expect(JSON.stringify(call.headers)).not.toContain("SERVICE-KEY");
+        expect(call.headers["X-Tapis-Token"]).toBeUndefined();
+    });
+
+    it("continues for a sysadmin", async () => {
+        const { service } = setup(admin);
+        expect((await service.makeRunAdmin(AUTH, "carol")).is_admin).toBe(true);
+    });
+
+    it.each([
+        ["false", { status: 200, json: { success: true, result: { sysadmin: false } } }],
+        ["missing", { status: 200, json: { success: true, result: {} } }],
+        ["not a boolean", { status: 200, json: { success: true, result: { sysadmin: "yes" } } }],
+        ["success false", { status: 200, json: { success: false } }],
+        ["404", { status: 404, json: { success: false } }]
+    ])("refuses sysadmin %s with NOT_SYSADMIN and no Tapis write", async (_label, ckan) => {
+        const { tapis, service, record } = setup(admin, { ckan });
+        const error = await failure(service.makeRunAdmin(AUTH, "carol"));
+        expect(error.code).toBe("RUN_GROUP_NOT_SYSADMIN");
+        expect(error.statusCode).toBe(403);
+        expect(error.message).toBe("Only CKAN sysadmins can be made run admins.");
+        expect(writes(tapis)).toHaveLength(0);
+        const [row] = lines().slice(-1);
+        expect(row).toMatchObject({ status: "RUN_GROUP_NOT_SYSADMIN", outcome: "refused" });
+        expect(record.mock.calls.slice(-1)[0][1]).toMatchObject({
+            status: "RUN_GROUP_NOT_SYSADMIN",
+            outcome: "refused"
+        });
+    });
+
+    it("answers unavailable on a CKAN 5xx, a timeout or a refused redirect", async () => {
+        const five = setup(admin, { ckan: { status: 502, json: {} } });
+        expect((await failure(five.service.makeRunAdmin(AUTH, "carol"))).code).toBe(
+            "RUN_GROUP_UNAVAILABLE"
+        );
+        expect(writes(five.tapis)).toHaveLength(0);
+        const broken = setup(admin);
+        const original = broken.fetchImpl.getMockImplementation()!;
+        broken.fetchImpl.mockImplementation(async (url: string, init: any) => {
+            if (String(url).includes("/api/3/action/")) throw new TypeError("redirect or timeout");
+            return original(url, init);
+        });
+        expect((await failure(broken.service.makeRunAdmin(AUTH, "carol"))).code).toBe(
+            "RUN_GROUP_UNAVAILABLE"
+        );
+        expect(writes(broken.tapis)).toHaveLength(0);
+    });
+
+    it("passes redirect: error and a signal to CKAN", async () => {
+        const { fetchImpl, service } = setup(admin);
+        await service.makeRunAdmin(AUTH, "carol");
+        const init = fetchImpl.mock.calls.find((c) => String(c[0]).includes("/api/3/action/"))![1];
+        expect((init as any).redirect).toBe("error");
+        expect((init as any).signal).toBeDefined();
+    });
+
+    it("refuses a CKAN base URL that is not https, before any Tapis write", async () => {
+        const { tapis, service } = setup(admin, {}, {}, { data_catalog_api: "http://ckan.test" });
+        expect((await failure(service.makeRunAdmin(AUTH, "carol"))).code).toBe(
+            "RUN_GROUP_UNAVAILABLE"
+        );
+        expect(ckanCalls(tapis)).toHaveLength(0);
+        expect(writes(tapis)).toHaveLength(0);
+    });
+
+    it("is not asked for an admin or owner target (they are refused first)", async () => {
+        const { tapis, service } = setup(admin);
+        await failure(service.makeRunAdmin(AUTH, "alice"));
+        await failure(service.makeRunAdmin(AUTH, "boss"));
+        expect(ckanCalls(tapis)).toHaveLength(0);
+    });
+
+    it("is not called by the add-member route", async () => {
+        const { tapis, service } = setup(admin);
+        await service.addMember(AUTH, "carol");
+        expect(ckanCalls(tapis)).toHaveLength(0);
     });
 });

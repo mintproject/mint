@@ -119,7 +119,7 @@ export interface MintPreferences {
 
     /** Run-group access page (the Tapis Workflows group the adapter submits under). */
     run_group?: {
-        /** Look a new username up in Tapis before adding it (needs the lookup to work for admins). */
+        /** Look a new username up in Tapis before adding it. On unless set to false. */
         verify_usernames?: boolean;
     };
 

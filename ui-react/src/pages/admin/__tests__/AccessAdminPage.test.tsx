@@ -405,7 +405,7 @@ describe('Run access', () => {
       );
       await waitFor(() =>
         expect(screen.getByTestId('run-access-action-error')).toHaveTextContent(
-          'They are no longer in the run group. Add them again.',
+          'They may no longer be in the run group. Check the list and add them again if needed.',
         ),
       );
     });

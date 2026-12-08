@@ -64,8 +64,10 @@ const CODE_MESSAGES: Record<string, string> = {
   RUN_GROUP_ALREADY_MEMBER: 'They are already in the run group.',
   RUN_GROUP_NOT_A_MEMBER: 'They are not in the run group.',
   RUN_GROUP_UNKNOWN_USER: 'No Tapis account with that username',
+  RUN_GROUP_NOT_SYSADMIN: 'Only CKAN sysadmins can be made run admins.',
   RUN_GROUP_PROMOTE_FAILED: 'Could not make them a run admin; they are still a member',
-  RUN_GROUP_MEMBER_LOST: 'They are no longer in the run group. Add them again.',
+  RUN_GROUP_MEMBER_LOST:
+    'They may no longer be in the run group. Check the list and add them again if needed.',
   RUN_GROUP_RATE_LIMITED: 'Too many changes in a short time. Wait a minute, then try again.',
   RUN_GROUP_UNAVAILABLE: 'Run access is temporarily unavailable. Try again in a few minutes.',
 };

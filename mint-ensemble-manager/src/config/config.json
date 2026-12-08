@@ -30,7 +30,7 @@
         "basePath": "https://portals.tapis.io"
     },
     "run_group": {
-        "verify_usernames": false
+        "verify_usernames": true
     },
     "localex": {
         "codedir": "/Users/varun/mintproject/data/code",

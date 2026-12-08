@@ -78,6 +78,7 @@ const STATUS_BY_CODE: Record<string, [number, string]> = {
     RUN_GROUP_ALREADY_MEMBER: [409, "That person is already in the run group."],
     RUN_GROUP_NOT_A_MEMBER: [404, "That person is not in the run group."],
     RUN_GROUP_UNKNOWN_USER: [404, "No Tapis account with that username."],
+    RUN_GROUP_NOT_SYSADMIN: [403, "Only CKAN sysadmins can be made run admins."],
     RUN_GROUP_PROMOTE_FAILED: [
         502,
         "Could not make them a run admin; they are still a member of the run group."
@@ -97,7 +98,8 @@ export class RunGroupError extends UnifiedExecutionError {
 
 /** The parts of a Tapis answer read here. Anything else is ignored, never logged. */
 interface TapisBody {
-    result?: { username?: unknown; owner?: unknown; users?: unknown };
+    success?: unknown;
+    result?: { username?: unknown; owner?: unknown; users?: unknown; sysadmin?: unknown };
 }
 
 interface TapisAnswer {
@@ -212,25 +214,24 @@ export function createRunGroupService(deps: RunGroupDeps = {}) {
     }
 
     /**
-     * One Tapis call as the caller. Throws RUN_GROUP_UNAVAILABLE for anything that is not
-     * an answer (timeout, redirect, network, oversize). The body is parsed, never logged.
+     * One outbound call. Throws RUN_GROUP_UNAVAILABLE for anything that is not an answer
+     * (timeout, redirect, network, oversize). The body is parsed, never returned or logged.
      */
-    async function tapis(
+    async function guardedFetch(
+        url: string,
         method: string,
-        path: string,
-        token: string,
+        headers: Record<string, string>,
         body?: unknown
     ): Promise<TapisAnswer> {
-        const base = tapisBase();
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), TAPIS_TIMEOUT_MS);
         try {
-            const response = await doFetch(`${base}${path}`, {
+            const response = await doFetch(url, {
                 method,
                 redirect: "error",
                 signal: controller.signal,
                 headers: {
-                    "X-Tapis-Token": token,
+                    ...headers,
                     Accept: "application/json",
                     ...(body === undefined ? {} : { "Content-Type": "application/json" })
                 },
@@ -277,6 +278,16 @@ export function createRunGroupService(deps: RunGroupDeps = {}) {
             }
         }
         return text + decoder.decode();
+    }
+
+    /** One Tapis call as the caller (token in X-Tapis-Token, never a service token). */
+    function tapis(
+        method: string,
+        path: string,
+        token: string,
+        body?: unknown
+    ): Promise<TapisAnswer> {
+        return guardedFetch(`${tapisBase()}${path}`, method, { "X-Tapis-Token": token }, body);
     }
 
     const enc = encodeURIComponent;
@@ -330,7 +341,8 @@ export function createRunGroupService(deps: RunGroupDeps = {}) {
         };
     }
 
-    const verifiesUsernames = () => getConfiguration().run_group?.verify_usernames === true;
+    /** On unless the configuration explicitly turns it off. */
+    const verifiesUsernames = () => getConfiguration().run_group?.verify_usernames !== false;
 
     function validUsername(raw: unknown): string | undefined {
         if (typeof raw !== "string") return undefined;
@@ -498,8 +510,33 @@ export function createRunGroupService(deps: RunGroupDeps = {}) {
         } catch {
             throw new RunGroupError("RUN_GROUP_UNAVAILABLE");
         }
-        if (status === 404) throw new RunGroupError("RUN_GROUP_UNKNOWN_USER");
+        // Tapis answers 400 for a name with no account (never surface its message).
+        if (status === 400 || status === 404) throw new RunGroupError("RUN_GROUP_UNKNOWN_USER");
         if (status < 200 || status >= 300) throw new RunGroupError("RUN_GROUP_UNAVAILABLE");
+    }
+
+    /**
+     * Guard rail for "Make run admin": the target must be a CKAN sysadmin, read with the
+     * caller's own token as a Bearer (never a service key). It is not an access control:
+     * Tapis decides who may add admins, and any run admin can call it directly.
+     */
+    async function requireSysadmin(ctx: Context): Promise<void> {
+        const base = String(getConfiguration().data_catalog_api || "").replace(/\/+$/, "");
+        if (!/^https:\/\//i.test(base)) throw new RunGroupError("RUN_GROUP_UNAVAILABLE");
+        const answer = await guardedFetch(
+            `${base}/api/3/action/user_show?id=${enc(ctx.target)}`,
+            "GET",
+            { Authorization: `Bearer ${ctx.token}` }
+        );
+        if (answer.status === 404 || answer.status === 400) {
+            throw new RunGroupError("RUN_GROUP_NOT_SYSADMIN");
+        }
+        if (answer.status < 200 || answer.status >= 300) {
+            throw new RunGroupError("RUN_GROUP_UNAVAILABLE");
+        }
+        if (answer.json?.success !== true || answer.json?.result?.sysadmin !== true) {
+            throw new RunGroupError("RUN_GROUP_NOT_SYSADMIN");
+        }
     }
 
     /** POST the user into the group. Returns the Tapis status (0 when there was no answer). */
@@ -606,9 +643,8 @@ export function createRunGroupService(deps: RunGroupDeps = {}) {
         },
 
         /**
-         * Make a run admin. Never demotes. "Only CKAN sysadmins" is a guard rail on the
-         * page; it is not enforced here in this build (pending a live check of what the
-         * caller's CKAN token can read).
+         * Make a run admin. Never demotes. The target must be a CKAN sysadmin (a guard
+         * rail, see requireSysadmin).
          */
         async makeRunAdmin(authorization: string | undefined, username: unknown) {
             return write("make_run_admin", authorization, username, async (ctx) => {
@@ -616,6 +652,7 @@ export function createRunGroupService(deps: RunGroupDeps = {}) {
                 const before = await stateOf(ctx);
                 if (before.role === "owner") throw new RunGroupError("RUN_GROUP_OWNER_TARGET");
                 if (before.role === "admin") throw new RunGroupError("RUN_GROUP_ADMIN_TARGET");
+                await requireSysadmin(ctx);
 
                 if (before.role === "none") {
                     await checkAccount(ctx);

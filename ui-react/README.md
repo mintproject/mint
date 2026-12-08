@@ -215,11 +215,13 @@ Workflows group the adapter submits under; the group name comes from the server.
 - The page lists members as Owner, Run admin or Member. Owner, admin and the signed-in
   person's own rows have no actions. A member can be removed, after a confirmation.
 - **Add member** checks the username (lower case letters, numbers, dots, hyphens and
-  underscores, up to 64) before sending, and asks to confirm. When the server cannot
-  confirm an account exists, the page warns to check the spelling.
+  underscores, up to 64) before sending, and asks to confirm. A name with no Tapis
+  account is refused. If the Ensemble Manager's check is switched off, the page warns to
+  check the spelling instead.
 - **Candidates** are CKAN sysadmins who are not run admins yet, each with **Make run
   admin** (after a confirmation). The list is read from CKAN as the signed-in person; if
-  CKAN does not say, it shows "Candidate list unavailable". It is a guard rail only.
+  CKAN does not say, it shows "Candidate list unavailable". It is a guard rail only; the
+  Ensemble Manager checks it too.
 - Changes go to the Ensemble Manager (`/admin/run-group/...`) with the person's own
   token, which forwards them to Tapis. Tapis enforces every change; the rules on the
   page are guard rails, not access controls. The page shows plain messages for each

@@ -8,8 +8,7 @@ Decisions ("after implementation").
 
 - Step 0 read-only checks ran on 2026-12-08 (results in the Step 0 table). The Tapis
   group-user endpoints and rules are now confirmed from the Tapis Workflows API
-  description and its source. Still owed before merge: three read-only checks with real
-  accounts (S5, S10, S12) and one write on a throwaway group, with approval (S11).
+  description and its source, and live on 2026-12-08 (S5, S10, S11; S12 in part).
 - Reviewed 2026-12-08 by an architect, a security reviewer and a skeptic. Their changes
   are folded in (see Decisions). The user answered the open choices the same day.
 - Builds on #530 (catalog access) and #524 (run checks). The catalog part moves here
@@ -187,19 +186,19 @@ Shown to run-group admins. The list is the Tapis group's members, each with a ro
        run group. Add them again.").
 
     Every step is logged and recorded (section 7). The member is out of the group only
-    between steps 3 and 4, within one request. Runs they already submitted are not
-    affected (Step 0 S11 confirms). A submit of theirs in that instant would be refused
+    between steps 3 and 4, within one request. Runs they already submitted are expected
+    to be unaffected (not yet tested live). A submit of theirs in that instant would be refused
     with the clear error, and can be retried.
 - **Candidates.** The section lists CKAN sysadmins who are not run admins yet, each with
   "Make run admin". The list comes from CKAN as the caller (Step 0, S5). Run admins
   today are CKAN sysadmins, so they can read it.
-- **Unknown usernames.** Tapis stores any name it is given (Current code). When Tapis's
-  profile lookup works with an admin's token (Step 0, S10), the EM refuses a name with
-  no Tapis account ("No Tapis account with that username"), and a candidate with none
-  shows "No Tapis account" with no action. Otherwise the page warns before the add
-  ("DYNAMO cannot confirm this account exists; check the spelling"). A wrong name is
-  then a harmless extra row that an admin can remove. The default build plans for the
-  warning. Refusing unknown names is used only if S10 passes.
+- **Unknown usernames.** Tapis stores any name it is given (Current code). The EM looks
+  each new name up in Tapis first (Step 0, S10) and refuses one with no Tapis account
+  ("No Tapis account with that username"), for Add member and for Make run admin on a
+  candidate who is not in the group. The check can be switched off
+  (`run_group.verify_usernames: false`); the page then warns before the add ("DYNAMO
+  cannot confirm this account exists; check the spelling"), and a wrong name is a
+  harmless extra row that an admin can remove.
 - **Before each change** the EM reads the group again and refuses if the target is now an
   admin or the owner. It reads again after the change and returns the real final state.
   The list reloads after each change.
@@ -227,7 +226,7 @@ Routes (all under `/v1/admin/run-group`, each with an `@openapi` block):
 | Method | Path | Body | Does |
 |---|---|---|---|
 | GET | `/v1/admin/run-group` | none | The group name and the caller's role (owner, admin, member, none) from Tapis's group read; the member list for admins only |
-| POST | `/v1/admin/run-group/members` | `{username}` | Add as a member (refused if already a member, or no Tapis account when S10 allows the check) |
+| POST | `/v1/admin/run-group/members` | `{username}` | Add as a member (refused if already a member, or if there is no Tapis account with that name) |
 | DELETE | `/v1/admin/run-group/members/{username}` | none | Remove a member (not an admin, not self, not the owner) |
 | POST | `/v1/admin/run-group/admins` | `{username}` | Make a run admin: add as admin, or try Tapis's update for a member (section 3). Never demotes |
 
@@ -255,9 +254,11 @@ Every route:
 - logs the change or refusal (section 7);
 - sends `Cache-Control: no-store`.
 
-**"Make run admin only for CKAN sysadmins"** is a guard rail on the page, and in the EM
-when Step 0 S5 shows the EM can read the target's sysadmin flag with the caller's token.
-It is not an access control: any run admin can add an admin through Tapis directly.
+**"Make run admin only for CKAN sysadmins"** is a guard rail on the page and in the EM.
+The EM reads the target's CKAN `user_show` with the caller's token as a Bearer (Step 0,
+S5; never a service key) and refuses anyone who is not a sysadmin
+(`RUN_GROUP_NOT_SYSADMIN`), before any Tapis write. It is not an access control: any run
+admin can add an admin through Tapis directly.
 
 ### 5. The run check (user side)
 
@@ -485,17 +486,17 @@ writes.
 | S2 | **Group read for a non-member and a member.** | **Done (source).** Missing group 404, non-member 403, member 200 with every user's `is_admin` and the owner. The run check works as designed. |
 | S3 | **Who may make someone an admin.** | **Done (source).** Any admin may add a user as admin. Only the owner may remove an admin. The update call fails in every current release (section 3). Decision 2 holds. |
 | S4 | **Submit error mapping.** | **Done.** Five callers, all 502; the two DYNAMO run paths also mark the run failed and write provenance. Section 6 updated. |
-| S5 | **CKAN sysadmin visibility.** Can the caller's token read another user's `sysadmin` flag (`user_show`, `user_list`), from the browser and from the EM? | **Owed** (signed-in probe, read only). Decides whether the EM enforces the sysadmin guard rail. Run admins today are CKAN sysadmins, so the candidate list itself is not at risk. |
+| S5 | **CKAN sysadmin visibility.** | **Done live, 2026-12-08** (read only, with an ordinary Tapis account's token). `user_show` of another user returns a boolean `sysadmin`, and `user_list` returns it for every user. The EM now enforces the sysadmin guard rail (section 4). |
 | S6 | **Current CKAN sysadmins.** | **Known** to the team. Not written here (public repository). |
 | S7 | **EM actor.** | **Done; design changed after review.** The EM resolves the actor from Tapis userinfo before every write (section 4). |
 | S8 | **File paths and test hooks.** | **Done.** `openapiSources.ts` and its test exist (#534); routers mount in `src/server.ts`; `adapterFront` and `regions` use `UnifiedExecutionError`. |
 | S9 | **Username for the adapter's log line.** | **Done.** `_ensure_group` has only the client; the run paths know the user and run, so they log (section 7). |
-| S10 | **Usernames.** Tapis Workflows accepts any 1 to 64 character name and does not check it exists. Does `GET /v3/oauth2/profiles/{username}` work with an ordinary admin's token, and what does it answer for a name with no account? | **Pattern done** (section 4). **Profile lookup owed** (read only, with an admin's token). Likely to need elevated roles, so the build plans for the warning (section 3). |
-| S11 | **Promotion steps, live.** On a throwaway group, with a non-owner admin: the update call fails and changes nothing; remove then add as admin works; a removed and re-added member's earlier runs and their status reads are unaffected. | **Required before merge. Write**, throwaway group only, approval first. |
-| S12 | **Where the 403 text comes from.** Confirm that Workflows' not-member 403 carries its "no access to this group" message, and that a token without Workflows access gets a different answer. | **Owed** (read only, from logs of a refused run or a non-member account). Sets the `not_member` and `no_access` split (sections 5, 6). |
+| S10 | **Usernames.** | **Done live, 2026-12-08** (read only). `GET /v3/oauth2/profiles/{username}` works with an ordinary account's token: a real user answers 200; a name with no account answers 400. The EM's check is on by default and refuses both 400 and 404 as `RUN_GROUP_UNKNOWN_USER`. |
+| S11 | **Promotion steps, live.** | **Done live, 2026-12-08**, on a throwaway group created and then deleted by one account (its owner). Confirmed: any name is stored; re-adding a member as admin changes nothing; the update call answers 500 and changes nothing; remove then add as admin makes them an admin; the owner can remove an admin. Not tested: a non-owner admin doing the same (needs a second account; the source allows it), and a removed member's earlier runs. |
+| S12 | **Where the 403 text comes from.** | **Partly done, 2026-12-08.** Workflows error bodies carry `message` (confirmed live on a 404). The non-member 403 text is from the source; a live non-member check is still owed. The combined wording for `no_access` keeps the message correct either way. |
 
-Checks owed with real accounts: S5 (a signed-in account), S10 (an admin's token), S12
-(a non-member account), and S11 (a write on a throwaway group, with approval).
+Still owed: S12 with a non-member account (the next new user's run check shows it; the
+adapter logs `run_group_check` with the reason).
 
 ## Risks and tradeoffs
 
@@ -508,9 +509,9 @@ Checks owed with real accounts: S5 (a signed-in account), S10 (an admin's token)
 - **Run admins cannot undo a promotion.** Only the group owner can remove an admin (a
   Tapis rule), and the page offers no demotion. A wrong "Make run admin" needs the owner
   to fix it. Hence the confirm step, and the action is offered only for CKAN sysadmins.
-- **Unknown usernames (S10).** Tapis stores any name. If Tapis's profile lookup does not
-  work with an admin's token, the EM cannot refuse a typo or a local CKAN account. The
-  page warns, and a wrong name is a harmless extra row an admin can remove.
+- **Unknown usernames (S10).** Tapis stores any name. The EM refuses a name with no Tapis
+  account. If that lookup stops working (Tapis answers something other than 200, 400 or
+  404), adds stop with "try again" rather than going ahead unchecked.
 - **A 403 is not always "not a member".** An account without Workflows access also gets a
   403. The `not_member` and `no_access` split depends on Tapis's answer text (S12). If the
   two cannot be told apart, both show "not a member, or no Workflows access".
@@ -641,14 +642,15 @@ group.
 
 ## Rollout/rollback plan
 
-0. **Step 0** (above). The read-only code and source checks are done. S5, S10 and S12
-   are owed with real accounts. They change only whether two guard rails are on and the
-   wording of one message, not the build order.
+0. **Step 0** (above). Done on 2026-12-08, except S12's live non-member text; the
+   combined wording covers either answer.
 1. **Code** on `feat/admin-access-page`. One draft PR for the whole feature (user
    decision), merged once.
 2. **Merge to `develop`** only when the user says "merge it" (dev deploys on merge).
 3. **Dev deploy.** The deploy applies migrations and metadata, so the new table arrives
-   with the merge. Images are image-only; no new env var or config key is needed.
+   with the merge. Images are image-only; no new env var or config key is needed. The
+   EM's `data_catalog_api` and `tapis.basePath` must be https (they are on dev), or the
+   run-group writes answer "try again".
 4. **Interim state.** Until the EM routes are deployed, the Run access section shows
    "not available on this deployment yet". Until the adapter change is deployed, users
    keep the old 409.
@@ -665,14 +667,14 @@ restores the old 409 message.
 
 1. **Resolved by Step 0 (S3).** Any run admin may make someone a run admin; only the
    owner may remove one. Decision 2 holds.
-2. **Resolved by review.** "Sysadmins only" is a guard rail on the page, and in the EM
-   when S5 allows. It is not an access control.
+2. **Resolved by review and Step 0 (S5).** "Sysadmins only" is a guard rail on the page
+   and in the EM. It is not an access control.
 3. **Page name and sidebar label.** Proposed: route `/admin/access`, sidebar "Access",
    page title "Access". Taken as the default unless the user says otherwise.
 4. **Resolved by review.** Other non-2xx answers stop with "try again" and do not create.
 5. **Resolved by Step 0 (S1, S3).** A non-member is added as admin in one call.
-6. **Resolved by review.** Unknown names: the page warns by default; the EM refuses them
-   only if S10 passes.
+6. **Resolved by Step 0 (S10).** The EM refuses unknown names. The page warns only when
+   the check is switched off.
 7. **Resolved by the user.** A stored record, `run_group_change` (section 7).
 8. **Resolved.** The run check runs before every run.
 9. **Resolved by the user.** Hide the link unless a check confirms; errors are retried.
@@ -734,7 +736,7 @@ restores the old 409 message.
     `verifies_usernames`, so the page knows whether to show the spelling warning. It is
     switched on only if Step 0 S10 passes;
   - the "CKAN sysadmins only" guard rail is on the page only in this build. It moves into
-    the EM only if Step 0 S5 passes;
+    the EM only if Step 0 S5 passes (both points superseded after Step 0, below);
   - error codes added during build: `RUN_GROUP_NOT_A_MEMBER` (removing someone not in
     the group) and `RUN_GROUP_RATE_LIMITED`.
 
@@ -759,9 +761,16 @@ restores the old 409 message.
     fails; it goes to the server log instead;
   - runbook added: `docs/runbook-run-group-access.md`.
 
+- 2026-12-08 (after the live Step 0 checks): the EM's unknown-username check is on by
+  default (a 400 or 404 from the profile lookup is `RUN_GROUP_UNKNOWN_USER`), and the EM
+  enforces the CKAN sysadmin guard rail for Make run admin (`RUN_GROUP_NOT_SYSADMIN`), reading
+  `user_show` with the caller's token. On dev the EM's config comes from the deploy
+  variable, not `config.json`, so the check's default lives in code.
+
 ## User feedback / decisions
 
 - 2026-12-08: the user answered the review's open choices (above), then approved the
   spec ("ok build it"). Still open: whether to report the Tapis update bug upstream.
-- Step 0: read-only checks done 2026-12-08. Owed before merge: S5, S10, S12 (real
-  accounts, read only) and S11 (a write on a throwaway group, with approval).
+- Step 0: done 2026-12-08. The code and source checks, then S5, S10 and S11 live (S11 on
+  a throwaway group, approved by the user: "you can do 1-3"). S12's live non-member text
+  is still owed.

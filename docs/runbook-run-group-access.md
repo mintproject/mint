@@ -10,8 +10,8 @@ Design: `docs/design/2026-12-08-admin-access-page.md`.
 - Tapis decides every change. Any run admin may add or remove members and add someone as a run
   admin. Only the group's owner may remove a run admin, and the owner cannot be removed.
 - DYNAMO's own rules sit on top, as guard rails, not access controls: the page never removes or
-  demotes an admin, never removes the owner or the person using it, and offers "Make run admin"
-  only for CKAN sysadmins.
+  demotes an admin, never removes the owner or the person using it, and "Make run admin" works
+  only for CKAN sysadmins (the Ensemble Manager checks CKAN).
 - Catalog access (CKAN organisation roles) is a separate control on the same page. Granting one
   does not grant the other.
 
@@ -20,8 +20,8 @@ Design: `docs/design/2026-12-08-admin-access-page.md`.
 Open **Access** in the sidebar (`/admin/access`). The link shows for CKAN organisation admins,
 CKAN sysadmins and run admins. The Run access section shows to run admins.
 
-- **Add a member:** type their TACC username, confirm. The page warns that DYNAMO cannot confirm
-  the account exists; check the spelling.
+- **Add a member:** type their TACC username, confirm. A name with no Tapis account is refused
+  ("No Tapis account with that username").
 - **Remove a member:** press Remove on their row, confirm.
 - **Make a run admin:** press "Make … a run admin" on a CKAN sysadmin, in the member list or the
   Candidates list, and confirm.
@@ -29,7 +29,7 @@ CKAN sysadmins and run admins. The Run access section shows to run admins.
   - For a member, the Ensemble Manager removes them and adds them back as a run admin, because
     Tapis cannot change a member's role in place today. If adding them back as an admin fails,
     they are added back as a member and the page says so. If that fails too, the page says they
-    may no longer be in the group: add them again.
+    may no longer be in the group: check the list and add them again if needed.
 
 ## What a user without access sees
 
