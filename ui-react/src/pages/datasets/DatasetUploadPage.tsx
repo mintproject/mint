@@ -39,6 +39,7 @@ import { useSemanticSearch, useSimilarVariables } from '@/hooks/useSemanticSearc
 import {
   closeConsumers,
   consumersOfVariable,
+  fileFamilyQuery,
   guidedSetupLink,
   rankSuggestionsByUse,
   suggestionUseText,
@@ -159,8 +160,9 @@ export function DatasetUploadPage() {
   const wantsSuggestions = aboutText.length >= SUGGEST_MIN_CHARS;
   // The model tree ranks the suggestions as well as listing who can use the
   // chosen variable, so it loads as soon as either is needed.
+  const familyQuery = useMemo(() => fileFamilyQuery(files), [files]);
   const { data: tree, loading: treeLoading } = useGetModelTreeWithRegionsQuery({
-    skip: !variable && !wantsSuggestions,
+    skip: !variable && !wantsSuggestions && !familyQuery,
   });
 
   const formats = useMemo(
@@ -177,17 +179,29 @@ export function DatasetUploadPage() {
     limit: 20,
     minLength: SUGGEST_MIN_CHARS,
   });
-  // Ranked by whether a registered flow or model takes these files under the
-  // variable, then by how close it is to the text.
-  const suggestions = useMemo(
-    () =>
-      rankSuggestionsByUse(
-        tree,
-        (suggested.results ?? []).filter((r) => r.label?.trim()),
-        files,
-      ),
-    [tree, suggested.results, files],
-  );
+  // The title and description may not name the data at all ("airport resilience
+  // to flooding interviews"), so the kind of file is searched too.
+  const familySuggested = useSemanticSearch(familyQuery ?? '', {
+    target: 'svo',
+    limit: 10,
+    minLength: 2,
+  });
+  // File-type matches first, then the text matches, one row per variable. Ranked
+  // by whether a registered flow or model takes these files under the variable
+  // (stable, so file-type matches lead within each group), then by closeness.
+  // When files are chosen, a variable no input takes them under is left out.
+  const suggestions = useMemo(() => {
+    const seen = new Set<string>();
+    const candidates = [...(familySuggested.results ?? []), ...(suggested.results ?? [])].filter(
+      (r) => {
+        if (!r.label?.trim() || seen.has(r.id)) return false;
+        seen.add(r.id);
+        return true;
+      },
+    );
+    const ranked = rankSuggestionsByUse(tree, candidates, files);
+    return files.length > 0 ? ranked.filter((r) => r.fit !== 2) : ranked;
+  }, [tree, familySuggested.results, suggested.results, files]);
   const suggestionIds = useMemo(() => suggestions.map((r) => r.item.id), [suggestions]);
   const shownSuggestions = suggestions
     .filter((r) => r.item.id !== variable?.id)
@@ -319,7 +333,6 @@ export function DatasetUploadPage() {
                 variable,
                 exact: consumers,
                 close: closeMatches,
-                title,
                 startDate,
                 endDate,
                 regionId: mode === 'region' ? regionId : undefined,
@@ -537,6 +550,9 @@ export function DatasetUploadPage() {
         <h3 className="font-semibold">What makes it ready for DYNAMO</h3>
         <div className="space-y-1">
           <Label htmlFor="upload-variable">Standard variable</Label>
+          <p className="text-sm text-muted-foreground">
+            The standard variable decides which flows and models can read this data.
+          </p>
           <StandardVariableCombobox
             id="upload-variable"
             value={variable}

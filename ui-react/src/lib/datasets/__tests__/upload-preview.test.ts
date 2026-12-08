@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { GetModelTreeWithRegionsQuery, ModelConfigInfo } from '@/graphql/generated/modeling';
-import { rankSuggestionsByUse, suggestionUseText } from '@/lib/datasets/upload-preview';
+import {
+  fileFamilyQuery,
+  guidedSetupLink,
+  rankSuggestionsByUse,
+  suggestionUseText,
+} from '@/lib/datasets/upload-preview';
 
 const SV = 'https://w3id.org/okn/i/mint/';
 
@@ -118,5 +123,46 @@ describe('suggestionUseText', () => {
       'Input to 1 model, but not in this file format',
       'No registered flow or model takes this as an input',
     ]);
+  });
+});
+
+describe('fileFamilyQuery', () => {
+  const named = (...names: string[]) => names.map((name) => ({ name }));
+
+  it('names the family of each kind of file', () => {
+    expect(fileFamilyQuery(named('a.docx', 'b.pdf', 'c.md'))).toBe('document text');
+    expect(fileFamilyQuery(named('a.wav', 'b.mp3'))).toBe('audio recording');
+    expect(fileFamilyQuery(named('a.jpg', 'b.PNG'))).toBe('image');
+    expect(fileFamilyQuery(named('a.mp4', 'b.mov'))).toBe('video recording');
+  });
+
+  it('is null for mixed families, unknown extensions and no files', () => {
+    expect(fileFamilyQuery(named('a.docx', 'b.wav'))).toBeNull();
+    expect(fileFamilyQuery(named('a.docx', 'b.csv'))).toBeNull();
+    expect(fileFamilyQuery(named('a.tif'))).toBeNull();
+    expect(fileFamilyQuery([])).toBeNull();
+  });
+
+  it('ignores files without an extension, and is case-insensitive', () => {
+    expect(fileFamilyQuery(named('README', 'Interview 1.DOCX'))).toBe('document text');
+    expect(fileFamilyQuery(named('README', 'notes.'))).toBeNull();
+    expect(fileFamilyQuery(named('README'))).toBeNull();
+  });
+});
+
+describe('guidedSetupLink', () => {
+  it('does not prefill the framing goal from the dataset', () => {
+    const href = guidedSetupLink({
+      datasetId: 'ds-1',
+      variable: { label: 'document_collection__text' },
+      exact: [],
+      close: [],
+      startDate: '2020-01-01',
+      endDate: '2020-12-31',
+    });
+    const params = new URLSearchParams(href.split('?')[1]);
+    expect(params.has('goal')).toBe(false);
+    expect(params.get('datasetId')).toBe('ds-1');
+    expect(params.get('variable')).toBe('document_collection__text');
   });
 });

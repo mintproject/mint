@@ -76,6 +76,50 @@ export function consumersOfVariable(
   );
 }
 
+const FILE_FAMILIES: Array<{ query: string; extensions: string[] }> = [
+  {
+    query: 'document text',
+    extensions: [
+      'docx',
+      'doc',
+      'pdf',
+      'txt',
+      'text',
+      'md',
+      'markdown',
+      'rtf',
+      'odt',
+      'html',
+      'htm',
+    ],
+  },
+  { query: 'audio recording', extensions: ['wav', 'mp3', 'm4a', 'flac', 'ogg', 'aac', 'opus'] },
+  { query: 'image', extensions: ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'heic'] },
+  { query: 'video recording', extensions: ['mp4', 'mov', 'avi', 'mkv', 'webm'] },
+];
+
+/**
+ * A short phrase for the kind of file these are ("document text", "audio
+ * recording"), to search the catalog by file type when the title and description
+ * say nothing useful. Null unless every file with an extension is in the same
+ * family (tif and tiff are left out: they are usually rasters, not pictures).
+ */
+export function fileFamilyQuery(files: Array<{ name: string }>): string | null {
+  const families = new Set<string | null>();
+  for (const file of files) {
+    const dot = file.name.lastIndexOf('.');
+    if (dot <= 0) continue;
+    const extension = file.name
+      .slice(dot + 1)
+      .trim()
+      .toLowerCase();
+    if (!extension) continue;
+    families.add(FILE_FAMILIES.find((f) => f.extensions.includes(extension))?.query ?? null);
+  }
+  if (families.size !== 1) return null;
+  return [...families][0] ?? null;
+}
+
 /**
  * How useful a suggested variable is for these files, best first:
  * 0 an input that declares a format takes these files,
@@ -177,7 +221,6 @@ export interface GuidedSetupLinkInput {
   variable: { label: string } | null;
   exact: UploadConsumer[];
   close: CloseConsumer[];
-  title: string;
   startDate: string;
   endDate: string;
   /** Only set when the user picked a catalog region; a drawn box is derived from the dataset instead. */
@@ -188,7 +231,8 @@ export interface GuidedSetupLinkInput {
  * The guided model setup URL for a just-uploaded dataset. The exact consumers
  * travel as `modelIds` (recommended), the close matches as `closeModelIds`, and
  * `modelNames` maps ids to readable names. Nothing here confirms anything: the
- * wizard still asks the user to frame the question.
+ * wizard still asks the user to frame the question, so no goal is prefilled (a
+ * dataset title is not a question).
  */
 export function guidedSetupLink(input: GuidedSetupLinkInput): string {
   const params = new URLSearchParams({ datasetId: input.datasetId });
@@ -198,7 +242,6 @@ export function guidedSetupLink(input: GuidedSetupLinkInput): string {
   for (const c of [...input.exact, ...input.close]) names[c.id] = c.name;
   if (Object.keys(names).length) params.set('modelNames', JSON.stringify(names));
   if (input.variable) params.set('variable', input.variable.label);
-  if (input.title.trim()) params.set('goal', input.title.trim());
   if (input.startDate) params.set('startDate', input.startDate);
   if (input.endDate) params.set('endDate', input.endDate);
   if (input.regionId) params.set('regionId', input.regionId);

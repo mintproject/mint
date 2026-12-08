@@ -166,6 +166,34 @@ const tree = {
               ],
             },
             {
+              id: 'flow-docs',
+              label: 'Text sensemaking',
+              flow: { configuration_id: 'flow-docs' },
+              regions: [],
+              outputs: [],
+              child_configurations: [],
+              inputs: [
+                {
+                  input: {
+                    id: 'in-docs',
+                    label: 'Documents',
+                    has_format: 'directory',
+                    presentations: [
+                      {
+                        presentation: {
+                          id: 'p-docs',
+                          standard_variable: {
+                            id: 'sv-doc',
+                            label: 'document_collection__text',
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            {
               id: 'model-1',
               label: 'Rain model',
               flow: null,
@@ -544,7 +572,8 @@ describe('DatasetUploadPage', () => {
       expect(params.get('modelIds')?.split(',')).toEqual(['flow-1', 'model-1']);
       expect(params.get('closeModelIds')).toBe('flow-2');
       expect(params.get('variable')).toBe('precipitation_flux');
-      expect(params.get('goal')).toBe('Rain 2020');
+      // The title is not a question, so the framing goal is left for the user to write.
+      expect(params.has('goal')).toBe(false);
       expect(params.get('startDate')).toBe('2020-01-01');
       expect(params.get('endDate')).toBe('2020-12-31');
       expect(JSON.parse(params.get('modelNames')!)).toMatchObject({ 'flow-2': 'Wet flow' });
@@ -562,6 +591,78 @@ describe('DatasetUploadPage', () => {
       expect(screen.queryByTestId('close-matches')).toBeNull();
       expect(screen.getByTestId('who-can-use')).toHaveTextContent('Rain flow');
       expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled();
+    });
+  });
+
+  describe('suggestions from the kind of file', () => {
+    const docx = (name: string) => new File(['x'], name);
+    const textHits = {
+      results: [
+        { id: 'sv-1', label: 'precipitation_flux', description: 'Water falling', score: 0.9 },
+        { id: 'sv-9', label: 'unused_thing', description: 'Nothing takes this', score: 0.8 },
+      ],
+    };
+    const familyHits = {
+      results: [
+        { id: 'sv-doc', label: 'document_collection__text', description: 'Texts', score: 0.36 },
+      ],
+    };
+    const searchFor = (u: string) => (u.includes('q=document+text') ? familyHits : textHits);
+
+    it('shows the matching variable first even when the text never names it', async () => {
+      semantic = (u) => (u.includes('/search?') ? json(searchFor(u)) : json({ results: [] }));
+      renderPage();
+      await userEvent.type(screen.getByLabelText('Title'), 'Airport resilience to flooding');
+      await userEvent.type(screen.getByLabelText('Description'), 'Interviews with staff');
+      await userEvent.upload(screen.getByLabelText('Choose files to upload'), [
+        docx('a.docx'),
+        docx('b.docx'),
+      ]);
+      const panel = await screen.findByTestId('suggested-variables');
+      await waitFor(() =>
+        expect(within(panel).getAllByRole('button')[0]).toHaveAccessibleName(
+          'Use document_collection__text as the standard variable',
+        ),
+      );
+      expect(within(panel).getAllByTestId('suggestion-use')[0]).toHaveTextContent(
+        'Input to 1 flow',
+      );
+    });
+
+    it('leaves out a variable whose inputs do not take these files', async () => {
+      semantic = (u) => (u.includes('/search?') ? json(searchFor(u)) : json({ results: [] }));
+      renderPage();
+      await userEvent.type(screen.getByLabelText('Description'), 'Interviews with airport staff');
+      await userEvent.upload(screen.getByLabelText('Choose files to upload'), [docx('a.docx')]);
+      await waitFor(() =>
+        expect(screen.getByTestId('suggested-variables')).toHaveTextContent('unused_thing'),
+      );
+      const panel = screen.getByTestId('suggested-variables');
+      expect(panel).toHaveTextContent('document_collection__text');
+      // precipitation_flux is read only as csv or tif, so docx files rule it out.
+      expect(panel).not.toHaveTextContent('precipitation_flux');
+    });
+
+    it('suggests from the files alone, before any text is written', async () => {
+      semantic = (u) => (u.includes('/search?') ? json(searchFor(u)) : json({ results: [] }));
+      renderPage();
+      expect(screen.queryByTestId('suggested-variables')).toBeNull();
+      await userEvent.upload(screen.getByLabelText('Choose files to upload'), [docx('a.docx')]);
+      const panel = await screen.findByTestId('suggested-variables');
+      expect(panel).toHaveTextContent('document_collection__text');
+      expect(calls.some((u) => u.includes('q=document+text'))).toBe(true);
+    });
+
+    it('explains what the standard variable decides', () => {
+      renderPage();
+      expect(
+        screen.getByText(
+          'The standard variable decides which flows and models can read this data.',
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText('One variable applies to every file in the collection.'),
+      ).toBeInTheDocument();
     });
   });
 
