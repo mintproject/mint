@@ -231,6 +231,8 @@ export function planRegistration(body: Json): FlowRegistration {
       inputs: inputs.map((input) => ({
         id: inputIds[input.key],
         contract: { standard_variable_uri: input.standard_variable ?? null, format: input.format ?? null },
+        // The adapter refuses an optional input that feeds a piece's input: a run may leave it empty.
+        ...(input.optional === true ? { optional: true } : {}),
       })),
       steps: checkedSteps,
       outputs: checkedOutputs,

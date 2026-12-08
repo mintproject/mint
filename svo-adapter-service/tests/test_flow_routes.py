@@ -213,6 +213,83 @@ def test_every_input_the_flow_reads_needs_a_data_object(pieces, monkeypatch):
     assert missing.status_code == 404 and missing.json()["detail"]["code"] == "DATA_OBJECT_NOT_FOUND"
 
 
+def optional_lexicon_flow(monkeypatch, optional=True):
+    """A flow whose lexicon is a location handed to a setting, with a built-in default."""
+    ingest = register("ingest", ["corpus"], ["clean"])
+    score = register("score", ["clean"], ["counts"], settings_=["lexicon_uri"])
+    return stored_flow({}, monkeypatch, outputs=[{"step": 2, "output": 1}],
+                       inputs=[{"id": "in:corpus", "optional": False}, {"id": "in:lexicon", "optional": optional}],
+                       steps=[
+        {"position": 1, "etl_process_id": ingest, "settings": {}, "wires": [from_input("in:corpus", 1)]},
+        {"position": 2, "etl_process_id": score, "settings": {},
+         "wires": [from_step(1, 1, 1), {"to": {"setting": "lexicon_uri"}, "from": {"flow_input": "in:lexicon"}}]},
+    ])
+
+
+def test_an_optional_input_given_nothing_is_left_out_and_its_setting_keeps_its_default(monkeypatch):
+    optional_lexicon_flow(monkeypatch)
+    response = plan({"in:corpus": data_object("corpus", "tapis://sys/docs")})
+    assert response.status_code == 200, response.text
+    plan_json = response.json()["plan_json"]
+    assert plan_json["steps"][1]["wires"] == [{"to": {"input": 1}, "from": {"step": 1, "output": 1}}]
+    assert [i["input_id"] for i in plan_json["flow"]["inputs"]] == ["in:corpus"]
+    assert plan_json["flow"]["linked_settings"] == []
+    assert "source_uri_2" not in {p["name"] for p in plan_json["parameters"]}
+    pipeline = tapis.generate_tapis_workflow({"id": response.json()["plan_id"], "plan_json": plan_json})
+    assert "source_uri_2" not in pipeline["params"]
+
+
+def test_an_optional_input_given_data_feeds_its_setting(monkeypatch):
+    optional_lexicon_flow(monkeypatch)
+    response = plan({"in:corpus": data_object("corpus", "tapis://sys/docs"),
+                     "in:lexicon": data_object("lexicon", "tapis://sys/lexicon.json")})
+    assert response.status_code == 200, response.text
+    plan_json = response.json()["plan_json"]
+    assert plan_json["steps"][1]["wires"][1] == {"to": {"setting": "lexicon_uri"}, "from": {"arg": "source_uri_2"}}
+    parameters = {p["name"]: p for p in plan_json["parameters"]}
+    assert parameters["source_uri_2"]["default"] == "tapis://sys/lexicon.json"
+
+
+def test_the_same_input_not_marked_optional_still_needs_data(monkeypatch):
+    optional_lexicon_flow(monkeypatch, optional=False)
+    response = plan({"in:corpus": data_object("corpus", "tapis://sys/docs")})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "FLOW_INPUT_NOT_BOUND"
+    assert response.json()["detail"]["inputs"] == ["in:lexicon"]
+
+
+def test_an_optional_input_that_feeds_a_pieces_input_still_needs_data(pieces, monkeypatch):
+    # Stored before the check refused this: the piece cannot run without it, so it is not left out.
+    stored_flow(pieces, monkeypatch, inputs=[{"id": "in:corpus", "optional": False},
+                                             {"id": "in:lexicon", "optional": True}])
+    response = plan({"in:corpus": data_object("corpus", "tapis://sys/docs")})
+    assert response.status_code == 422
+    assert response.json()["detail"]["inputs"] == ["in:lexicon"]
+
+
+def test_a_check_refuses_an_optional_input_wired_into_a_pieces_input(pieces):
+    steps = [
+        {"position": 1, "etl_process_id": pieces["ingest"], "wires": [from_input("in:corpus", 1)]},
+        {"position": 2, "etl_process_id": pieces["score"], "wires": [from_step(1, 1, 1), from_input("in:lexicon", 2)]},
+    ]
+    result = client.post("/flows/check", headers=AUTH, json={"inputs": [
+        {"id": "in:corpus", "contract": {"standard_variable_uri": V + "corpus"}},
+        {"id": "in:lexicon", "contract": {"standard_variable_uri": V + "lexicon"}, "optional": True}],
+        "steps": steps}).json()
+    assert result["ok"] is False
+    assert [(p["code"], p["step"], p["wire"]) for p in result["problems"]] == [("FLOW_OPTIONAL_INPUT_TO_INPUT", 2, 1)]
+
+
+def test_a_check_accepts_an_optional_input_that_feeds_a_setting(monkeypatch):
+    flow = optional_lexicon_flow(monkeypatch)
+    result = client.post("/flows/check", headers=AUTH, json={"inputs": [
+        {"id": "in:corpus", "contract": {"standard_variable_uri": V + "corpus"}},
+        {"id": "in:lexicon", "contract": {"standard_variable_uri": V + "lexicon"}, "optional": True}],
+        "steps": [{key: step[key] for key in ("position", "etl_process_id", "wires")} for step in flow["steps"]],
+        "outputs": flow["outputs"]}).json()
+    assert result["ok"] is True, result["problems"]
+
+
 def test_data_that_does_not_fit_the_flows_input_is_refused(pieces, monkeypatch):
     stored_flow(pieces, monkeypatch)
     response = plan({"in:corpus": data_object("lexicon", "tapis://sys/wrong"),
