@@ -139,6 +139,11 @@ export function GraphRunControls({
     () => (plan?.required_secrets ?? []).filter((secret) => secret.stored === false),
     [plan],
   );
+  // Credentials a piece owner provides and has not: the user cannot fix it, and the server refuses the run.
+  const ownerMissing = useMemo(
+    () => (plan?.owner_credentials ?? []).filter((item) => !item.provided),
+    [plan],
+  );
   const missingKey = missing.map((item) => item.label).join('\n');
   const reportMissing = useRef(onMissingSettingsChange);
   reportMissing.current = onMissingSettingsChange;
@@ -435,6 +440,28 @@ export function GraphRunControls({
                     </li>
                   );
                 })}
+              </ul>
+            </Alert>
+          )}
+
+          {ownerMissing.length > 0 && (
+            <Alert
+              variant="warning"
+              title="A credential is not provided yet"
+              data-testid="run-missing-owner-credentials"
+            >
+              <p>
+                A step uses a credential the piece owner provides, and the piece owner has not
+                provided it yet. You do not need to save anything; ask the owner of the piece. The
+                server refuses the run until then.
+              </p>
+              <ul className="mt-1 space-y-1">
+                {ownerMissing.map((item, index) => (
+                  <li key={index}>
+                    <span className="font-medium">{item.piece || 'A piece'}</span>
+                    {item.steps.length > 0 ? ` (step ${item.steps.join(', ')})` : ''}
+                  </li>
+                ))}
               </ul>
             </Alert>
           )}

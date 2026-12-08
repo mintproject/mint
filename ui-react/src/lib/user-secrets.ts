@@ -37,6 +37,18 @@ export class UserSecretError extends Error {
 }
 
 const MESSAGES: Record<string, string> = {
+  PIECE_OWNER_CONFIRMATION_REQUIRED:
+    'Confirm that the token is fine-grained, read-only on contents, limited to this repository and has an expiry date.',
+  PIECE_OWNER_ACKNOWLEDGEMENT_REQUIRED:
+    'Acknowledge that every approved run of your pieces holds this token while its steps run.',
+  PIECE_OWNER_TOKEN_INVALID:
+    'That does not look like a GitHub token. Paste the token and try again.',
+  PIECE_OWNER_TOKEN_REJECTED:
+    'GitHub did not accept the token for this repository. It may be wrong, expired, or not allowed to read this repository.',
+  PIECE_OWNER_CREDENTIAL_IN_USE:
+    'Runs are using this credential right now. Delete it when they have finished. You can replace it at any time.',
+  PIECE_PROVENANCE_UNAVAILABLE: 'GitHub could not be reached. Try again in a moment.',
+  PIECE_REPOSITORY_INVALID: 'Write the repository as owner/name.',
   TAPIS_AUTH_REQUIRED: 'Your sign-in has expired. Sign in again, then try once more.',
   SECRETS_NOT_CONFIGURED: 'Saved credentials are not available on this server yet.',
   SECRET_LOCKED_BY_RUN: 'You have a run in progress. Change this credential when it has finished.',
@@ -155,3 +167,103 @@ export const MODEL_SERVER_PRESET = {
   name: 'model_server',
   fields: ['api_key', 'chat_base_url', 'embedding_base_url'],
 };
+
+// --- Credentials a piece owner provides for the repository their pieces' code is in -----
+
+/** How close a stored credential is to its expiry. The warning is shown in DYNAMO only. */
+export type ExpiryWarning = 'expires_soon' | 'expires_today' | 'expired';
+
+export interface PieceOwnerCredential {
+  name: string;
+  repository: string;
+  fields: string[];
+  version?: number;
+  created_at?: string;
+  updated_at?: string;
+  last_used_at?: string | null;
+  expires_at?: string | null;
+  expires_in_days?: number | null;
+  expired?: boolean;
+  expiry_warning?: ExpiryWarning | null;
+  /** Runs, by anyone, still using it. A count only. */
+  active_runs?: number;
+  /** Present on a single credential: when it was handed to a step. No runner identity. */
+  issued?: Array<{ run_id: string | null; at: string | null; version: number | null }>;
+  issued_count?: number;
+}
+
+export const REPOSITORY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
+export const DEFAULT_PIECE_CREDENTIAL_NAME = 'github_read';
+
+/** A pasted GitHub URL or `owner/name`, as `owner/name`, or '' when it is neither. */
+export function normalizeRepositoryText(text: string): string {
+  const trimmed = text
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\.git$/, '');
+  const match = /^https:\/\/github\.com\/([^/]+\/[^/]+)$/.exec(trimmed);
+  const candidate = match ? match[1]! : trimmed;
+  return REPOSITORY_PATTERN.test(candidate) ? candidate : '';
+}
+
+/** What the owner is told about a credential's expiry, or null when there is nothing to say. */
+export function expiryNotice(credential: {
+  expiry_warning?: ExpiryWarning | null;
+  expires_in_days?: number | null;
+}): string | null {
+  switch (credential.expiry_warning) {
+    case 'expired':
+      return 'This token has expired. Runs of your pieces fail until you replace it.';
+    case 'expires_today':
+      return 'This token expires today. Replace it now, or runs of your pieces will fail.';
+    case 'expires_soon': {
+      const days = credential.expires_in_days ?? 0;
+      return `This token expires in ${days} day${days === 1 ? '' : 's'}. Replace it before then.`;
+    }
+    default:
+      return null;
+  }
+}
+
+const pieceCredentialPath = (repository: string, name: string) => {
+  const [owner = '', repo = ''] = repository.split('/');
+  return `/piece-secrets/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(name)}`;
+};
+
+export async function listPieceOwnerCredentials(): Promise<PieceOwnerCredential[]> {
+  const body = (await (await call('/piece-secrets')).json()) as unknown;
+  return Array.isArray(body) ? (body as PieceOwnerCredential[]) : [];
+}
+
+export async function getPieceOwnerCredential(
+  repository: string,
+  name: string,
+): Promise<PieceOwnerCredential> {
+  return (await (await call(pieceCredentialPath(repository, name))).json()) as PieceOwnerCredential;
+}
+
+/**
+ * Store or replace the credential for `repository`. The token is sent once and never comes back.
+ * `readOnlyConfirmed` is the owner's confirmation that it is read-only (asked every time);
+ * `acknowledged` is the one-time acknowledgement on first store.
+ */
+export async function savePieceOwnerCredential(
+  repository: string,
+  name: string,
+  token: string,
+  confirm: { readOnlyConfirmed: boolean; acknowledged: boolean },
+): Promise<PieceOwnerCredential> {
+  const resp = await call(pieceCredentialPath(repository, name), {
+    method: 'PUT',
+    body: JSON.stringify({
+      fields: { token: token.trim() },
+      read_only_confirmed: confirm.readOnlyConfirmed,
+      acknowledged: confirm.acknowledged,
+    }),
+  });
+  return (await resp.json()) as PieceOwnerCredential;
+}
+
+export async function deletePieceOwnerCredential(repository: string, name: string): Promise<void> {
+  await call(pieceCredentialPath(repository, name), { method: 'DELETE' });
+}

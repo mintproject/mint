@@ -193,6 +193,16 @@ export interface RequiredSecret {
   stored?: boolean;
 }
 
+/**
+ * A credential a flow step takes from the piece's owner, not from the user: which piece and
+ * steps, and whether the owner has provided it. It names no credential and carries no value.
+ */
+export interface OwnerCredential {
+  piece: string;
+  steps: number[];
+  provided: boolean;
+}
+
 /** An outside service a flow step sends data to. */
 export interface SendsDataTo {
   step?: string;
@@ -214,6 +224,9 @@ export interface UnifiedExecutionPlan {
   /** Absent on an older server, meaning none. */
   required_secrets?: RequiredSecret[];
   secrets_ready?: boolean;
+  /** Credentials the piece owners provide; absent when no step uses one. */
+  owner_credentials?: OwnerCredential[];
+  owner_credentials_ready?: boolean;
   sends_data_to?: SendsDataTo[];
   [key: string]: unknown;
 }
@@ -703,6 +716,8 @@ export interface ThreadGraphPlan {
   /** Saved credentials the whole run needs; absent from an older server. */
   required_secrets?: RequiredSecret[];
   secrets_ready?: boolean;
+  owner_credentials?: OwnerCredential[];
+  owner_credentials_ready?: boolean;
   /** Includes `n<key>__max_minutes` and `n<key>__queue` for a model node's run options. */
   parameters?: Array<{
     name?: string;

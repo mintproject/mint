@@ -25,6 +25,7 @@ import {
   type UserSecret,
 } from '@/lib/user-secrets';
 import { formatDateTime, serverTimeMs } from '@/lib/datetime';
+import { PieceOwnerCredentials } from './PieceOwnerCredentials';
 
 interface FormField {
   key: number;
@@ -356,6 +357,11 @@ export function CredentialsPage() {
           </div>
         </form>
       )}
+
+      <PieceOwnerCredentials
+        prefillRepository={params.get('owner_repo')}
+        prefillName={params.get('owner_name')}
+      />
 
       <ConfirmDialog
         open={toDelete !== null}

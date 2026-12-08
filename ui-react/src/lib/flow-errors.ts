@@ -63,6 +63,14 @@ export const FLOW_ERROR_CODES = [
   'INPUT_STAGING_UNRESOLVED',
   'FLOW_SECRET_MISSING',
   'FLOW_SECRET_CHANGED',
+  'PIECE_OWNER_CREDENTIAL_MISSING',
+  'PIECE_OWNER_CREDENTIAL_EXPIRED',
+  'PIECE_OWNER_CREDENTIAL_CHANGED',
+  'PIECE_OWNER_CREDENTIAL_REJECTED',
+  'PIECE_OWNER_PIECE_NOT_APPROVED',
+  'PIECE_OWNER_APPROVAL_CHANGED',
+  'PIECE_OWNER_REPOSITORY_MISMATCH',
+  'SECRET_NAME_BOTH_SOURCES',
   'TAPIS_WORKFLOW_SUBMISSION_FAILED',
   'SECRET_PIECE_UNSUPPORTED',
   'SECRET_PIECE_NOT_TRUSTED',
@@ -588,6 +596,46 @@ export function flowErrorMessage(
         ],
       };
     }
+    case 'PIECE_OWNER_CREDENTIAL_MISSING':
+      return {
+        title: 'The piece owner has not provided a credential',
+        lines: [
+          'A step of this flow loads its code with a credential the piece owner provides, and the owner has not provided it yet.',
+          'You do not need to save anything. Ask the owner of the piece, then run again.',
+        ],
+      };
+    case 'PIECE_OWNER_CREDENTIAL_EXPIRED':
+    case 'PIECE_OWNER_CREDENTIAL_REJECTED':
+      return {
+        title: "The piece owner's credential no longer works",
+        lines: [
+          'The credential the piece owner provided has expired or was refused. The owner must replace it.',
+          'You do not need to save anything. Ask the owner of the piece, then run again.',
+        ],
+      };
+    case 'PIECE_OWNER_CREDENTIAL_CHANGED':
+    case 'PIECE_OWNER_APPROVAL_CHANGED':
+      return {
+        title: 'A step changed after this run was planned',
+        lines: [
+          "The piece or the piece owner's credential changed after this run was planned. Press Run again.",
+        ],
+      };
+    case 'PIECE_OWNER_PIECE_NOT_APPROVED':
+    case 'PIECE_OWNER_REPOSITORY_MISMATCH':
+      return {
+        title: "A step cannot use the piece owner's credential",
+        lines: [
+          'The piece is not approved as it is now, or its code is not in the repository the credential is for. Ask the owner of the piece to fix it.',
+        ],
+      };
+    case 'SECRET_NAME_BOTH_SOURCES':
+      return {
+        title: 'This flow uses one credential name two ways',
+        lines: [
+          'Two pieces use the same credential name, one from you and one from its owner. Ask the flow owner to fix it.',
+        ],
+      };
     case 'SECRET_PIECE_UNSUPPORTED': {
       const step = text(field(details, 'step'));
       return {

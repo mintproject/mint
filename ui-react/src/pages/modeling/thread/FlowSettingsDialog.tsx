@@ -17,7 +17,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import type { FlowSettings, FlowStep, RequiredSecret, SendsDataTo } from '@/lib/ensemble-manager';
+import type {
+  FlowSettings,
+  FlowStep,
+  OwnerCredential,
+  RequiredSecret,
+  SendsDataTo,
+} from '@/lib/ensemble-manager';
 import { describeFlowDefault, describeFlowLink } from '@/lib/flow-errors';
 
 /** What the user must see or settle before a flow run is submitted. */
@@ -32,6 +38,8 @@ export interface FlowRunGate {
   sendsDataTo?: SendsDataTo[];
   /** Saved credentials the flow needs; set only when the plan is not ready. */
   requiredSecrets?: RequiredSecret[];
+  /** Credentials the piece owners provide, with whether each is there. The run waits on any that is not. */
+  ownerCredentials?: OwnerCredential[];
 }
 
 interface FlowSettingsDialogProps {
@@ -61,10 +69,14 @@ export function FlowSettingsDialog({
   const hasSettings = defaults.length > 0 || links.length > 0 || foreignEdits.length > 0;
   const outside = gate?.sendsDataTo ?? [];
   const secrets = gate?.requiredSecrets ?? [];
-  const blocked = gate?.requiredSecrets !== undefined;
+  const owner = gate?.ownerCredentials ?? [];
+  const ownerMissing = owner.filter((item) => !item.provided);
+  const blocked = gate?.requiredSecrets !== undefined || ownerMissing.length > 0;
 
   const title = blocked
-    ? 'Saved credentials needed'
+    ? secrets.length > 0
+      ? 'Saved credentials needed'
+      : 'A credential is not provided yet'
     : hasSettings
       ? (titleOverride ?? "Settings chosen by the flow's author")
       : 'Before this run';
@@ -81,7 +93,27 @@ export function FlowSettingsDialog({
             </DialogDescription>
           )}
         </DialogHeader>
-        {blocked && (
+        {owner.length > 0 && (
+          <div className="space-y-1 text-sm" data-testid="flow-owner-credentials">
+            <p>
+              {ownerMissing.length > 0
+                ? 'A step of this flow uses a credential the piece owner provides, and the piece owner has not provided it yet. You do not need to save anything; ask the owner of the piece.'
+                : 'A step of this flow uses a credential the piece owner provides. It is provided.'}
+            </p>
+            <ul className="space-y-1">
+              {owner.map((item, index) => (
+                <li key={index}>
+                  {item.piece ? <span className="font-medium">{item.piece}</span> : 'A piece'}
+                  {item.steps.length > 0 ? ` (step ${item.steps.join(', ')})` : ''}:{' '}
+                  {item.provided
+                    ? 'provided by the piece owner'
+                    : 'the piece owner has not provided this yet'}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {gate?.requiredSecrets !== undefined && (
           <div className="space-y-2 text-sm" data-testid="flow-required-secrets">
             <p>This flow needs these saved credentials:</p>
             <ul className="space-y-1">
