@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 import { SearchModelConfigurationsDocument } from '@/graphql/generated/graphql';
 import { GET_FLOW_CONFIGURATION_IDS } from '@/graphql/queries/flows';
+import { makeRetiredConfigurationsMock } from '@/test/utils/apollo-mocks';
 import { renderWithProviders, screen, waitFor, within } from '@/test/utils/render';
 import { ModelsBrowsePage } from '../ModelsBrowsePage';
 
@@ -101,5 +102,18 @@ describe('ModelsBrowsePage flows', () => {
     expect(screen.getByText('Plain model')).toBeInTheDocument();
     expect(screen.queryByRole('group', { name: 'Kind' })).not.toBeInTheDocument();
     expect(screen.queryByText('Flow')).not.toBeInTheDocument();
+  });
+});
+
+describe('ModelsBrowsePage retired configurations', () => {
+  it('leaves a retired configuration out of the list', async () => {
+    render([
+      searchMock,
+      flowIdsMock([]),
+      makeRetiredConfigurationsMock([{ id: 'cfg-flow', valid_until: '2020-01-01' }]),
+    ]);
+    await openGroup();
+    expect(await screen.findByText('Plain model')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText('Dictionary flow')).not.toBeInTheDocument());
   });
 });

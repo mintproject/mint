@@ -29,6 +29,8 @@ export interface ModelRow {
   pauses: boolean;
   /** The flow has an input that takes a set of files as one input. */
   takesCollection: boolean;
+  /** Retired from the catalog (`valid_until` has passed) but still on the thread. */
+  retired?: boolean;
 }
 
 export interface AdapterTransform {

@@ -1,10 +1,12 @@
 import userEvent from '@testing-library/user-event';
-import { screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useLocation } from 'react-router-dom';
 
 import { DatasetCompatibilityPanel } from '../DatasetCompatibilityPanel';
+import { useGetModelTreeWithRegionsQuery } from '@/graphql/generated/modeling';
 import type { DatasetDiscoveryResult } from '@/lib/datasets/types';
+import { makeRetiredConfigurationsMock } from '@/test/utils/apollo-mocks';
 import { renderWithProviders } from '@/test/utils/render';
 
 const configurationId = 'https://w3id.org/okn/i/mint/modflow_2005_BartonSprings_drought';
@@ -110,5 +112,62 @@ describe('DatasetCompatibilityPanel', () => {
     expect(screen.getByTestId('location')).toHaveTextContent(
       `/modeling/problem-statements/start?modelId=${encodeURIComponent(configurationId)}&datasetId=dataset-1`,
     );
+  });
+
+  it('shows the software version under the name', () => {
+    renderWithProviders(<DatasetCompatibilityPanel dataset={dataset} open onClose={vi.fn()} />);
+
+    expect(screen.getByText('MODFLOW · 2005')).toBeInTheDocument();
+  });
+
+  describe('with a retired configuration', () => {
+    const configuration = (id: string, label: string) => ({
+      id,
+      label,
+      regions: [],
+      inputs: [],
+      outputs: [],
+      child_configurations: [],
+    });
+    const tree = {
+      modelcatalog_software: [
+        {
+          id: 'modflow',
+          label: 'MODFLOW',
+          versions: [
+            {
+              id: '2005',
+              label: '2005',
+              configurations: [
+                configuration(configurationId, 'Current setup'),
+                configuration('old-setup', 'Superseded setup'),
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const original = vi.mocked(useGetModelTreeWithRegionsQuery).getMockImplementation();
+
+    afterEach(() => {
+      if (original) vi.mocked(useGetModelTreeWithRegionsQuery).mockImplementation(original);
+    });
+
+    it('does not list it', async () => {
+      vi.mocked(useGetModelTreeWithRegionsQuery).mockReturnValue({
+        data: tree,
+        loading: false,
+        error: undefined,
+      } as unknown as ReturnType<typeof useGetModelTreeWithRegionsQuery>);
+
+      renderWithProviders(<DatasetCompatibilityPanel dataset={dataset} open onClose={vi.fn()} />, {
+        apolloMocks: [
+          makeRetiredConfigurationsMock([{ id: 'old-setup', valid_until: '2020-01-01' }]),
+        ],
+      });
+
+      expect(await screen.findByText('Current setup')).toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByText('Superseded setup')).not.toBeInTheDocument());
+    });
   });
 });

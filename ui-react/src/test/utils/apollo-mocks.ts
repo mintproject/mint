@@ -16,6 +16,7 @@ import type { MockedResponse } from '@apollo/client/testing';
 import type { DocumentNode } from 'graphql';
 
 import { ACTIVITY_ROWS } from '@/components/home/DecidePanel';
+import { RetiredConfigurationsDocument } from '@/hooks/useRetiredConfigurationIds';
 import {
   ListRecentProblemStatementActivityDocument,
   type ListRecentProblemStatementActivityQuery,
@@ -89,4 +90,29 @@ export function makeRecentActivityMock(
 /** A signed-in user who has not touched a problem statement yet. */
 export function makeEmptyActivityMock(userid: string): MockedResponse {
   return makeRecentActivityMock(userid, []);
+}
+
+// ─── Catalog: retired configurations ─────────────────────────────────────────
+
+/**
+ * The retired-configurations lookup that every model picker issues. The default
+ * answer is "none retired"; `renderWithProviders` adds it to every test, so a
+ * test only passes its own rows (with this same document) to retire something.
+ */
+export function makeRetiredConfigurationsMock(
+  rows: Array<{ id: string; valid_until: string }> = [],
+): MockedResponse {
+  return {
+    ...makeQueryMock(
+      RetiredConfigurationsDocument,
+      {},
+      {
+        modelcatalog_configuration: rows.map((row) => ({
+          __typename: 'modelcatalog_configuration',
+          ...row,
+        })),
+      },
+    ),
+    maxUsageCount: Number.POSITIVE_INFINITY,
+  };
 }

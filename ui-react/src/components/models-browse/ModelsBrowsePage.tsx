@@ -34,6 +34,7 @@ import { slugMatchPattern } from '@/lib/uri';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useSemanticSearch } from '@/hooks/useSemanticSearch';
 import { useFlowConfigurationIds } from '@/hooks/useFlowConfigurationIds';
+import { useRetiredConfigurationIds } from '@/hooks/useRetiredConfigurationIds';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ConfigurationDetail } from '@/components/configuration/ConfigurationDetail';
@@ -105,6 +106,7 @@ export function ModelsBrowsePage({
 
   const facetOptions = useFacetOptions();
   const flows = useFlowConfigurationIds();
+  const { retiredIds } = useRetiredConfigurationIds();
   const hasuraFilters = useMemo(
     () => (semanticQueryActive && !semanticSearch.error ? { ...facetFilters, q: '' } : filters),
     [facetFilters, filters, semanticQueryActive, semanticSearch.error],
@@ -157,13 +159,18 @@ export function ModelsBrowsePage({
   }, [data, semanticQueryActive, semanticSearch.results]);
 
   const groups = useMemo(() => {
-    const rows = semanticRows?.rows ?? data?.modelcatalog_configuration ?? [];
+    // A retired configuration is left out, and its setups with it.
+    const rows = (semanticRows?.rows ?? data?.modelcatalog_configuration ?? []).filter(
+      (row) =>
+        !retiredIds.has(row.id) &&
+        !(row.parent_configuration && retiredIds.has(row.parent_configuration.id)),
+    );
     // Without the flow ids the kind cannot be told apart, so it is not applied.
     const grouped = groupConfigurations(
       flows.known ? filterRowsByKind(rows, facetFilters.kind, flows.ids) : rows,
     );
     return semanticRows ? rankModelGroups(grouped, semanticRows.rankById) : grouped;
-  }, [data, semanticRows, flows, facetFilters.kind]);
+  }, [data, semanticRows, flows, facetFilters.kind, retiredIds]);
   const visibleGroups = useMemo(
     () =>
       showOwnedOnly
