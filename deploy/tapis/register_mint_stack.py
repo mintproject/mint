@@ -437,6 +437,10 @@ def build_specs(
                     "SVO_ADAPTER_STORED_SOURCE_ENABLED",
                     # CKAN org whose SVO-typed resources become adapter data objects.
                     "SVO_ADAPTER_CKAN_SYNC_ORG",
+                    # Workspace setup (POST /run-prerequisites/scratch-folder): off unless
+                    # set to true, and only after register_scratch_setup_app.py has shared
+                    # the setup app publicly. Its other settings keep their code defaults.
+                    "SVO_ADAPTER_SCRATCH_SETUP_ENABLED",
                 ),
             },
             "time_to_stop_default": -1,

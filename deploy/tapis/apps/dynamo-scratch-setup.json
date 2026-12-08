@@ -1,0 +1,72 @@
+{
+  "id": "dynamo-scratch-setup",
+  "version": "0.1.0",
+  "description": "DYNAMO: finds a user's Lonestar6 scratch folder. Tapis works out the job's folder under $SCRATCH when the job is submitted; DYNAMO reads it and cancels the job at once. The container does nothing. Publish a new version for any change: never edit a published version, because the SVO adapter checks this definition before it submits (see docs/design/2026-12-08-scratch-folder-setup-job.md).",
+  "owner": "${apiUserId}",
+  "enabled": true,
+  "runtime": "SINGULARITY",
+  "runtimeVersion": null,
+  "runtimeOptions": [
+    "SINGULARITY_RUN"
+  ],
+  "containerImage": "docker://busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
+  "jobType": "BATCH",
+  "maxJobs": -1,
+  "maxJobsPerUser": 2,
+  "strictFileInputs": true,
+  "jobAttributes": {
+    "description": "DYNAMO scratch-folder lookup (cancelled at once)",
+    "dynamicExecSystem": false,
+    "execSystemConstraints": null,
+    "execSystemId": "ls6",
+    "execSystemExecDir": "${JobWorkingDir}",
+    "execSystemInputDir": "${JobWorkingDir}",
+    "execSystemOutputDir": "${JobWorkingDir}/output",
+    "execSystemLogicalQueue": "development",
+    "archiveSystemId": "ls6",
+    "archiveSystemDir": "${JobWorkingDir}/output",
+    "archiveOnAppError": false,
+    "isMpi": false,
+    "mpiCmd": null,
+    "cmdPrefix": null,
+    "parameterSet": {
+      "appArgs": [],
+      "containerArgs": [],
+      "schedulerOptions": [
+        {
+          "name": "TACC Scheduler Profile",
+          "description": "Scheduler profile for HPC clusters at TACC",
+          "inputMode": "FIXED",
+          "arg": "--tapis-profile tacc-apptainer",
+          "notes": {
+            "isHidden": true
+          }
+        }
+      ],
+      "envVariables": [],
+      "archiveFilter": {
+        "includes": [],
+        "excludes": [],
+        "includeLaunchFiles": false
+      }
+    },
+    "fileInputs": [],
+    "fileInputArrays": [],
+    "nodeCount": 1,
+    "coresPerNode": 1,
+    "memoryMB": 100,
+    "maxMinutes": 1,
+    "subscriptions": [],
+    "tags": [
+      "dynamo",
+      "scratch-setup"
+    ]
+  },
+  "tags": [
+    "dynamo",
+    "scratch-setup"
+  ],
+  "notes": {
+    "purpose": "DYNAMO scratch-folder lookup; see docs/design/2026-12-08-scratch-folder-setup-job.md in mintproject/mint"
+  }
+}
