@@ -6,7 +6,8 @@
  * accepted. "Start run" submits that plan with the accepted models. Any change to the graph, or a
  * plan the server no longer takes, returns to the first stage.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -22,7 +23,13 @@ import {
   type ThreadGraphPlanNode,
   type UnifiedRunSnapshot,
 } from '@/lib/ensemble-manager';
-import { describeFlowDefault, describeFlowLink } from '@/lib/flow-errors';
+import {
+  describeFlowDefault,
+  credentialsLink,
+  describeFlowLink,
+  missingGraphSettings,
+  type NodeNames,
+} from '@/lib/flow-errors';
 import { reuseDefaultText, unprefixedSettings } from '@/lib/thread-graph';
 import {
   MODEL_OPTIONS,
@@ -68,6 +75,9 @@ export function GraphRunControls({
   blockedReason = null,
   onRunStarted,
   onFollowRun,
+  onEditSettings,
+  onMissingSettingsChange,
+  onPreparedChange,
 }: {
   threadId: string;
   api: string;
@@ -82,6 +92,15 @@ export function GraphRunControls({
   onRunStarted: (run: UnifiedRunSnapshot) => void;
   /** Follow a run already in progress (the server refused with `GRAPH_ALREADY_RUNNING`). */
   onFollowRun?: (runId: string) => void;
+  /** Take the person to the Settings step, where a missing value is entered. */
+  onEditSettings?: () => void;
+  /**
+   * Told the display names ("Flow: setting") of the required settings the prepared plan finds
+   * empty, whenever they change; empty once the plan resets.
+   */
+  onMissingSettingsChange?: (labels: string[]) => void;
+  /** Told whether a prepared plan is held, so Review can say whether settings were checked. */
+  onPreparedChange?: (prepared: boolean) => void;
 }) {
   const [plan, setPlan] = useState<ThreadGraphPlan | null>(null);
   // One acceptance per kind covers every model in the run; each model's list stays above it.
@@ -99,6 +118,39 @@ export function GraphRunControls({
   }, [graph.updated_at]);
 
   const nameOf = (node: ThreadGraphPlanNode) => node.name ?? names[node.model_id] ?? node.key;
+  // The flow's name by node key, to name it in a refusal or a missing setting.
+  const namesByKey = useMemo<NodeNames>(
+    () =>
+      Object.fromEntries(
+        graph.nodes.flatMap((node) => {
+          const name = names[node.model_id] ?? plan?.nodes.find((n) => n.key === node.key)?.name;
+          return name ? [[node.key, name]] : [];
+        }),
+      ),
+    [graph.nodes, names, plan],
+  );
+  // A plan from an older server has no parameters, so nothing is known to be missing.
+  const missing = useMemo(
+    () => (plan ? missingGraphSettings(plan, graph, namesByKey) : []),
+    [plan, graph, namesByKey],
+  );
+  // Only a credential the server says is not stored; an older server sends none, so nothing blocks.
+  const missingSecrets = useMemo(
+    () => (plan?.required_secrets ?? []).filter((secret) => secret.stored === false),
+    [plan],
+  );
+  const missingKey = missing.map((item) => item.label).join('\n');
+  const reportMissing = useRef(onMissingSettingsChange);
+  reportMissing.current = onMissingSettingsChange;
+  const reportPrepared = useRef(onPreparedChange);
+  reportPrepared.current = onPreparedChange;
+  useEffect(() => {
+    reportMissing.current?.(missingKey ? missingKey.split('\n') : []);
+  }, [missingKey]);
+  const hasPlan = plan !== null;
+  useEffect(() => {
+    reportPrepared.current?.(hasPlan);
+  }, [hasPlan]);
   const asking = (plan?.nodes ?? []).filter(hasSettings);
   const needs = {
     outside: asking.some((node) => asksOf(node).outside),
@@ -117,7 +169,7 @@ export function GraphRunControls({
       setTicks({ outside: false, settings: false });
     } catch (error) {
       setPlan(null);
-      const next = problemFor(error);
+      const next = problemFor(error, namesByKey);
       setProblem(next);
       if (next.runId && onFollowRun) onFollowRun(next.runId);
     } finally {
@@ -126,7 +178,7 @@ export function GraphRunControls({
   }
 
   async function start() {
-    if (!plan || !allTicked) return;
+    if (!plan || !allTicked || missing.length > 0) return;
     setProblem(null);
     setBusy(true);
     try {
@@ -143,7 +195,7 @@ export function GraphRunControls({
       setTicks({ outside: false, settings: false });
       onRunStarted(run);
     } catch (error) {
-      const next = problemFor(error);
+      const next = problemFor(error, namesByKey);
       setProblem(next);
       if (next.nothingToRun) setOfferRunAgain(true);
       if (next.runId && onFollowRun) {
@@ -324,18 +376,87 @@ export function GraphRunControls({
             />
           )}
 
+          {missing.length > 0 && (
+            <Alert
+              variant="warning"
+              title="A setting needs a value"
+              data-testid="run-missing-settings"
+            >
+              <ul className="list-disc pl-5">
+                {missing.map((item) => (
+                  <li key={`${item.nodeKey}:${item.setting}`}>{item.label}</li>
+                ))}
+              </ul>
+              <p>Give it a value in the Settings step, save, then prepare the run again.</p>
+              {onEditSettings && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="mt-2"
+                  onClick={onEditSettings}
+                  data-testid="run-missing-settings-edit"
+                >
+                  Go to Settings
+                </Button>
+              )}
+            </Alert>
+          )}
+
+          {missingSecrets.length > 0 && (
+            <Alert
+              variant="warning"
+              title="A saved credential is missing"
+              data-testid="run-missing-secrets"
+            >
+              <p>The server refuses the run until you save it.</p>
+              <ul className="mt-1 space-y-2">
+                {missingSecrets.map((secret) => {
+                  // The plan lists the fields a step only uses when present apart from `fields`.
+                  const fields = secret.fields ?? [];
+                  const shown = [
+                    ...fields,
+                    ...(secret.optional ?? [])
+                      .filter((name) => !fields.includes(name))
+                      .map((name) => `${name} (optional)`),
+                  ];
+                  return (
+                    <li key={secret.name} data-testid={`run-missing-secret-${secret.name}`}>
+                      <span className="font-medium">{secret.label || secret.name}</span>
+                      {shown.length > 0 && <> with the fields {shown.join(', ')}</>}
+                      <Button
+                        asChild
+                        size="sm"
+                        variant="secondary"
+                        className="ml-2"
+                        data-testid={`run-missing-secret-add-${secret.name}`}
+                      >
+                        <Link to={credentialsLink(secret.name, fields)}>Add this credential</Link>
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </Alert>
+          )}
+
           <div className="flex flex-wrap items-center gap-3">
             <Button
               onClick={() => void start()}
-              disabled={busy || !canRun || !allTicked}
+              disabled={busy || !canRun || !allTicked || missing.length > 0}
               data-testid="start-run"
             >
               {busy ? 'Starting…' : 'Start run'}
             </Button>
-            {!allTicked && (
+            {missing.length > 0 ? (
               <span className="text-sm text-muted-foreground">
-                Tick the boxes above to start the run.
+                Fill in the settings listed above to start the run.
               </span>
+            ) : (
+              !allTicked && (
+                <span className="text-sm text-muted-foreground">
+                  Tick the boxes above to start the run.
+                </span>
+              )
             )}
           </div>
         </>
@@ -346,6 +467,17 @@ export function GraphRunControls({
           {problem.lines.map((line, index) => (
             <div key={index}>{line}</div>
           ))}
+          {problem.action && (
+            <Button
+              asChild
+              size="sm"
+              variant="secondary"
+              className="mt-2"
+              data-testid="graph-run-problem-action"
+            >
+              <Link to={problem.action.to}>{problem.action.label}</Link>
+            </Button>
+          )}
         </Alert>
       )}
     </section>

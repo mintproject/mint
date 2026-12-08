@@ -342,20 +342,36 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
     extra: Parameters<typeof ThreadGraphSection>[0] extends infer P ? Partial<P> : never = {},
   ) => renderWithProviders(<ThreadGraphSection threadId="t1" rows={mapRows} {...extra} />);
 
-  it('draws every thread model before any graph is saved, all dimmed, and says nothing is in the run', async () => {
+  it('puts every thread model in the run before any graph is saved, and writes nothing on open', async () => {
     serveGraph(null);
+    const puts = putRecorder((body) => saveAs(body));
     render();
-    expect(await screen.findByTestId('run-map-node-m:flowA')).toHaveAttribute(
-      'data-in-run',
-      'false',
-    );
+    expect(await screen.findByTestId('run-map-node-n1')).toHaveAttribute('data-in-run', 'true');
     expect(screen.getAllByTestId(/^run-map-node-/)).toHaveLength(6);
+    expect(screen.getByTestId('run-map-summary')).toHaveTextContent('This run: 6 models, 0 links.');
+    expect(screen.getByTestId('run-map-summary')).not.toHaveTextContent('not in this run');
     expect(screen.getByTestId('run-map-summary')).toHaveTextContent(
-      'This run: 0 models, 0 links. 6 selected models are not in this run.',
+      'A graph run cannot take Formulation, Plain two',
     );
     expect(screen.getByTestId('run-graph-reason')).toBeInTheDocument();
     expect(screen.getByTestId('run-map-legend')).toHaveTextContent('dashed = suggestion');
     expect(screen.queryByText(/Links are set through the API/)).not.toBeInTheDocument();
+    expect(puts).toHaveLength(0);
+  });
+
+  it('names a missing node from the catalog and removes missing models in one save', async () => {
+    serveGraph({
+      ...aToB,
+      nodes: [...aToB.nodes, { key: 'n3', model_id: 'gone', kind: 'flow' }],
+    });
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ catalog: { gone: { name: 'Old model' } } });
+    expect(await screen.findByTestId('run-map-missing')).toHaveTextContent('Old model');
+    await user.click(screen.getByRole('button', { name: 'Remove missing models' }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.nodes.map((n: { key: string }) => n.key)).toEqual(['n1', 'n2']);
+    expect(puts[0]!.base_updated_at).toBe('2026-12-03T10:00:00Z');
   });
 
   it('says a node with no links runs on its own, and a pausing flow cannot be added', async () => {
@@ -368,7 +384,7 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
     );
   });
 
-  it('adds a model on its own with one save, and uses the response as the new snapshot', async () => {
+  it('saves the full set with the first removal, and uses the response as the new snapshot', async () => {
     let reads = 0;
     server.use(
       http.get(GRAPH_URL, () => {
@@ -379,20 +395,68 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
     const puts = putRecorder((body) => saveAs(body));
     const user = userEvent.setup();
     render();
-    await user.click(await screen.findByRole('button', { name: 'Add Narrative to run' }));
+    await user.click(await screen.findByRole('button', { name: 'Remove Narrative from run' }));
     await waitFor(() => expect(puts).toHaveLength(1));
     expect(puts[0]).toEqual({
-      nodes: [{ key: 'n1', model_id: 'flowC', kind: 'flow' }],
+      nodes: [
+        { key: 'n1', model_id: 'flowA', kind: 'flow' },
+        { key: 'n2', model_id: 'flowB', kind: 'flow' },
+        { key: 'n5', model_id: 'mod1', kind: 'model' },
+      ],
       links: [],
       edits: [],
     });
     expect(await screen.findByTestId('run-map-summary')).toHaveTextContent(
-      'This run: 1 model, 0 links.',
+      'This run: 3 models, 0 links.',
     );
     expect(reads).toBe(1);
   });
 
-  it('links an output to an input by two clicks, adding both dimmed ends in the same save', async () => {
+  it('sends base_updated_at on the first edit when an empty snapshot exists', async () => {
+    serveGraph({ nodes: [], links: [], edits: [], updated_at: '2026-12-03T09:00:00Z' });
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render();
+    await user.click(await screen.findByRole('button', { name: 'Remove Narrative from run' }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.base_updated_at).toBe('2026-12-03T09:00:00Z');
+    expect(puts[0]!.nodes).toHaveLength(3);
+  });
+
+  it('keeps the map as it was and says so when the first save fails', async () => {
+    serveGraph(null);
+    const puts = putRecorder(() =>
+      HttpResponse.json({ code: 'GRAPH_MODEL_ONE_OUTPUT', message: 'x' }, { status: 422 }),
+    );
+    const user = userEvent.setup();
+    render();
+    await user.click(await screen.findByRole('button', { name: 'Remove Narrative from run' }));
+    const problem = await screen.findByTestId('thread-graph-problem');
+    expect(problem).toHaveTextContent('Nothing was saved; the map is as it was.');
+    expect(puts).toHaveLength(1);
+    expect(screen.getByTestId('run-map-summary')).toHaveTextContent('This run: 6 models, 0 links.');
+  });
+
+  it('shows the stale message on a conflicting first edit, then reloads', async () => {
+    let reads = 0;
+    server.use(
+      http.get(GRAPH_URL, () => {
+        reads += 1;
+        return HttpResponse.json({ graph: null });
+      }),
+    );
+    putRecorder(() => HttpResponse.json({ code: 'GRAPH_STALE', message: 'x' }, { status: 409 }));
+    const user = userEvent.setup();
+    render();
+    await user.click(await screen.findByRole('button', { name: 'Remove Narrative from run' }));
+    expect(await screen.findByTestId('thread-graph-problem')).toHaveTextContent(
+      'The graph changed elsewhere',
+    );
+    await waitFor(() => expect(reads).toBe(2));
+    expect(screen.getByTestId('run-map-summary')).toHaveTextContent('This run: 6 models, 0 links.');
+  });
+
+  it('links an output to an input by two clicks, saving every accepted model with the link', async () => {
     serveGraph(null);
     const puts = putRecorder((body) => saveAs(body));
     const user = userEvent.setup();
@@ -407,13 +471,16 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
       nodes: [
         { key: 'n1', model_id: 'flowA', kind: 'flow' },
         { key: 'n2', model_id: 'flowB', kind: 'flow' },
+        { key: 'n3', model_id: 'flowC', kind: 'flow' },
+        { key: 'n5', model_id: 'mod1', kind: 'model' },
       ],
       links: [{ from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-1' } }],
       edits: [],
     });
     expect(await screen.findByTestId('run-map-summary')).toHaveTextContent(
-      'This run: 2 models, 1 link.',
+      'This run: 4 models, 1 link.',
     );
+    expect(screen.getByTestId('run-map-summary')).toHaveTextContent('2 selected models are not');
   });
 
   it('links from the keyboard: Tab to a port, Enter to pick, Escape to cancel', async () => {
@@ -672,7 +739,9 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
       },
     };
     render();
-    expect(await screen.findByText('1 setting can take a link')).toBeInTheDocument();
+    expect(
+      await screen.findByText('A link can fill lexicon uri. Pick an output to link one.'),
+    ).toBeInTheDocument();
     await userEvent.click(
       screen.getByRole('button', { name: 'Output clean transcript of Transcribe' }),
     );

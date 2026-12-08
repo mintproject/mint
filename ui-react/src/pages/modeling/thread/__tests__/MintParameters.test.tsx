@@ -872,3 +872,127 @@ describe('a model parameter with accepted values', () => {
     expect(onSave).not.toHaveBeenCalled();
   });
 });
+
+describe('Use my problem statement', () => {
+  const STATEMENT = 'How much will the aquifer drop by 2050?';
+  const flowWithStatement: ThreadExecutionData = {
+    ...mockThreadDataUnconfigured,
+    models: {
+      'model-1': {
+        ...mockThreadDataUnconfigured.models['model-1']!,
+        isFlow: true,
+        input_parameters: [
+          { id: 'p-ps', name: 'problem_statement', type: 'string' },
+          { id: 'p-other', name: 'title', type: 'string' },
+        ],
+      },
+    },
+  };
+
+  const open = async (
+    problemStatementText: string | null | undefined,
+    data: ThreadExecutionData = flowWithStatement,
+  ) => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue({ ok: true, json: async () => ({ settings: [], thread_bound: [] }) }),
+    );
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    renderWithProviders(
+      <MintParameters
+        threadData={data}
+        canWrite
+        canExecute
+        onSave={onSave}
+        onContinue={vi.fn()}
+        problemStatementText={problemStatementText}
+      />,
+    );
+    const edit = screen.queryByTestId('edit-parameters-btn');
+    if (edit) fireEvent.click(edit);
+    return onSave;
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('fills the box with the problem statement, for the person to see and change', async () => {
+    await open(STATEMENT);
+    const input = screen.getByTestId('param-input-p-ps') as HTMLInputElement;
+    expect(input.value).toBe('');
+    fireEvent.click(screen.getByRole('button', { name: 'Use my problem statement' }));
+    await waitFor(() =>
+      expect((screen.getByTestId('param-input-p-ps') as HTMLInputElement).value).toBe(STATEMENT),
+    );
+    fireEvent.change(screen.getByTestId('param-input-p-ps'), {
+      target: { value: `${STATEMENT} (edited)` },
+    });
+    expect((screen.getByTestId('param-input-p-ps') as HTMLInputElement).value).toBe(
+      `${STATEMENT} (edited)`,
+    );
+  });
+
+  it('drops an unsaved fill on Cancel', async () => {
+    await open(STATEMENT);
+    fireEvent.click(screen.getByRole('button', { name: 'Use my problem statement' }));
+    await waitFor(() =>
+      expect((screen.getByTestId('param-input-p-ps') as HTMLInputElement).value).toBe(STATEMENT),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    const edit = await screen.findByTestId('edit-parameters-btn');
+    fireEvent.click(edit);
+    await waitFor(() =>
+      expect((screen.getByTestId('param-input-p-ps') as HTMLInputElement).value).toBe(''),
+    );
+  });
+
+  it('saves nothing until the normal save, and then saves what the box holds', async () => {
+    const onSave = await open(STATEMENT);
+    fireEvent.click(screen.getByRole('button', { name: 'Use my problem statement' }));
+    await waitFor(() =>
+      expect((screen.getByTestId('param-input-p-ps') as HTMLInputElement).value).toBe(STATEMENT),
+    );
+    expect(onSave).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('parameters-save-btn'));
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    const ensembles = onSave.mock.calls[0]![0] as Record<
+      string,
+      { bindings: Record<string, string[]> }
+    >;
+    expect(ensembles['model-1']!.bindings['p-ps']).toEqual([STATEMENT]);
+  });
+
+  it('is shown beside the problem statement setting only', async () => {
+    await open(STATEMENT);
+    expect(screen.getAllByRole('button', { name: 'Use my problem statement' })).toHaveLength(1);
+    expect(screen.getByTestId('use-problem-statement-p-ps')).toBeInTheDocument();
+    expect(screen.queryByTestId('use-problem-statement-p-other')).not.toBeInTheDocument();
+  });
+
+  it.each([null, undefined, ''])(
+    'is absent when there is no problem statement text (%s)',
+    async (text) => {
+      await open(text);
+      expect(screen.getByTestId('param-input-p-ps')).toBeInTheDocument();
+      expect(
+        screen.queryByRole('button', { name: 'Use my problem statement' }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it('is absent for a model that is not a flow', async () => {
+    const notFlow: ThreadExecutionData = {
+      ...flowWithStatement,
+      models: {
+        'model-1': { ...flowWithStatement.models['model-1']!, isFlow: false },
+      },
+    };
+    await open(STATEMENT, notFlow);
+    expect(
+      screen.queryByRole('button', { name: 'Use my problem statement' }),
+    ).not.toBeInTheDocument();
+  });
+});

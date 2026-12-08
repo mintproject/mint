@@ -28,6 +28,8 @@ export interface RunMapModel {
   isFlow: boolean;
   /** A step of the flow pauses for review, which a graph does not allow. */
   pauses?: boolean;
+  /** Retired from the catalog but still on the thread. */
+  retired?: boolean;
   description?: string | null;
   /** One label per declared output, in declaration order. */
   outputLabels: string[];
@@ -315,23 +317,104 @@ export function adapterHint(
   return `not part of this run: can reach the outcome through ${names.join(', then ')}`;
 }
 
+// ---- What runs -------------------------------------------------------------------------
+
+/** The part of a model the selector reads. */
+export type RunModelRef = Pick<RunMapModel, 'id' | 'isFlow'>;
+
+function newNode(model: RunModelRef, key: string): ThreadGraphNode {
+  return { key, model_id: model.id, kind: model.isFlow ? 'flow' : 'model' };
+}
+
+/**
+ * The nodes that run: the saved graph's nodes when it has any, else one node per thread model
+ * with no links (a thread without a saved graph runs each model on its own). Every reader of
+ * "what runs" (the summary, the map, Review & run) takes its answer from here.
+ */
+export function effectiveNodes(
+  graph: ThreadGraph | null,
+  models: readonly RunModelRef[],
+): ThreadGraphNode[] {
+  if (graph && graph.nodes.length > 0) return graph.nodes;
+  const nodes: ThreadGraphNode[] = [];
+  for (const model of models) {
+    nodes.push(newNode(model, nextNodeKey(nodes.map((node) => node.key))));
+  }
+  return nodes;
+}
+
+/** The saved graph with its nodes replaced by what runs, for drawing and counting. */
+export function effectiveGraph(
+  graph: ThreadGraph | null,
+  models: readonly RunModelRef[],
+): ThreadGraph {
+  return {
+    ...(graph ?? {}),
+    nodes: effectiveNodes(graph, models),
+    links: graph?.links ?? [],
+    edits: graph?.edits ?? [],
+  };
+}
+
+/** A model a graph keeps out, and why. */
+export interface LeftOut {
+  modelId: string;
+  reason: string;
+}
+
+/**
+ * The graph an edit starts from. A saved graph with nodes is its own base. Otherwise it is every
+ * thread model, in thread order, that `addRefusal` lets in; the rest are returned as left out.
+ */
+export function editBase(
+  graph: ThreadGraph | null,
+  models: readonly RunMapModel[],
+): { graph: ThreadGraph; leftOut: LeftOut[] } {
+  if (graph && graph.nodes.length > 0) return { graph, leftOut: [] };
+  let base: ThreadGraph = { ...(graph ?? {}), nodes: [], links: [], edits: [] };
+  const leftOut: LeftOut[] = [];
+  // The keys are the ones the map shows, so a node keeps its key through the first save.
+  const shown = effectiveNodes(null, models);
+  models.forEach((model, index) => {
+    const reason = addRefusal(base, model, models);
+    if (reason) leftOut.push({ modelId: model.id, reason });
+    else base = { ...base, nodes: [...base.nodes, shown[index] as ThreadGraphNode] };
+  });
+  return { graph: base, leftOut };
+}
+
 // ---- Summary ---------------------------------------------------------------------------
 
 const plural = (count: number, one: string, many: string) => (count === 1 ? one : many);
 
-/** "This run: N models, M links." and, when some models are left out, how many. */
+/**
+ * "This run: N models, M links." and, when some models are left out, how many. With no saved
+ * graph it counts what Review & run sends. `leftOut` names the models editing the map will keep
+ * out of a graph run (a pausing flow, a second plain model).
+ */
 export function summaryText(
   graph: ThreadGraph | null,
   models: readonly RunMapModel[],
-): { run: string; notInRun: string | null } {
-  const nodes = graph?.nodes.length ?? 0;
+): { run: string; notInRun: string | null; leftOut: string | null } {
+  const running = new Set(
+    effectiveNodes(graph, models)
+      .map((node) => node.model_id)
+      .filter((id) => models.some((model) => model.id === id)),
+  );
+  const nodes = running.size;
   const links = graph?.links.length ?? 0;
-  const left = models.filter((model) => !inRun(graph, model.id)).length;
+  const left = models.filter((model) => !running.has(model.id)).length;
+  const kept = editBase(graph, models).leftOut;
+  const names = kept.map((item) => models.find((model) => model.id === item.modelId)?.name);
   return {
     run: `This run: ${nodes} ${plural(nodes, 'model', 'models')}, ${links} ${plural(links, 'link', 'links')}.`,
     notInRun:
       left > 0
         ? `${left} selected ${plural(left, 'model is', 'models are')} not in this run.`
+        : null,
+    leftOut:
+      kept.length > 0
+        ? `A graph run cannot take ${names.join(', ')}; editing the map leaves ${plural(kept.length, 'it', 'them')} out.`
         : null,
   };
 }
@@ -364,10 +447,6 @@ function readEdits(links: ThreadGraphLink[], edits: ThreadGraphEdit[]): ThreadGr
   return edits.filter((edit) =>
     links.some((link) => link.from.node === edit.node && link.from.output === edit.output),
   );
-}
-
-function newNode(model: RunMapModel, key: string): ThreadGraphNode {
-  return { key, model_id: model.id, kind: model.isFlow ? 'flow' : 'model' };
 }
 
 export type Change = { body: GraphBody } | { refusal: string };
@@ -437,6 +516,60 @@ export function removeNodeBody(graph: ThreadGraph, key: string): Change {
   };
 }
 
+/** The body after the models in `removed` leave the graph: their nodes, links and unread edits go. */
+export function pruneBody(
+  graph: ThreadGraph,
+  removed: ReadonlySet<string>,
+): { body: GraphBody; droppedNodes: ThreadGraphNode[]; droppedLinks: number } | null {
+  const droppedNodes = graph.nodes.filter((node) => removed.has(node.model_id));
+  if (droppedNodes.length === 0) return null;
+  const gone = new Set(droppedNodes.map((node) => node.key));
+  const links = graph.links.filter((link) => !gone.has(link.from.node) && !gone.has(link.to.node));
+  const edits = readEdits(
+    links,
+    (graph.edits ?? []).filter((edit) => !gone.has(edit.node)),
+  );
+  return {
+    body: graphBody(graph, {
+      nodes: graph.nodes.filter((node) => !gone.has(node.key)),
+      links,
+      edits,
+    }),
+    droppedNodes,
+    droppedLinks: graph.links.length - links.length,
+  };
+}
+
+/**
+ * Take every node whose model is not on the thread off the graph, in one body. A graph cannot
+ * be empty: when every node is missing, the thread's own models become the nodes.
+ */
+export function removeMissingBody(graph: ThreadGraph, models: readonly RunMapModel[]): Change {
+  const onThread = new Set(models.map((model) => model.id));
+  const missing = new Set(
+    graph.nodes.filter((node) => !onThread.has(node.model_id)).map((node) => node.model_id),
+  );
+  const pruned = pruneBody(graph, missing);
+  if (!pruned) return { body: graphBody(graph) };
+  if (pruned.body.nodes.length > 0) return { body: pruned.body };
+  const base = editBase(null, models).graph;
+  if (base.nodes.length === 0) return { refusal: LAST_NODE_REASON };
+  return { body: graphBody(graph, { nodes: base.nodes, links: [], edits: [] }) };
+}
+
+/** Take a model off the run. With no saved graph, the body is the full set without it. */
+export function removeModelBody(
+  graph: ThreadGraph | null,
+  models: readonly RunMapModel[],
+  modelId: string,
+): Change {
+  const base = editBase(graph, models).graph;
+  const node = nodeFor(base, modelId);
+  if (node) return removeNodeBody(base, node.key);
+  if (base.nodes.length === 0) return { refusal: LAST_NODE_REASON };
+  return { body: graphBody(base) };
+}
+
 // ---- The drawn map ---------------------------------------------------------------------
 
 export const RUN_MAP_NODE_WIDTH = 340;
@@ -462,6 +595,8 @@ export interface RunMapNodeView {
   isFlow: boolean;
   /** The graph names a model that has left the thread. */
   missing: boolean;
+  /** The configuration is retired from the catalog. */
+  retired: boolean;
   inRun: boolean;
   model: RunMapModel | null;
   inputs: Array<InputPort & { linked: boolean }>;
@@ -469,6 +604,8 @@ export interface RunMapNodeView {
   settings: Array<SettingPort & { linked: boolean }>;
   /** Linkable settings left off the card; the card says how many. */
   hiddenSettings: number;
+  /** Their labels, so the card can name them (a link fills what the flow would default). */
+  hiddenSettingLabels: string[];
   outputs: OutputPort[];
   /** "runs on its own", "not in this run" and the like. */
   status: string | null;
@@ -569,8 +706,14 @@ export function buildRunMapView(args: {
   outcome?: string | null;
   /** The output the user has picked and is choosing a target for. */
   picking?: LinkSource | null;
+  /** Catalog names (and retired flags) by model id, for a node whose model left the thread. */
+  catalog?: Record<string, { name: string; retired?: boolean }>;
+  /** Models a first edit will keep out of the graph, by model id, with the reason. */
+  leftOut?: Record<string, string>;
 }): RunMapView {
   const { graph, models, transforms = [], outcome = null, picking = null } = args;
+  const catalog = args.catalog ?? {};
+  const leftOut = args.leftOut ?? {};
   const settingPortsByModel = args.settingPortsByModel ?? {};
   const links = graph?.links ?? [];
   const idOf = (modelId: string) => nodeFor(graph, modelId)?.key ?? `m:${modelId}`;
@@ -602,6 +745,7 @@ export function buildRunMapView(args: {
       name: model.name,
       isFlow: model.isFlow,
       missing: false,
+      retired: Boolean(model.retired),
       inRun: node !== undefined,
       model,
       inputs: inputPorts(model).map((port) => ({
@@ -610,8 +754,15 @@ export function buildRunMapView(args: {
       })),
       settings: shown,
       hiddenSettings: settings.length - shown.length,
+      hiddenSettingLabels: settings.filter((port) => !shown.includes(port)).map((p) => p.label),
       outputs: outputPorts(model),
-      status: node ? (hasLinks ? null : 'runs on its own') : 'not in this run',
+      status: node
+        ? hasLinks
+          ? null
+          : leftOut[model.id]
+            ? `runs on its own; a graph run cannot take it (${leftOut[model.id]})`
+            : 'runs on its own'
+        : 'not in this run',
       addReason: node ? null : stopped,
       removeReason: node && lastNode ? LAST_NODE_REASON : null,
       hint: node ? null : adapterHint(model, transforms, outcome),
@@ -623,14 +774,16 @@ export function buildRunMapView(args: {
       id: node.key,
       key: node.key,
       modelId: node.model_id,
-      name: node.model_id,
+      name: catalog[node.model_id]?.name ?? node.model_id,
       isFlow: node.kind !== 'model',
       missing: true,
+      retired: Boolean(catalog[node.model_id]?.retired),
       inRun: true,
       model: null,
       inputs: [],
       settings: [],
       hiddenSettings: 0,
+      hiddenSettingLabels: [],
       outputs: [],
       status: 'This model is not part of the thread.',
       addReason: null,
@@ -663,6 +816,8 @@ export function buildRunMapView(args: {
       entry.hint,
       entry.missing ? entry.status : null,
       entry.hiddenSettings > 0 && picking === null ? 'settings' : null,
+      // The settings note names them and says how to link one: allow it a second line.
+      entry.hiddenSettings > 0 && picking === null ? 'settings, second line' : null,
     ].filter(Boolean).length;
     const height = RUN_MAP_HEAD_HEIGHT + 16 + rows * RUN_MAP_ROW_HEIGHT + foot * FOOT_LINE_HEIGHT;
     const top = used.get(col) ?? 24;

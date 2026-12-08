@@ -1,7 +1,6 @@
 import { Response, Router } from "express";
-import { UnifiedExecutionError } from "@/api/api-v1/services/unifiedExecutionService";
 import type { UnifiedExecutionService } from "@/api/api-v1/services/unifiedExecutionService";
-import { HttpError } from "@/classes/common/errors";
+import { HttpError, UnifiedExecutionError } from "@/classes/common/errors";
 
 /** The service methods the routes call. Their answers are sent as JSON, so any shape will do. */
 type GraphRoutes = {
@@ -15,20 +14,156 @@ type GraphRoutes = {
     ]?: (...args: Parameters<UnifiedExecutionService[Method]>) => Promise<unknown>;
 };
 
+/** What a refusal says when the real cause is not for the caller. */
+export const GENERIC_ERROR_MESSAGE = "The request could not be completed.";
+
+const MAX_TEXT = 500;
+const MAX_ITEMS = 50;
+
+type Plain = string | number | boolean;
+type Shape = (value: unknown) => unknown;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** A string (capped), number or boolean; anything else is dropped. */
+function plain(value: unknown): Plain | undefined {
+    if (typeof value === "string") return value.slice(0, MAX_TEXT);
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "boolean") return value;
+    return undefined;
+}
+
+/** A plain value, or an array of them. */
+function plainOrList(value: unknown): Plain | Plain[] | undefined {
+    if (Array.isArray(value)) {
+        return value
+            .slice(0, MAX_ITEMS)
+            .map(plain)
+            .filter((item): item is Plain => item !== undefined);
+    }
+    return plain(value);
+}
+
+/** An object keeping only the listed keys, each read by its own shape. */
+function pick(keys: Record<string, Shape>): Shape {
+    return (value) => {
+        if (!isRecord(value)) return undefined;
+        const kept: Record<string, unknown> = {};
+        for (const [key, shape] of Object.entries(keys)) {
+            const next = shape(value[key]);
+            if (next !== undefined) kept[key] = next;
+        }
+        return kept;
+    };
+}
+
+/** An array whose items are each read by one shape. */
+const listOf =
+    (item: Shape): Shape =>
+    (value) =>
+        Array.isArray(value)
+            ? value
+                  .slice(0, MAX_ITEMS)
+                  .map(item)
+                  .filter((kept) => kept !== undefined)
+            : undefined;
+
+/** An object keyed by names the caller chose or the flow declared, each value read by one shape. */
+const recordOf =
+    (item: Shape): Shape =>
+    (value) => {
+        if (!isRecord(value)) return undefined;
+        const kept: Record<string, unknown> = {};
+        for (const [key, entry] of Object.entries(value).slice(0, MAX_ITEMS)) {
+            const next = item(entry);
+            if (next !== undefined) kept[key.slice(0, MAX_TEXT)] = next;
+        }
+        return kept;
+    };
+
+/** A setting's value as the flow's author wrote it: plain, a list, or one level of plain fields. */
+const settingValue: Shape = (value) =>
+    isRecord(value) ? recordOf(plainOrList)(value) : plainOrList(value);
+
+/** A refusal's reason for one setting, as text. */
+const reason: Shape = (value) => plain(value) ?? "";
+
+/** A run id, bare or wrapped as `{run_id}`. */
+const runRef: Shape = (value) =>
+    typeof value === "string" ? plain(value) : pick({ run_id: plain })(value);
+
+/** The fields the UI reads from a refusal's details, and nothing else. */
+const DETAIL_SHAPES: Record<string, Shape> = {
+    // Which input, step, file, host or setting the refusal is about.
+    input: plain,
+    name: plain,
+    step: plain,
+    node: plain,
+    index: plain,
+    file: plain,
+    host: plain,
+    reason: plain,
+    system_label: plain,
+    // A run refused the run group: which group, and who to write to.
+    group: plain,
+    contact: plain,
+    run_id: plain,
+    datasets: plainOrList,
+    arguments: plainOrList,
+    fixed: plainOrList,
+    hidden: plainOrList,
+    defaults: recordOf(settingValue),
+    links: listOf(
+        pick({
+            setting: plain,
+            step: plain,
+            from: pick({ step: plain, output: plain, label: plain })
+        })
+    ),
+    problems: listOf(pick({ code: plain, message: plain, step: plain, node: plain })),
+    secrets: listOf(pick({ name: plain, label: plain, fields: plainOrList, optional: plain })),
+    parameters: recordOf(reason),
+    reused_from: recordOf(runRef)
+};
+
+function keepDetails(value: unknown, nested: boolean): Record<string, unknown> | undefined {
+    if (!isRecord(value)) return undefined;
+    const kept: Record<string, unknown> = {};
+    for (const [key, shape] of Object.entries(DETAIL_SHAPES)) {
+        const next = shape(value[key]);
+        if (next !== undefined) kept[key] = next;
+    }
+    // Some adapters nest the fields under `details` once.
+    if (!nested) {
+        const inner = keepDetails(value.details, true);
+        if (inner) kept.details = inner;
+    }
+    return kept;
+}
+
+/**
+ * The part of an error's details a person may see: the fields the UI reads, with plain
+ * values. Paths, tokens, headers, upstream bodies and anything else are dropped.
+ */
+export function allowedErrorDetails(details: unknown): Record<string, unknown> | undefined {
+    return keepDetails(details, false);
+}
+
 function sendError(res: Response, error: unknown) {
     if (error instanceof UnifiedExecutionError) {
         return res.status(error.statusCode).json({
             message: error.message,
             code: error.code,
-            details: error.details
+            details: allowedErrorDetails(error.details)
         });
     }
     if (error instanceof HttpError) {
         return res.status(error.statusCode).json({ message: error.message, code: error.code });
     }
-    return res
-        .status(500)
-        .json({ message: error instanceof Error ? error.message : String(error) });
+    // Anything else is a fault of ours: keep the cause in the log, not in the answer.
+    console.error("Graph route failed:", error);
+    return res.status(500).json({ message: GENERIC_ERROR_MESSAGE });
 }
 
 /** A thread's graph of models: save it, plan it, run it, follow it. */

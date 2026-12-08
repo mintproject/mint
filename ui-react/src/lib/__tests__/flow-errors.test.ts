@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { EnsembleManagerError } from '@/lib/ensemble-manager';
 import {
+  credentialsLink,
   flowErrorMessage,
   FLOW_ERROR_CODES,
   FlowSettingsMissingError,
   missingFlowSettings,
+  missingGraphSettings,
+  nodeSettingLabel,
   runGroupRefusal,
+  splitNodeArgument,
   stepErrorText,
 } from '@/lib/flow-errors';
+import type { ThreadGraphLink } from '@/lib/ensemble-manager';
 
 const refuse = (code: string, details?: unknown) =>
   flowErrorMessage(new EnsembleManagerError(422, 'refused', code, details));
@@ -149,7 +154,20 @@ describe('settings a flow run must supply', () => {
   it('reads as an instruction, with the settings named', () => {
     const m = flowErrorMessage(new FlowSettingsMissingError(['output_uri']));
     expect(m?.title).toMatch(/needs a setting/i);
-    expect(m?.lines).toContain('output_uri');
+    expect(m?.lines).toContain('output uri');
+  });
+
+  it('says Settings step, never Parameters step, in the missing-setting message', () => {
+    const m = flowErrorMessage(new FlowSettingsMissingError(['output_uri']));
+    expect(m?.lines[0]).toContain('Settings step');
+    expect(m?.lines.join(' ')).not.toContain('Parameters step');
+  });
+
+  it('names the flow for a setting of a graph node when the flow is known', () => {
+    const m = flowErrorMessage(new FlowSettingsMissingError(['nn1__problem_statement']), {
+      n1: 'Formulation draft',
+    });
+    expect(m?.lines).toContain('Formulation draft: problem statement');
   });
 
   it("explains the adapter's refusal of a missing or malformed setting", () => {
@@ -158,7 +176,186 @@ describe('settings a flow run must supply', () => {
         parameters: { output_uri: 'required' },
       }),
     );
-    expect(m?.lines).toContain('output_uri: required');
+    expect(m?.lines).toContain('output uri: required');
+  });
+
+  it('says Settings step, never Parameters step, for an unusable setting', () => {
+    const m = flowErrorMessage(
+      new EnsembleManagerError(422, 'x', 'INVALID_PARAMETERS', {
+        parameters: { output_uri: 'required' },
+      }),
+    );
+    expect(m?.lines[0]).toContain('Settings step');
+    expect(m?.lines.join(' ')).not.toContain('Parameters step');
+  });
+
+  it('names the flow, the setting and the reason for a graph node', () => {
+    const m = flowErrorMessage(
+      new EnsembleManagerError(422, 'x', 'INVALID_PARAMETERS', {
+        parameters: { nn1__problem_statement: 'is required', nzz__top_n: 'must be a number' },
+      }),
+      { n1: 'Formulation draft' },
+    );
+    expect(m?.lines).toContain('Formulation draft: problem statement: is required');
+    // A key the thread's graph does not know keeps the bare setting title.
+    expect(m?.lines).toContain('top n: must be a number');
+  });
+
+  it('shows a setting with no reason as its label alone', () => {
+    const m = flowErrorMessage(
+      new EnsembleManagerError(422, 'x', 'INVALID_PARAMETERS', {
+        parameters: { nn1__problem_statement: '' },
+      }),
+      { n1: 'Formulation draft' },
+    );
+    expect(m?.lines).toContain('Formulation draft: problem statement');
+  });
+});
+
+describe('splitNodeArgument', () => {
+  it('splits the node key from the setting name', () => {
+    expect(splitNodeArgument('nn1__problem_statement')).toEqual({
+      key: 'n1',
+      setting: 'problem_statement',
+    });
+    expect(splitNodeArgument('n2__max_minutes')).toEqual({ key: '2', setting: 'max_minutes' });
+  });
+
+  it('is null for a name that is not node-prefixed', () => {
+    expect(splitNodeArgument('problem_statement')).toBeNull();
+    expect(splitNodeArgument('n1_problem')).toBeNull();
+    expect(splitNodeArgument('n__x')).toBeNull();
+  });
+
+  it('labels with the flow name when known, else the bare title', () => {
+    expect(nodeSettingLabel('nn1__problem_statement', { n1: 'Formulation draft' })).toBe(
+      'Formulation draft: problem statement',
+    );
+    expect(nodeSettingLabel('nn1__problem_statement')).toBe('problem statement');
+    expect(nodeSettingLabel('output_uri')).toBe('output uri');
+  });
+});
+
+describe('the computing service and credential refusals', () => {
+  it('words a refused submission without upstream text', () => {
+    const m = flowErrorMessage(
+      new EnsembleManagerError(
+        502,
+        'upstream said: secret detail',
+        'TAPIS_WORKFLOW_SUBMISSION_FAILED',
+      ),
+    );
+    expect(m?.title).toBe('The computing service did not accept the run');
+    expect(m?.lines).toEqual([
+      'Try again. If it fails again, pass the code TAPIS_WORKFLOW_SUBMISSION_FAILED to your project contact.',
+    ]);
+    expect(JSON.stringify(m)).not.toContain('secret detail');
+  });
+
+  it('links one missing credential to the add form, prefilled with its name and fields', () => {
+    const m = refuse('FLOW_SECRET_MISSING', {
+      secrets: [{ name: 'model_server', fields: ['api_key', 'chat_base_url'] }],
+    });
+    expect(m?.action).toEqual({
+      label: 'Add this credential',
+      to: '/account/credentials?add=model_server&fields=api_key%2Cchat_base_url',
+    });
+  });
+  it('keeps the plain Saved credentials link when two are missing', () => {
+    const m = refuse('FLOW_SECRET_MISSING', {
+      secrets: [
+        { name: 'model_server', fields: ['api_key'] },
+        { name: 'other', fields: ['token'] },
+      ],
+    });
+    expect(m?.action).toEqual({ label: 'Open Saved credentials', to: '/account/credentials' });
+  });
+  it('encodes a credential link and carries only names', () => {
+    expect(credentialsLink('a b&c', ['x', 'y'])).toBe(
+      '/account/credentials?add=a+b%26c&fields=x%2Cy',
+    );
+    expect(credentialsLink('model_server')).toBe('/account/credentials?add=model_server');
+  });
+});
+
+describe('missingGraphSettings', () => {
+  const graph = (links: ThreadGraphLink[] = []) => ({
+    nodes: [
+      { key: 'n1', kind: 'flow' },
+      { key: 'n2', kind: 'flow' },
+      { key: 'm1', kind: 'model' },
+    ],
+    links,
+  });
+  const names = { n1: 'Formulation draft', n2: 'Summary' };
+  const plan = {
+    parameters: [
+      { name: 'nn1__problem_statement', required: true },
+      { name: 'nn2__lexicon', required: true },
+      { name: 'nn2__tone', required: true, default: 'plain' },
+      { name: 'nn1__source', required: true, managed: true },
+      { name: 'nn1__max_minutes', required: false },
+      { name: 'nm1__max_minutes', required: true },
+      { name: 'nm1__queue', required: true },
+    ],
+    parameter_values: {},
+  };
+
+  it('names the flow and setting of each required setting with no value', () => {
+    expect(missingGraphSettings(plan, graph(), names)).toEqual([
+      {
+        nodeKey: 'n1',
+        flowName: 'Formulation draft',
+        setting: 'problem_statement',
+        title: 'problem statement',
+        label: 'Formulation draft: problem statement',
+      },
+      {
+        nodeKey: 'n2',
+        flowName: 'Summary',
+        setting: 'lexicon',
+        title: 'lexicon',
+        label: 'Summary: lexicon',
+      },
+    ]);
+  });
+
+  it('linked setting counts as filled', () => {
+    const link: ThreadGraphLink = {
+      from: { node: 'n1', output: 0 },
+      to: { node: 'n2', setting: 'lexicon' },
+    };
+    expect(missingGraphSettings(plan, graph([link]), names).map((m) => m.label)).toEqual([
+      'Formulation draft: problem statement',
+    ]);
+  });
+
+  it('counts a link into an input as nothing for a setting', () => {
+    const link: ThreadGraphLink = {
+      from: { node: 'n1', output: 0 },
+      to: { node: 'n2', input: 'lexicon' },
+    };
+    expect(missingGraphSettings(plan, graph([link]), names)).toHaveLength(2);
+  });
+
+  it('leaves out managed settings and the run options of a model node', () => {
+    const labels = missingGraphSettings(plan, graph(), names).map((m) => m.setting);
+    expect(labels).not.toContain('source');
+    expect(labels).not.toContain('max_minutes');
+    expect(labels).not.toContain('queue');
+  });
+
+  it('is satisfied by a value the thread holds', () => {
+    const held = { ...plan, parameter_values: { nn1__problem_statement: 'How much?' } };
+    expect(missingGraphSettings(held, graph(), names).map((m) => m.setting)).toEqual(['lexicon']);
+  });
+
+  it('gives none when an older server sends no parameters', () => {
+    expect(missingGraphSettings({}, graph(), names)).toEqual([]);
+  });
+
+  it('uses the bare title when the flow name is not known', () => {
+    expect(missingGraphSettings(plan, graph(), {})[0]?.label).toBe('problem statement');
   });
 });
 

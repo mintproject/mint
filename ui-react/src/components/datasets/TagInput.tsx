@@ -1,6 +1,7 @@
 import { useState } from 'react';
 
 import { Input } from '@/components/ui/input';
+import { cleanTag } from '@/lib/ckan-upload';
 
 interface TagInputProps {
   id?: string;
@@ -9,14 +10,17 @@ interface TagInputProps {
   disabled?: boolean;
 }
 
-/** A chip input: type a tag and press Enter or comma (or leave the box) to add it. */
+/**
+ * A chip input: type a tag and press Enter or comma (or leave the box) to add it. A chip
+ * shows the tag as the catalog will save it (`cleanTag`: no `#` or other symbols).
+ */
 export function TagInput({ id, value, onChange, disabled }: TagInputProps) {
   const [draft, setDraft] = useState('');
 
   function add(text: string) {
     const fresh = text
       .split(',')
-      .map((t) => t.trim())
+      .map(cleanTag)
       .filter((t) => t && !value.some((v) => v.toLowerCase() === t.toLowerCase()));
     if (fresh.length > 0) onChange([...value, ...new Set(fresh)]);
     setDraft('');

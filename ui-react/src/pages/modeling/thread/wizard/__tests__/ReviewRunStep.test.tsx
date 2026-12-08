@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import userEvent from '@testing-library/user-event';
 
@@ -6,7 +6,15 @@ import { renderWithProviders, screen } from '@/test/utils/render';
 import { server } from '@/test/msw/server';
 import type { ThreadExecutionData, ThreadModel } from '@/graphql/generated/execution';
 import type { ThreadGraph } from '@/lib/ensemble-manager';
+import type { FlowSettings } from '@/lib/flow-settings';
 import { ReviewRunStep, reviewGaps, runningModelIds } from '../ReviewRunStep';
+
+// Each flow's settings as the adapter describes them; none unless a test sets them.
+const flowSettingsMock = vi.hoisted(() => ({ value: {} as Record<string, FlowSettings> }));
+vi.mock('@/hooks/useFlowSettings', () => ({ useFlowSettings: () => flowSettingsMock.value }));
+beforeEach(() => {
+  flowSettingsMock.value = {};
+});
 
 const EM = 'http://em.test/v1';
 
@@ -147,5 +155,174 @@ describe('ReviewRunStep', () => {
   it('says to add a model when nothing would run', async () => {
     renderStep({ graph: null, threadData: { ...threadData, models: {} } });
     expect(await screen.findByText('Add a model in Build the run first.')).toBeInTheDocument();
+  });
+});
+
+describe('ReviewRunStep: required settings', () => {
+  const atDefaults: ThreadExecutionData = {
+    ...threadData,
+    model_ensembles: {
+      ...threadData.model_ensembles,
+      a: { id: 'ea', bindings: { 'a-in': ['slice1'], 'a-p': ['10'] } },
+    },
+  };
+  const flowData: ThreadExecutionData = {
+    ...atDefaults,
+    models: { ...atDefaults.models, a: { ...atDefaults.models.a!, isFlow: true } },
+  };
+  const flowPlan = {
+    plan_id: 'p1',
+    graph_digest: 'd1',
+    nodes: [
+      { key: '1', model_id: 'a', name: 'Ingest' },
+      { key: '2', model_id: 'b', name: 'Summarise' },
+    ],
+    parameters: [{ name: 'n1__problem_statement', required: true }],
+    parameter_values: {},
+  };
+
+  // The adapter's view of flow a's settings: a lexicon file and a problem statement can take a link.
+  function serveFlowSettings() {
+    flowSettingsMock.value = {
+      a: {
+        settings: [
+          {
+            name: 'lexicon',
+            title: 'Lexicon',
+            parameter_id: 'a-lexicon',
+            visibility: 'shown',
+            type: 'string',
+          },
+          { name: 'problem_statement', parameter_id: 'a-ps', visibility: 'shown', type: 'string' },
+          { name: 'top_n', parameter_id: 'a-top', visibility: 'shown', type: 'integer' },
+        ],
+        thread_bound: [],
+      },
+    };
+  }
+
+  it('lists the linkable settings left empty, so the flow uses its own default', async () => {
+    serveFlowSettings();
+    renderStep({ threadData: flowData });
+    const empty = await screen.findByTestId('review-empty-settings');
+    expect(empty).toHaveTextContent('Left to the flow');
+    expect(empty).toHaveTextContent('its own built-in default');
+    expect(empty).toHaveTextContent('Ingest: Lexicon');
+    expect(empty).toHaveTextContent('Ingest: problem statement');
+    expect(empty).not.toHaveTextContent('top n');
+  });
+
+  it('leaves out a setting with a value, one linked from another node, and a required one', async () => {
+    serveFlowSettings();
+    const withValue: ThreadExecutionData = {
+      ...flowData,
+      model_ensembles: {
+        ...flowData.model_ensembles,
+        a: { id: 'ea', bindings: { 'a-in': ['slice1'], 'a-ps': ['How do airports plan?'] } },
+      },
+    };
+    const linkedGraph = {
+      ...graph,
+      links: [
+        ...graph.links,
+        { from: { node: '2', output: 0 }, to: { node: '1', setting: 'lexicon' } },
+      ],
+    } as ThreadGraph;
+    renderStep({ threadData: withValue, graph: linkedGraph });
+    // Both are filled: one by a value, one by a link, so nothing is left to the flow.
+    await screen.findByTestId('review-settings');
+    expect(screen.queryByTestId('review-empty-settings')).not.toBeInTheDocument();
+  });
+
+  it('does not repeat a required setting the prepared run already lists', async () => {
+    serveFlowSettings();
+    renderStep({ threadData: flowData, missingSettings: ['Ingest: problem statement'] });
+    const empty = await screen.findByTestId('review-empty-settings');
+    expect(empty).toHaveTextContent('Ingest: Lexicon');
+    expect(empty).not.toHaveTextContent('problem statement');
+  });
+
+  it('keeps "Every setting is at its default." for models with no flow', async () => {
+    renderStep({ threadData: atDefaults });
+    expect(await screen.findByTestId('review-settings')).toHaveTextContent(
+      'Every setting is at its default.',
+    );
+  });
+
+  it('says required flow settings are checked at Prepare run, before the run is prepared', async () => {
+    renderStep({ threadData: flowData });
+    const settings = await screen.findByTestId('review-settings');
+    expect(settings).toHaveTextContent(
+      'No setting differs from its default. Required flow settings are checked when you prepare the run.',
+    );
+    expect(settings).not.toHaveTextContent('Every setting is at its default.');
+  });
+
+  it('goes back to the plain default line once a prepared run finds nothing missing', async () => {
+    server.use(
+      http.post(`${EM}/threads/t1/graph/plan`, () =>
+        HttpResponse.json({ ...flowPlan, parameters: [] }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderStep({ threadData: flowData });
+    await user.click(await screen.findByTestId('prepare-run'));
+    await screen.findByTestId('start-run');
+    expect(screen.getByTestId('review-settings')).toHaveTextContent(
+      'Every setting is at its default.',
+    );
+  });
+
+  it('never says every setting is at its default while a required setting is empty', async () => {
+    renderStep({
+      threadData: flowData,
+      missingSettings: ['Ingest: problem statement'],
+    });
+    const settings = await screen.findByTestId('review-missing-settings');
+    expect(settings).toHaveTextContent('Ingest: problem statement');
+    expect(settings).toHaveTextContent('needs a value');
+    expect(screen.getByTestId('review-settings')).not.toHaveTextContent(
+      'Every setting is at its default.',
+    );
+    expect(screen.getByTestId('review-settings')).not.toHaveTextContent(
+      'No setting differs from its default.',
+    );
+  });
+
+  it('reports what a prepared run finds empty, and links back to the Settings step', async () => {
+    server.use(http.post(`${EM}/threads/t1/graph/plan`, () => HttpResponse.json(flowPlan)));
+    const onMissing = vi.fn();
+    const onEdit = vi.fn();
+    const user = userEvent.setup();
+    renderStep({ threadData: flowData, onMissingSettingsChange: onMissing, onEdit });
+    await user.click(await screen.findByTestId('prepare-run'));
+    expect(await screen.findByTestId('run-missing-settings')).toHaveTextContent(
+      'Ingest: problem statement',
+    );
+    expect(onMissing).toHaveBeenLastCalledWith(['Ingest: problem statement']);
+    expect(screen.getByTestId('start-run')).toBeDisabled();
+    await user.click(screen.getByTestId('run-missing-settings-edit'));
+    expect(onEdit).toHaveBeenCalledWith('parameters');
+  });
+
+  it('names a model that left the thread and links to Build the run', async () => {
+    const onEdit = vi.fn();
+    const user = userEvent.setup();
+    const withGone = {
+      ...graph,
+      nodes: [...graph.nodes, { key: '3', model_id: 'https://example.org/models/old-model' }],
+    } as ThreadGraph;
+    renderStep({ graph: withGone, onEdit });
+    const alert = await screen.findByTestId('review-missing-models');
+    expect(alert).toHaveTextContent('old-model');
+    expect(screen.getByTestId('review-start')).toHaveTextContent(
+      'old-model is on the Run map but no longer on this sub-task. Remove it in Build the run first.',
+    );
+    await user.click(screen.getByTestId('review-fix-missing'));
+    expect(onEdit).toHaveBeenCalledWith('models');
+  });
+
+  it('reads the same set as the Run map when no graph is saved', () => {
+    expect(runningModelIds({ nodes: [], links: [] }, threadData)).toEqual(['a', 'b', 'c']);
   });
 });

@@ -327,19 +327,27 @@ export function defaultLicenseId(licenses: UploadLicense[]): string {
 export const UPLOAD_TAG = 'dynamo-upload';
 
 /**
- * Tags as CKAN's `tag_string`: comma-separated names. CKAN allows letters, digits,
- * spaces and `-_.` in a tag, so anything else is dropped; repeats (any case) go.
- * The DYNAMO tag is always first.
+ * A tag as CKAN keeps it. CKAN allows letters, digits, spaces and `-_.` in a tag, so
+ * anything else (a leading `#`, say) becomes a space; runs of spaces collapse; at most
+ * 100 characters. The tag input shows tags in this form, so a chip is what is saved.
+ */
+export function cleanTag(tag: string): string {
+  return tag
+    .replace(/[^A-Za-z0-9 _.-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100);
+}
+
+/**
+ * Tags as CKAN's `tag_string`: comma-separated names, each cleaned by `cleanTag`;
+ * repeats (any case) go. The DYNAMO tag is always first.
  */
 export function tagString(tags: string[] = []): string {
   const seen = new Set<string>();
   const kept: string[] = [];
   for (const tag of [UPLOAD_TAG, ...tags]) {
-    const clean = tag
-      .replace(/[^A-Za-z0-9 _.-]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 100);
+    const clean = cleanTag(tag);
     if (clean && !seen.has(clean.toLowerCase())) {
       seen.add(clean.toLowerCase());
       kept.push(clean);
@@ -377,23 +385,39 @@ function metadataFields(meta: UploadMetadata): Record<string, string> {
   );
 }
 
+/**
+ * The dataset's name, which is the last part of its web address: the title as a slug
+ * (lower case; letters, digits, `-` and `_`; at most 80 characters; `dataset` when the
+ * title has none of those), then `-` and six random hex characters so two datasets with
+ * one title do not clash. CKAN takes 2 to 100 characters, so this always fits.
+ */
+export function datasetName(title: string, random: Uint8Array): string {
+  const slug =
+    title
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/-{2,}/g, '-')
+      .replace(/^[-_]+|[-_]+$/g, '')
+      .slice(0, 80)
+      .replace(/[-_]+$/, '') || 'dataset';
+  const suffix = Array.from(random.slice(0, 3), (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${slug}-${suffix}`;
+}
+
 async function createPackage(
   params: UploadMetadata & {
     organizationId: string;
     isPublic: boolean;
     title: string;
     notes: string;
-    now: Date;
     startDate: string;
     endDate: string;
     spatial: string | null;
   },
 ): Promise<{ id: string; name: string; title: string }> {
-  const day = params.now.toISOString().slice(0, 10);
-  const random = Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) =>
-    b.toString(16).padStart(2, '0'),
-  ).join('');
-  const name = `dynamo-upload-${day}-${random}`;
+  const name = datasetName(params.title, crypto.getRandomValues(new Uint8Array(3)));
   let resp: Response;
   try {
     resp = await fetch(actionUrl('package_create'), {
@@ -533,7 +557,6 @@ export async function uploadFilesToCatalog(params: {
     isPublic: params.isPublic,
     title: params.title?.trim() || `Uploaded files, ${day}, ${params.username}`,
     notes: params.notes ?? `Uploaded through DYNAMO for ${params.flowName} / ${params.inputName}.`,
-    now,
     ...params.metadata,
     startDate: threadDates ? start : day,
     endDate: threadDates ? end : day,

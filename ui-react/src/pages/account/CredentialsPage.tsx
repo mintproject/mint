@@ -8,7 +8,8 @@
  * stored value is never read back.
  */
 import { Eye, EyeOff } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { Button } from '@/components/ui/button';
@@ -39,6 +40,30 @@ interface FormState {
 
 let nextKey = 0;
 const blankField = (name = ''): FormField => ({ key: nextKey++, name, value: '' });
+
+const MAX_PREFILL_FIELDS = 20;
+
+/**
+ * What a link asks the add form to open with: a valid name and the valid, distinct field names it
+ * lists. An invalid name asks for nothing; values are never part of it.
+ */
+function prefillFrom(add: string | null, fields: string | null): FormState | null {
+  if (!add) return null;
+  const names = [
+    ...new Set(
+      (fields ?? '')
+        .split(',')
+        .map((n) => n.trim())
+        .filter((n) => n && validateUserSecret(add, [{ name: n, value: 'x' }]) === null),
+    ),
+  ].slice(0, MAX_PREFILL_FIELDS);
+  if (validateUserSecret(add, [{ name: names[0] ?? 'x', value: 'x' }])) return null;
+  return {
+    mode: 'add',
+    name: add,
+    fields: (names.length > 0 ? names : ['']).map(blankField),
+  };
+}
 
 function formatTime(iso?: string | null): string {
   return Number.isNaN(serverTimeMs(iso)) ? 'never' : formatDateTime(iso);
@@ -78,6 +103,21 @@ export function CredentialsPage() {
     setFormError(null);
     setNotice(null);
   };
+
+  // A link from a refused run opens the add form once, after the saved list has loaded.
+  const [params] = useSearchParams();
+  const prefilled = useRef(false);
+  useEffect(() => {
+    if (prefilled.current || secrets === null) return;
+    prefilled.current = true;
+    const wanted = prefillFrom(params.get('add'), params.get('fields'));
+    if (!wanted) return;
+    if (secrets.some((s) => s.name === wanted.name)) {
+      setNotice(`You already have ${wanted.name}. Replace it to change its fields.`);
+      return;
+    }
+    setForm(wanted);
+  }, [secrets, params]);
 
   const startAdd = () => open({ mode: 'add', name: '', fields: [blankField()] });
   const startPreset = () =>

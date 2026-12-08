@@ -35,8 +35,12 @@ import {
   addNodeBody,
   addRefusal,
   buildRunMapView,
+  editBase,
+  effectiveGraph,
   graphBody,
   removeLinkBody,
+  removeMissingBody,
+  removeModelBody,
   removeNodeBody,
   settingPorts,
   summaryText,
@@ -117,6 +121,7 @@ export function ThreadGraphSection({
   transforms = [],
   outcome = null,
   outcomeLabel = null,
+  catalog = {},
 }: {
   threadId: string;
   rows: GraphModelRow[];
@@ -127,6 +132,8 @@ export function ThreadGraphSection({
   /** The thread's desired outcome (a standard-variable id), and its label. */
   outcome?: string | null;
   outcomeLabel?: string | null;
+  /** Catalog names (and retired flags) by model id, for a node whose model left the thread. */
+  catalog?: Record<string, { name: string; retired?: boolean }>;
 }) {
   const { graph: fetched, loaded, refetch } = useThreadGraph(threadId);
   const api = getEnsembleManagerApiUrl();
@@ -156,25 +163,36 @@ export function ThreadGraphSection({
     [flowIds, flowSettings],
   );
 
+  // What the map draws and counts: the saved nodes, or every model while nothing is saved. The
+  // first edit saves `base` (the models a graph accepts) plus the edit in one PUT.
+  const drawn = useMemo(() => effectiveGraph(graph, rows), [graph, rows]);
+  const base = useMemo(() => editBase(graph, rows), [graph, rows]);
+  const leftOut = useMemo(
+    () => Object.fromEntries(base.leftOut.map((item) => [item.modelId, item.reason])),
+    [base],
+  );
+
   const picking = useMemo(() => {
     if (!pending) return null;
     const modelId =
-      graph?.nodes.find((node) => node.key === pending.nodeId)?.model_id ??
+      drawn.nodes.find((node) => node.key === pending.nodeId)?.model_id ??
       pending.nodeId.replace(/^m:/, '');
     return { modelId, output: pending.output };
-  }, [graph, pending]);
+  }, [drawn, pending]);
 
   const view = useMemo(
     () =>
       buildRunMapView({
-        graph,
+        graph: drawn,
         models: rows,
         settingPortsByModel: portsByModel,
         transforms,
         outcome,
         picking,
+        catalog,
+        leftOut,
       }),
-    [graph, rows, portsByModel, transforms, outcome, picking],
+    [drawn, rows, portsByModel, transforms, outcome, picking, catalog, leftOut],
   );
 
   if (!api || snapshot === null || (rows.length === 0 && (graph?.nodes.length ?? 0) === 0)) {
@@ -182,7 +200,7 @@ export function ThreadGraphSection({
   }
   const missing = view.nodes.filter((node) => node.missing);
   const summary = summaryText(graph, rows);
-  const emptyGraph = (graph?.nodes.length ?? 0) === 0;
+  const unsaved = (graph?.nodes.length ?? 0) === 0;
   const locked = !canEdit || saving || !loaded;
 
   /** Save a changed body; the response becomes the snapshot. A refusal leaves the map as saved. */
@@ -205,14 +223,16 @@ export function ThreadGraphSection({
         setPending(null);
         refetch();
       } else {
-        setProblem(
-          saveProblemFor(
-            error,
-            Object.fromEntries(
-              next.nodes.map((node) => [node.key, names[node.model_id] ?? node.key]),
-            ),
+        const failed = saveProblemFor(
+          error,
+          Object.fromEntries(
+            next.nodes.map((node) => [node.key, names[node.model_id] ?? node.key]),
           ),
         );
+        setProblem({
+          ...failed,
+          lines: [...failed.lines, 'Nothing was saved; the map is as it was.'],
+        });
       }
     } finally {
       savingRef.current = false;
@@ -236,7 +256,7 @@ export function ThreadGraphSection({
   function addToRun(node: RunMapNodeView) {
     const model = modelOf(node);
     if (!model) return;
-    const change = addNodeBody(graph, model, rows, retiredKeys.current);
+    const change = addNodeBody(base.graph, model, rows, retiredKeys.current);
     if ('refusal' in change) refuse(`${node.name} cannot join the run`, change.refusal);
     else void commit(change.body);
   }
@@ -248,7 +268,7 @@ export function ThreadGraphSection({
       return;
     }
     const model = modelOf(node);
-    const stopped = model ? addRefusal(graph, model, rows) : null;
+    const stopped = model ? addRefusal(base.graph, model, rows) : null;
     if (stopped) {
       refuse(`${node.name} cannot join the run`, stopped);
       return;
@@ -260,7 +280,7 @@ export function ThreadGraphSection({
     const source = view.nodes.find((candidate) => candidate.id === pending?.nodeId);
     if (!pending || !source) return;
     const change = addLinkBody(
-      graph,
+      base.graph,
       rows,
       { modelId: source.modelId, output: pending.output },
       { modelId: node.modelId, ...pick },
@@ -272,7 +292,7 @@ export function ThreadGraphSection({
 
   function acceptSuggestion(item: RunMapSuggestionView) {
     const change = addLinkBody(
-      graph,
+      base.graph,
       rows,
       item.suggestion.from,
       item.suggestion.to,
@@ -287,14 +307,28 @@ export function ThreadGraphSection({
   }
 
   function removeNode(node: RunMapNodeView) {
-    if (!graph || !node.key) return;
-    const change = removeNodeBody(graph, node.key);
+    if (!node.key) return;
+    const change =
+      node.missing && graph
+        ? removeNodeBody(graph, node.key)
+        : removeModelBody(graph, rows, node.modelId);
     if ('refusal' in change) {
       refuse('That model cannot be removed', change.refusal);
       return;
     }
     retiredKeys.current.add(node.key);
     setSelectedId((id) => (id === node.id ? null : id));
+    void commit(change.body);
+  }
+
+  function removeMissing() {
+    if (!graph) return;
+    const change = removeMissingBody(graph, rows);
+    if ('refusal' in change) {
+      refuse('The missing models cannot be removed', change.refusal);
+      return;
+    }
+    setSelectedId(null);
     void commit(change.body);
   }
 
@@ -322,12 +356,19 @@ export function ThreadGraphSection({
                 <span className="font-normal">{summary.notInRun}</span>
               </>
             )}
+            {summary.leftOut && (
+              <>
+                {' '}
+                <span className="font-normal">{summary.leftOut}</span>
+              </>
+            )}
           </p>
         </div>
       </div>
-      {emptyGraph && (
+      {unsaved && (
         <p className="mb-2 text-sm text-muted-foreground" data-testid="run-graph-reason">
-          Nothing is in the run yet. Add a model to the run, or link two models.
+          No graph is saved yet, so each model runs on its own. Link two models, or remove one, to
+          save them as a graph.
         </p>
       )}
       {missing.length > 0 && (
@@ -369,6 +410,7 @@ export function ThreadGraphSection({
         onPickTarget={pickTarget}
         onAdd={addToRun}
         onRemoveNode={removeNode}
+        onRemoveMissing={missing.length > 0 ? removeMissing : undefined}
         onRemoveLink={removeLink}
         onAcceptSuggestion={acceptSuggestion}
         onSelect={(id) => setSelectedId((current) => (current === id ? null : id))}

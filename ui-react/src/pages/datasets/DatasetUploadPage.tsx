@@ -47,6 +47,7 @@ import {
   suggestionUseText,
 } from '@/lib/datasets/upload-preview';
 import { unionBoundingBox, type BoundingBox } from '@/lib/geo/bbox';
+import { WORLD_VIEW } from '@/lib/geo/map-views';
 import { standardVariableName } from '@/lib/standard-variable-display';
 import { useAuth } from '@/lib/auth/useAuth';
 
@@ -462,8 +463,13 @@ export function DatasetUploadPage() {
             id="upload-title"
             value={title}
             disabled={busy}
+            aria-describedby="upload-title-help"
             onChange={(e) => setTitle(e.target.value)}
           />
+          <p id="upload-title-help" className="text-sm text-muted-foreground">
+            The dataset&apos;s web address is made from the title, with a short code added (for
+            example, flood-depths-houston-3fa9c2).
+          </p>
         </div>
         <div className="space-y-1">
           <Label htmlFor="upload-description">Description</Label>
@@ -624,27 +630,34 @@ export function DatasetUploadPage() {
             One variable applies to every file in the collection.
           </p>
         </div>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div className="space-y-1">
-            <Label htmlFor="upload-start">Start date</Label>
-            <Input
-              id="upload-start"
-              type="date"
-              value={startDate}
-              disabled={busy}
-              onChange={(e) => setStartDate(e.target.value)}
-            />
+        <div className="space-y-1">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-1">
+              <Label htmlFor="upload-start">Data covers from</Label>
+              <Input
+                id="upload-start"
+                type="date"
+                value={startDate}
+                disabled={busy}
+                aria-describedby="upload-dates-help"
+                onChange={(e) => setStartDate(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="upload-end">Data covers until</Label>
+              <Input
+                id="upload-end"
+                type="date"
+                value={endDate}
+                disabled={busy}
+                aria-describedby="upload-dates-help"
+                onChange={(e) => setEndDate(e.target.value)}
+              />
+            </div>
           </div>
-          <div className="space-y-1">
-            <Label htmlFor="upload-end">End date</Label>
-            <Input
-              id="upload-end"
-              type="date"
-              value={endDate}
-              disabled={busy}
-              onChange={(e) => setEndDate(e.target.value)}
-            />
-          </div>
+          <p id="upload-dates-help" className="text-sm text-muted-foreground">
+            The period the data describes (its time coverage), not the day you upload it.
+          </p>
         </div>
         <div className="space-y-1">
           <Label htmlFor="upload-spatial">Spatial coverage</Label>
@@ -700,6 +713,7 @@ export function DatasetUploadPage() {
             onChange={drawBox}
             outline={regionBox}
             fitToBox
+            initialView={WORLD_VIEW}
             title="Where the data is"
             description="Draw a box around the area the data covers."
             emptyHint="Use Draw box to mark the area."

@@ -22,6 +22,16 @@ import { slugFromUri } from '@/lib/uri';
 import type { ModelRow } from '@/lib/model-map';
 import { useRetiredConfigurationIds } from '@/hooks/useRetiredConfigurationIds';
 import { withoutRetired } from '@/lib/retired-configurations';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { StatusBadge } from '@/components/ui/status-badge';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useDataCatalogVariableAvailability } from '@/hooks/useDataCatalog';
@@ -29,6 +39,10 @@ import { useSemanticSearch } from '@/hooks/useSemanticSearch';
 import { useFlowAvailability } from '@/hooks/useFlowAvailability';
 import { flowUnavailableMessage } from '@/lib/flow-availability';
 import { useToast } from '@/components/ui/use-toast';
+import { getEnsembleManagerApiUrl } from '@/lib/config';
+import { EnsembleManagerError, getThreadGraph, putThreadGraph } from '@/lib/ensemble-manager';
+import { pruneBody, type GraphBody } from '@/lib/run-map';
+import { graphCodeMessage } from '@/lib/thread-graph';
 import { cn } from '@/lib/utils';
 import {
   inferReachableModelConfigurationIds,
@@ -119,6 +133,24 @@ function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConf
 }
 
 type OutcomeMatch = 'produces' | 'transforms';
+
+/** What deselecting models does to the saved Run map, shown for confirmation first. */
+interface GraphPrune {
+  /** The pruned graph to save, or null when nothing would be left (a graph needs a model). */
+  body: GraphBody | null;
+  names: string[];
+  links: number;
+}
+
+/** Why a Run map save failed, in words for a toast. */
+function graphSaveFailure(error: unknown): string {
+  if (error instanceof EnsembleManagerError && error.code === 'GRAPH_STALE') {
+    return 'Someone else saved the Run map. Reload the step and try again.';
+  }
+  const known = graphCodeMessage(error);
+  if (known) return [known.title, ...known.lines].join(' ');
+  return error instanceof Error ? error.message : String(error);
+}
 
 /** The part of a standard-variable id or label that names it, lower-cased. */
 function outcomeName(value: string): string {
@@ -280,6 +312,7 @@ export function ModelsStep({
   const [showAllRegions, setShowAllRegions] = useState(false);
   const [showAllDataModels, setShowAllDataModels] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [prune, setPrune] = useState<GraphPrune | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => {
     const ids = new Set<string>();
     (thread.thread_models ?? []).forEach((tm: ThreadModel) => {
@@ -316,6 +349,14 @@ export function ModelsStep({
     () => allRows.filter((row) => threadConfigurationIds.has(row.id)),
     [allRows, threadConfigurationIds],
   );
+  // Every catalog name, so a graph node whose model left the thread is still named.
+  const catalog = useMemo(() => {
+    const names: Record<string, { name: string; retired?: boolean }> = {};
+    for (const row of flattenToRows(data, new Set(), new Set())) {
+      names[row.id] = { name: row.name, retired: retiredIds.has(row.id) };
+    }
+    return names;
+  }, [data, retiredIds]);
   const totalCount = allRows.length;
   const candidateVariableNames = useMemo(
     () => [
@@ -519,19 +560,51 @@ export function ModelsStep({
     });
   }, []);
 
-  async function handleContinue() {
-    if (!user?.username || selectedIds.size === 0) return;
-
-    const changes = diffThreadModels(thread.id, thread.thread_models ?? [], selectedIds);
-    // Nothing to write: walking back through the step must not touch the
-    // bindings the later steps have already stored against these rows.
-    if (changes.unchanged) {
-      onContinue();
-      return;
+  /**
+   * What deselecting does to the saved Run map: its nodes (with their links) that the new
+   * selection drops. Null when there is no graph, no write route, or nothing to drop.
+   */
+  async function pruneForSelection(): Promise<GraphPrune | null> {
+    const api = getEnsembleManagerApiUrl();
+    if (!api) return null;
+    const removedModels = new Set([...threadConfigurationIds].filter((id) => !selectedIds.has(id)));
+    if (removedModels.size === 0) return null;
+    let graph;
+    try {
+      graph = (await getThreadGraph(api, thread.id)).graph;
+    } catch {
+      // As on the Run map, a graph that cannot be read counts as none.
+      return null;
     }
+    if (!graph || graph.nodes.length === 0) return null;
+    const pruned = pruneBody(graph, removedModels);
+    if (!pruned) return null;
+    const nameOf = (id: string) => catalog[id]?.name ?? slugFromUri(id);
+    return {
+      body: pruned.body.nodes.length > 0 ? pruned.body : null,
+      names: pruned.droppedNodes.map((node) => nameOf(node.model_id)),
+      links: pruned.droppedLinks,
+    };
+  }
 
+  /** The graph first, then the selection: a refused graph save leaves the selection as it was. */
+  async function saveSelection(plan: GraphPrune | null) {
+    if (!user?.username) return;
+    const changes = diffThreadModels(thread.id, thread.thread_models ?? [], selectedIds);
     setSaving(true);
     try {
+      if (plan?.body) {
+        try {
+          await putThreadGraph(getEnsembleManagerApiUrl(), thread.id, plan.body);
+        } catch (err) {
+          toast({
+            title: 'The Run map could not be updated',
+            description: `${graphSaveFailure(err)} Your model selection was not changed.`,
+            variant: 'destructive',
+          });
+          return;
+        }
+      }
       await setThreadModels({
         variables: {
           threadId: thread.id,
@@ -548,6 +621,27 @@ export function ModelsStep({
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleContinue() {
+    if (!user?.username || selectedIds.size === 0) return;
+
+    const changes = diffThreadModels(thread.id, thread.thread_models ?? [], selectedIds);
+    // Nothing to write: walking back through the step must not touch the
+    // bindings the later steps have already stored against these rows.
+    if (changes.unchanged) {
+      onContinue();
+      return;
+    }
+
+    setSaving(true);
+    const plan = await pruneForSelection();
+    setSaving(false);
+    if (plan) {
+      setPrune(plan);
+      return;
+    }
+    await saveSelection(null);
   }
 
   const banner = indicator
@@ -619,6 +713,7 @@ export function ModelsStep({
           outcome={indicator}
           outcomeLabel={indicatorLabel}
           canEdit={perm.write}
+          catalog={catalog}
         />
       )}
 
@@ -763,6 +858,38 @@ export function ModelsStep({
           )}
         </div>
       )}
+      <AlertDialog open={prune !== null} onOpenChange={(open) => !open && setPrune(null)}>
+        <AlertDialogContent data-testid="models-prune-confirm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Take {prune?.names.length === 1 ? 'it' : 'them'} off the Run map?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              You deselected {prune?.names.join(', ')}, which{' '}
+              {prune?.names.length === 1 ? 'is' : 'are'} on the Run map.
+              {prune && prune.links > 0
+                ? ` ${prune.links} link${prune.links === 1 ? '' : 's'} ${prune.links === 1 ? 'goes' : 'go'} with ${prune.names.length === 1 ? 'it' : 'them'}.`
+                : ''}
+              {prune && prune.body === null
+                ? ' No model would be left on the map, so the map is kept as saved; remove its missing models from the Run map afterwards.'
+                : ''}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                const plan = prune;
+                setPrune(null);
+                void saveSelection(plan);
+              }}
+              data-testid="models-prune-confirm-action"
+            >
+              Deselect and continue
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </StepShell>
   );
 }

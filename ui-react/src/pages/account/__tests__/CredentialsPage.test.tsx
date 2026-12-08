@@ -116,6 +116,42 @@ describe('CredentialsPage', () => {
     expect(JSON.parse(String(init.body)).fields.api_key).toBe('sk-abc');
   });
 
+  it('opens the add form prefilled from a link, with the name and blank value rows', async () => {
+    stubAdapter();
+    renderWithProviders(<CredentialsPage />, {
+      initialEntries: [
+        '/account/credentials?add=model_server&fields=api_key,chat_base_url,Bad%20One,api_key',
+      ],
+    });
+    expect(await screen.findByLabelText('Name')).toHaveValue('model_server');
+    expect(screen.getByLabelText('Field name 1')).toHaveValue('api_key');
+    expect(screen.getByLabelText('Field name 2')).toHaveValue('chat_base_url');
+    expect(screen.queryByLabelText('Field name 3')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Value 1')).toHaveValue('');
+    expect(screen.getByLabelText('Value 2')).toHaveValue('');
+  });
+
+  it('says so, and opens nothing, when the credential named in the link already exists', async () => {
+    stubAdapter({ rows: [row] });
+    renderWithProviders(<CredentialsPage />, {
+      initialEntries: ['/account/credentials?add=model_server&fields=api_key'],
+    });
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      'You already have model_server. Replace it to change its fields.',
+    );
+    expect(screen.queryByLabelText('Name')).not.toBeInTheDocument();
+  });
+
+  it('ignores an invalid name in the link', async () => {
+    stubAdapter();
+    renderWithProviders(<CredentialsPage />, {
+      initialEntries: ['/account/credentials?add=Bad%20Name&fields=api_key'],
+    });
+    await screen.findByText(/you have no saved credentials/i);
+    expect(screen.queryByLabelText('Name')).not.toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
   it('checks the rules before sending', async () => {
     const fetchMock = stubAdapter();
     renderWithProviders(<CredentialsPage />);
