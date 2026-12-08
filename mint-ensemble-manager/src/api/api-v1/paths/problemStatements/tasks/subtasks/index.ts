@@ -2,8 +2,7 @@ import { Router, Request, Response } from "express";
 import subTasksService from "@/api/api-v1/services/subTasksService";
 import { HttpError } from "@/classes/common/errors";
 import { executionsRouter } from "./executions";
-import { getTokenFromAuthorizationHeader } from "@/utils/authUtils";
-import { getThread } from "@/classes/graphql/graphql_functions_v2";
+import { requireThreadAccess } from "@/api/api-v1/services/threadAccess";
 import { Thread } from "@/classes/graphql/types";
 import executionOutputsService from "@/api/api-v1/services/tapis/executionOutputsService";
 import { threadFromGQL } from "@/classes/graphql/graphql_adapter";
@@ -146,6 +145,9 @@ const subtasksRouter = (): Router => {
             );
             res.status(200).json(subtasks);
         } catch (error) {
+            if (error instanceof HttpError) {
+                return res.status(error.statusCode).json({ message: error.message });
+            }
             if (error.message.includes("not found")) {
                 return res.status(404).json({ message: error.message });
             }
@@ -216,6 +218,9 @@ const subtasksRouter = (): Router => {
             );
             res.status(200).json(subtask);
         } catch (error) {
+            if (error instanceof HttpError) {
+                return res.status(error.statusCode).json({ message: error.message });
+            }
             if (error.message.includes("not found")) {
                 return res.status(404).json({ message: error.message });
             }
@@ -228,7 +233,9 @@ const subtasksRouter = (): Router => {
      * /problemStatements/{problemStatementId}/tasks/{taskId}/subtasks:
      *   post:
      *     summary: Create a new subtask
-     *     description: Creates a new subtask for a specific task
+     *     description: >-
+     *       Creates a new subtask for a specific task, as the caller. The caller needs Edit
+     *       on the problem statement; the subtask inherits its access.
      *     security:
      *       - BearerAuth: []
      *         oauth2: []
@@ -292,6 +299,9 @@ const subtasksRouter = (): Router => {
             );
             res.status(200).json(subtask);
         } catch (error) {
+            if (error instanceof HttpError) {
+                return res.status(error.statusCode).json({ message: error.message });
+            }
             if (error.message.includes("not found")) {
                 return res.status(404).json({ message: error.message });
             }
@@ -376,6 +386,9 @@ const subtasksRouter = (): Router => {
                 );
                 res.status(200).json(subtask);
             } catch (error) {
+                if (error instanceof HttpError) {
+                    return res.status(error.statusCode).json({ message: error.message });
+                }
                 res.status(500).json({ message: error.message });
             }
         }
@@ -1033,12 +1046,25 @@ const subtasksRouter = (): Router => {
         if (!authorizationHeader) {
             return res.status(401).json({ message: "Authorization header is required" });
         }
-        const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
         const { subtaskId } = req.params;
 
-        const subtaskGraphql: Thread = await getThread(subtaskId, access_token);
-        if (!subtaskGraphql) {
-            return res.status(404).json({ message: "Subtask not found" });
+        // Publishing writes results with the service's credentials: the caller needs Edit.
+        let access_token: string;
+        let subtaskGraphql: Thread;
+        try {
+            const access = await requireThreadAccess(
+                subtaskId,
+                authorizationHeader,
+                "write",
+                "You may not publish this subtask's outputs"
+            );
+            access_token = access.token;
+            subtaskGraphql = access.thread as unknown as Thread;
+        } catch (error) {
+            if (error instanceof HttpError) {
+                return res.status(error.statusCode).json({ message: error.message });
+            }
+            return res.status(500).json({ message: error.message });
         }
 
         if (subtaskGraphql.thread_models.length === 0) {

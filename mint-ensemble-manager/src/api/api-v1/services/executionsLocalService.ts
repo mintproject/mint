@@ -10,9 +10,16 @@ import {
     deleteExecutableCacheLocally
 } from "@/classes/mint/mint-local-functions";
 import { applyExecutionInputOverrides } from "@/classes/common/execution-input-overrides";
+import { requireThreadAccess } from "./threadAccess";
 
 const executionsLocalService = {
-    async submitExecution(threadmodel: OverridableModelThread) {
+    async submitExecution(threadmodel: OverridableModelThread, authorization?: string) {
+        await requireThreadAccess(
+            threadmodel.thread_id,
+            authorization,
+            "write",
+            "You may not run models in this thread"
+        );
         const prefs = await fetchMintConfig();
         KeycloakAdapter.signIn(prefs.graphql.username, prefs.graphql.password);
 
@@ -39,7 +46,8 @@ const executionsLocalService = {
             return createResponse("failure", "Thread " + threadmodel.thread_id + " not found !");
         }
     },
-    async deleteExecutionCache(threadmodel: ModelThread) {
+    async deleteExecutionCache(threadmodel: ModelThread, authorization?: string) {
+        await requireThreadAccess(threadmodel.thread_id, authorization, "write");
         const mint_prefs = await fetchMintConfig();
         const thread: Thread = await getThread(threadmodel.thread_id); //.then((thread: Thread) => {
         if (thread) {

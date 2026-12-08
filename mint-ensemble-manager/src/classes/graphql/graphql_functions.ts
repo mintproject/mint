@@ -169,8 +169,11 @@ export const getProblemStatement = async (
         });
 };
 
-export const getTask = async (taskid: string): Promise<Task> => {
-    const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
+/** Reads a task. With access_token, as that user: a task they may not see reads as null. */
+export const getTask = async (taskid: string, access_token?: string): Promise<Task> => {
+    const APOLLO_CLIENT = access_token
+        ? GraphQL.instanceUsingAccessToken(access_token)
+        : GraphQL.instance(KeycloakAdapter.getUser());
     return APOLLO_CLIENT.query({
         query: getTaskGQL,
         variables: {
@@ -1023,43 +1026,6 @@ export const addTask = async (
         if (options.ifAbsent && options.id && isAlreadyPresent(e)) return options.id;
         throw graphqlWriteError("task", e);
     }
-};
-
-// Add Task
-export const addTaskWithThread = (
-    problem_statement: ProblemStatementInfo,
-    task: Task,
-    thread: ThreadInfo
-): Promise<string[]> => {
-    const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
-    const taskobj = taskToGQL(task, problem_statement);
-    const threadobj = threadInfoToGQL(thread, task.id, task.regionid);
-    taskobj["threads"] = {
-        data: [threadobj]
-    };
-    return APOLLO_CLIENT.mutate({
-        mutation: newTaskGQL,
-        variables: {
-            object: taskobj
-        }
-    })
-        .then((result) => {
-            if (!result || (result.errors && result.errors.length > 0)) {
-                console.log("ERROR");
-                console.log(result);
-            } else {
-                return [
-                    result.data.insert_task.returning[0].id,
-                    result.data.insert_task.returning[0].threads[0].id
-                ];
-            }
-            return null;
-        })
-        .catch((e) => {
-            console.log("ERROR");
-            console.log(e);
-            return null;
-        });
 };
 
 // Add Thread

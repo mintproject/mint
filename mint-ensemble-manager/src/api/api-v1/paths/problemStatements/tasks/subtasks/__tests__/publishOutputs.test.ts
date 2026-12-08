@@ -2,13 +2,14 @@ import request from "supertest";
 import express from "express";
 import subtasksRouter from "../index";
 import executionOutputsService from "@/api/api-v1/services/tapis/executionOutputsService";
-import { getThread } from "@/classes/graphql/graphql_functions_v2";
+import { requireThreadAccess } from "@/api/api-v1/services/threadAccess";
 import { threadFromGQL } from "@/classes/graphql/graphql_adapter";
-import { NoOutputsDeclaredError, NotFoundError } from "@/classes/common/errors";
+import { ForbiddenError, NoOutputsDeclaredError, NotFoundError } from "@/classes/common/errors";
 
 jest.mock("@/api/api-v1/services/subTasksService");
 jest.mock("@/api/api-v1/services/tapis/executionOutputsService");
 jest.mock("@/classes/graphql/graphql_functions_v2");
+jest.mock("@/api/api-v1/services/threadAccess");
 jest.mock("@/classes/graphql/graphql_adapter");
 jest.mock("../executions", () => ({
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -30,6 +31,15 @@ const threadWithExecutions = (executionIds: string[]) => ({
     ]
 });
 
+// The route reads the subtask through the access guard: these tests start from a caller
+// with Edit, unless a test says otherwise.
+const subtaskIs = (thread: unknown) =>
+    (requireThreadAccess as jest.Mock).mockResolvedValue({
+        thread,
+        caller: "alice",
+        token: "test-token"
+    });
+
 describe("POST /subtasks/:subtaskId/outputs", () => {
     let app: express.Application;
 
@@ -49,9 +59,7 @@ describe("POST /subtasks/:subtaskId/outputs", () => {
     });
 
     it("reports the cause of every failed execution, and still publishes the others", async () => {
-        (getThread as jest.Mock).mockResolvedValue(
-            threadWithExecutions(["execution-ok", "execution-bad"])
-        );
+        subtaskIs(threadWithExecutions(["execution-ok", "execution-bad"]));
         (executionOutputsService.registerOutputs as jest.Mock)
             .mockResolvedValueOnce([{ resource: { id: "r1" } }])
             .mockRejectedValueOnce(
@@ -72,9 +80,7 @@ describe("POST /subtasks/:subtaskId/outputs", () => {
     });
 
     it("does not answer 'No executions found' when every execution fails", async () => {
-        (getThread as jest.Mock).mockResolvedValue(
-            threadWithExecutions(["execution-1", "execution-2"])
-        );
+        subtaskIs(threadWithExecutions(["execution-1", "execution-2"]));
         (executionOutputsService.registerOutputs as jest.Mock)
             .mockRejectedValueOnce(
                 new NotFoundError("No mint outputs found for model configuration-1")
@@ -100,9 +106,7 @@ describe("POST /subtasks/:subtaskId/outputs", () => {
     });
 
     it("answers 422 NO_OUTPUTS_DECLARED when every execution shares that cause", async () => {
-        (getThread as jest.Mock).mockResolvedValue(
-            threadWithExecutions(["execution-1", "execution-2"])
-        );
+        subtaskIs(threadWithExecutions(["execution-1", "execution-2"]));
         (executionOutputsService.registerOutputs as jest.Mock).mockRejectedValue(
             new NoOutputsDeclaredError()
         );
@@ -134,9 +138,7 @@ describe("POST /subtasks/:subtaskId/outputs", () => {
     });
 
     it("keeps 400 when the executions fail for different reasons", async () => {
-        (getThread as jest.Mock).mockResolvedValue(
-            threadWithExecutions(["execution-1", "execution-2"])
-        );
+        subtaskIs(threadWithExecutions(["execution-1", "execution-2"]));
         (executionOutputsService.registerOutputs as jest.Mock)
             .mockRejectedValueOnce(new NoOutputsDeclaredError())
             .mockRejectedValueOnce(new NotFoundError("No files found for model configuration-1"));
@@ -148,9 +150,7 @@ describe("POST /subtasks/:subtaskId/outputs", () => {
     });
 
     it("keeps 200 when one execution declares no output and another publishes", async () => {
-        (getThread as jest.Mock).mockResolvedValue(
-            threadWithExecutions(["execution-ok", "execution-bad"])
-        );
+        subtaskIs(threadWithExecutions(["execution-ok", "execution-bad"]));
         (executionOutputsService.registerOutputs as jest.Mock)
             .mockResolvedValueOnce([{ resource: { id: "r1" } }])
             .mockRejectedValueOnce(new NoOutputsDeclaredError());
@@ -162,7 +162,7 @@ describe("POST /subtasks/:subtaskId/outputs", () => {
     });
 
     it("answers 'No executions found to publish' only when the subtask has no execution", async () => {
-        (getThread as jest.Mock).mockResolvedValue(threadWithExecutions([]));
+        subtaskIs(threadWithExecutions([]));
 
         const response = await request(app).post(URL).set("Authorization", AUTH).expect(400);
 
@@ -174,9 +174,7 @@ describe("POST /subtasks/:subtaskId/outputs", () => {
     });
 
     it("answers 200 with no error when every execution publishes", async () => {
-        (getThread as jest.Mock).mockResolvedValue(
-            threadWithExecutions(["execution-1", "execution-2"])
-        );
+        subtaskIs(threadWithExecutions(["execution-1", "execution-2"]));
         (executionOutputsService.registerOutputs as jest.Mock).mockResolvedValue([
             { resource: { id: "r1" } }
         ]);
@@ -190,11 +188,36 @@ describe("POST /subtasks/:subtaskId/outputs", () => {
         });
     });
 
-    it("answers 404 when the subtask does not exist", async () => {
-        (getThread as jest.Mock).mockResolvedValue(null);
+    it("answers 404 when the caller cannot read the subtask, as for a missing one", async () => {
+        (requireThreadAccess as jest.Mock).mockRejectedValue(new NotFoundError("Thread not found"));
 
         const response = await request(app).post(URL).set("Authorization", AUTH).expect(404);
 
-        expect(response.body.message).toBe("Subtask not found");
+        expect(response.body.message).toBe("Thread not found");
+        expect(executionOutputsService.registerOutputs).not.toHaveBeenCalled();
+    });
+
+    it("answers 403 and publishes nothing when the caller may only view the subtask", async () => {
+        (requireThreadAccess as jest.Mock).mockRejectedValue(
+            new ForbiddenError("You may not publish this subtask's outputs")
+        );
+
+        const response = await request(app).post(URL).set("Authorization", AUTH).expect(403);
+
+        expect(response.body.message).toBe("You may not publish this subtask's outputs");
+        expect(executionOutputsService.registerOutputs).not.toHaveBeenCalled();
+    });
+
+    it("asks the guard for write access to the subtask, with the caller's header", async () => {
+        subtaskIs(threadWithExecutions([]));
+
+        await request(app).post(URL).set("Authorization", AUTH);
+
+        expect(requireThreadAccess).toHaveBeenCalledWith(
+            SUBTASK_ID,
+            AUTH,
+            "write",
+            "You may not publish this subtask's outputs"
+        );
     });
 });

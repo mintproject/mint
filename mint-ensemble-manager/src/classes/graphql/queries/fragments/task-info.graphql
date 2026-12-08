@@ -9,5 +9,11 @@ fragment task_info on task {
     region_id
     driving_variable_id
     response_variable_id
+    owner_username
+    permissions {
+        user_id
+        read
+        write
+    }
     ...task_events
 }

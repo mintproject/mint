@@ -40,11 +40,20 @@ const asFlow = (bindings: unknown = {}) =>
         }
     });
 
-const CREATED_BY_ALICE = { event: "CREATE", userid: "alice" };
+/** A thread under a problem statement owned by `psOwner`, with that statement's grants. */
+const underStatement = (psOwner: string | null, psGrants: unknown[] = []) => ({
+    task: {
+        owner_username: psOwner,
+        permissions: [],
+        problem_statement: { owner_username: psOwner, permissions: psGrants }
+    }
+});
 const threadFor = (over: Record<string, unknown>) => ({
     ...JSON.parse(JSON.stringify(getThreadMock.data.thread_by_pk)),
     events: [],
     permissions: [],
+    owner_username: null,
+    task: null,
     ...over
 });
 
@@ -52,7 +61,7 @@ describe("the thread's side of a flow run", () => {
     beforeEach(() => {
         jest.clearAllMocks();
         (usernameFromToken as jest.Mock).mockResolvedValue("alice");
-        (getThread as jest.Mock).mockResolvedValue(threadFor({ events: [CREATED_BY_ALICE] }));
+        (getThread as jest.Mock).mockResolvedValue(threadFor(underStatement("alice")));
         (getRegionDetails as jest.Mock).mockResolvedValue(getRegionMockTexas);
         (insertThreadModelExecutionSummary as jest.Mock).mockResolvedValue({});
     });
@@ -173,6 +182,33 @@ describe("the thread's side of a flow run", () => {
             await expect(
                 executionsFlowService.flowContext(ids, "Bearer t", "write")
             ).resolves.toMatchObject({ caller: "alice" });
+        });
+
+        it("lets a colleague with Edit on the problem statement run in a thread they did not create", async () => {
+            asFlow();
+            (getThread as jest.Mock).mockResolvedValue(
+                threadFor({
+                    owner_username: "olive",
+                    ...underStatement("olive", [{ user_id: "alice", read: true, write: true }])
+                })
+            );
+            await expect(
+                executionsFlowService.flowContext(ids, "Bearer t", "write")
+            ).resolves.toMatchObject({ caller: "alice" });
+        });
+
+        it("refuses the creator of a thread once the problem statement no longer shares with them", async () => {
+            asFlow();
+            (getThread as jest.Mock).mockResolvedValue(
+                threadFor({
+                    owner_username: "alice",
+                    events: [{ event: "CREATE", userid: "alice" }],
+                    ...underStatement("olive")
+                })
+            );
+            await expect(
+                executionsFlowService.flowContext(ids, "Bearer t", "write")
+            ).rejects.toThrow("You may not run models in this thread");
         });
     });
 

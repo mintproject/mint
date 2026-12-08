@@ -449,6 +449,9 @@ def build_specs(
             "resources": {"cpu_request": 500, "cpu_limit": 2000, "mem_request": 1024, "mem_limit": 4096},
             "environment_variables": {
                 "DATABASE_URL": _database_url(base_url),
+                # Recommendations check, as the caller, that the problem
+                # statement is visible to them before reading it directly.
+                "HASURA_GRAPHQL_URL": graphql_endpoint,
                 "SVO_EMBEDDING_REFRESH_SECONDS": _env("SVO_EMBEDDING_REFRESH_SECONDS", "60"),
                 "SVO_CORS_ORIGINS": urls["ui"],
             },

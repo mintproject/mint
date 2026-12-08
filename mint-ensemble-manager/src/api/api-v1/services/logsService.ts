@@ -67,7 +67,7 @@ const logsService: LogsService = {
  * An execution no thread owns, or a thread that is not theirs, is a 404, the same as a
  * missing execution.
  */
-async function assertExecutionReadable(
+export async function assertExecutionReadable(
     executionId: string,
     authorizationHeader: string
 ): Promise<void> {

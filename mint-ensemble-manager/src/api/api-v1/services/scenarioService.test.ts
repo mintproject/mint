@@ -11,6 +11,7 @@ import {
     createScenarioService,
     problemStatementReader,
     ScenarioDeps,
+    standingOwnersFromGraphql,
     standingProblemStatementId
 } from "./scenarioService";
 import { UnifiedExecutionRecord } from "./unifiedExecutionStore";
@@ -27,6 +28,7 @@ interface FakeTask {
 interface FakeProblemStatement {
     id: string;
     permissions?: unknown;
+    owner?: string | null;
     tasks: Record<string, FakeTask>;
 }
 
@@ -42,7 +44,7 @@ interface StepError {
 interface CreateOptions {
     id?: string;
     permissions?: unknown;
-    createdBy?: string;
+    asService?: boolean;
 }
 
 type RouterScenario = Parameters<typeof unifiedExecutionRouter>[1];
@@ -59,6 +61,9 @@ const tokenFor = (username: string) =>
     `Bearer ${jwt.sign({ "tapis/username": username }, "test-key", { algorithm: "HS256" })}`;
 const alice = tokenFor("alice");
 const bob = tokenFor("bob");
+// Who a fake write runs as, the way Hasura reads the session: the token's user.
+const callerOf = (authorization: string) =>
+    (jwt.decode(authorization.replace(/^Bearer /, "")) as Record<string, string>)["tapis/username"];
 
 const scoped = (username: string, key: string) =>
     `${createHash("sha256").update(username).digest("hex").slice(0, 12)}:${key}`;
@@ -126,12 +131,13 @@ function build(overrides: Partial<ScenarioDeps> = {}) {
         } as unknown as ScenarioDeps["store"],
         problemStatements: {
             createProblemStatement: jest.fn(
-                async (_ps: unknown, _auth: string, options: CreateOptions = {}) => {
+                async (_ps: unknown, auth: string, options: CreateOptions = {}) => {
                     calls.push("problem_statement");
                     if (!problemStatements.has(options.id)) {
                         problemStatements.set(options.id, {
                             id: options.id,
                             permissions: options.permissions,
+                            owner: options.asService ? null : callerOf(auth),
                             tasks: {}
                         });
                     }
@@ -172,7 +178,7 @@ function build(overrides: Partial<ScenarioDeps> = {}) {
                         name: string;
                         dates: { start_date: string; end_date: string };
                     },
-                    _auth: string,
+                    auth: string,
                     options: CreateOptions = {}
                 ) => {
                     calls.push("thread");
@@ -182,8 +188,9 @@ function build(overrides: Partial<ScenarioDeps> = {}) {
                         id,
                         name: thread.name,
                         regionid: undefined,
-                        permissions: options.permissions,
-                        events: [{ event: "CREATE", userid: options.createdBy ?? "system" }],
+                        permissions: options.permissions ?? [],
+                        owner: options.asService ? null : callerOf(auth),
+                        events: [{ event: "CREATE", userid: callerOf(auth) }],
                         dates: {
                             start_date: new Date(`${thread.dates.start_date}T00:00:00Z`),
                             end_date: new Date(`${thread.dates.end_date}T00:00:00Z`)
@@ -222,6 +229,7 @@ function build(overrides: Partial<ScenarioDeps> = {}) {
                 geometries: [{ geometry: SQUARE }]
             }))
         },
+        standingOwners: jest.fn(async () => ({ problem_statement: null, task: null })),
         ...overrides
     };
     return { deps, calls, problemStatements, records, service: createScenarioService(deps) };
@@ -265,32 +273,25 @@ describe("scenarioService.createScenario", () => {
         expect(result.task_id).toMatch(/^task-[0-9a-f]{16}$/);
     });
 
-    it("shares the standing statement, task and thread with every user and stamps the caller as creator", async () => {
+    it("shares the standing statement with every user, owned by nobody, and gives the caller the thread", async () => {
         const { service, deps } = build();
         await service.createScenario(body(), alice);
         const permissions = [{ userid: "*", read: true, write: true, execute: true, owner: false }];
+        // The statement and its per-region task are written with the service's
+        // credentials, so no user owns them; the statement carries the `*` grant.
         expect(
             (deps.problemStatements.createProblemStatement as jest.Mock).mock.calls[0][2]
-        ).toMatchObject({
+        ).toEqual({ id: expect.any(String), ifAbsent: true, permissions, asService: true });
+        expect((deps.tasks.createTask as jest.Mock).mock.calls[0][3]).toEqual({
+            id: expect.stringMatching(/^task-[0-9a-f]{16}$/),
             ifAbsent: true,
-            permissions
+            asService: true
         });
-        expect((deps.tasks.createTask as jest.Mock).mock.calls[0][3]).toMatchObject({
-            ifAbsent: true,
-            permissions
-        });
-        expect((deps.subTasks.createSubtask as jest.Mock).mock.calls[0][4]).toEqual({
-            permissions,
-            createdBy: "alice"
-        });
-        // Hasura shows a row to its creator through the CREATE event, so every
-        // level names the caller (the per-user permission row alone is not enough).
-        expect(
-            (deps.problemStatements.createProblemStatement as jest.Mock).mock.calls[0][2]
-        ).toMatchObject({ createdBy: "alice" });
-        expect((deps.tasks.createTask as jest.Mock).mock.calls[0][3]).toMatchObject({
-            createdBy: "alice"
-        });
+        // The thread is written as the caller, with no grants of its own: it
+        // inherits the statement's, and the caller owns it.
+        const threadCall = (deps.subTasks.createSubtask as jest.Mock).mock.calls[0];
+        expect(threadCall[3]).toBe(alice);
+        expect(threadCall[4]).toBeUndefined();
     });
 
     it("creates the standing problem statement once across concurrent calls", async () => {
@@ -383,6 +384,32 @@ describe("scenarioService.createScenario", () => {
             ([call]) => call.idempotency_key
         );
         expect(keys).toEqual([scoped("alice", "key-1"), scoped("bob", "key-1")]);
+    });
+
+    it.each([
+        ["statement", { problem_statement: "mallory", task: null }],
+        ["task", { problem_statement: null, task: "mallory" }]
+    ])("refuses a standing %s a user owns, and writes nothing under it", async (_level, owners) => {
+        const { service, deps } = build({ standingOwners: jest.fn(async () => owners) });
+        const error: StepError = await service.createScenario(body(), alice).catch((e) => e);
+        expect(error.statusCode).toBe(500);
+        expect(error.code).toBe("STANDING_ROW_OWNED");
+        expect(error.details.step).toBe("standing");
+        expect(JSON.stringify(error.message) + JSON.stringify(error.details)).not.toMatch(
+            /mallory/
+        );
+        expect(deps.subTasks.createSubtask).not.toHaveBeenCalled();
+        expect(deps.unified.submit).not.toHaveBeenCalled();
+    });
+
+    it("checks the owners of the standing statement and task it just created or found", async () => {
+        const { service, deps } = build();
+        await service.createScenario(body(), alice);
+        const [psId, taskId] = (deps.standingOwners as jest.Mock).mock.calls[0];
+        expect(psId).toBe(
+            (deps.problemStatements.createProblemStatement as jest.Mock).mock.calls[0][2].id
+        );
+        expect(taskId).toBe((deps.tasks.createTask as jest.Mock).mock.calls[0][3].id);
     });
 
     it("does not leak server-side error text from a 5xx step", async () => {
@@ -612,22 +639,24 @@ describe("scenarioService.listRuns", () => {
         expect((deps.store.listByThreads as jest.Mock).mock.calls[0][1]).toBe(7);
     });
 
-    it("lists only the threads the caller created, not every thread of the shared statement", async () => {
+    it("lists only the threads the caller owns, not every thread of the shared statement", async () => {
         const { service, problemStatements } = build();
         const created = await service.createScenario(body(), alice);
         const ps = problemStatements.get(created.problem_statement_id);
         const task = Object.values(ps.tasks)[0];
-        // Everyone can read every thread (shared permissions); ownership is the CREATE event.
+        // Everyone can read every thread (shared statement); ownership is owner_username.
         task.threads["thread-foreign"] = {
             id: "thread-foreign",
             name: "someone else",
-            permissions: [{ userid: "*", read: true }],
+            permissions: [],
+            owner: "carol",
             events: [{ event: "CREATE", userid: "carol" }]
         };
         const { runs } = await service.listRuns({ app_label: "SUBSIDE" }, alice);
         expect(runs.map((run) => run.thread_id)).toEqual([created.thread_id]);
-        // A thread with no CREATE event belongs to nobody.
-        task.threads[created.thread_id].events = [];
+        // A CREATE event naming the caller does not make a thread theirs.
+        task.threads[created.thread_id].owner = null;
+        task.threads[created.thread_id].events = [{ event: "CREATE", userid: "alice" }];
         const none = await service.listRuns({ app_label: "SUBSIDE" }, alice);
         expect(none.runs).toEqual([]);
     });
@@ -812,6 +841,7 @@ describe("scenarioService.listRuns against the production reader", () => {
             { event: "CREATE", timestamp: "2026-11-08T15:30:10Z", userid: "alice", notes: "" }
         ],
         permissions: [{ user_id: "*", read: true, write: true }],
+        owner_username: null,
         tasks: [
             {
                 id: "task-1",
@@ -834,6 +864,7 @@ describe("scenarioService.listRuns against the production reader", () => {
                         driving_variable_id: null,
                         response_variable_id: null,
                         dataset_id: null,
+                        owner_username: "alice",
                         events: [
                             {
                                 event: "CREATE",
@@ -860,6 +891,7 @@ describe("scenarioService.listRuns against the production reader", () => {
                         driving_variable_id: null,
                         response_variable_id: null,
                         dataset_id: null,
+                        owner_username: "bob",
                         events: [
                             {
                                 event: "CREATE",
@@ -916,5 +948,31 @@ describe("scenarioService.listRuns against the production reader", () => {
         await expect(problemStatementReader("ps-x", "Bearer t")).rejects.toBeInstanceOf(
             NotFoundError
         );
+    });
+});
+
+describe("standingOwnersFromGraphql", () => {
+    afterEach(() => jest.clearAllMocks());
+
+    it("reads the statement and its task with the service's credentials", async () => {
+        (getProblemStatement as jest.Mock).mockResolvedValueOnce({
+            id: "ps-0123456789abcdef",
+            owner: null,
+            tasks: { "task-0123456789abcdef": { id: "task-0123456789abcdef", owner: "mallory" } }
+        });
+
+        await expect(
+            standingOwnersFromGraphql("ps-0123456789abcdef", "task-0123456789abcdef")
+        ).resolves.toEqual({ problem_statement: null, task: "mallory" });
+        expect(getProblemStatement).toHaveBeenCalledWith("ps-0123456789abcdef");
+    });
+
+    it("answers no owner for rows that are not there", async () => {
+        (getProblemStatement as jest.Mock).mockResolvedValueOnce(null);
+
+        await expect(standingOwnersFromGraphql("ps-x", "task-x")).resolves.toEqual({
+            problem_statement: null,
+            task: null
+        });
     });
 });

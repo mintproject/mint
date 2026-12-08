@@ -1,12 +1,15 @@
 import asyncio
+import json
 import logging
 import os
+import urllib.error
+import urllib.request
 from collections import defaultdict
 from functools import lru_cache
 from typing import Any, Literal
 
 import psycopg
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sentence_transformers import SentenceTransformer
@@ -27,6 +30,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://mint:mint@postgres:5432/mint")
+# Hasura decides who may see a saved problem statement; this service reads the
+# database directly, so it asks Hasura first, with the caller's token.
+HASURA_GRAPHQL_URL = os.getenv("HASURA_GRAPHQL_URL", "http://hasura:8080/v1/graphql")
 MODEL_NAME = os.getenv("SVO_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 EMBEDDING_REFRESH_SECONDS = max(float(os.getenv("SVO_EMBEDDING_REFRESH_SECONDS", "60")), 5.0)
 MIN_RECOMMENDATION_CONTEXT_LENGTH = max(
@@ -1038,9 +1044,64 @@ def draft_problem_statement_recommendations(request: ProblemStatementRequest = B
         return recommendation_response(conn, request)
 
 
+# Hasura error codes that mean the token itself was refused.
+_REFUSED_TOKEN_CODES = {"access-denied", "invalid-jwt", "invalid-headers", "jwt-invalid-claims"}
+
+
+def bearer_token(authorization: str | None) -> str:
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise HTTPException(status_code=401, detail="a bearer token is required")
+    return token.strip()
+
+
+def require_visible_problem_statement(problem_statement_id: str, authorization: str | None) -> None:
+    """401 without a token Hasura accepts; 404 unless Hasura shows the caller this problem
+    statement, exactly as for an id that does not exist.
+    docs/design/2026-12-07-problem-statement-sharing.md, section 7."""
+    token = bearer_token(authorization)
+    body = json.dumps({
+        "query": "query($id: String!) { problem_statement_by_pk(id: $id) { id } }",
+        "variables": {"id": problem_statement_id},
+    }).encode()
+    request = urllib.request.Request(HASURA_GRAPHQL_URL, data=body, headers={
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            payload = json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403):
+            raise HTTPException(status_code=401, detail="the token was refused") from None
+        # Still a 404 to the caller, but a broken Hasura must not look like a missing id.
+        log.warning("Hasura answered HTTP %s to a visibility check", error.code)
+        raise HTTPException(status_code=404, detail="problem statement not found") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        log.warning("Hasura unreachable for a visibility check: %s", error)
+        raise HTTPException(status_code=503, detail="cannot check access right now") from None
+    except ValueError:
+        raise HTTPException(status_code=404, detail="problem statement not found") from None
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    if errors:
+        codes = {(e.get("extensions") or {}).get("code") for e in errors if isinstance(e, dict)}
+        if codes & _REFUSED_TOKEN_CODES:
+            raise HTTPException(status_code=401, detail="the token was refused")
+        log.warning("Hasura refused a visibility check: %s", sorted(str(c) for c in codes))
+        raise HTTPException(status_code=404, detail="problem statement not found")
+    row = ((payload or {}).get("data") or {}).get("problem_statement_by_pk")
+    if not row or row.get("id") != problem_statement_id:
+        raise HTTPException(status_code=404, detail="problem statement not found")
+
+
 @app.get("/problem-statements/{problem_statement_id}/recommendations")
-def saved_problem_statement_recommendations(problem_statement_id: str, limit: int = Query(default=10, ge=1, le=50)):
-    """Return recommendations for a saved catalog problem statement."""
+def saved_problem_statement_recommendations(
+    problem_statement_id: str,
+    limit: int = Query(default=10, ge=1, le=50),
+    authorization: str | None = Header(default=None),
+):
+    """Return recommendations for a saved problem statement the caller may read."""
+    require_visible_problem_statement(problem_statement_id, authorization)
     with psycopg.connect(DATABASE_URL) as conn:
         request = saved_problem_statement_request(conn, problem_statement_id)
         request.limit = limit

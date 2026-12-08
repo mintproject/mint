@@ -126,7 +126,9 @@ export function buildThreadDataInsert(params: {
           })),
           on_conflict: {
             constraint: 'dataslice_resource_pkey',
-            update_columns: ['dataslice_id'],
+            // Do nothing on a repeat: the link's columns are its key, and the slice id is
+            // not updatable (it would move the link to another slice).
+            update_columns: [],
           },
         },
       },

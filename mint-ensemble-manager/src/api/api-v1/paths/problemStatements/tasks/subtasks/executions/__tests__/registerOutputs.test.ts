@@ -2,12 +2,18 @@ import request from "supertest";
 import express from "express";
 import { executionsRouter } from "../index";
 import executionOutputsService from "@/api/api-v1/services/tapis/executionOutputsService";
-import { getSubtask } from "@/classes/graphql/graphql_functions_v2";
+import { requireThreadAccess } from "@/api/api-v1/services/threadAccess";
 import { threadFromGQL } from "@/classes/graphql/graphql_adapter";
-import { BadRequestError, NoOutputsDeclaredError, NotFoundError } from "@/classes/common/errors";
+import {
+    BadRequestError,
+    ForbiddenError,
+    NoOutputsDeclaredError,
+    NotFoundError
+} from "@/classes/common/errors";
 
 jest.mock("@/api/api-v1/services/tapis/executionOutputsService");
 jest.mock("@/classes/graphql/graphql_functions_v2");
+jest.mock("@/api/api-v1/services/threadAccess");
 jest.mock("@/classes/graphql/graphql_adapter");
 jest.mock("@/classes/mint/mint-functions", () => ({
     getConfiguration: jest.fn().mockReturnValue({})
@@ -23,7 +29,15 @@ describe("POST /executions/:executionId/outputs", () => {
         app = express();
         app.use(express.json());
         app.use("/executions", executionsRouter());
-        (getSubtask as jest.Mock).mockResolvedValue({ id: "subtask-1" });
+        // A caller with Edit on a subtask that ran execution-1.
+        (requireThreadAccess as jest.Mock).mockResolvedValue({
+            thread: {
+                id: "subtask-1",
+                thread_models: [{ executions: [{ execution: { id: "execution-1" } }] }]
+            },
+            caller: "alice",
+            token: "test-token"
+        });
         (threadFromGQL as jest.Mock).mockReturnValue({
             id: "subtask-1",
             dataset_id: "dataset-1",
@@ -67,6 +81,36 @@ describe("POST /executions/:executionId/outputs", () => {
         const response = await request(app).post(URL).set("Authorization", AUTH).expect(400);
 
         expect(response.body.message).toBe("Execution is not successful");
+    });
+
+    it("answers 403 and publishes nothing when the caller may only view the subtask", async () => {
+        (requireThreadAccess as jest.Mock).mockRejectedValue(
+            new ForbiddenError("You may not publish this subtask's outputs")
+        );
+
+        const response = await request(app).post(URL).set("Authorization", AUTH).expect(403);
+
+        expect(response.body.message).toBe("You may not publish this subtask's outputs");
+        expect(executionOutputsService.registerOutputs).not.toHaveBeenCalled();
+    });
+
+    it("answers 404 when the caller cannot read the subtask, as for a missing one", async () => {
+        (requireThreadAccess as jest.Mock).mockRejectedValue(new NotFoundError("Thread not found"));
+
+        const response = await request(app).post(URL).set("Authorization", AUTH).expect(404);
+
+        expect(response.body.message).toBe("Thread not found");
+        expect(executionOutputsService.registerOutputs).not.toHaveBeenCalled();
+    });
+
+    it("answers 404 and publishes nothing for an execution of another subtask", async () => {
+        const response = await request(app)
+            .post("/executions/execution-of-someone-else/outputs")
+            .set("Authorization", AUTH)
+            .expect(404);
+
+        expect(response.body.message).toBe("Execution not found in this subtask");
+        expect(executionOutputsService.registerOutputs).not.toHaveBeenCalled();
     });
 
     it("answers 200 with the results when the execution publishes", async () => {

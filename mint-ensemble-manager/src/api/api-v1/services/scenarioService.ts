@@ -10,13 +10,14 @@ import { getRegionWithGeometries } from "@/classes/graphql/graphql_functions_v2"
 import { getProblemStatement as getProblemStatementWithThreads } from "@/classes/graphql/graphql_functions";
 import { SECRET_PARAMETER_TYPE } from "@/classes/graphql/graphql_adapter";
 import { convertApiUrlToW3Id } from "@/classes/mint/model-catalog-graphql-adapter";
-import { MintEvent, MintPermission, ProblemStatement } from "@/classes/mint/mint-types";
+import { MintPermission, ProblemStatement } from "@/classes/mint/mint-types";
 import { getTokenFromAuthorizationHeader, usernameFromToken } from "@/utils/authUtils";
 import { sharedPermissions } from "./problemStatementsService";
 import problemStatementsService from "./problemStatementsService";
 import tasksService from "./tasksService";
 import subTasksService from "./subTasksService";
 import regionsService, { RegionsService } from "./regionsService";
+import { modelingAccess } from "./modelingAccess";
 import { parentRunId } from "./unifiedExecutionService";
 import { UnifiedExecutionRecord, UnifiedExecutionStore } from "./unifiedExecutionStore";
 
@@ -89,6 +90,13 @@ export interface ScenarioDeps {
     catalog: ScenarioCatalog;
     /** Region name and geometries, for the bbox the UI draws results over. */
     regionLookup: { getRegion(regionId: string): Promise<RegionRecord | null> };
+    /** The owners of a standing statement and its task, read with the service's credentials. */
+    standingOwners(problemStatementId: string, taskId: string): Promise<StandingOwners>;
+}
+
+export interface StandingOwners {
+    problem_statement: string | null;
+    task: string | null;
 }
 
 export interface RegionRecord {
@@ -300,16 +308,25 @@ const stepError = (step: string, created: CreatedIds, error: unknown): UnifiedEx
     });
 };
 
-const grantsRead = (permissions: MintPermission[] | undefined, username: string): boolean =>
-    (permissions || []).some((p) => (p.userid === username || p.userid === "*") && p.read);
+const mayRead = (problemStatement: ProblemStatement, username: string): boolean =>
+    modelingAccess(
+        {
+            problem_statement: {
+                owner: problemStatement.owner ?? null,
+                grants: (problemStatement.permissions || []).map((p) => ({
+                    user_id: p.userid,
+                    read: p.read,
+                    write: p.write
+                }))
+            }
+        },
+        username
+    ).problem_statement.read;
 
-// Ownership is the creator stamp: the thread's CREATE event names the user who
-// submitted the run. Permissions are shared (`*`), so they cannot tell runs apart.
-const createdBy = (events: MintEvent[] | undefined): string | null => {
-    const create = (events || []).find((event) => event.event === "CREATE");
-    return create?.userid ?? null;
-};
-const ownedBy = (thread: ThreadSummary, username: string): boolean => thread.createdBy === username;
+// A run is the caller's own when the caller owns its thread: the database sets
+// `owner_username` from the session that created it. Everyone may read and write
+// the standing statement, so its grants cannot tell runs apart.
+const ownedBy = (thread: ThreadSummary, username: string): boolean => thread.owner === username;
 
 interface ThreadSummary {
     id: string;
@@ -317,7 +334,7 @@ interface ThreadSummary {
     taskId: string;
     regionId: string | null;
     permissions: MintPermission[];
-    createdBy: string | null;
+    owner: string | null;
     start_date: string | null;
     end_date: string | null;
 }
@@ -332,7 +349,7 @@ const threadsOf = (problemStatement: ProblemStatement): ThreadSummary[] => {
                 taskId: task.id,
                 regionId: thread.regionid || task.regionid || null,
                 permissions: thread.permissions || [],
-                createdBy: createdBy(thread.events),
+                owner: thread.owner ?? null,
                 start_date: dateOnly(thread.dates?.start_date),
                 end_date: dateOnly(thread.dates?.end_date)
             });
@@ -403,8 +420,17 @@ const runRow = (
 });
 
 export function createScenarioService(deps: ScenarioDeps) {
-    const { unified, store, problemStatements, tasks, subTasks, regions, catalog, regionLookup } =
-        deps;
+    const {
+        unified,
+        store,
+        problemStatements,
+        tasks,
+        subTasks,
+        regions,
+        catalog,
+        regionLookup,
+        standingOwners
+    } = deps;
 
     /** The region's name and bbox; null when it cannot be read. */
     const summarizeRegion = async (regionId: string | null): Promise<RegionSummary | null> => {
@@ -436,8 +462,11 @@ export function createScenarioService(deps: ScenarioDeps) {
         >;
     };
 
-    // Every row is readable by every user, like the rest of the DYNAMO API; the
-    // CREATE event (createdBy) is what makes a run the caller's own.
+    // The standing statement is readable and writable by every user, like the rest
+    // of the DYNAMO API. It and its per-region tasks are written with the service's
+    // credentials, so they have no owner: no user can delete them or change who may
+    // use them. The thread is the caller's: they own it, and it carries no grants of
+    // its own (it inherits the statement's).
     const standingPermissions = (): MintPermission[] => sharedPermissions();
 
     /** The caller's own thread for an earlier request with this key, as a response. */
@@ -535,7 +564,7 @@ export function createScenarioService(deps: ScenarioDeps) {
                         dates
                     },
                     authorization,
-                    { id: psId, ifAbsent: true, permissions, createdBy: username }
+                    { id: psId, ifAbsent: true, permissions, asService: true }
                 );
 
                 step = "task";
@@ -552,8 +581,23 @@ export function createScenarioService(deps: ScenarioDeps) {
                         response_variables: spec.responseVariable ? [spec.responseVariable] : []
                     },
                     authorization,
-                    { id: taskId, ifAbsent: true, permissions, createdBy: username }
+                    { id: taskId, ifAbsent: true, asService: true }
                 );
+
+                // Both creates keep a row that is already there. A standing row is the
+                // service's and has no owner; one with an owner was created by a user
+                // before the database refused standing ids, and that user would own every
+                // run under it. Nothing is written under it.
+                step = "standing";
+                const owners = await standingOwners(psId, taskId);
+                if (owners.problem_statement || owners.task) {
+                    throw new UnifiedExecutionError(
+                        500,
+                        `Standing problem statement ${psId} or task ${taskId} has an owner ` +
+                            "(docs/runbook-modeling-ownership.md, Standing rows)",
+                        "STANDING_ROW_OWNED"
+                    );
+                }
 
                 step = "thread";
                 created.thread_id = await subTasks.createSubtask(
@@ -566,8 +610,7 @@ export function createScenarioService(deps: ScenarioDeps) {
                         driving_variables: [],
                         response_variables: []
                     },
-                    authorization,
-                    { permissions, createdBy: username }
+                    authorization
                 );
 
                 step = "bindings";
@@ -687,7 +730,7 @@ export function createScenarioService(deps: ScenarioDeps) {
                 if (!explicitId) return { problem_statement_id: psId, runs: [] };
                 throw new ForbiddenError("You cannot read this problem statement");
             }
-            if (!grantsRead(problemStatement.permissions, username)) {
+            if (!mayRead(problemStatement, username)) {
                 throw new ForbiddenError("You cannot read this problem statement");
             }
 
@@ -802,6 +845,16 @@ export const problemStatementReader = async (
     return problemStatement;
 };
 
+/** Read with the service's credentials: the caller may not see who owns them. */
+export const standingOwnersFromGraphql = async (
+    problemStatementId: string,
+    taskId: string
+): Promise<StandingOwners> => {
+    const problemStatement = await getProblemStatementWithThreads(problemStatementId);
+    const task = Object.values(problemStatement?.tasks || {}).find((t) => t.id === taskId);
+    return { problem_statement: problemStatement?.owner ?? null, task: task?.owner ?? null };
+};
+
 export const defaultScenarioDeps = (
     unified: ScenarioDeps["unified"],
     store: UnifiedExecutionStore
@@ -821,5 +874,6 @@ export const defaultScenarioDeps = (
     subTasks: subTasksService,
     regions: regionsService,
     catalog: catalogFromGraphql,
-    regionLookup: { getRegion: getRegionWithGeometries }
+    regionLookup: { getRegion: getRegionWithGeometries },
+    standingOwners: standingOwnersFromGraphql
 });

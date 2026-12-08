@@ -7,10 +7,7 @@ import {
     NotFoundError,
     HttpError
 } from "@/classes/common/errors";
-import problemStatementsService, {
-    CreateOptions,
-    sharedPermissions
-} from "./problemStatementsService";
+import problemStatementsService, { callerOf, CreateOptions } from "./problemStatementsService";
 import subTasksService from "./subTasksService";
 import { getTasksByProblemStatementId } from "@/classes/graphql/graphql_functions_v2";
 import { taskFromGQL } from "@/classes/graphql/adapters/problem_statement_adapter";
@@ -54,9 +51,7 @@ const tasksService: TasksService = {
         options: CreateOptions = {}
     ) {
         const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
-        if (!access_token) {
-            throw new UnauthorizedError("Invalid authorization header");
-        }
+        const caller = await callerOf(access_token);
 
         const problemStatement = await problemStatementsService.getProblemStatementById(
             problemStatementId,
@@ -72,16 +67,16 @@ const tasksService: TasksService = {
             {
                 event: "CREATE",
                 timestamp: new Date(),
-                userid: options.createdBy ?? "system",
+                userid: caller,
                 notes: "Added task from API"
             }
         ];
-        task.permissions = options.permissions ?? sharedPermissions();
+        task.permissions = options.permissions ?? [];
         try {
             const id = await addTask(
                 problemStatement,
                 { ...task, regionid: region_id },
-                access_token,
+                options.asService ? undefined : access_token,
                 options
             );
             if (!id) {
@@ -103,9 +98,7 @@ const tasksService: TasksService = {
         options: CreateOptions = {}
     ) {
         const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
-        if (!access_token) {
-            throw new UnauthorizedError("Invalid authorization header");
-        }
+        const caller = await callerOf(access_token);
 
         const problemStatement = await problemStatementsService.getProblemStatementById(
             problemStatementId,
@@ -122,13 +115,13 @@ const tasksService: TasksService = {
             {
                 event: "CREATE",
                 timestamp: new Date(),
-                userid: "system",
+                userid: caller,
                 notes: "Added task from API"
             }
         ];
-        task.permissions = options.permissions ?? sharedPermissions();
+        task.permissions = options.permissions ?? [];
         try {
-            const id = await addTask(problemStatement, task);
+            const id = await addTask(problemStatement, task, access_token);
             if (!id) {
                 throw new InternalServerError("Failed to create task");
             }

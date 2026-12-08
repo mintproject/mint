@@ -9,16 +9,14 @@ import {
     setThreadParameters
 } from "@/classes/graphql/graphql_functions";
 import { getTokenFromAuthorizationHeader } from "@/utils/authUtils";
+import { requireThreadAccess } from "./threadAccess";
 import {
     UnauthorizedError,
     InternalServerError,
     NotFoundError,
     BadRequestError
 } from "@/classes/common/errors";
-import problemStatementsService, {
-    CreateOptions,
-    sharedPermissions
-} from "./problemStatementsService";
+import problemStatementsService, { callerOf, CreateOptions } from "./problemStatementsService";
 import { convertApiUrlToW3Id } from "@/classes/mint/model-catalog-graphql-adapter";
 import {
     AddDataRequest,
@@ -107,11 +105,10 @@ const subTasksService: SubTasksService = {
         authorizationHeader: string
     ) {
         const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
-        if (!access_token) {
-            throw new UnauthorizedError("Invalid authorization header");
-        }
+        await callerOf(access_token);
 
-        const task = await getTask(taskId);
+        // As the caller: a task they may not see reads as not found.
+        const task = await getTask(taskId, access_token);
         if (!task) {
             throw new NotFoundError("Task not found");
         }
@@ -160,9 +157,7 @@ const subTasksService: SubTasksService = {
         options: CreateOptions = {}
     ) {
         const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
-        if (!access_token) {
-            throw new UnauthorizedError("Invalid authorization header");
-        }
+        const caller = await callerOf(access_token);
 
         const problemStatement = await problemStatementsService.getProblemStatementById(
             problemStatementId,
@@ -173,7 +168,7 @@ const subTasksService: SubTasksService = {
             throw new NotFoundError("Problem statement not found");
         }
 
-        const task = await getTask(taskId);
+        const task = await getTask(taskId, access_token);
         if (!task) {
             throw new NotFoundError("Task not found");
         }
@@ -214,12 +209,13 @@ const subTasksService: SubTasksService = {
             {
                 event: "CREATE",
                 timestamp: new Date(),
-                userid: options.createdBy ?? "system",
+                userid: caller,
                 notes: "Added subtask from API"
             }
         ];
-        subtask.permissions = options.permissions ?? sharedPermissions();
-        const subtaskId = await addThread(task, subtask);
+        subtask.permissions = options.permissions ?? [];
+        // As the caller: the database sets the owner and checks they may write the task.
+        const subtaskId = await addThread(task, subtask, access_token);
         if (!subtaskId) {
             throw new InternalServerError("Failed to create subtask");
         }
@@ -227,10 +223,13 @@ const subTasksService: SubTasksService = {
     },
 
     async addModels(subtaskId: string, modelIds: string[], authorizationHeader: string) {
-        const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
-        if (!access_token) {
-            throw new UnauthorizedError("Invalid authorization header");
-        }
+        // The thread is read and written below with the service's credentials:
+        // the caller's right to change it is checked first.
+        const { token: access_token } = await requireThreadAccess(
+            subtaskId,
+            authorizationHeader,
+            "write"
+        );
 
         const subtask = await getThread(subtaskId);
         if (!subtask) {
@@ -256,10 +255,9 @@ const subTasksService: SubTasksService = {
     },
 
     async addData(subtaskId: string, data: AddDataRequest, authorizationHeader: string) {
-        const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
-        if (!access_token) {
-            throw new UnauthorizedError("Invalid authorization header");
-        }
+        // The thread is read and written below with the service's credentials:
+        // the caller's right to change it is checked first.
+        await requireThreadAccess(subtaskId, authorizationHeader, "write");
         const subtask = await getThread(subtaskId);
         if (!subtask) {
             throw new NotFoundError("Subtask not found");
@@ -279,10 +277,9 @@ const subTasksService: SubTasksService = {
         parameters: AddParametersRequest,
         authorizationHeader: string
     ) {
-        const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
-        if (!access_token) {
-            throw new UnauthorizedError("Invalid authorization header");
-        }
+        // The thread is read and written below with the service's credentials:
+        // the caller's right to change it is checked first.
+        await requireThreadAccess(subtaskId, authorizationHeader, "write");
         const subtask = await getThread(subtaskId);
         if (!subtask) {
             throw new NotFoundError("Subtask not found");
@@ -302,10 +299,9 @@ const subTasksService: SubTasksService = {
         request: SetupModelConfigurationAndBindingsRequest,
         authorizationHeader: string
     ) {
-        const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
-        if (!access_token) {
-            throw new UnauthorizedError("Invalid authorization header");
-        }
+        // The thread is read and written below with the service's credentials:
+        // the caller's right to change it is checked first.
+        await requireThreadAccess(subtaskId, authorizationHeader, "write");
         const subtask = await getThread(subtaskId);
         if (!subtask) {
             throw new NotFoundError("Subtask not found");
@@ -382,10 +378,9 @@ const subTasksService: SubTasksService = {
     },
 
     async getBlueprint(subtaskId: string, authorizationHeader: string, detailed: boolean = false) {
-        const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
-        if (!access_token) {
-            throw new UnauthorizedError("Invalid authorization header");
-        }
+        // The thread is read and written below with the service's credentials:
+        // the caller's right to read it is checked first.
+        await requireThreadAccess(subtaskId, authorizationHeader, "read");
 
         const subtask = await getThread(subtaskId);
         if (!subtask) {
@@ -476,10 +471,14 @@ const subTasksService: SubTasksService = {
 
     async submitSubtask(subtaskId: string, model_id: string, authorizationHeader: string) {
         const w3id = convertApiUrlToW3Id(model_id);
-        const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
-        if (!access_token) {
-            throw new UnauthorizedError("Invalid authorization header");
-        }
+        // The thread is read and written below with the service's credentials:
+        // the caller's right to change it is checked first.
+        const { token: access_token } = await requireThreadAccess(
+            subtaskId,
+            authorizationHeader,
+            "write",
+            "You may not run models in this thread"
+        );
         const subtask = await getThread(subtaskId);
         if (!subtask) {
             throw new NotFoundError("Subtask not found");

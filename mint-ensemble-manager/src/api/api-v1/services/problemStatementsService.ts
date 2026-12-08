@@ -1,6 +1,6 @@
 import { MintPermission, ProblemStatement, ProblemStatementInfo } from "@/classes/mint/mint-types";
 import { addProblemStatement, InsertOptions } from "@/classes/graphql/graphql_functions";
-import { getTokenFromAuthorizationHeader } from "@/utils/authUtils";
+import { getTokenFromAuthorizationHeader, usernameFromToken } from "@/utils/authUtils";
 import {
     UnauthorizedError,
     InternalServerError,
@@ -11,22 +11,33 @@ import { getProblemStatements, getProblemStatement } from "@/classes/graphql/gra
 import { problemStatementFromGQL } from "@/classes/graphql/adapters/problem_statement_adapter";
 
 /**
- * What a caller may override when it creates a problem statement, task or
- * thread. `permissions` replaces the shared `userid: "*"` default; `id` and
- * `ifAbsent` make a create idempotent (see InsertOptions).
+ * What a caller may add when it creates a problem statement, task or thread.
+ * `id` and `ifAbsent` make a create idempotent (see InsertOptions).
+ *
+ * A create runs with the caller's token, so the database sets `owner_username`
+ * to the caller, and its CREATE event names the caller from the verified token.
+ * docs/design/2026-12-07-problem-statement-sharing.md, section 6.
  */
 export interface CreateOptions extends InsertOptions {
+    // Grants written with the item. Default none: the item is private to its
+    // owner until the owner shares it.
     permissions?: MintPermission[];
-    // Who the CREATE event names. Hasura shows a problem statement, task or
-    // thread to its creator through that event (`events.userid` = the caller's
-    // X-Hasura-User-Id), which is how rows without a `*` permission stay visible
-    // to the user who made them. Default "system" (an API call with no caller).
-    createdBy?: string;
+    // Write the row with the service's own credentials instead, so it has no
+    // owner: nobody can delete it or change its access. Only the unified run
+    // API's standing problem statements and tasks are created this way.
+    asService?: boolean;
 }
 
+/** Everyone signed in may read and write: only the unified run API's standing statements. */
 export const sharedPermissions = (): MintPermission[] => [
     { read: true, write: true, execute: true, owner: false, userid: "*" }
 ];
+
+/** The verified caller, or 401. The name every CREATE event carries. */
+export const callerOf = async (accessToken: string): Promise<string> => {
+    if (!accessToken) throw new UnauthorizedError("Invalid authorization header");
+    return usernameFromToken(accessToken);
+};
 
 export interface ProblemStatementsService {
     getProblemStatements(authorizationHeader: string): Promise<ProblemStatement[]>;
@@ -69,21 +80,23 @@ const problemStatementsService: ProblemStatementsService = {
         options: CreateOptions = {}
     ) {
         const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
-        if (!access_token) {
-            throw new UnauthorizedError("Invalid authorization header");
-        }
+        const caller = await callerOf(access_token);
 
-        problemStatement.permissions = options.permissions ?? sharedPermissions();
+        problemStatement.permissions = options.permissions ?? [];
         problemStatement.events = [
             {
                 event: "CREATE",
                 timestamp: new Date(),
-                userid: options.createdBy ?? "system",
+                userid: caller,
                 notes: "Added problem statement from API"
             }
         ];
         try {
-            const id = await addProblemStatement(problemStatement, access_token, options);
+            const id = await addProblemStatement(
+                problemStatement,
+                options.asService ? undefined : access_token,
+                options
+            );
             if (!id) {
                 throw new InternalServerError("Failed to create problem statement");
             }

@@ -1,6 +1,7 @@
 // ./api/api-v1/paths/monitors.ts
 
 import { Router } from "express";
+import { HttpError } from "@/classes/common/errors";
 import monitorsService from "@/api/api-v1/services/monitorsService";
 
 export default function (service: typeof monitorsService) {
@@ -53,13 +54,17 @@ export default function (service: typeof monitorsService) {
      */
     router.post("/", async (req, res) => {
         try {
-            const result = await service.submitMonitor(req.body);
+            const result = await service.submitMonitor(req.body, req.headers.authorization);
             if (result.result === "error") {
                 res.status(406).json(result);
             } else {
                 res.status(201).json(result);
             }
         } catch (error) {
+            if (error instanceof HttpError) {
+                res.status(error.statusCode).json({ result: "error", message: error.message });
+                return;
+            }
             res.status(500).json({ result: "error", message: error.message });
         }
     });
@@ -121,13 +126,20 @@ export default function (service: typeof monitorsService) {
                     message: "scenario_id and thread_id are required"
                 });
             }
-            const result = await service.fetchRunStatus(thread_id as string);
+            const result = await service.fetchRunStatus(
+                thread_id as string,
+                req.headers.authorization
+            );
             if (result.result === "error") {
                 res.status(406).json(result);
             } else {
                 res.status(200).json(result);
             }
         } catch (error) {
+            if (error instanceof HttpError) {
+                res.status(error.statusCode).json({ result: "error", message: error.message });
+                return;
+            }
             res.status(500).json({ result: "error", message: error.message });
         }
     });
