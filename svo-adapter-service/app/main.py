@@ -29,6 +29,7 @@ import hashlib
 import time
 import json
 import logging
+import math
 import re
 import urllib.parse
 import uuid
@@ -5159,6 +5160,10 @@ async def run_prerequisites(authorization: str | None = Header(None)):
     ``contact`` is who to ask for access (``support_contact``).
     A model that executes on another system is not covered.
 
+    ``scratch_setup`` says whether ``POST /run-prerequisites/scratch-folder`` can set
+    the scratch folder up here (``available``) or is turned off (``off``); it is not
+    a check and does not count towards ``ready``.
+
     Nothing is recorded, but the login check is not free of effect: on a TMS_KEYS
     system the listing may be what makes Tapis create the user's keys, as a first
     job would. 401 without a token Tapis accepts.
@@ -5184,7 +5189,149 @@ async def run_prerequisites(authorization: str | None = Header(None)):
         "contact": settings.support_contact,
         "ready": all(check["status"] == "ok" for check in checks),
         "checks": checks,
+        "scratch_setup": "available" if settings.scratch_setup_enabled else "off",
     }, headers=_NO_STORE)
+
+
+# Workspace setup (#524 part 2), per process: when each (user, system) last failed,
+# one lock per (user, system) so a double click submits one job, and a cap on setups
+# running at once so they cannot fill the thread pool.
+_SCRATCH_SETUP_FAILED_AT: dict[tuple[str, str], float] = {}
+_SCRATCH_SETUP_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+_SCRATCH_SETUP_SLOTS = asyncio.Semaphore(4)
+# Past this many entries, ended cool-downs and idle locks are dropped.
+_SCRATCH_SETUP_STATE_LIMIT = 1024
+
+
+def _prune_scratch_setup_state() -> None:
+    """Keep the per-user tables bounded: once one grows past its limit, drop cool-downs
+    that have ended and locks no request holds. Called with no await before the lock
+    is taken, so a lock about to be used is never dropped."""
+    if len(_SCRATCH_SETUP_FAILED_AT) > _SCRATCH_SETUP_STATE_LIMIT:
+        now = time.monotonic()
+        for key, failed_at in list(_SCRATCH_SETUP_FAILED_AT.items()):
+            if now - failed_at >= settings.scratch_setup_cooldown_seconds:
+                _SCRATCH_SETUP_FAILED_AT.pop(key, None)
+    if len(_SCRATCH_SETUP_LOCKS) > _SCRATCH_SETUP_STATE_LIMIT:
+        for key, lock in list(_SCRATCH_SETUP_LOCKS.items()):
+            if not lock.locked():
+                _SCRATCH_SETUP_LOCKS.pop(key, None)
+
+# What a setup that did not learn the folder answers: status, code, reason and a fixed
+# message. Tapis's own text is never passed on.
+_SCRATCH_SETUP_REFUSALS: dict[str, tuple[int, str, str, str]] = {
+    "rejected": (403, "SYSTEM_ACCESS_REJECTED", "system_access_rejected",
+                 "{label} would not sign you in, so the setup job could not be submitted"),
+    "unavailable": (503, "SCRATCH_SETUP_UNAVAILABLE", "scratch_setup_unavailable",
+                    "workspace setup is not available on {label} right now"),
+    "failed": (502, "SCRATCH_SETUP_FAILED", "scratch_setup_failed",
+               "the setup job did not tell us where your {label} scratch folder is"),
+}
+
+
+def _audit_scratch_setup(username: str, system: str, outcome: str, started: float,
+                         setup: tapis.ScratchSetup | None = None) -> None:
+    """One log record per setup attempt. Never the token or a header."""
+    log.info("scratch_setup %s", json.dumps({
+        "event": "scratch_setup",
+        "user": username,
+        "system": system,
+        "app": settings.scratch_setup_app_id,
+        "version": settings.scratch_setup_app_version,
+        "allocation": settings.tapis_allocation,
+        "outcome": outcome,
+        "job": setup.job_uuid if setup else None,
+        "cancelled": setup.cancelled if setup else None,
+        "note": setup.note if setup else "",
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
+    }, sort_keys=True))
+
+
+def _scratch_setup_cooling_down(key: tuple[str, str], system: str) -> HTTPException | None:
+    """A 429 when this user's last setup on ``system`` failed within the cool-down."""
+    failed_at = _SCRATCH_SETUP_FAILED_AT.get(key)
+    if failed_at is None:
+        return None
+    wait = settings.scratch_setup_cooldown_seconds - (time.monotonic() - failed_at)
+    if wait <= 0:
+        return None
+    seconds = max(1, math.ceil(wait))
+    return HTTPException(429, headers={"Retry-After": str(seconds)}, detail={
+        "code": "SCRATCH_SETUP_COOLING_DOWN", "system": system,
+        "system_label": tapis.system_label(system), "retry_after_seconds": seconds,
+        "message": "workspace setup failed a moment ago; try again later"})
+
+
+@app.post("/run-prerequisites/scratch-folder", tags=["Core: Workflows"])
+async def set_up_scratch_folder(authorization: str | None = Header(None)):
+    """Find the caller's scratch folder on the default execution system
+    (``tapis_exec_system``) when no earlier job there says where it is: the
+    "Set up my workspace" button.
+
+    Submits the setup app (``scratch_setup_app_id``, a container that does nothing,
+    on the ``development`` queue) once as the caller, charged to ``tapis_allocation``;
+    reads the folder off the job, which Tapis works out at submission; cancels the job;
+    and remembers the folder, so the caller's runs can stage their files there. The
+    caller's Tapis job history keeps the cancelled job.
+
+    In order: 404 ``SCRATCH_SETUP_OFF`` unless ``scratch_setup_enabled``; 401 without
+    a token Tapis accepts; ``outcome: known`` and no job when the folder is already
+    known; 429 ``SCRATCH_SETUP_COOLING_DOWN`` within ``scratch_setup_cooldown_seconds``
+    of a setup that did not succeed; then the job. 200 ``{system, system_label, root,
+    outcome}``; or 403 ``SYSTEM_ACCESS_REJECTED``, 503 ``SCRATCH_SETUP_UNAVAILABLE``
+    (the app is missing, unshared or not the one expected: a deployment problem) or
+    502 ``SCRATCH_SETUP_FAILED``, each with ``reason``, ``job`` and a fixed message.
+    No field of the request reaches Tapis.
+    """
+    system = settings.tapis_exec_system
+    label = tapis.system_label(system)
+    if not settings.scratch_setup_enabled:
+        raise HTTPException(404, detail={
+            "code": "SCRATCH_SETUP_OFF", "system": system, "system_label": label,
+            "message": "workspace setup is turned off on this deployment"})
+    token = _bearer(authorization)
+    username = await _caller_or_none(token)
+    if not token or not username:
+        raise HTTPException(401, detail={
+            "code": "TAPIS_AUTH_REQUIRED",
+            "message": "a valid Tapis bearer token is required",
+        })
+    started = time.monotonic()
+    key = (username, system)
+
+    def known(root: str) -> JSONResponse:
+        _audit_scratch_setup(username, system, "known", started)
+        return JSONResponse({"system": system, "system_label": label, "root": root,
+                             "outcome": "known"}, headers=_NO_STORE)
+
+    root, _reason = await _scratch_root(token, system, username)
+    if root:
+        return known(root)
+    if (cooling := _scratch_setup_cooling_down(key, system)) is not None:
+        raise cooling
+    _prune_scratch_setup_state()
+    async with _SCRATCH_SETUP_LOCKS.setdefault(key, asyncio.Lock()):
+        # Another request of this user's may have finished while this one waited.
+        root, _reason = await _scratch_root(token, system, username)
+        if root:
+            return known(root)
+        if (cooling := _scratch_setup_cooling_down(key, system)) is not None:
+            raise cooling
+        async with _SCRATCH_SETUP_SLOTS:
+            setup = await run_in_threadpool(tapis.set_up_scratch_root, token, username, system)
+        if setup.outcome == "ok":
+            _SCRATCH_SETUP_FAILED_AT.pop(key, None)
+        else:
+            _SCRATCH_SETUP_FAILED_AT[key] = time.monotonic()
+    _audit_scratch_setup(username, system, setup.outcome, started, setup)
+    if setup.outcome == "ok" and setup.root:
+        return JSONResponse({"system": system, "system_label": label, "root": setup.root,
+                             "outcome": "ok"}, headers=_NO_STORE)
+    status, code, reason, message = _SCRATCH_SETUP_REFUSALS.get(
+        setup.outcome, _SCRATCH_SETUP_REFUSALS["failed"])
+    raise HTTPException(status, detail={
+        "code": code, "reason": reason, "system": system, "system_label": label,
+        "job": setup.job_uuid, "message": message.format(label=label)})
 
 
 def _arg_given(args: dict[str, Any], name: str) -> bool:

@@ -584,4 +584,44 @@ def test_resolve_scratch_root_is_none_without_a_usable_job(monkeypatch):
     calls = _fake_jobs_api(monkeypatch, search_rows=[{"uuid": str(i)} for i in range(6)], details={})
     assert tapis.resolve_scratch_root("tok", "other", "ls6") is None
     assert len(calls["detail"]) == tapis._SCRATCH_DETAIL_READS
-    assert tapis._scratch_root_from_exec_dir("relative/tapis/x") == ""
+    assert tapis.scratch_root_from_exec_dir("relative/tapis/x", "wmobley") == ""
+
+
+@pytest.mark.parametrize("exec_dir", [
+    "/scratch/06659/../wmobley/tapis/j1",       # traversal
+    "/scratch//wmobley/tapis/j1",               # empty segment
+    "/scratch/06659/%2e%2e/wmobley/tapis/j1",   # percent-encoded
+    "/scratch/06659/someone/tapis/j1",          # another user's folder
+    "/scratch/06659/wm obley/tapis/j1",         # whitespace
+    "/scratch/06659/wmobley\n/tapis/j1",        # control character
+    "/scratch/06659/wmobley/tapis/j1/extra",    # not <root>/tapis/<uuid>
+    "/scratch/06659/wmobley/tapis/",            # no uuid
+])
+def test_resolve_scratch_root_skips_a_job_directory_that_is_not_a_plain_scratch_path(monkeypatch, exec_dir):
+    _fake_jobs_api(monkeypatch, search_rows=[
+        {"uuid": "j1", "execSystemExecDir": exec_dir},
+        {"uuid": "j2", "execSystemExecDir": f"{SCRATCH}/tapis/j2"}])
+    # The bad row is skipped and never cached; the next good one is used.
+    assert tapis.resolve_scratch_root("tok", "wmobley", "ls6") == SCRATCH
+    assert tapis._SCRATCH_ROOTS[("wmobley", "ls6")][1] == SCRATCH
+
+
+def test_resolve_scratch_root_caches_a_bad_path_never(monkeypatch):
+    calls = _fake_jobs_api(monkeypatch, search_rows=[
+        {"uuid": "j1", "execSystemExecDir": "/scratch/06659/../wmobley/tapis/j1"}])
+    assert tapis.resolve_scratch_root("tok", "wmobley", "ls6") is None
+    assert tapis.resolve_scratch_root("tok", "wmobley", "ls6") is None
+    assert tapis._SCRATCH_ROOTS == {} and len(calls["get"]) == 2
+
+
+def test_a_learned_scratch_root_expires_after_its_ttl(monkeypatch):
+    calls = _fake_jobs_api(monkeypatch, search_rows=[
+        {"uuid": "j1", "execSystemExecDir": f"{SCRATCH}/tapis/j1"}])
+    monkeypatch.setattr(tapis.settings, "scratch_root_ttl_seconds", 60)
+    now = tapis.time.monotonic()
+    tapis._SCRATCH_ROOTS[("wmobley", "ls6")] = (now - 50, "/scratch/1/wmobley")
+    assert tapis.resolve_scratch_root("tok", "wmobley", "ls6") == "/scratch/1/wmobley"
+    assert calls["get"] == []
+    tapis._SCRATCH_ROOTS[("wmobley", "ls6")] = (now - 61, "/scratch/1/wmobley")
+    assert tapis.resolve_scratch_root("tok", "wmobley", "ls6") == SCRATCH
+    assert len(calls["get"]) == 1

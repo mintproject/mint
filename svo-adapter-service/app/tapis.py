@@ -27,10 +27,12 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import time
 import urllib.parse
 import textwrap
+from dataclasses import dataclass
 from typing import Any
 
 from .config import settings
@@ -52,6 +54,8 @@ except ImportError:  # pydantic-settings absent (e.g. offline generation tests)
         tapis_allocation = "PT2050-DataX"
         request_timeout_seconds = 30.0
     settings = _Defaults()
+
+log = logging.getLogger(__name__)
 
 # Run params the generated pipeline declares. Names + intent match SUBSIDE's
 # werc-opera.yaml so a SUBSIDE-style arg builder is interchangeable. Each task's
@@ -2049,17 +2053,81 @@ def userinfo_username(token: str) -> str | None:
     return str(username) if username else None
 
 
-_SCRATCH_ROOTS: dict[tuple[str, str], str] = {}
+# Learned scratch roots: (username, system) -> (when learned, on the monotonic clock,
+# and the root), trusted for ``scratch_root_ttl_seconds``.
+_SCRATCH_ROOTS: dict[tuple[str, str], tuple[float, str]] = {}
 
 # Job records read in full (one request each) when a listing row lacks the exec dir.
 _SCRATCH_DETAIL_READS = 3
 
+# A segment of a scratch root: letters, digits, dot, underscore and hyphen only, so a
+# root is used in a path or a tapis:// URI as it is, with nothing to encode or decode
+# (no whitespace, control characters, %, ?, # or the like).
+_SCRATCH_SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
 
-def _scratch_root_from_exec_dir(exec_dir: Any) -> str:
-    """``<scratch root>`` from a job's ``execSystemExecDir``, or '' without a ``/tapis/`` segment."""
-    text = str(exec_dir or "")
-    root = text.split("/tapis/", 1)[0] if "/tapis/" in text else ""
-    return root.rstrip("/") if root.startswith("/") else ""
+
+def scratch_root_error(root: Any, username: str) -> str | None:
+    """Why ``root`` is not a scratch folder the adapter will use for ``username``, or None.
+
+    A learned root becomes part of the staging path of every run the user sends, so
+    it must be a plain absolute path: no empty, ``.`` or ``..`` segment, each segment
+    made of letters, digits, ``.``, ``_`` and ``-`` alone, ending in the user's own
+    name, as TACC's ``/scratch/<number>/<username>`` does.
+    """
+    text = root if isinstance(root, str) else ""
+    if not text.startswith("/"):
+        return "not an absolute path"
+    segments = text[1:].split("/")
+    if any(segment in ("", ".", "..") for segment in segments):
+        return "has an empty, . or .. segment"
+    if not all(_SCRATCH_SEGMENT.fullmatch(segment) for segment in segments):
+        return "holds a character other than a letter, digit, ., _ or -"
+    if segments[-1] != username:
+        return "does not end in the user's name"
+    return None
+
+
+def scratch_root_from_exec_dir(exec_dir: Any, username: str, job_uuid: str | None = None) -> str:
+    """``<scratch root>`` from a job's ``execSystemExecDir``, which on ls6 is
+    ``<scratch root>/tapis/<uuid>``; '' when the directory has another shape, the root
+    fails ``scratch_root_error``, or ``job_uuid`` is given and the directory is another
+    job's."""
+    text = exec_dir if isinstance(exec_dir, str) else ""
+    root, separator, uuid = text.rstrip("/").rpartition("/tapis/")
+    if not separator or not uuid or "/" in uuid:
+        return ""
+    if job_uuid is not None and uuid != job_uuid:
+        return ""
+    return root if scratch_root_error(root, username) is None else ""
+
+
+def _scratch_root_ttl() -> float:
+    return float(getattr(settings, "scratch_root_ttl_seconds", 86400))
+
+
+def cached_scratch_root(username: str, system: str) -> str | None:
+    """The root learned for (user, system) within ``scratch_root_ttl_seconds``, or None."""
+    entry = _SCRATCH_ROOTS.get((username, system))
+    if not entry:
+        return None
+    learned_at, root = entry
+    if time.monotonic() - learned_at >= _scratch_root_ttl():
+        _SCRATCH_ROOTS.pop((username, system), None)
+        return None
+    return root
+
+
+# Past this many learned roots, the expired ones are dropped.
+_SCRATCH_ROOTS_LIMIT = 4096
+
+
+def _remember_scratch_root(username: str, system: str, root: str) -> None:
+    now = time.monotonic()
+    if len(_SCRATCH_ROOTS) > _SCRATCH_ROOTS_LIMIT:
+        for key, (learned_at, _root) in list(_SCRATCH_ROOTS.items()):
+            if now - learned_at >= _scratch_root_ttl():
+                _SCRATCH_ROOTS.pop(key, None)
+    _SCRATCH_ROOTS[(username, system)] = (now, root)
 
 
 def resolve_scratch_root(token: str, username: str, system: str) -> str | None:
@@ -2071,10 +2139,10 @@ def resolve_scratch_root(token: str, username: str, system: str) -> str | None:
     search endpoint returns that field, and only when ``select`` asks for it;
     ``/v3/jobs/list`` is a fixed summary that names the system but not the
     directory, so it serves as the fallback and any row still missing the
-    directory is read in full. Cached per (user, system) for the life of the
-    process.
+    directory is read in full. A root that fails ``scratch_root_error`` is skipped,
+    never cached. Cached per (user, system) for ``scratch_root_ttl_seconds``.
     """
-    cached = _SCRATCH_ROOTS.get((username, system))
+    cached = cached_scratch_root(username, system)
     if cached:
         return cached
     import requests
@@ -2102,10 +2170,13 @@ def resolve_scratch_root(token: str, username: str, system: str) -> str | None:
         if not exec_dir and row.get("uuid") and detail_reads < _SCRATCH_DETAIL_READS:
             detail_reads += 1
             exec_dir = (get_job(token, str(row["uuid"])) or {}).get("execSystemExecDir")
-        root = _scratch_root_from_exec_dir(exec_dir)
+        root = scratch_root_from_exec_dir(exec_dir, username)
         if root:
-            _SCRATCH_ROOTS[(username, system)] = root
+            _remember_scratch_root(username, system, root)
             return root
+        if isinstance(exec_dir, str) and "/tapis/" in exec_dir:
+            log.warning("scratch root: skipped a job directory on %s for %s that is not a usable "
+                        "scratch path", system, username)
     return None
 
 
@@ -2128,6 +2199,11 @@ _LOGIN_REFUSED = re.compile(
     r"CRED_VALID_FAIL|MISSING_CREDENTIALS|no more authentication methods|\bauth fail\b"
     r"|permission denied \(publickey",
     re.IGNORECASE)
+
+
+def login_refused(message: str) -> bool:
+    """Whether a Tapis error message says the system refused the user's own login."""
+    return bool(_LOGIN_REFUSED.search(message or ""))
 
 
 def check_system_access(token: str, system: str) -> str:
@@ -2158,7 +2234,230 @@ def check_system_access(token: str, system: str) -> str:
         message = str((resp.json() or {}).get("message") or "")
     except ValueError:
         message = resp.text or ""
-    return "rejected" if _LOGIN_REFUSED.search(message) else "unknown"
+    return "rejected" if login_refused(message) else "unknown"
+
+
+@dataclass
+class ScratchSetup:
+    """What one workspace setup did (``set_up_scratch_root``).
+
+    ``outcome`` is ``ok`` (``root`` learned), ``rejected`` (the system refused the
+    user's login), ``unavailable`` (the setup app is missing, not shared with the user,
+    or not the app the adapter expects) or ``failed`` (anything else). ``job_uuid`` is
+    the setup job, once Tapis created one; ``cancelled`` whether its cancel was
+    accepted (None when there was no job). ``note`` says why, for the log only: it
+    never carries Tapis's own text.
+    """
+    outcome: str
+    root: str | None = None
+    job_uuid: str | None = None
+    cancelled: bool | None = None
+    note: str = ""
+
+
+# The one scheduler option the setup app may carry: the TACC apptainer profile.
+_SETUP_SCHEDULER_OPTIONS = frozenset({"--tapis-profile tacc-apptainer"})
+# Where the setup job's folders may be: its own working folder on the exec system, as
+# in deploy/tapis/apps/dynamo-scratch-setup.json (unset means Tapis's default, which is
+# the same for the working and input folders).
+_SETUP_JOB_DIRS = {
+    "execSystemExecDir": ("${JobWorkingDir}",),
+    "execSystemInputDir": ("${JobWorkingDir}",),
+    "execSystemOutputDir": ("${JobWorkingDir}/output",),
+    "archiveSystemDir": ("${JobWorkingDir}/output",),
+}
+_SETUP_MAX_MEMORY_MB = 100
+
+
+def _whole_number(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def scratch_setup_app_error(app: Any, system: str) -> str | None:
+    """Why ``app`` is not the setup app the adapter expects to submit on ``system``, or
+    None. The app runs as every user who sets up their workspace, so anything that
+    could make it run something else, somewhere else, for longer, or tell anyone about
+    the job is refused: the owner, image, runtime and its options, job type, system,
+    queue, every job folder and the archive, command prefix and MPI, limits and memory,
+    arguments, environment, file inputs, scheduler options and notification
+    subscriptions. Descriptive fields (description, notes, tags) are not checked."""
+    if not isinstance(app, dict):
+        return "no app record"
+    # Fail closed on a shape the check cannot read.
+    attributes = app.get("jobAttributes")
+    if not isinstance(attributes, dict):
+        return "the job attributes are not a record"
+    parameters = attributes.get("parameterSet") or {}
+    if not isinstance(parameters, dict):
+        return "the parameter set is not a record"
+    expected = {
+        "owner": settings.scratch_setup_app_owner,
+        "containerImage": settings.scratch_setup_image,
+        "runtime": "SINGULARITY",
+        "jobType": "BATCH",
+    }
+    for name, value in expected.items():
+        if app.get(name) != value:
+            return f"{name} is not {value}"
+    if app.get("runtimeOptions") != ["SINGULARITY_RUN"] or app.get("runtimeVersion"):
+        return "the runtime options are not SINGULARITY_RUN alone"
+    if app.get("enabled") is False:
+        return "the app is disabled"
+    if attributes.get("execSystemId") != system or attributes.get("dynamicExecSystem"):
+        return f"the app does not run on {system} alone"
+    if attributes.get("execSystemLogicalQueue") != settings.scratch_setup_queue:
+        return f"the queue is not {settings.scratch_setup_queue}"
+    for name, allowed in _SETUP_JOB_DIRS.items():
+        if attributes.get(name) not in (None, "", *allowed):
+            return f"{name} is not the job's own folder"
+    if attributes.get("archiveSystemId") not in (None, "", system):
+        return f"the archive is not on {system}"
+    if attributes.get("cmdPrefix") or attributes.get("isMpi") or attributes.get("mpiCmd"):
+        return "the app has a command prefix or MPI"
+    if _whole_number(attributes.get("nodeCount")) != 1 or _whole_number(attributes.get("coresPerNode")) != 1:
+        return "the app asks for more than one node or core"
+    minutes = _whole_number(attributes.get("maxMinutes"))
+    if minutes is None or not 0 < minutes <= 1:
+        return "the app may run longer than one minute"
+    memory = attributes.get("memoryMB")
+    if memory is not None and (_whole_number(memory) is None or memory > _SETUP_MAX_MEMORY_MB):
+        return f"the app asks for more than {_SETUP_MAX_MEMORY_MB} MB"
+    if attributes.get("subscriptions"):
+        return "the app has notification subscriptions"
+    for name in ("appArgs", "containerArgs", "envVariables"):
+        if parameters.get(name):
+            return f"the app has {name}"
+    archive_filter = parameters.get("archiveFilter")
+    if isinstance(archive_filter, dict) and (archive_filter.get("includes") or archive_filter.get("excludes")):
+        return "the app has an archive filter"
+    for name in ("fileInputs", "fileInputArrays"):
+        if attributes.get(name):
+            return f"the app has {name}"
+    options = parameters.get("schedulerOptions") or []
+    if not isinstance(options, list):
+        return "the scheduler options are not a list"
+    for option in options:
+        arg = option.get("arg") if isinstance(option, dict) else None
+        if str(arg or "").strip() not in _SETUP_SCHEDULER_OPTIONS:
+            return "the app has a scheduler option other than the TACC apptainer profile"
+    return None
+
+
+def _tapis_json(response) -> dict[str, Any]:
+    try:
+        payload = response.json()
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _cancel_setup_job(token: str, job_uuid: str, timeout: float) -> bool:
+    """Cancel the setup job once, best effort: True when Tapis accepted the cancel.
+    Never raises, never retries; a miss costs at most the app's one minute."""
+    import requests
+    try:
+        response = requests.post(
+            f"{settings.tapis_base_url.rstrip('/')}/v3/jobs/{urllib.parse.quote(job_uuid, safe='')}/cancel",
+            headers={"X-Tapis-Token": token, "Accept": "application/json"}, timeout=timeout)
+    except requests.RequestException:
+        log.warning("scratch setup: the cancel of job %s did not reach Tapis", job_uuid)
+        return False
+    if not response.ok:
+        log.warning("scratch setup: Tapis refused the cancel of job %s (HTTP %s)",
+                    job_uuid, response.status_code)
+        return False
+    return True
+
+
+# Job statuses after which no directory will appear.
+_JOB_ENDED = frozenset({"FINISHED", "CANCELLED", "FAILED"})
+
+
+def set_up_scratch_root(token: str, username: str, system: str) -> ScratchSetup:
+    """Learn the user's scratch root on ``system`` from a setup job, as the user.
+
+    Reads the setup app (``scratch_setup_app_id`` at ``scratch_setup_app_version``) and
+    checks it with ``scratch_setup_app_error``; submits it with a fixed body charged to
+    ``tapis_allocation``; reads ``execSystemExecDir`` from the submit response (Tapis
+    works it out before answering; the spike of 2026-12-08 found it there), or polls
+    the job for it; validates the root against ``username`` and the submitted job;
+    cancels the job; and caches the root. Everything runs within
+    ``scratch_setup_deadline_seconds``. Every job submitted is cancelled before this
+    returns, whatever the outcome. Never raises for a Tapis answer.
+    """
+    import requests
+    deadline = time.monotonic() + settings.scratch_setup_deadline_seconds
+    base = settings.tapis_base_url.rstrip("/")
+    headers = {"X-Tapis-Token": token, "Accept": "application/json"}
+    app_id, version = settings.scratch_setup_app_id, settings.scratch_setup_app_version
+
+    def time_left(floor: float = 1.0) -> float:
+        return max(floor, deadline - time.monotonic())
+
+    try:
+        response = requests.get(
+            f"{base}/v3/apps/{urllib.parse.quote(app_id, safe='')}/{urllib.parse.quote(version, safe='')}",
+            headers=headers, timeout=min(settings.request_timeout_seconds, time_left()))
+    except requests.RequestException:
+        return ScratchSetup("failed", note="the setup app could not be read")
+    if response.status_code in (403, 404):
+        return ScratchSetup("unavailable", note=f"the setup app answered HTTP {response.status_code}")
+    if not response.ok:
+        return ScratchSetup("failed", note=f"the setup app answered HTTP {response.status_code}")
+    problem = scratch_setup_app_error(_tapis_json(response).get("result"), system)
+    if problem:
+        return ScratchSetup("unavailable", note=problem)
+
+    body = {
+        "name": app_id,
+        "appId": app_id,
+        "appVersion": version,
+        "description": "DYNAMO workspace setup: finds your scratch folder, then is cancelled",
+        "parameterSet": {"schedulerOptions": [
+            {"name": "TACC Allocation", "arg": f"-A {settings.tapis_allocation}"}]},
+    }
+    try:
+        response = requests.post(f"{base}/v3/jobs/submit", json=body, headers=headers,
+                                 timeout=time_left(floor=5.0))
+    except requests.RequestException:
+        # Tapis may have created the job all the same; with no uuid it cannot be
+        # cancelled, and it ends on its own within the app's one minute.
+        return ScratchSetup("failed", note="the submit did not answer")
+    payload = _tapis_json(response)
+    if not response.ok:
+        refused = login_refused(str(payload.get("message") or response.text or ""))
+        return ScratchSetup("rejected" if refused else "failed",
+                            note=f"the submit answered HTTP {response.status_code}")
+    job = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    job_uuid = str(job.get("uuid") or "")
+    if not job_uuid:
+        return ScratchSetup("failed", note="the submit answered with no job")
+
+    exec_dir, outcome, note = job.get("execSystemExecDir"), "failed", ""
+    while not exec_dir and time.monotonic() < deadline:
+        time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
+        try:
+            response = requests.get(f"{base}/v3/jobs/{urllib.parse.quote(job_uuid, safe='')}",
+                                    headers=headers, timeout=time_left())
+        except requests.RequestException:
+            continue
+        job = _tapis_json(response).get("result") if response.ok else None
+        if not isinstance(job, dict):
+            continue
+        exec_dir = job.get("execSystemExecDir")
+        if not exec_dir and job.get("status") in _JOB_ENDED:
+            if login_refused(str(job.get("lastMessage") or "")):
+                outcome = "rejected"
+            note = f"the job ended {job.get('status')} with no directory"
+            break
+    root = scratch_root_from_exec_dir(exec_dir, username, job_uuid) if exec_dir else ""
+    cancelled = _cancel_setup_job(token, job_uuid, timeout=min(settings.request_timeout_seconds, 10.0))
+    if not root:
+        return ScratchSetup(outcome, job_uuid=job_uuid, cancelled=cancelled,
+                            note=note or ("the job directory is not a usable scratch path" if exec_dir
+                                          else "no job directory by the deadline"))
+    _remember_scratch_root(username, system, root)
+    return ScratchSetup("ok", root=root, job_uuid=job_uuid, cancelled=cancelled)
 
 
 def get_job(token: str, job_uuid: str) -> dict[str, Any] | None:

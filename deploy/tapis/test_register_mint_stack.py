@@ -105,6 +105,12 @@ class StorageTests(unittest.TestCase):
             "https://mintdevui.pods.portals.tapis.io",
         )
         self.assertNotIn("SVO_ADAPTER_REQUIRE_FRONT_DOOR", svo["environment_variables"])
+        self.assertNotIn("SVO_ADAPTER_SCRATCH_SETUP_ENABLED", svo["environment_variables"])
+
+    def test_svo_turns_on_workspace_setup_only_when_told(self):
+        with patch.dict(os.environ, {"SVO_ADAPTER_SCRATCH_SETUP_ENABLED": "true"}, clear=True):
+            svo = deploy.build_specs("mintproject", "develop", "https://portals.tapis.io")["svo"]
+        self.assertEqual(svo["environment_variables"]["SVO_ADAPTER_SCRATCH_SETUP_ENABLED"], "true")
 
     def test_svo_uses_configured_geo_actor_id(self):
         with patch.dict(

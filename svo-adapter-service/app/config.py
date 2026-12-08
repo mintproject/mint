@@ -185,6 +185,26 @@ class Settings(BaseSettings):
     # by GET /run-prerequisites when the system refuses their login.
     support_contact: str = "dso@tacc.utexas.edu"
 
+    # Workspace setup (#524 part 2): POST /run-prerequisites/scratch-folder submits the
+    # app below as the user on tapis_exec_system, reads their scratch folder off the job
+    # and cancels it. Off until a deployment turns it on (a dev deploy is image-only, so
+    # the switch is set on the pod by hand). The app's owner, image and queue are checked
+    # against these before every submit; see deploy/tapis/apps/dynamo-scratch-setup.json.
+    scratch_setup_enabled: bool = False
+    scratch_setup_app_id: str = "dynamo-scratch-setup"
+    scratch_setup_app_version: str = "0.1.0"
+    scratch_setup_app_owner: str = "tasclient_dsso"
+    scratch_setup_image: str = (
+        "docker://busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662")
+    scratch_setup_queue: str = "development"
+    # One budget for the submit and reading the folder off the job, below the request
+    # timeouts in front of the adapter.
+    scratch_setup_deadline_seconds: float = 20.0
+    # How long a user waits to try again after a setup that failed or was refused.
+    scratch_setup_cooldown_seconds: int = 600
+    # How long a learned scratch folder is trusted before the job search runs again.
+    scratch_root_ttl_seconds: int = 86400
+
     request_timeout_seconds: float = 30.0
 
     # Background polling: how often (seconds) to check Tapis run status for
