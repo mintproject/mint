@@ -138,14 +138,19 @@ async def plan_listing(store, steps: list[dict[str, Any]],
 
 
 async def resolve(store, steps: list[dict[str, Any]], registry: Iterable[dict[str, Any]],
-                  submitter: str, recorded: dict[str, Any]) -> dict[str, dict[str, Any]]:
+                  submitter: str, recorded: dict[str, Any], *,
+                  rebind: bool = False) -> dict[str, dict[str, Any]]:
     """Bind the piece owners' credentials to the steps of a run, or refuse.
 
     For each: the piece is approved as it is now and the submitter may run it; its
     source names one repository; the owner's row for that repository exists, covers the
     fields, has not expired and is the version the plan recorded. Returns the bindings
     by ``<spec id>:<name>``; ids, versions and hashes, never a value. A refusal names no
-    value and no field."""
+    value and no field.
+
+    ``rebind`` is for resuming a paused flow: the owner may have replaced the credential
+    while it was paused, and the resumed segment then takes the current version. The
+    credential's owner and the piece's approval must still be what the plan recorded."""
     by_id = {str(spec.get("id")): spec for spec in registry}
     out: dict[str, dict[str, Any]] = {}
     for key, need in step_secrets.owner_needs(steps).items():
@@ -171,7 +176,9 @@ async def resolve(store, steps: list[dict[str, Any]], registry: Iterable[dict[st
         bound = binding_of(row, spec)
         was = recorded.get(key) or {}
         # No record at all means the credential was stored after the plan: plan again.
-        if any(was.get(field) != bound[field] for field in ("scope", "id", "version", "owner", "approval_sha256")):
+        compared = ("scope", "owner", "approval_sha256") if rebind else (
+            "scope", "id", "version", "owner", "approval_sha256")
+        if any(was.get(field) != bound[field] for field in compared):
             raise _refuse(409, "PIECE_OWNER_CREDENTIAL_CHANGED",
                           "the credential or the piece changed after the flow was planned; plan again",
                           step=need["steps"][0])

@@ -5850,7 +5850,7 @@ async def _check_run_conflict(
 
 async def _resolve_flow_secrets(
     h: Any, plan_json: dict[str, Any], registry: list[dict[str, Any]], submitter: str | None,
-    *, has_model_task: bool, dry_run: bool,
+    *, has_model_task: bool, dry_run: bool, rebind_owner: bool = False,
 ) -> list[dict[str, Any]]:
     """Bind the submitter's own secrets to the steps of a flow run, before any run row
     or credential exists so that a refusal queues nothing. Returns the step entries
@@ -5877,7 +5877,8 @@ async def _resolve_flow_secrets(
 
     store = secrets_store.FernetSecretStore(get_client(None))
     recorded = plan_json.get("secret_bindings") or {}
-    owner_bound = await piece_secrets.resolve(store, steps, registry, submitter, recorded)
+    owner_bound = await piece_secrets.resolve(
+        store, steps, registry, submitter, recorded, rebind=rebind_owner)
     rows: dict[str, dict[str, Any]] = {}
     missing: list[dict[str, Any]] = []
     for name, need in step_secrets.needs(steps).items():
@@ -5917,15 +5918,18 @@ async def _resolve_flow_secrets(
 
 async def _bind_flow_secrets_and_check_conflict(
     h: Any, token: str | None, plan_json: dict[str, Any], *, has_model_task: bool, dry_run: bool,
+    resume: bool = False,
 ) -> list[dict[str, Any]]:
     """Bind the submitter's secrets to the steps of ``plan_json`` and refuse a run
     that conflicts with another of theirs. Shared by a submit and a resume, so a
-    resumed segment keeps every check a first segment has. Returns the bound steps."""
+    resumed segment keeps every check a first segment has. A resume takes the current
+    version of a piece owner's credential, which the owner may have replaced while the
+    flow was paused. Returns the bound steps."""
     flow_bound: list[dict[str, Any]] = []
     if step_secrets.secret_steps(plan_json):
         flow_bound = await _resolve_flow_secrets(
             h, plan_json, await _registry(h, plannable=False), await _caller_or_none(token),
-            has_model_task=has_model_task, dry_run=dry_run)
+            has_model_task=has_model_task, dry_run=dry_run, rebind_owner=resume)
 
     if not dry_run:
         submitter_now = await _caller_or_none(token)
@@ -8127,7 +8131,7 @@ async def resume_run(run_id: str, body: ResumeRunIn, request: Request, authoriza
     if problems:
         raise HTTPException(403, detail={"code": "STORED_SOURCE_REFUSED", "problems": problems})
     flow_bound = await _bind_flow_secrets_and_check_conflict(
-        h, token, later, has_model_task=False, dry_run=False)
+        h, token, later, has_model_task=False, dry_run=False, resume=True)
     await _check_app_step_renewal(h, tapis.flow_app_steps(later), token, digest=True)
 
     service_args = dict((run.get("segment_json") or {}).get("args") or {})

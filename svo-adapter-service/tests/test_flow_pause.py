@@ -38,6 +38,10 @@ KEY = "step-secret-test-key-0123456789-abcdef"
 CODE = "def run(inputs):\n    return 'ok'\n"
 SECRET_A = [{"name": "model_server", "label": "Model server", "env": {"MODEL_API_KEY": "api_key"}}]
 SECRET_B = [{"name": "scorer", "label": "Scorer", "env": {"SCORE_KEY": "api_key"}}]
+OWNER_CODE = CODE + 'ARCHIVE = "https://api.github.com/repos/acme/private-lib/tarball/0123abc"\n'
+OWNER_SECRET = [{"name": "github_read", "label": "GitHub read token", "env": {"SSM_GITHUB_TOKEN": "token"},
+                 "source": "owner"}]
+OWNER_TOKEN = "github_pat_SENTINELtoken0123456789abcdef"
 SENDS = [{"service": "A service", "what": "Passages of your documents"}]
 
 
@@ -59,11 +63,13 @@ def configured(monkeypatch):
 # --- the flow: ingest, draft (pause, edit the lexicon), score, report -----------------
 
 def register(name, inputs, outputs, *, secrets=None):
+    owned = any(item.get("source") == "owner" for item in secrets or [])
     body = {"name": name, "method": "tapis_function", "transform_type": "etl_process",
             "contracts": [*({"role": "input", "standard_variable_uri": V + i} for i in inputs),
                           *({"role": "output", "standard_variable_uri": V + o} for o in outputs)],
             "env_from_args": {"TAPIS_TOKEN": "tapis_token"},
-            "metadata": {"source": {"language": "python", "code": CODE, "entrypoint": "run"}}}
+            "metadata": {"source": {"language": "python", "code": OWNER_CODE if owned else CODE,
+                                    "entrypoint": "run"}}}
     if secrets:
         body["secrets"], body["sends_data_to"] = secrets, SENDS
     response = client.post("/transform-specs", json=body)
@@ -1116,3 +1122,42 @@ def test_a_resume_refused_the_run_group_is_a_403_with_the_clear_message(
     _check_refusal(response, lambda d: d["run_id"], code, reason, caplog)
     # The failed row is the resume's own child run, not the paused run.
     assert response.json()["detail"]["run_id"] != run_id
+
+
+# ================================ a piece owner's credential across the segments ================
+
+def put_owner_credential(monkeypatch, token=OWNER_TOKEN):
+    monkeypatch.setattr("app.piece_authoring.probe_repository", lambda repository, value: {"expires_at": None})
+    response = client.put("/piece-secrets/acme/private-lib/github_read", headers=BOB, json={
+        "fields": {"token": token}, "read_only_confirmed": True, "acknowledged": True})
+    assert response.status_code == 200, response.text
+
+
+def test_a_resume_takes_the_credential_version_the_owner_replaced_while_paused(monkeypatch, tapis_stub):
+    put_owner_credential(monkeypatch)
+    _, run_id, _ = paused(monkeypatch, tapis_stub, score_secrets=OWNER_SECRET)
+    put_owner_credential(monkeypatch, OWNER_TOKEN.replace("SENTINEL", "ROTATED00"))
+    resumed = resume(run_id)
+    assert resumed.status_code == 200, resumed.text
+    bound = STORE.run[resumed.json()["run_id"]]["bound_secrets"]["steps"][0]["secrets"][0]
+    assert bound["version"] == 2 and bound["scope"] == "piece_owner" and bound["owner"] == "bob"
+
+
+def test_a_resume_still_fails_when_the_owner_deleted_the_credential(monkeypatch, tapis_stub):
+    put_owner_credential(monkeypatch)
+    _, run_id, _ = paused(monkeypatch, tapis_stub, score_secrets=OWNER_SECRET)
+    assert client.delete("/piece-secrets/acme/private-lib/github_read", headers=BOB).status_code == 200
+    refused = resume(run_id)
+    assert refused.status_code == 422 and code_of(refused) == "PIECE_OWNER_CREDENTIAL_MISSING"
+    assert len(tapis_stub["submits"]) == 1
+
+
+def test_a_resume_still_fails_when_the_piece_was_approved_again_as_changed(monkeypatch, tapis_stub):
+    put_owner_credential(monkeypatch)
+    _, run_id, _ = paused(monkeypatch, tapis_stub, score_secrets=OWNER_SECRET)
+    score = next(r for r in STORE.transform_spec.values() if r["name"] == "score")
+    score["parameters_schema_json"]["tapis"]["secrets"] = [{**OWNER_SECRET[0], "label": "A different label"}]
+    score["approved_source_sha256"] = approval_sha256(score)
+    refused = resume(run_id)
+    assert refused.status_code in (409, 422) and len(tapis_stub["submits"]) == 1
+    assert code_of(refused) in ("STEP_SECRET_DECLARATION_CHANGED", "PIECE_OWNER_CREDENTIAL_CHANGED")
