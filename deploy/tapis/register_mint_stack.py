@@ -174,13 +174,17 @@ def _redacted(value: str) -> str:
     return "***"
 
 
+def _is_secret_env_name(key: str) -> bool:
+    upper = key.upper()
+    return upper in SECRET_KEYS or any(part in upper for part in ("SECRET", "PASSWORD", "TOKEN", "KEY"))
+
+
 def redact_spec(spec: dict[str, Any]) -> dict[str, Any]:
     clone = json.loads(json.dumps(spec))
     env = clone.get("environment_variables")
     if isinstance(env, dict):
         for key in list(env):
-            upper = key.upper()
-            if upper in SECRET_KEYS or any(part in upper for part in ("SECRET", "PASSWORD", "TOKEN", "KEY")):
+            if _is_secret_env_name(key):
                 env[key] = _redacted(str(env[key]))
     return clone
 
@@ -1279,6 +1283,64 @@ def sync_ensemble_config(t: Any, spec: dict[str, Any], *, restart: bool = True) 
     return 0
 
 
+def sync_semantic_search_runtime(t: Any, spec: dict[str, Any], *, restart: bool = True) -> int:
+    """Apply the semantic-search spec's plain settings to the live pod.
+
+    The develop deploy updates images only, so a setting added to the spec reaches the pod
+    through this sync. Secret-named keys (DATABASE_URL carries the PostgreSQL password) and
+    empty values are never sent: the deploy job cannot rebuild them, and sending them would
+    clear the live value. The rest of the live environment is kept, nothing is sent when the
+    pod already matches, and values are never printed.
+    """
+    pid = spec["pod_id"]
+    spec_env = spec.get("environment_variables", {}) or {}
+    managed = {
+        key: value
+        for key, value in spec_env.items()
+        if value not in ("", None) and not _is_secret_env_name(key)
+    }
+    if not managed:
+        raise RuntimeError(f"[{pid}] the spec declares no managed environment; refusing to sync")
+
+    existing = _get_or_missing(t.pods.get_pod, pod_id=pid)
+    if existing is None:
+        raise RuntimeError(f"[{pid}] was not found; runtime sync will not create it")
+    current_image = _field(existing, "image")
+    if not current_image:
+        raise RuntimeError(f"[{pid}] reports no image; refusing to rewrite the runtime configuration")
+    environment = _plain_data(_field(existing, "environment_variables", {}))
+    if not isinstance(environment, dict):
+        raise RuntimeError(f"[{pid}] returned invalid environment data; refusing to rewrite the runtime configuration")
+    changed = sorted(key for key, value in managed.items() if environment.get(key) != value)
+    if not changed:
+        print(f"  [{pid}] semantic search runtime configuration is current")
+        return 0
+    previous_start = _field(_field(existing, "status_container", {}), "start_time")
+    if restart and not previous_start:
+        raise RuntimeError(f"[{pid}] reports no container start time; refusing to restart")
+
+    environment.update(managed)
+    print(f"  [{pid}] applying semantic search runtime configuration ({', '.join(changed)})")
+    t.pods.update_pod(
+        pod_id=pid,
+        image=current_image,
+        environment_variables=environment,
+    )
+
+    applied = _get_or_missing(t.pods.get_pod, pod_id=pid)
+    applied_environment = _plain_data(_field(applied or {}, "environment_variables", {}))
+    for key, value in managed.items():
+        if _field(applied_environment, key, "") != value:
+            raise RuntimeError(f"[{pid}] semantic search runtime configuration did not converge for {key}")
+    if not restart:
+        return 0
+
+    t.pods.restart_pod(pod_id=pid)
+    print(f"  [{pid}] restart requested")
+    wait_for_pod_restart(t, pid, current_image, previous_start)
+    return 0
+
+
 def update_pod_images(t: Any, selected: list[str], expected_images: dict[str, str]) -> None:
     """Update only the image field for selected application pods."""
     invalid = [key for key in selected if key not in RESTART_ONLY_PODS]
@@ -1397,6 +1459,11 @@ def main(argv: list[str] | None = None) -> int:
         help="push the managed Ensemble configuration and restart the pod with its current image",
     )
     parser.add_argument(
+        "--sync-semantic-search-runtime",
+        action="store_true",
+        help="push the semantic-search spec settings (not secrets) and restart the pod with its current image",
+    )
+    parser.add_argument(
         "--defer-ui-restart",
         action="store_true",
         help="apply the UI auth allowlist without restarting; a later batch handles it",
@@ -1410,6 +1477,11 @@ def main(argv: list[str] | None = None) -> int:
         "--defer-ensemble-restart",
         action="store_true",
         help="apply the Ensemble configuration without restarting; a later batch handles it",
+    )
+    parser.add_argument(
+        "--defer-semantic-search-restart",
+        action="store_true",
+        help="apply the semantic-search environment without restarting; a later batch handles it",
     )
     parser.add_argument("--no-start", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -1425,6 +1497,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.dry_run
         or args.sync_svo_runtime
         or args.sync_ensemble_config
+        or args.sync_semantic_search_runtime
     ):
         parser.error("--restart-existing-pods cannot be combined with image or lifecycle options")
     if args.update_images_only and (
@@ -1440,6 +1513,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.dry_run
         or args.sync_svo_runtime
         or args.sync_ensemble_config
+        or args.sync_semantic_search_runtime
     ):
         parser.error("--update-images-only cannot be combined with lifecycle or dry-run options")
     if args.require_all_owner_grants and not args.set_owners_only:
@@ -1458,6 +1532,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.dry_run
         or args.sync_svo_runtime
         or args.sync_ensemble_config
+        or args.sync_semantic_search_runtime
     ):
         parser.error("--migrate-hasura cannot be combined with pod lifecycle options")
     if args.set_owners_only and (
@@ -1471,6 +1546,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.dry_run
         or args.sync_svo_runtime
         or args.sync_ensemble_config
+        or args.sync_semantic_search_runtime
     ):
         parser.error("--set-owners-only cannot be combined with lifecycle or dry-run options")
     if args.sync_ui_auth and (
@@ -1485,6 +1561,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.dry_run
         or args.sync_svo_runtime
         or args.sync_ensemble_config
+        or args.sync_semantic_search_runtime
     ):
         parser.error("--sync-ui-auth cannot be combined with lifecycle or dry-run options")
     if args.defer_ui_restart and not args.sync_ui_auth:
@@ -1493,7 +1570,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--defer-svo-restart requires --sync-svo-runtime")
     if args.defer_ensemble_restart and not args.sync_ensemble_config:
         parser.error("--defer-ensemble-restart requires --sync-ensemble-config")
-    if sum(bool(flag) for flag in (args.sync_ui_auth, args.sync_svo_runtime, args.sync_ensemble_config)) > 1:
+    if args.defer_semantic_search_restart and not args.sync_semantic_search_runtime:
+        parser.error("--defer-semantic-search-restart requires --sync-semantic-search-runtime")
+    if sum(bool(flag) for flag in (
+        args.sync_ui_auth, args.sync_svo_runtime, args.sync_ensemble_config, args.sync_semantic_search_runtime
+    )) > 1:
         parser.error("runtime sync modes cannot be combined")
     if args.sync_svo_runtime and args.pods not in {"all", "svo"} and "svo" not in args.pods.split(","):
         parser.error("--sync-svo-runtime requires --pods svo")
@@ -1520,6 +1601,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--sync-svo-runtime requires --pods svo")
     if args.sync_ensemble_config and selected != ["ensemble"]:
         parser.error("--sync-ensemble-config requires --pods ensemble")
+    if args.sync_semantic_search_runtime and selected != ["semantic_search"]:
+        parser.error("--sync-semantic-search-runtime requires --pods semantic_search")
     if args.migrate_hasura and selected != ["graphql"]:
         parser.error("--migrate-hasura requires --pods graphql")
     if args.migrate_postgres_image and "postgres" not in selected:
@@ -1553,6 +1636,7 @@ def main(argv: list[str] | None = None) -> int:
         and not args.sync_ui_auth
         and not args.sync_svo_runtime
         and not args.sync_ensemble_config
+        and not args.sync_semantic_search_runtime
         and not args.migrate_hasura
     ):
         validate_live_requirements(selected)
@@ -1608,6 +1692,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.sync_ensemble_config:
         return sync_ensemble_config(t, specs["ensemble"], restart=not args.defer_ensemble_restart)
+
+    if args.sync_semantic_search_runtime:
+        return sync_semantic_search_runtime(
+            t, specs["semantic_search"], restart=not args.defer_semantic_search_restart
+        )
 
     previous_start = None
     postgres_restarted = False

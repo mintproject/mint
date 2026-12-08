@@ -7,3 +7,6 @@ helm-extra-args: --timeout 600s
 # charts/mint), so a pull request that changes the chart does not bump it.
 check-version-increment: false
 #helm-extra-set-args: --set=arm_support=true --set components.data_catalog.enabled=false
+# release-please sets the chart version in its release pull request (release-please-config.json,
+# charts/mint as release-type helm), so a chart change does not bump Chart.yaml itself.
+check-version-increment: false

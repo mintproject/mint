@@ -674,6 +674,27 @@ After the security and QA reviews, 2026-12-07:
   `charts/mint/templates/semantic-search.yaml` goes in with the semantic-search image tag bump.
 - **This document is left out of PR #519.** It goes in a docs-only PR once the deploy is live.
 
+### After the deploy, 2026-12-08
+
+- **Gate G2, run after the deploy** (read-only, admin secret from the `mintdevgraphql` pod, with a
+  token the user approved). The migration gave owners to 7 problem statements, 20 tasks and 39
+  threads (users `wmobley`, `mosorio`, `sawp33`, `glm2649`). Each came from exactly one `CREATE`
+  row; none looked forged. No standing row has an owner, and no `task-` id sits under another
+  statement. Left without an owner: the standing statement `ps-0a184e3c0db3c860` and its 4
+  tasks (correct), and the Rio Grande Valley oral-histories problem (statement
+  `8K3c6FXXxhXJZxV7c6tX`, task `qrNNXbsZhaSiX0NP6Y5f`, thread `nZU7zKm9ODvnwFXXMNb5`), which the
+  ensemble manager's REST create had recorded as `system`. `*` write grants downgraded to View:
+  1 problem statement, 5 tasks, 6 threads.
+- **The user assigned the Rio Grande Valley problem to `sawp33`**, and the three rows were updated
+  on dev. No problem statement apart from the standing one is left without an owner.
+- **The semantic-search setting reached dev by hand, then by the deploy.** `HASURA_GRAPHQL_URL`
+  was added to the `mintdevsemanticsearch` pod by hand on 2026-12-08. Checked with a token for
+  another account: 200 for the two statements shared with everyone, 404 for a private one, an
+  unshared one and a missing id. A follow-up change syncs the semantic-search pod's plain settings
+  on every deploy that restarts it (`--sync-semantic-search-runtime`), and puts the setting in the
+  chart with the semantic-search image tag. Chart-testing no longer requires a version bump,
+  because release-please sets the chart version.
+
 ## User feedback / decisions
 
 - 2026-12-07: "we need to fix those holes, and setup a share button for problems in the ui."
@@ -695,3 +716,6 @@ After the security and QA reviews, 2026-12-07:
   signed in?" → **No.**
 - 2026-12-07: spec approved ("approved go ahead").
 - 2026-12-07: "deploy" (answer to the request for gate G2 and the PR).
+- 2026-12-08: "merge 520 and continue"; "yes mint a tapis token from the monorepo/.env" (G2 and the
+  semantic-search pod setting); Rio Grande Valley owner → "sawp33"; chart follow-up → "do this";
+  semantic-search settings sync → "can you do this?".

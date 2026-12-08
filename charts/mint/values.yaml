@@ -373,9 +373,10 @@ components:
       repository: ghcr.io/mintproject/semantic-search
       # -- Docker image tag for the semantic search service. This image has no
       # 40-character SHA tag, so `global.imageTag` cannot name it. CI builds this
-      # image only when `semantic-search-service` changes. `sha-5009a52` is the
-      # newest develop build, and its source matches `global.imageTag`.
-      tag: sha-5009a52
+      # image only when `semantic-search-service` changes. `sha-5c471e5` is the
+      # newest develop build (mintproject/mint#519). Its saved-statement
+      # recommendations check access through Hasura (`HASURA_GRAPHQL_URL`).
+      tag: sha-5c471e5
       # -- Image pull policy for the semantic search service
       pullPolicy: Always
     # -- Resource specifications for the semantic search service
