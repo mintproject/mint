@@ -954,8 +954,18 @@ export type UnifiedExecutionService = ReturnType<typeof createUnifiedExecutionSe
 
 export function createUnifiedExecutionService(
     legacyServices: {
-        local: { submitExecution(body: LegacySubmitRequest): Promise<GenericResponse> };
-        wings: { submitExecution(body: LegacySubmitRequest): Promise<GenericResponse> };
+        local: {
+            submitExecution(
+                body: LegacySubmitRequest,
+                authorization?: string
+            ): Promise<GenericResponse>;
+        };
+        wings: {
+            submitExecution(
+                body: LegacySubmitRequest,
+                authorization?: string
+            ): Promise<GenericResponse>;
+        };
         tapis: {
             submitExecution(
                 body: LegacySubmitRequest,
@@ -1129,9 +1139,9 @@ export function createUnifiedExecutionService(
             }
         }
         if (plan.execution_engine === "wings") {
-            return legacyServices.wings.submitExecution(request);
+            return legacyServices.wings.submitExecution(request, authorization);
         }
-        return legacyServices.local.submitExecution(request);
+        return legacyServices.local.submitExecution(request, authorization);
     };
 
     const reconcilePostModel = async (

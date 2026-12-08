@@ -26,7 +26,10 @@ import {
     setThreadModels,
     setThreadParameters
 } from "@/classes/graphql/graphql_functions";
-import { getCreateEvent, uuidv4 } from "@/classes/graphql/graphql_adapter";
+import { uuidv4 } from "@/classes/graphql/graphql_adapter";
+import { getThread as getThreadAsCaller } from "@/classes/graphql/graphql_functions_v2";
+import { getTokenFromAuthorizationHeader } from "@/utils/authUtils";
+import { callerOf } from "./problemStatementsService";
 import { fetchMintConfig } from "@/classes/mint/mint-functions";
 import { KeycloakAdapter } from "@/config/keycloak-adapter";
 import { GraphQL } from "@/config/graphql";
@@ -67,18 +70,35 @@ export interface CreateThreadRequest {
 }
 
 export interface ThreadsService {
-    getThread(thread_id: string): Promise<Thread>;
-    createThread(desc: CreateThreadRequest): Promise<GenericResponse>;
+    getThread(thread_id: string, authorizationHeader?: string): Promise<Thread | undefined>;
+    createThread(desc: CreateThreadRequest, authorizationHeader?: string): Promise<GenericResponse>;
 }
 
 const threadsService: ThreadsService = {
-    async getThread(thread_id: string) {
+    async getThread(thread_id: string, authorizationHeader?: string) {
+        // Only to a caller who may read the thread: the service credentials below
+        // see every thread, so visibility is checked with the caller's token first.
+        const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
+        await callerOf(access_token);
+        if (!(await getThreadAsCaller(thread_id, access_token))) return undefined;
         const mint_prefs = await fetchMintConfig();
         KeycloakAdapter.signIn(mint_prefs.graphql.username, mint_prefs.graphql.password);
         return await getThreadV2(thread_id);
     },
 
-    async createThread(desc: CreateThreadRequest) {
+    async createThread(desc: CreateThreadRequest, authorizationHeader?: string) {
+        // The problem statement, task and thread are created as the caller: the
+        // database makes the caller their owner, and refuses a task or thread under
+        // an existing item the caller may not write. The model, data and parameter
+        // writes that follow use the service credentials, on the caller's new thread.
+        const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
+        const caller = await callerOf(access_token);
+        const createEvent = (notes: string) => ({
+            event: "CREATE" as const,
+            timestamp: new Date(),
+            userid: caller,
+            notes
+        });
         const mint_prefs = await fetchMintConfig();
         KeycloakAdapter.signIn(mint_prefs.graphql.username, mint_prefs.graphql.password);
 
@@ -86,7 +106,8 @@ const threadsService: ThreadsService = {
         const prob_desc = desc.problem_statement;
         let prob: ProblemStatement = null;
         if (prob_desc.id) {
-            prob = await getProblemStatement(prob_desc.id);
+            prob = await getProblemStatement(prob_desc.id, access_token);
+            if (!prob) return createResponse("error", "Problem statement not found");
         } else {
             prob = {
                 name: prob_desc.name,
@@ -96,10 +117,10 @@ const threadsService: ThreadsService = {
                     end_date: new Date(prob_desc.time_period.to)
                 },
                 tasks: [],
-                events: [getCreateEvent("Problem Statement from API") as ProblemStatementEvent],
-                permissions: [{ read: true, write: true, execute: true, owner: false, userid: "*" }]
+                events: [createEvent("Problem Statement from API") as ProblemStatementEvent],
+                permissions: []
             };
-            prob.id = await addProblemStatement(prob);
+            prob.id = await addProblemStatement(prob, access_token);
         }
 
         // Create Task if needed
@@ -107,7 +128,10 @@ const threadsService: ThreadsService = {
         let task: Task = null;
         const time_period = task_desc.time_period ? task_desc.time_period : prob_desc.time_period;
         if (task_desc.id) {
-            task = await getTask(task_desc.id);
+            task = await getTask(task_desc.id, access_token);
+            if (!task || task.problem_statement_id !== prob.id) {
+                return createResponse("error", "Task not found in the problem statement");
+            }
         } else {
             task = {
                 name: task_desc.name,
@@ -119,10 +143,10 @@ const threadsService: ThreadsService = {
                     start_date: new Date(time_period.from),
                     end_date: new Date(time_period.to)
                 },
-                events: [getCreateEvent("Task from API") as TaskEvent],
-                permissions: [{ read: true, write: true, execute: true, owner: false, userid: "*" }]
+                events: [createEvent("Task from API") as TaskEvent],
+                permissions: []
             };
-            task.id = await addTask(prob, task);
+            task.id = await addTask(prob, task, access_token);
         }
 
         // Create Thread
@@ -139,12 +163,12 @@ const threadsService: ThreadsService = {
             model_ensembles: {},
             models: {},
             execution_summary: {},
-            events: [getCreateEvent(thread_notes)],
-            permissions: [{ read: true, write: true, execute: true, owner: false, userid: "*" }]
+            events: [createEvent(thread_notes)],
+            permissions: []
         } as Thread;
 
         // Store Thread (no data or models yet)
-        thread.id = await addThread(task, thread);
+        thread.id = await addThread(task, thread, access_token);
 
         // Fetch region details
         const region: Region = await getRegionDetails(task.regionid);

@@ -1,7 +1,13 @@
 import { getExecution } from "@/classes/graphql/graphql_functions";
 import { getConfiguration } from "@/classes/mint/mint-functions";
 import { TapisExecutionService } from "@/classes/tapis/adapters/TapisExecutionService";
-import { BadRequestError, HttpError, NotFoundError } from "@/classes/common/errors";
+import {
+    BadRequestError,
+    HttpError,
+    NotFoundError,
+    UnauthorizedError
+} from "@/classes/common/errors";
+import { assertExecutionReadable } from "./logsService";
 import type { Readable } from "stream";
 import { createHasuraUnifiedExecutionStore } from "./unifiedExecutionStore";
 import type { FlowPause } from "./flowExecution";
@@ -312,10 +318,16 @@ const executionFilesService: ExecutionFilesService = {
 
 const loadExecution = async (executionId: string, authorizationHeader: string) => {
     const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
+    if (!access_token) {
+        throw new UnauthorizedError("Invalid authorization header");
+    }
     const execution = await getExecution(executionId);
     if (!execution) {
         throw new NotFoundError("Execution not found");
     }
+    // The execution is read with the service's credentials: its results go only to a
+    // caller who can read one of its threads, the same rule as its logs.
+    await assertExecutionReadable(executionId, authorizationHeader);
 
     const prefs = getConfiguration();
     if (prefs.execution_engine !== "tapis") {

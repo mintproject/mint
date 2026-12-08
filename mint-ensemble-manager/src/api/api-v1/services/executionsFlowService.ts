@@ -5,7 +5,7 @@
  */
 import { GraphQL } from "@/config/graphql";
 import { KeycloakAdapter } from "@/config/keycloak-adapter";
-import { ForbiddenError, NotFoundError } from "@/classes/common/errors";
+import { NotFoundError } from "@/classes/common/errors";
 import { ExecutionCreation } from "@/classes/common/ExecutionCreation";
 import { getMd5Hash, threadFromGQL, uuidv4 } from "@/classes/graphql/graphql_adapter";
 import {
@@ -22,8 +22,8 @@ import {
 import { getThread } from "@/classes/graphql/graphql_functions_v2";
 import getConfigurationFlowGQL from "@/classes/graphql/queries/model/get-configuration-flow.graphql";
 import { Execution, ExecutionSummary, Thread } from "@/classes/mint/mint-types";
-import { getTokenFromAuthorizationHeader, usernameFromToken } from "@/utils/authUtils";
 import { FlowThreadContext, FlowThreadService, readThreadBindings } from "./flowExecution";
+import { requireThreadAccess } from "./threadAccess";
 
 const NOT_A_FLOW: FlowThreadContext = {
     is_flow: false,
@@ -50,44 +50,23 @@ interface ModelInputBinding {
     url?: unknown;
 }
 
-/** What the write rule reads of a thread: who was granted write, and who created it. */
-interface ThreadAccess {
-    permissions?: { write?: boolean; user_id?: string }[];
-    events?: { event?: string; userid?: string }[];
-}
-
-/** May this user change the thread? The same rule the database applies to a write. */
-function mayWrite(thread: ThreadAccess, username: string): boolean {
-    const granted = (thread.permissions || []).some(
-        (permission) =>
-            permission?.write === true &&
-            (permission.user_id === username || permission.user_id === "*")
-    );
-    const created = (thread.events || []).some(
-        (event) => event?.event === "CREATE" && event.userid === username
-    );
-    return granted || created;
-}
-
 /**
- * The thread, read as the caller: the database returns it only to someone who may
- * read it. Running a flow changes the thread's run records, so `write` also asks
- * that the caller may change the thread. This service writes those records with
- * its own identity, so nothing later would stop a caller who may not.
+ * The thread, read as the caller (threadAccess.ts): running a flow changes the thread's
+ * run records, which this service writes with its own identity, so `write` also asks
+ * that the caller may change the thread.
  */
 async function loadThreadAs(
     threadId: string,
     authorization: string,
     access: "read" | "write"
 ): Promise<{ thread: Thread; caller: string }> {
-    const token = getTokenFromAuthorizationHeader(authorization);
-    const caller = await usernameFromToken(token);
-    const response = await getThread(threadId, token);
-    if (!response) throw new NotFoundError("Thread not found");
-    if (access === "write" && !mayWrite(response, caller)) {
-        throw new ForbiddenError("You may not run models in this thread");
-    }
-    return { thread: threadFromGQL(response), caller };
+    const { thread, caller } = await requireThreadAccess(
+        threadId,
+        authorization,
+        access,
+        "You may not run models in this thread"
+    );
+    return { thread: threadFromGQL(thread as never), caller };
 }
 
 /** The thread, read by this service for a run it already started for its submitter. */

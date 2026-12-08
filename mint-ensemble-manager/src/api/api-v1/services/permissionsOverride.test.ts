@@ -2,9 +2,15 @@ import problemStatementsService from "./problemStatementsService";
 import tasksService from "./tasksService";
 import subTasksService from "./subTasksService";
 import { addProblemStatement, addTask, addThread } from "@/classes/graphql/graphql_functions";
+import { usernameFromToken } from "@/utils/authUtils";
+import { UnauthorizedError } from "@/classes/common/errors";
 
 jest.mock("@/classes/mint/mint-functions", () => ({
     getConfiguration: jest.fn().mockReturnValue({})
+}));
+jest.mock("@/utils/authUtils", () => ({
+    ...jest.requireActual("@/utils/authUtils"),
+    usernameFromToken: jest.fn()
 }));
 jest.mock("@/classes/graphql/graphql_functions", () => ({
     addProblemStatement: jest.fn().mockResolvedValue("ps-1"),
@@ -31,119 +37,116 @@ type ProblemStatementInput = Parameters<typeof problemStatementsService.createPr
 type TaskInput = Parameters<typeof tasksService.createTask>[1];
 type ThreadInput = Parameters<typeof subTasksService.createSubtask>[2];
 
-const AUTH = "Bearer some-token";
+const TOKEN = "some-token";
+const AUTH = `Bearer ${TOKEN}`;
 const SHARED = [{ read: true, write: true, execute: true, owner: false, userid: "*" }];
-const CALLER = [{ read: true, write: true, execute: true, owner: true, userid: "alice" }];
 const dates = { start_date: new Date("2024-01-01"), end_date: new Date("2024-12-31") };
+const statement = () => ({ name: "ps", regionid: "region-1", dates }) as ProblemStatementInput;
+const task = () =>
+    ({
+        name: "t",
+        problem_statement_id: "ps-1",
+        response_variables: [],
+        driving_variables: [],
+        dates
+    }) as TaskInput;
+const thread = () =>
+    ({
+        name: "th",
+        task_id: "task-1",
+        driving_variables: [],
+        response_variables: [],
+        dates
+    }) as ThreadInput;
 
-describe("permissions on problem statements, tasks and threads", () => {
-    beforeEach(() => jest.clearAllMocks());
-
-    it("keeps userid * for a problem statement created without an override", async () => {
-        await problemStatementsService.createProblemStatement(
-            { name: "ps", regionid: "region-1", dates } as ProblemStatementInput,
-            AUTH
-        );
-        expect((addProblemStatement as jest.Mock).mock.calls[0][0].permissions).toEqual(SHARED);
+// docs/design/2026-12-07-problem-statement-sharing.md, section 6.
+describe("creating problem statements, tasks and threads", () => {
+    beforeEach(() => {
+        jest.clearAllMocks();
+        (usernameFromToken as jest.Mock).mockResolvedValue("alice");
     });
 
-    it("uses the supplied permissions, id and ifAbsent for a problem statement", async () => {
-        await problemStatementsService.createProblemStatement(
-            { name: "ps", regionid: "region-1", dates } as ProblemStatementInput,
-            AUTH,
-            { permissions: CALLER, id: "ps-x", ifAbsent: true }
-        );
+    it("writes no grant by default: the item is private to its owner", async () => {
+        await problemStatementsService.createProblemStatement(statement(), AUTH);
+        await tasksService.createTask("ps-1", task(), AUTH);
+        await subTasksService.createSubtask("ps-1", "task-1", thread(), AUTH);
+        expect((addProblemStatement as jest.Mock).mock.calls[0][0].permissions).toEqual([]);
+        expect((addTask as jest.Mock).mock.calls[0][1].permissions).toEqual([]);
+        expect((addThread as jest.Mock).mock.calls[0][1].permissions).toEqual([]);
+    });
+
+    it("writes as the caller, so the database makes them the owner", async () => {
+        await problemStatementsService.createProblemStatement(statement(), AUTH);
+        await tasksService.createTask("ps-1", task(), AUTH);
+        await subTasksService.createSubtask("ps-1", "task-1", thread(), AUTH);
+        expect((addProblemStatement as jest.Mock).mock.calls[0][1]).toBe(TOKEN);
+        expect((addTask as jest.Mock).mock.calls[0][2]).toBe(TOKEN);
+        expect((addThread as jest.Mock).mock.calls[0][2]).toBe(TOKEN);
+    });
+
+    it("names the verified caller in every CREATE event, never system", async () => {
+        await problemStatementsService.createProblemStatement(statement(), AUTH);
+        await tasksService.createTask("ps-1", task(), AUTH);
+        await subTasksService.createSubtask("ps-1", "task-1", thread(), AUTH);
+        for (const [mock, index] of [
+            [addProblemStatement, 0],
+            [addTask, 1],
+            [addThread, 1]
+        ] as const) {
+            expect((mock as jest.Mock).mock.calls[0][index].events).toEqual([
+                expect.objectContaining({ event: "CREATE", userid: "alice" })
+            ]);
+        }
+        expect(usernameFromToken).toHaveBeenCalledWith(TOKEN);
+    });
+
+    it("uses the supplied grants, id and ifAbsent", async () => {
+        await problemStatementsService.createProblemStatement(statement(), AUTH, {
+            permissions: SHARED,
+            id: "ps-x",
+            ifAbsent: true
+        });
         const [info, , options] = (addProblemStatement as jest.Mock).mock.calls[0];
-        expect(info.permissions).toEqual(CALLER);
+        expect(info.permissions).toEqual(SHARED);
         expect(options).toMatchObject({ id: "ps-x", ifAbsent: true });
     });
 
-    it("keeps userid * for a task created without an override", async () => {
-        await tasksService.createTask(
-            "ps-1",
-            { name: "t", response_variables: [], driving_variables: [], dates } as TaskInput,
-            AUTH
-        );
-        expect((addTask as jest.Mock).mock.calls[0][1].permissions).toEqual(SHARED);
+    it("writes with the service credentials only when asked, leaving the row without an owner", async () => {
+        await problemStatementsService.createProblemStatement(statement(), AUTH, {
+            asService: true
+        });
+        await tasksService.createTask("ps-1", task(), AUTH, { asService: true });
+        expect((addProblemStatement as jest.Mock).mock.calls[0][1]).toBeUndefined();
+        expect((addTask as jest.Mock).mock.calls[0][2]).toBeUndefined();
     });
 
-    it("uses the supplied permissions for a task", async () => {
-        await tasksService.createTask(
-            "ps-1",
-            { name: "t", response_variables: [], driving_variables: [], dates } as TaskInput,
-            AUTH,
-            { permissions: CALLER, id: "task-x", ifAbsent: true }
-        );
-        const [, task, , options] = (addTask as jest.Mock).mock.calls[0];
-        expect(task.permissions).toEqual(CALLER);
-        expect(options).toMatchObject({ id: "task-x", ifAbsent: true });
+    it("creates a task with its thread as the caller", async () => {
+        await tasksService.createTaskWithThread("ps-1", task(), thread(), AUTH);
+        const [, createdTask, token] = (addTask as jest.Mock).mock.calls[0];
+        expect(token).toBe(TOKEN);
+        expect(createdTask.events[0]).toMatchObject({ event: "CREATE", userid: "alice" });
+        expect(createdTask.permissions).toEqual([]);
+        expect((addThread as jest.Mock).mock.calls[0][2]).toBe(TOKEN);
     });
 
-    it("keeps userid * for a thread, and uses the supplied permissions when given", async () => {
-        const thread = () =>
-            ({
-                name: "th",
-                task_id: "task-1",
-                driving_variables: [],
-                response_variables: [],
-                dates
-            }) as ThreadInput;
-        await subTasksService.createSubtask("ps-1", "task-1", thread(), AUTH);
-        expect((addThread as jest.Mock).mock.calls[0][1].permissions).toEqual(SHARED);
-        await subTasksService.createSubtask("ps-1", "task-1", thread(), AUTH, {
-            permissions: CALLER
-        });
-        expect((addThread as jest.Mock).mock.calls[1][1].permissions).toEqual(CALLER);
-    });
-
-    it("names the caller in the CREATE event when createdBy is given, else system", async () => {
-        await problemStatementsService.createProblemStatement(
-            { name: "ps", regionid: "region-1", dates } as ProblemStatementInput,
-            AUTH
+    it("refuses a create without a verified token, and writes nothing", async () => {
+        (usernameFromToken as jest.Mock).mockRejectedValue(
+            new UnauthorizedError("Invalid or unverifiable token")
         );
-        expect((addProblemStatement as jest.Mock).mock.calls[0][0].events[0]).toMatchObject({
-            event: "CREATE",
-            userid: "system"
-        });
-        await problemStatementsService.createProblemStatement(
-            { name: "ps", regionid: "region-1", dates } as ProblemStatementInput,
-            AUTH,
-            { permissions: CALLER, createdBy: "alice" }
+        await expect(
+            problemStatementsService.createProblemStatement(statement(), AUTH)
+        ).rejects.toThrow(UnauthorizedError);
+        await expect(tasksService.createTask("ps-1", task(), AUTH)).rejects.toThrow(
+            UnauthorizedError
         );
-        expect((addProblemStatement as jest.Mock).mock.calls[1][0].events[0]).toMatchObject({
-            event: "CREATE",
-            userid: "alice"
-        });
-        await tasksService.createTask(
-            "ps-1",
-            {
-                name: "t",
-                problem_statement_id: "ps-1",
-                dates,
-                driving_variables: [],
-                response_variables: []
-            } as TaskInput,
-            AUTH,
-            { permissions: CALLER, createdBy: "alice" }
-        );
-        expect((addTask as jest.Mock).mock.calls[0][1].events[0]).toMatchObject({
-            userid: "alice"
-        });
-        await subTasksService.createSubtask(
-            "ps-1",
-            "task-1",
-            {
-                name: "th",
-                task_id: "task-1",
-                driving_variables: [],
-                response_variables: [],
-                dates
-            } as ThreadInput,
-            AUTH,
-            { permissions: CALLER, createdBy: "alice" }
-        );
-        expect((addThread as jest.Mock).mock.calls[0][1].events[0]).toMatchObject({
-            userid: "alice"
-        });
+        await expect(
+            subTasksService.createSubtask("ps-1", "task-1", thread(), AUTH)
+        ).rejects.toThrow(UnauthorizedError);
+        await expect(
+            problemStatementsService.createProblemStatement(statement(), "")
+        ).rejects.toThrow(UnauthorizedError);
+        expect(addProblemStatement).not.toHaveBeenCalled();
+        expect(addTask).not.toHaveBeenCalled();
+        expect(addThread).not.toHaveBeenCalled();
     });
 });

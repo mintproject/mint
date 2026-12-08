@@ -3,7 +3,7 @@
 import { Router } from "express";
 import { ThreadsService } from "@/api/api-v1/services/threadsService";
 import { RunHistoryService } from "@/api/api-v1/services/runHistoryService";
-import { HttpError } from "@/classes/common/errors";
+import { HttpError, UnauthorizedError } from "@/classes/common/errors";
 
 export default function (threadsService: ThreadsService, runHistoryService?: RunHistoryService) {
     const router = Router();
@@ -141,6 +141,9 @@ export default function (threadsService: ThreadsService, runHistoryService?: Run
      * /threads/{id}:
      *   get:
      *     summary: Get modeling thread in MINT.
+     *     description: >-
+     *       Returns the thread only to a caller who may read it; otherwise 404. Requires a
+     *       valid token (401 without one).
      *     operationId: getThread
      *     tags: [Threads]
      *     security:
@@ -160,10 +163,17 @@ export default function (threadsService: ThreadsService, runHistoryService?: Run
      */
     router.get("/:id", async (req, res) => {
         try {
-            const response = await threadsService.getThread(req.params.id);
-            if (response === undefined) res.status(404).send();
+            const response = await threadsService.getThread(
+                req.params.id,
+                req.headers.authorization
+            );
+            if (!response) res.status(404).send();
             else res.status(200).send(response);
         } catch (error) {
+            if (error instanceof UnauthorizedError) {
+                res.status(401).json({ result: "error", message: error.message });
+                return;
+            }
             res.status(500).send(error);
         }
     });
@@ -173,6 +183,10 @@ export default function (threadsService: ThreadsService, runHistoryService?: Run
      * /threads:
      *   post:
      *     summary: Create modeling thread in MINT
+     *     description: >-
+     *       Creates the problem statement, task and thread as the caller, who owns any of
+     *       them it creates; they are private to the caller. Naming an existing problem
+     *       statement or task needs Edit on it. Requires a valid token (401 without one).
      *     operationId: createThread
      *     tags: [Threads]
      *     security:
@@ -193,13 +207,17 @@ export default function (threadsService: ThreadsService, runHistoryService?: Run
      */
     router.post("/", async (req, res) => {
         try {
-            const result = await threadsService.createThread(req.body);
+            const result = await threadsService.createThread(req.body, req.headers.authorization);
             if (result.result === "error") {
                 res.status(406).json(result);
             } else {
                 res.status(202).json(result);
             }
         } catch (error) {
+            if (error instanceof UnauthorizedError) {
+                res.status(401).json({ result: "error", message: error.message });
+                return;
+            }
             res.status(500).json({ result: "error", message: error.message });
         }
     });

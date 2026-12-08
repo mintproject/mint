@@ -472,6 +472,10 @@ export interface ProblemStatementInfo extends IdNameObject {
     events?: ProblemStatementEvent[];
     permissions?: MintPermission[];
     preview?: string[];
+    // The owner_username column: preset by the database from the creating session. Null
+    // for rows created with the service's own credentials (the unified run API's standing
+    // problem statements and tasks) and for older rows with no single creator.
+    owner?: string | null;
 }
 
 export interface DateRange {
@@ -494,6 +498,10 @@ export interface ThreadInfo extends IdNameObject {
     events?: ThreadEvent[];
     permissions?: MintPermission[];
     dataset_id?: string;
+    // The owner_username column: preset by the database from the creating session. Null
+    // for rows created with the service's own credentials (the unified run API's standing
+    // problem statements and tasks) and for older rows with no single creator.
+    owner?: string | null;
 }
 
 export interface ThreadList {
@@ -546,6 +554,10 @@ export interface Task extends IdNameObject {
     events?: TaskEvent[];
     permissions?: MintPermission[];
     unsubscribe?: () => void;
+    // The owner_username column: preset by the database from the creating session. Null
+    // for rows created with the service's own credentials (the unified run API's standing
+    // problem statements and tasks) and for older rows with no single creator.
+    owner?: string | null;
 }
 
 // Mapping of model id to data ensembles

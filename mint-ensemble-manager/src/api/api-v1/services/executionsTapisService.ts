@@ -13,6 +13,9 @@ import {
 } from "@/classes/graphql/graphql_functions";
 import { ExecutionJob, SubmissionResult } from "@/interfaces/IExecutionService";
 import { applyExecutionInputOverrides } from "@/classes/common/execution-input-overrides";
+import { requireThreadAccess } from "./threadAccess";
+
+const RUN_REFUSAL = "You may not run models in this thread";
 
 type AdapterAwareModelThread = ModelThread & {
     adapter_resource_overrides?: Parameters<typeof applyExecutionInputOverrides>[2];
@@ -151,10 +154,14 @@ const executionsTapisService = {
         threadmodel: AdapterAwareModelThread,
         authorization: string
     ): Promise<SubmissionResult> {
-        const token = getTokenFromAuthorizationHeader(authorization);
-        if (!token) {
-            throw new Error("Unauthorized");
-        }
+        // Run records are written with the service's credentials below: only a
+        // caller who may change the thread may start a run in it.
+        const { token } = await requireThreadAccess(
+            threadmodel.thread_id,
+            authorization,
+            "write",
+            RUN_REFUSAL
+        );
         const prefs = getConfiguration();
         const TapisExecution = new TapisExecutionService(token, prefs.tapis.basePath);
         const threadResponse = await getThread(threadmodel.thread_id);
@@ -215,10 +222,7 @@ const executionsTapisService = {
         threadmodel: { thread_id: string; model_id: string },
         authorization: string
     ) {
-        const token = getTokenFromAuthorizationHeader(authorization);
-        if (!token) {
-            throw new Error("Unauthorized");
-        }
+        const { token } = await requireThreadAccess(threadmodel.thread_id, authorization, "read");
         const prefs = getConfiguration();
         const tapisExecution = new TapisExecutionService(token, prefs.tapis.basePath);
         return tapisExecution.compositeModelContext(threadmodel);
@@ -228,10 +232,12 @@ const executionsTapisService = {
         workflowPath: string,
         authorization: string
     ) {
-        const token = getTokenFromAuthorizationHeader(authorization);
-        if (!token) {
-            throw new Error("Unauthorized");
-        }
+        const { token } = await requireThreadAccess(
+            threadmodel.thread_id,
+            authorization,
+            "write",
+            RUN_REFUSAL
+        );
         const prefs = getConfiguration();
         const tapisExecution = new TapisExecutionService(token, prefs.tapis.basePath);
         return tapisExecution.buildCompositeWorkflowModelTask(

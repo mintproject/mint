@@ -187,6 +187,7 @@ interface ThreadRow {
     response_variable_id?: string | null;
     events?: EventRow[];
     permissions?: PermissionRow[];
+    owner_username?: string | null;
     thread_data?: Array<{ dataslice: DatasliceRow }>;
     thread_models?: ThreadModelRow[];
 }
@@ -202,6 +203,7 @@ interface TaskRow {
     response_variable_id?: string | null;
     events?: EventRow[];
     permissions?: PermissionRow[];
+    owner_username?: string | null;
     threads?: ThreadRow[];
 }
 
@@ -212,6 +214,7 @@ interface ProblemStatementRow {
     end_date?: string;
     events?: EventRow[];
     permissions?: PermissionRow[];
+    owner_username?: string | null;
     tasks?: TaskRow[];
     preview?: string[];
 }
@@ -413,6 +416,7 @@ export const problemStatementToGQL = (problem_statement: ProblemStatementInfo) =
     return problemobj;
 };
 
+// Updates never send grants: only the problem statement's owner shares, from the UI.
 export const problemStatementUpdateToGQL = (problem_statement: ProblemStatementInfo) => {
     const problemobj = {
         id: problem_statement.id,
@@ -422,13 +426,6 @@ export const problemStatementUpdateToGQL = (problem_statement: ProblemStatementI
         region_id: problem_statement.regionid,
         events: {
             data: problem_statement.events.map(eventToGQL)
-        },
-        permissions: {
-            data: (problem_statement.permissions || []).map(permissionToGQL),
-            on_conflict: {
-                constraint: "problem_statement_permission_pkey",
-                update_columns: ["read", "write"]
-            }
         }
     };
     return problemobj;
@@ -444,6 +441,7 @@ export const problemStatementFromGQL = (problem: ProblemStatementRow): ProblemSt
         },
         events: "events" in problem ? problem["events"].map(eventFromGQL) : [],
         permissions: "permissions" in problem ? problem["permissions"].map(permissionFromGQL) : [],
+        owner: problem["owner_username"] ?? null,
         tasks: {},
         preview: problem["preview"]
     } as ProblemStatement;
@@ -505,13 +503,6 @@ export const taskUpdateToGQL = (task: Task) => {
                 : null,
         events: {
             data: task.events.map(eventToGQL)
-        },
-        permissions: {
-            data: (task.permissions || []).map(permissionToGQL),
-            on_conflict: {
-                constraint: "task_permission_pkey",
-                update_columns: ["read", "write"]
-            }
         }
     };
 
@@ -532,7 +523,8 @@ export const taskFromGQL = (task: TaskRow): Task => {
         driving_variables: task.driving_variable_id != null ? [task.driving_variable_id] : [],
         response_variables: task.response_variable_id != null ? [task.response_variable_id] : [],
         events: "events" in task ? task["events"].map(eventFromGQL) : [],
-        permissions: "permissions" in task ? task["permissions"].map(permissionFromGQL) : []
+        permissions: "permissions" in task ? task["permissions"].map(permissionFromGQL) : [],
+        owner: task["owner_username"] ?? null
     } as Task;
     if (task["threads"]) {
         task["threads"].forEach((thread) => {
@@ -582,13 +574,6 @@ export const threadInfoUpdateToGQL = (thread: ThreadInfo) => {
             thread.driving_variables.length > 0 ? thread.driving_variables[0] : null,
         events: {
             data: thread.events.map(eventToGQL)
-        },
-        permissions: {
-            data: (thread.permissions || []).map(permissionToGQL),
-            on_conflict: {
-                constraint: "thread_permission_pkey",
-                update_columns: ["read", "write"]
-            }
         }
     };
     return threadobj;
@@ -607,7 +592,8 @@ export const threadInfoFromGQL = (thread: ThreadRow) => {
         response_variables:
             thread.response_variable_id != null ? [thread.response_variable_id] : [],
         events: "events" in thread ? thread["events"].map(eventFromGQL) : [],
-        permissions: "permissions" in thread ? thread["permissions"].map(permissionFromGQL) : []
+        permissions: "permissions" in thread ? thread["permissions"].map(permissionFromGQL) : [],
+        owner: thread["owner_username"] ?? null
     } as ThreadInfo;
 };
 
@@ -627,6 +613,8 @@ export const threadFromGQL = (thread: ThreadRow) => {
             thread.response_variable_id != null ? [thread.response_variable_id] : [],
         execution_summary: {},
         events: thread["events"].map(eventFromGQL),
+        permissions: (thread["permissions"] || []).map(permissionFromGQL),
+        owner: thread["owner_username"] ?? null,
         models: {},
         data: {},
         model_ensembles: {}
@@ -1001,15 +989,6 @@ export const resourceFromGQL = (resourceobj: ResourceRow): DataResource => {
     return resource;
 };
 
-export const getCreateEvent = (notes: string) => {
-    return {
-        event: "CREATE",
-        timestamp: new Date(),
-        userid: KeycloakAdapter.getUser().email,
-        notes: notes
-    } as MintEvent;
-};
-
 export const getUpdateEvent = (notes: string) => {
     return {
         event: "UPDATE",
@@ -1162,7 +1141,8 @@ const getDatasliceData = (data: Dataslice, thread: Thread) => {
             data: data.resources.map((res) => getDatasliceResourceData(res)),
             on_conflict: {
                 constraint: "dataslice_resource_pkey",
-                update_columns: ["dataslice_id"]
+                // Do nothing on a repeat; the slice id is not updatable.
+                update_columns: []
             }
         }
     };

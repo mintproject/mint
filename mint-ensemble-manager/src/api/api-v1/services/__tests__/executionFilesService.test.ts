@@ -1,8 +1,9 @@
-import { HttpError } from "@/classes/common/errors";
+import { HttpError, NotFoundError } from "@/classes/common/errors";
 import executionFilesService from "@/api/api-v1/services/executionFilesService";
 import { getExecution } from "@/classes/graphql/graphql_functions";
 import { getConfiguration } from "@/classes/mint/mint-functions";
 import { TapisExecutionService } from "@/classes/tapis/adapters/TapisExecutionService";
+import { assertExecutionReadable } from "@/api/api-v1/services/logsService";
 
 jest.mock("@/classes/graphql/graphql_functions");
 // The Keycloak adapter reads the configuration when it loads. It reaches this
@@ -11,6 +12,10 @@ jest.mock("@/classes/mint/mint-functions", () => ({
     getConfiguration: jest.fn().mockReturnValue({})
 }));
 jest.mock("@/classes/tapis/adapters/TapisExecutionService");
+// The caller can read a thread of the execution, unless a test says otherwise.
+jest.mock("@/api/api-v1/services/logsService", () => ({
+    assertExecutionReadable: jest.fn().mockResolvedValue(undefined)
+}));
 // A flow run's record says whether it waits for an edit; no run does unless a test says so.
 const mockRunRecord = jest.fn().mockResolvedValue(null);
 jest.mock("@/api/api-v1/services/unifiedExecutionStore", () => ({
@@ -179,6 +184,20 @@ describe("executionFilesService.listFiles", () => {
         await expect(executionFilesService.listFiles(EXECUTION_ID, AUTH)).rejects.toMatchObject({
             statusCode: 404
         });
+    });
+
+    it("fails with 404, and asks Tapis nothing, when the caller cannot read a thread of the execution", async () => {
+        const { listJobFiles, listArchiveFiles } = tapisListsFiles([]);
+        (assertExecutionReadable as jest.Mock).mockRejectedValueOnce(
+            new NotFoundError("Execution not found")
+        );
+
+        await expect(executionFilesService.listFiles(EXECUTION_ID, AUTH)).rejects.toMatchObject({
+            statusCode: 404
+        });
+        expect(assertExecutionReadable).toHaveBeenCalledWith(EXECUTION_ID, AUTH);
+        expect(listJobFiles).not.toHaveBeenCalled();
+        expect(listArchiveFiles).not.toHaveBeenCalled();
     });
 
     it("fails with 401 when the authorization header is absent", async () => {
