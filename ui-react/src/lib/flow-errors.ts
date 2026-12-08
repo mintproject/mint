@@ -66,7 +66,6 @@ export const FLOW_ERROR_CODES = [
   'PIECE_OWNER_CREDENTIAL_MISSING',
   'PIECE_OWNER_CREDENTIAL_EXPIRED',
   'PIECE_OWNER_CREDENTIAL_CHANGED',
-  'PIECE_OWNER_CREDENTIAL_REJECTED',
   'PIECE_OWNER_PIECE_NOT_APPROVED',
   'PIECE_OWNER_APPROVAL_CHANGED',
   'PIECE_OWNER_REPOSITORY_MISMATCH',
@@ -327,12 +326,31 @@ const GATHER_CODE = /\bGATHER_[A-Z_]+\b/;
 const SECRET_FETCH_FAILED = 'STEP_SECRET_FETCH_FAILED';
 
 /**
+ * What the pieces' library loader writes in a step's error text when GitHub refuses the
+ * piece owner's token, or the step was given none. The loader runs inside the step, so
+ * these codes reach the user only as step error text, never as a response code.
+ */
+const LIBRARY_AUTH_REJECTED = 'SSM_LIBRARY_AUTH_REJECTED';
+const LIBRARY_TOKEN_MISSING = 'SSM_GITHUB_TOKEN_MISSING';
+const LIBRARY_LOAD_FAILED =
+  /\bSSM_LIBRARY_(?:DOWNLOAD_REFUSED|DOWNLOAD_FAILED|HASH_MISMATCH|ARCHIVE_LAYOUT)\b/;
+
+/**
  * A failed step's error text in plain words when it carries a gather code,
  * otherwise the text unchanged.
  */
 export function stepErrorText(raw: string): string {
   if (raw.includes(SECRET_FETCH_FAILED)) {
     return 'A step could not fetch your saved credential. Check it still exists, then run again.';
+  }
+  if (raw.includes(LIBRARY_AUTH_REJECTED)) {
+    return "A step could not load its piece's code: GitHub did not accept the token the piece owner provided. The owner must replace the token. You do not need to save anything.";
+  }
+  if (raw.includes(LIBRARY_TOKEN_MISSING)) {
+    return "A step was not given the piece owner's token. Ask the owner of the piece to provide it, then run again.";
+  }
+  if (LIBRARY_LOAD_FAILED.test(raw)) {
+    return "A step could not load its piece's code from the repository. Run again; if it fails again, ask the owner of the piece.";
   }
   const code = GATHER_CODE.exec(raw)?.[0];
   if (!code || !(code in GATHER_TITLES)) return raw;
@@ -605,7 +623,6 @@ export function flowErrorMessage(
         ],
       };
     case 'PIECE_OWNER_CREDENTIAL_EXPIRED':
-    case 'PIECE_OWNER_CREDENTIAL_REJECTED':
       return {
         title: "The piece owner's credential no longer works",
         lines: [

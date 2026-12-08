@@ -427,6 +427,7 @@ describe('GraphRunControls: saved credentials', () => {
     expect(alert).toHaveTextContent('You do not need to save anything');
     expect(alert).toHaveTextContent('Sensemaking: ingest (step 1)');
     expect(screen.queryByTestId('run-missing-secrets')).not.toBeInTheDocument();
+    expect(screen.getByTestId('start-run')).toBeDisabled();
   });
 
   it('shows nothing about the owner when the owner has provided it', async () => {
@@ -436,6 +437,7 @@ describe('GraphRunControls: saved credentials', () => {
       owner_credentials_ready: true,
     });
     expect(screen.queryByTestId('run-missing-owner-credentials')).not.toBeInTheDocument();
+    expect(screen.getByTestId('start-run')).toBeEnabled();
   });
 });
 

@@ -469,7 +469,9 @@ export function GraphRunControls({
           <div className="flex flex-wrap items-center gap-3">
             <Button
               onClick={() => void start()}
-              disabled={busy || !canRun || !allTicked || missing.length > 0}
+              disabled={
+                busy || !canRun || !allTicked || missing.length > 0 || ownerMissing.length > 0
+              }
               data-testid="start-run"
             >
               {busy ? 'Starting…' : 'Start run'}
