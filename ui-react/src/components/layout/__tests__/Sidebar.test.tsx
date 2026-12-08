@@ -56,6 +56,10 @@ describe('Sidebar', () => {
         'href',
         '/datasets/upload',
       );
+      expect(screen.getByRole('link', { name: 'Catalog access' })).toHaveAttribute(
+        'href',
+        '/datasets/access',
+      );
       expect(screen.queryByRole('link', { name: 'Overview' })).not.toBeInTheDocument();
       expect(screen.queryByRole('link', { name: 'Search' })).not.toBeInTheDocument();
     });

@@ -27,6 +27,7 @@ import { RunDiagnosticsPage } from './pages/modeling/RunDiagnosticsPage';
 import { GuidedModelSetup } from './pages/modeling/GuidedModelSetup';
 
 // Pages — datasets
+import { CatalogAccessPage } from './pages/datasets/CatalogAccessPage';
 import { DatasetsHome } from './pages/datasets/DatasetsHome';
 import { DatasetsBrowse } from './pages/datasets/DatasetsBrowse';
 import { DatasetUploadPage } from './pages/datasets/DatasetUploadPage';
@@ -212,6 +213,14 @@ export function App() {
             element={
               <ProtectedRoute>
                 <DatasetUploadPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/datasets/access"
+            element={
+              <ProtectedRoute>
+                <CatalogAccessPage />
               </ProtectedRoute>
             }
           />

@@ -175,6 +175,25 @@ dataset browse page falls back to CKAN name search. Dataset results are then
 matched against exact MINT Standard Variable annotations on CKAN resources.
 Unit lookup remains local and exact.
 
+## Catalog access
+
+**Datasets, Catalog access** (`/datasets/access`) lets a catalog organisation admin
+see who is in their organisation and give people the Editor role (can upload and
+edit datasets) or the Member role (can read the organisation's private datasets).
+It can also change an editor's or member's role and remove them.
+
+- Who can use it: CKAN organisation admins, and CKAN sysadmins (who see every
+  organisation). An admin of a parent organisation also manages the organisations
+  under it (CKAN's rule). Everyone else sees that they manage no organisation.
+- Every call goes from the browser to the catalog (CKAN) with the signed-in
+  person's own token, and CKAN enforces every change. DYNAMO stores nothing.
+- Admins are managed in CKAN: the page lists them read-only and cannot give the
+  Admin role. The signed-in person's own row is read-only too.
+- A person can be added only once they have a catalog account, which they get by
+  opening Datasets, Upload in DYNAMO.
+- DYNAMO's pages send `frame-ancestors 'self'` and `X-Frame-Options: SAMEORIGIN`
+  (`docker/nginx.conf`, `vercel.json`) so no other site can frame this page.
+
 ## Previous runs and provenance
 
 From a problem-formulation thread's Runs step, open **Previous runs & provenance**

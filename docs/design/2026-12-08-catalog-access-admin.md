@@ -2,7 +2,7 @@
 
 ## Status
 
-**In Review**, 2026-12-08.
+**Implemented, in review** (PR #530), 2026-12-08.
 
 - Revised after a security review and a skeptic review, which asked for small changes.
 - Revised again after step 0 (the CKAN checks). The write checks ran on a local CKAN
@@ -126,7 +126,9 @@ boundary: an organisation admin can already do all of it, and more, through CKAN
      Remove asks first, with the existing `ConfirmDialog`.
    - **Admin rows are read-only**, marked "Managed in CKAN". The page never removes or
      demotes an admin, so it cannot leave an organisation without one, which CKAN
-     itself allows.
+     itself allows. Every add, role change and removal reads the member list again
+     first and refuses if the person is an admin now, so a list that is out of date
+     cannot do it either (CKAN's add action overwrites whatever role someone had).
    - **The person's own row is read-only.**
    - A 403 on the list shows "You cannot see this organisation's members", not "no
      members".
@@ -138,9 +140,11 @@ boundary: an organisation admin can already do all of it, and more, through CKAN
    - **Or type a username.** "Ask them for their DYNAMO username." The value is trimmed
      and lowercased (CKAN refuses capitals), and must match CKAN's username characters
      (`[a-z0-9_-]`, 2 to 100 characters) before anything is sent.
-   - **Check before adding.** A typed username is looked up with `user_show` first. The
-     page then asks "Add Jane Doe (jdoe) as Editor?". A typo that matches a real
-     stranger shows the stranger's name here.
+   - **Check before adding.** A typed username that is already in the organisation
+     gets a message instead ("ed is already in Alpha Org as Editor", or that admins are
+     managed in CKAN). Anyone else is looked up with `user_show` first, and the page
+     asks "Add Jane Doe (jdoe) as Editor?". A typo that matches a real stranger shows
+     the stranger's name here.
    - **The roles.** **Editor** (the default: "can upload and edit datasets") or
      **Member** ("can read the organisation's private datasets"). Making someone an
      admin stays in CKAN's own pages.
@@ -362,6 +366,15 @@ memberships. A sysadmin can list and remove them in CKAN.
 - Frame protection for DYNAMO's pages.
 - Step 0 is a hard gate with recorded results.
 - One `setMemberRole` for add and change. Shared CKAN plumbing moves to `ckan-api.ts`.
+
+## Changes during the build
+
+- Every change re-reads the member list and refuses to touch a current admin. Review
+  found that the typed-username path could otherwise demote an admin.
+- A missing organisation reads "This organisation is no longer in the catalog", not
+  the missing-account message.
+- `SUPPORT_CONTACT` (from #522) is passed through the Helm chart as
+  `components.ui_react.config.support_contact`.
 
 ## Changes after step 0
 
