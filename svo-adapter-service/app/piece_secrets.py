@@ -33,6 +33,15 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 # What a GitHub token looks like: nothing that could end a header line or escape it.
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{20,255}$")
 TOKEN_FIELD = "token"
+# Classic GitHub tokens (personal, OAuth, user-to-server, server-to-server, refresh) cannot
+# be limited to one repository or to read-only contents; only fine-grained tokens can.
+CLASSIC_TOKEN_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_")
+CLASSIC_TOKEN_MESSAGE = ("this is a classic GitHub token, which cannot be limited to one repository or to "
+                         "read-only contents; create a fine-grained token for this repository instead")
+
+
+def is_classic_token(token: str) -> bool:
+    return token.strip().startswith(CLASSIC_TOKEN_PREFIXES)
 
 WARN_DAYS = 14
 

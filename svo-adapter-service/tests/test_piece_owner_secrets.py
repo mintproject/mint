@@ -193,6 +193,37 @@ def test_a_token_github_does_not_accept_is_not_stored(monkeypatch):
     no_token(refused.text)
 
 
+@pytest.mark.parametrize("prefix", ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"])
+def test_a_classic_github_token_is_refused_before_github_is_asked(github, prefix):
+    refused = put_owner(token=prefix + "SENTINELtoken0123456789abcdef")
+    assert refused.status_code == 422 and refused.json()["detail"]["code"] == "PIECE_OWNER_TOKEN_CLASSIC"
+    assert not STORE.secret and github["probes"] == []
+    assert "SENTINEL" not in refused.text
+
+
+class _Response:
+    def __init__(self, headers):
+        self._headers = {k.lower(): v for k, v in headers.items()}
+
+    def getheader(self, name, default=None):
+        return self._headers.get(name.lower(), default)
+
+
+@pytest.mark.parametrize("headers,code", [
+    ({"X-OAuth-Scopes": "repo"}, "PIECE_OWNER_TOKEN_CLASSIC"),
+    ({"X-OAuth-Scopes": ""}, "PIECE_OWNER_TOKEN_CLASSIC"),   # present and empty is still a classic token
+    ({}, None),
+])
+def test_the_probe_refuses_a_token_github_describes_with_scopes(monkeypatch, headers, code):
+    monkeypatch.setattr(piece_authoring, "_get", lambda *a, **k: (200, _Response(headers), b"{}"))
+    if code is None:
+        assert piece_authoring.probe_repository(REPO, TOKEN) == {"expires_at": None}
+        return
+    with pytest.raises(piece_authoring.PieceError) as raised:
+        piece_authoring.probe_repository(REPO, TOKEN)
+    assert raised.value.status == 422 and raised.value.detail["code"] == code
+
+
 def test_a_signed_out_caller_and_a_bad_name_or_repository_are_refused(github):
     assert client.put(f"/piece-secrets/{REPO}/github_read", json={"fields": {"token": TOKEN}}).status_code == 401
     assert put_owner(name="Bad Name").status_code == 422

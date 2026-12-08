@@ -24,7 +24,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from typing import Any
 
-from . import gather_fetch, step_secrets, stored_source
+from . import gather_fetch, piece_secrets, step_secrets, stored_source
 from .planner import format_warning, normalize_format
 
 ETL_ID_PREFIX = "https://w3id.org/okn/i/mint/etl/"
@@ -339,6 +339,10 @@ def probe_repository(repository: str, token: str) -> dict[str, Any]:
         raise PieceError(502, "PIECE_PROVENANCE_UNAVAILABLE", f"GitHub answered HTTP {status}; try again")
     if status != 200:
         raise PieceError(422, "PIECE_OWNER_TOKEN_REJECTED", f"GitHub answered HTTP {status}")
+    if response.getheader("X-OAuth-Scopes") is not None:
+        # Only classic tokens carry scopes (fine-grained tokens send no such header), and a
+        # classic token cannot be limited to this repository or to read-only contents.
+        raise PieceError(422, "PIECE_OWNER_TOKEN_CLASSIC", piece_secrets.CLASSIC_TOKEN_MESSAGE)
     return {"expires_at": parse_token_expiry(response.getheader(TOKEN_EXPIRY_HEADER))}
 
 

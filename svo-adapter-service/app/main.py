@@ -7692,9 +7692,10 @@ async def put_piece_owner_secret(
     """Store or replace the caller's credential for a repository. Returns names and
     dates, never values.
 
-    The token is checked against GitHub first (it must read the repository; its expiry
-    is recorded when GitHub reports one). A replacement is allowed at any time: runs
-    already planned keep the version they bound, which stays until the last of them ends."""
+    The token is checked against GitHub first (it must read the repository, and must not be
+    a classic token; its expiry is recorded when GitHub reports one). Refused while the
+    caller has a run of their own in progress. Other people's runs never block a replacement:
+    runs already planned keep the version they bound, which stays until the last of them ends."""
     secrets_store.register_values(body.fields.values())
     username = await _secret_caller(authorization)
     repository, name = _piece_secret_target(github_owner, repo, name)
