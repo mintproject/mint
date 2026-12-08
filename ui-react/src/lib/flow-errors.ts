@@ -13,6 +13,8 @@ export interface FlowErrorMessage {
   lines: string[];
   /** The run already in progress, for `FLOW_ALREADY_RUNNING`. */
   runId?: string;
+  /** The server's own words, for someone helping the user; shown folded away. */
+  detail?: string;
 }
 
 export const FLOW_ERROR_CODES = [
@@ -31,6 +33,7 @@ export const FLOW_ERROR_CODES = [
   'FLOW_COLLECTION_REFUSED',
   'FLOW_COLLECTION_RESOURCE_REFUSED',
   'FLOW_STAGING_UNRESOLVED',
+  'INPUT_STAGING_UNRESOLVED',
   'FLOW_SECRET_MISSING',
   'FLOW_SECRET_CHANGED',
   'SECRET_PIECE_UNSUPPORTED',
@@ -229,6 +232,44 @@ export function stepErrorText(raw: string): string {
   return flowErrorText(gatherMessage(code, raw, undefined));
 }
 
+/**
+ * A run whose working folder on the computing system cannot be named. The adapter
+ * says why (`reason`) and on which system (`system_label`); its own words go in
+ * `detail`, not in the lines the user reads.
+ */
+function stagingMessage(code: string, serverMessage: string, details: unknown): FlowErrorMessage {
+  const label = text(field(details, 'system_label')) || 'the computing system';
+  const reason = text(field(details, 'reason'));
+  const detail = serverMessage || undefined;
+  if (reason === 'not_signed_in') {
+    return {
+      title: 'Your sign-in was not accepted',
+      lines: ['Sign out and sign in again, then send the run again.'],
+      detail,
+    };
+  }
+  if (reason === 'no_job_history') {
+    return {
+      title: `We cannot find your ${label} scratch folder yet`,
+      lines: [
+        `The run keeps its files in your ${label} scratch folder, and we learn where it is from a job you have run there.`,
+        `Run any job on ${label} once, then send the run again.`,
+        ...(code === 'INPUT_STAGING_UNRESOLVED'
+          ? ['Or choose a dataset for that input in the data step.']
+          : []),
+      ],
+      detail,
+    };
+  }
+  return {
+    title: "The run's working folder could not be set up",
+    lines: [
+      'Send the run again. If it fails again, pass the details below to your project contact.',
+    ],
+    detail,
+  };
+}
+
 /** The message for a flow refusal, or null for an error that is not one. */
 export function flowErrorMessage(error: unknown): FlowErrorMessage | null {
   if (error instanceof FlowSettingsMissingError) {
@@ -376,13 +417,8 @@ export function flowErrorMessage(error: unknown): FlowErrorMessage | null {
       };
     }
     case 'FLOW_STAGING_UNRESOLVED':
-      return {
-        title: 'Your scratch folder was not found',
-        lines: [
-          'We could not find your scratch folder on the computing system. Run any job there once, then try again.',
-          ...(serverMessage ? [serverMessage] : []),
-        ],
-      };
+    case 'INPUT_STAGING_UNRESOLVED':
+      return stagingMessage(code, serverMessage, details);
     case 'FLOW_SECRET_MISSING': {
       const secrets = list(field(details, 'secrets')).map((s) => {
         const d = asDetails(s);

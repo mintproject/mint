@@ -174,12 +174,37 @@ describe('collection and gather refusals', () => {
     expect(m?.lines.join(' ')).toContain('http is refused');
   });
 
-  it('explains an unresolved scratch folder and keeps the server message', () => {
+  it('names the system for a scratch folder it cannot find, and folds the server words away', () => {
+    const m = refuse('FLOW_STAGING_UNRESOLVED', {
+      reason: 'no_job_history',
+      system: 'ls6',
+      system_label: 'Lonestar6',
+    });
+    expect(m?.title).toBe('We cannot find your Lonestar6 scratch folder yet');
+    expect(m?.lines.join(' ')).toContain('Run any job on Lonestar6 once');
+    expect(m?.lines.join(' ')).not.toContain('Ensemble manager returned');
+    expect(m?.detail).toBeTruthy();
+  });
+
+  it('offers a dataset instead when an input cannot be staged', () => {
+    const m = refuse('INPUT_STAGING_UNRESOLVED', {
+      reason: 'no_job_history',
+      system_label: 'Lonestar6',
+    });
+    expect(m?.lines.join(' ')).toContain('choose a dataset for that input');
+  });
+
+  it('asks to sign in again when the token was not accepted', () => {
+    const m = refuse('FLOW_STAGING_UNRESOLVED', { reason: 'not_signed_in' });
+    expect(m?.title).toBe('Your sign-in was not accepted');
+  });
+
+  it('keeps the server message out of the lines when the reason is unknown', () => {
     const m = flowErrorMessage(
       new EnsembleManagerError(409, 'no scratch for alice', 'FLOW_STAGING_UNRESOLVED'),
     );
-    expect(m?.lines.join(' ')).toContain('Run any job there once');
-    expect(m?.lines.join(' ')).toContain('no scratch for alice');
+    expect(m?.lines.join(' ')).not.toContain('no scratch for alice');
+    expect(m?.detail).toBe('no scratch for alice');
   });
 
   it('names the file and host for a login failure', () => {
