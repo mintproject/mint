@@ -481,6 +481,7 @@ query GetFlow($id: String!) {
   modelcatalog_configuration_by_pk(id: $id) {
     id label
     parameters { parameter { id label } }
+    inputs { input_id is_optional }
     flow {
       outputs_json thread_bindings_json settings_json
       steps(order_by: {position: asc}) { position etl_process_id settings_json wires_json pause_after }

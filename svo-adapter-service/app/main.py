@@ -2770,6 +2770,9 @@ async def _load_flow(h: Any, configuration_id: str) -> dict[str, Any] | None:
         "configuration_id": row["id"],
         "label": row.get("label"),
         "parameters": [{"id": p["parameter"]["id"]} for p in row.get("parameters") or [] if p.get("parameter")],
+        # The flow's inputs, each marked when its author made it optional.
+        "inputs": [{"id": item["input_id"], "optional": item.get("is_optional") is True}
+                   for item in row.get("inputs") or [] if isinstance(item, dict) and item.get("input_id")],
         "outputs": row["flow"].get("outputs_json") or [],
         "thread_bindings": row["flow"].get("thread_bindings_json") or {},
         "settings": row["flow"].get("settings_json") or {},
@@ -3458,6 +3461,37 @@ def _flow_steps(flow: dict[str, Any]) -> list[dict[str, Any]]:
                   key=lambda step: step.get("position") if type(step.get("position")) is int else 0)
 
 
+def _left_out_flow_inputs(
+    flow: dict[str, Any], rows: list[dict[str, Any]], used: list[str], given: set[str],
+) -> list[str]:
+    """Optional flow inputs a submission gives nothing, each read only by settings.
+
+    Such an input is left out of the plan: its links are dropped, so each setting it
+    fed keeps the value the step would have without it. An optional input that feeds a
+    piece's input is not left out (the piece cannot run without it): the registration
+    check refuses that, and a flow stored before the check came in still needs the data.
+    """
+    optional = {item.get("id") for item in flow.get("inputs") or []
+                if isinstance(item, dict) and item.get("optional") is True}
+    targets: dict[str, list[dict[str, Any]]] = {}
+    for step in rows:
+        for wire in step.get("wires") or []:
+            source = wire.get("from") if isinstance(wire, dict) else None
+            if isinstance(source, dict) and isinstance(source.get("flow_input"), str):
+                targets.setdefault(source["flow_input"], []).append(wire.get("to") or {})
+    return [input_id for input_id in used
+            if input_id in optional and input_id not in given
+            and all(isinstance(to, dict) and "setting" in to for to in targets.get(input_id, []))]
+
+
+def _without_flow_inputs(rows: list[dict[str, Any]], left_out: list[str]) -> list[dict[str, Any]]:
+    """The steps with every link from these flow inputs taken out."""
+    return [{**step, "wires": [
+        wire for wire in step.get("wires") or []
+        if not (isinstance(wire, dict) and isinstance(wire.get("from"), dict)
+                and wire["from"].get("flow_input") in left_out)]} for step in rows]
+
+
 def _used_flow_inputs(rows: list[dict[str, Any]]) -> list[str]:
     """Flow inputs in the order the steps first read them. The first is the
     argument a chain calls source_uri, so a piece written for a chain finds it."""
@@ -3527,6 +3561,13 @@ async def _plan_flow_node(
     collection_binding = await _bind_collections_to_datasets(body, bearer)
     gathers = dict(collection_gathers)
     region_input, region_text = _flow_region(body.region, used, body.inputs, flow)
+    # An optional input given nothing (no data object, link, region or collection) is left
+    # out: the settings it fed keep their defaults, and it is neither refused nor a gap.
+    left_out = _left_out_flow_inputs(
+        flow, rows, used, {*body.inputs, *gathers, *linked, *([region_input] if region_input else [])})
+    if left_out:
+        rows = _without_flow_inputs(rows, left_out)
+        used = [input_id for input_id in used if input_id not in left_out]
     unbound = [input_id for input_id in used
                if input_id not in body.inputs and input_id != region_input and input_id not in gathers
                and input_id not in linked]

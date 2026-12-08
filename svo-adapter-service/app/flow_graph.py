@@ -197,6 +197,10 @@ def _check(flow: dict[str, Any], refused_settings: Iterable[str], max_steps: int
             return result
 
     flow_inputs: dict[str, DataObjectContract] = {}
+    # Inputs the flow's author made optional: a run may leave one empty, so it may feed
+    # only settings (which keep their default), never a piece's input.
+    optional_inputs = {item["id"] for item in flow.get("inputs") or []
+                       if isinstance(item, dict) and _is_name(item.get("id")) and item.get("optional") is True}
     for item in flow.get("inputs") or []:
         if isinstance(item, dict) and _is_name(item.get("id")):
             contract = item.get("contract") or {}
@@ -323,6 +327,12 @@ def _check(flow: dict[str, Any], refused_settings: Iterable[str], max_steps: int
                 if data is None:
                     problems.append(Problem(
                         "FLOW_WIRE_DOES_NOT_FIT", "an input takes data, not a value", position, index))
+                    continue
+                if source.get("flow_input") in optional_inputs:
+                    problems.append(Problem(
+                        "FLOW_OPTIONAL_INPUT_TO_INPUT",
+                        "an optional flow input may feed only a setting: the piece's input would be empty "
+                        "when the run gives it nothing", position, index))
                     continue
                 readiness = compatibility(data, _contract_from_registry(target))
                 if readiness.status != ReadinessStatus.ready:

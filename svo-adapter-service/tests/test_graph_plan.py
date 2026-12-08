@@ -265,6 +265,48 @@ def test_a_check_with_nothing_missing_answers_no_gaps(pieces, monkeypatch):
     assert response.json()["gaps"] == []
 
 
+def optional_lexicon_b(pieces, monkeypatch):
+    """Flow B reads its lexicon as a location handed to a setting, and the lexicon is optional."""
+    scorer = register("score-at", ["clean"], ["counts"], settings_=["lexicon_uri"])
+    return graph_flows(pieces, monkeypatch, **{"cfg-b": {
+        "configuration_id": "cfg-b", "label": "score", "parameters": [], "thread_bindings": {},
+        "inputs": [{"id": "in:clean", "optional": False}, {"id": "in:lexicon", "optional": True}],
+        "outputs": [{"step": 1, "output": 1}],
+        "steps": [{"position": 1, "etl_process_id": scorer, "settings": {},
+                   "wires": [from_input("in:clean", 1),
+                             {"to": {"setting": "lexicon_uri"}, "from": {"flow_input": "in:lexicon"}}]}]}})
+
+
+def test_an_optional_input_left_empty_is_not_a_gap_and_the_graph_plans(pieces, monkeypatch):
+    optional_lexicon_b(pieces, monkeypatch)
+    nodes = [two_nodes()[0], node("b", "cfg-b")]
+    checked = graph(check_only=True, nodes=nodes)
+    assert checked.status_code == 200, checked.text
+    assert checked.json()["gaps"] == []
+    planned = graph(nodes=nodes)
+    assert planned.status_code == 200, planned.text
+    assert planned.json()["plan_json"]["steps"][1]["wires"] == [
+        {"to": {"input": 1}, "from": {"step": 1, "output": 1}}]
+
+
+def test_an_optional_input_given_data_in_a_graph_feeds_its_setting(pieces, monkeypatch):
+    optional_lexicon_b(pieces, monkeypatch)
+    lexicon = data_object("lexicon", "tapis://sys/lexicon.json")
+    response = graph(nodes=[two_nodes()[0], node("b", "cfg-b", inputs={"in:lexicon": lexicon})])
+    assert response.status_code == 200, response.text
+    wires = response.json()["plan_json"]["steps"][1]["wires"]
+    assert wires[1]["to"] == {"setting": "nb__lexicon_uri"} and "arg" in wires[1]["from"]
+
+
+def test_an_optional_input_linked_from_an_earlier_node_reads_its_output(pieces, monkeypatch):
+    optional_lexicon_b(pieces, monkeypatch)
+    response = graph(nodes=[two_nodes()[0], node("b", "cfg-b")],
+                     links=[LINK, {"from": {"node": "a", "output": 0}, "to": {"node": "b", "input": "in:lexicon"}}])
+    assert response.status_code == 200, response.text
+    wires = response.json()["plan_json"]["steps"][1]["wires"]
+    assert wires[1] == {"to": {"setting": "nb__lexicon_uri"}, "from": {"step": 1, "output": 1}}
+
+
 # --- the digest -----------------------------------------------------------------
 
 def digest_of(**changes):

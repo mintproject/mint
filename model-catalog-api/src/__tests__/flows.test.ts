@@ -87,6 +87,14 @@ describe('what is sent to the adapter to check', () => {
     expect(plan.check.outputs).toEqual([{ step: 2, output: 0 }, { step: 2, value: 'job_uuid' }])
   })
 
+  it('marks an optional flow input, so the adapter can hold it to feeding settings only', () => {
+    const plan = planRegistration(BODY())
+    expect(plan.check.inputs[0]).not.toHaveProperty('optional')
+    expect(plan.check.inputs[1]).toEqual({
+      id: `${C}_input_2`, contract: { standard_variable_uri: 'sv:terms', format: null }, optional: true,
+    })
+  })
+
   it('accepts a flow input that names only a format', () => {
     const body = { ...BODY(), inputs: [{ key: 'budget', label: 'Budget', format: 'cbc-mf6' }] }
     const plan = planRegistration({ ...body, steps: [{ position: 1, etl_process_id: 'p:ingest', wires: [{ to: { input: 0 }, from: { flow_input: 'budget' } }] }], outputs: [] } as any)
