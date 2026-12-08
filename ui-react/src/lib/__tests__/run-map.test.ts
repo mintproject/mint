@@ -13,6 +13,8 @@ import {
   adapterHint,
   buildRunMapView,
   dataFlowColumns,
+  editBase,
+  effectiveNodes,
   graphRunMapView,
   inputPorts,
   linkRefusal,
@@ -20,7 +22,10 @@ import {
   NODE_KEY_PATTERN,
   outcomeReach,
   outputPorts,
+  pruneBody,
   removeLinkBody,
+  removeMissingBody,
+  removeModelBody,
   removeNodeBody,
   runMapModelFromThreadModel,
   settingPorts,
@@ -364,15 +369,30 @@ describe('removing', () => {
 
 describe('summary, outcome and hints', () => {
   it('counts models and links in the run and the selected models left out', () => {
-    expect(summaryText(saved(), [trans, dict, narr])).toEqual({
+    expect(summaryText(saved(), [trans, dict, narr])).toMatchObject({
       run: 'This run: 2 models, 1 link.',
       notInRun: '1 selected model is not in this run.',
-    });
-    expect(summaryText(null, [trans, dict])).toEqual({
-      run: 'This run: 0 models, 0 links.',
-      notInRun: '2 selected models are not in this run.',
+      leftOut: null,
     });
     expect(summaryText(saved(), [trans, dict]).notInRun).toBeNull();
+  });
+
+  it('counts every thread model while no graph is saved, as Review does', () => {
+    expect(summaryText(null, [trans, dict])).toEqual({
+      run: 'This run: 2 models, 0 links.',
+      notInRun: null,
+      leftOut: null,
+    });
+    const empty = { nodes: [], links: [] } as ThreadGraph;
+    expect(summaryText(empty, [trans, dict, narr]).run).toBe('This run: 3 models, 0 links.');
+  });
+
+  it('names the models a first edit will keep out of a graph run', () => {
+    const text = summaryText(null, [trans, pausing, plainA, plainB]);
+    expect(text.run).toBe('This run: 4 models, 0 links.');
+    expect(text.leftOut).toBe(
+      'A graph run cannot take Formulation, Plain B; editing the map leaves them out.',
+    );
   });
 
   it('finds the outputs whose standard variable is the outcome', () => {
@@ -629,5 +649,136 @@ describe('the Run map of a graph run', () => {
     expect(row.needs).toEqual([
       { id: 'i1', name: 'recordings', varIds: ['sv:audio'], varLabels: ['Audio'], optional: false },
     ]);
+  });
+});
+
+describe('what runs: one selector', () => {
+  it('is every thread model, linkless, when the graph is empty or missing', () => {
+    expect(effectiveNodes(null, [trans, dict]).map((n) => [n.key, n.model_id, n.kind])).toEqual([
+      ['n1', 'trans', 'flow'],
+      ['n2', 'dict', 'flow'],
+    ]);
+    expect(effectiveNodes({ nodes: [], links: [] }, [trans])).toHaveLength(1);
+    expect(effectiveNodes(saved(), [trans, dict, narr])).toEqual(saved().nodes);
+  });
+
+  it('draws every model of an unsaved thread as in the run, with nothing left to add', () => {
+    const view = buildRunMapView({
+      graph: { nodes: effectiveNodes(null, [trans, dict]), links: [] },
+      models: [trans, dict],
+    });
+    expect(view.nodes.every((node) => node.inRun && node.addReason === null)).toBe(true);
+    expect(view.nodes.map((node) => node.status)).toEqual(['runs on its own', 'runs on its own']);
+  });
+});
+
+describe('the first edit saves the full set', () => {
+  it('keeps out what addRefusal refuses, in thread order', () => {
+    const base = editBase(null, models);
+    expect(base.graph.nodes.map((n) => n.model_id)).toEqual(['trans', 'dict', 'narr', 'plainA']);
+    expect(base.leftOut).toEqual([
+      { modelId: 'pause', reason: PAUSES_REASON },
+      { modelId: 'plainB', reason: ONE_PLAIN_MODEL_REASON },
+    ]);
+  });
+
+  it('puts every accepted model, the link and base_updated_at in one body', () => {
+    const empty: ThreadGraph = { nodes: [], links: [], updated_at: '2026-12-03T00:00:00Z' };
+    const change = addLinkBody(
+      editBase(empty, models).graph,
+      models,
+      { modelId: 'trans', output: 0 },
+      { modelId: 'dict', input: 'in-t' },
+    );
+    expect(change).toMatchObject({
+      body: {
+        nodes: [
+          { key: 'n1', model_id: 'trans' },
+          { key: 'n2', model_id: 'dict' },
+          { key: 'n3', model_id: 'narr' },
+          { key: 'n5', model_id: 'plainA' },
+        ],
+        links: [{ from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-t' } }],
+        base_updated_at: '2026-12-03T00:00:00Z',
+      },
+    });
+  });
+
+  it('removing a model saves the rest; a refused model stays out', () => {
+    const change = removeModelBody(null, models, 'narr');
+    expect('body' in change && change.body.nodes.map((n) => n.model_id)).toEqual([
+      'trans',
+      'dict',
+      'plainA',
+    ]);
+    const outside = removeModelBody(null, models, 'pause');
+    expect('body' in outside && outside.body.nodes).toHaveLength(4);
+  });
+});
+
+describe('pruning on deselect', () => {
+  it('drops the node, its links and the edits nothing reads', () => {
+    const edit = {
+      node: 'n1',
+      output: 0,
+      output_id: 'o',
+      url: 'u',
+      dataset_id: 'd',
+      resource_id: 'r',
+    };
+    const graph = saved({ edits: [edit] });
+    const pruned = pruneBody(graph, new Set(['dict']))!;
+    expect(pruned.body.nodes.map((n) => n.key)).toEqual(['n1']);
+    expect(pruned.body.links).toEqual([]);
+    expect(pruned.body.edits).toEqual([]);
+    expect(pruned.droppedLinks).toBe(1);
+    expect(pruned.body.base_updated_at).toBe('2026-12-03T00:00:00Z');
+  });
+
+  it('may prune every node, and does nothing for a model that is not on the graph', () => {
+    expect(pruneBody(saved(), new Set(['trans', 'dict']))!.body.nodes).toEqual([]);
+    expect(pruneBody(saved(), new Set(['narr']))).toBeNull();
+  });
+});
+
+describe('missing nodes', () => {
+  const withGone = (): ThreadGraph =>
+    saved({
+      nodes: [...saved().nodes, { key: 'n3', model_id: 'gone', kind: 'flow' }],
+    });
+
+  it('names a missing node from the catalog, and falls back to its URI', () => {
+    const named = buildRunMapView({
+      graph: withGone(),
+      models: [trans, dict],
+      catalog: { gone: { name: 'Old model', retired: true } },
+    });
+    const node = named.nodes.find((n) => n.missing)!;
+    expect(node.name).toBe('Old model');
+    expect(node.retired).toBe(true);
+    const bare = buildRunMapView({ graph: withGone(), models: [trans, dict] });
+    expect(bare.nodes.find((n) => n.missing)!.name).toBe('gone');
+    expect(bare.nodes.find((n) => n.missing)!.retired).toBe(false);
+  });
+
+  it('removes every missing node in one body', () => {
+    const change = removeMissingBody(withGone(), [trans, dict]);
+    expect('body' in change && change.body.nodes.map((n) => n.key)).toEqual(['n1', 'n2']);
+  });
+
+  it('replaces the graph with the thread models when every node is missing', () => {
+    const allGone: ThreadGraph = { nodes: [{ key: 'n1', model_id: 'gone' }], links: [] };
+    const change = removeMissingBody(allGone, [trans, dict]);
+    expect('body' in change && change.body.nodes.map((n) => n.model_id)).toEqual(['trans', 'dict']);
+    expect(removeMissingBody(allGone, [])).toEqual({ refusal: LAST_NODE_REASON });
+  });
+
+  it('flags a retired configuration on its node', () => {
+    const view = buildRunMapView({
+      graph: saved(),
+      models: [{ ...trans, retired: true }, dict],
+    });
+    expect(view.nodes.find((n) => n.modelId === 'trans')!.retired).toBe(true);
+    expect(view.nodes.find((n) => n.modelId === 'dict')!.retired).toBe(false);
   });
 });

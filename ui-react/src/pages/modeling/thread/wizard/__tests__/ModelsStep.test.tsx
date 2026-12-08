@@ -813,7 +813,7 @@ describe('ModelsStep', () => {
       expect(screen.queryByTestId('model-map')).not.toBeInTheDocument();
     });
 
-    it('shows every selected model as a dimmed node when the thread has no graph yet', async () => {
+    it('puts every selected model in the run when the thread has no graph yet', async () => {
       server.use(
         http.get('http://em.test/v1/threads/t1/graph', () => HttpResponse.json({ graph: null })),
       );
@@ -828,15 +828,13 @@ describe('ModelsStep', () => {
         />,
         { apolloMocks: [treeMock, emptyAdapterMock] },
       );
-      expect(await screen.findByTestId('run-map-node-m:cfgA')).toHaveAttribute(
-        'data-in-run',
-        'false',
-      );
-      expect(screen.getByTestId('run-map-node-m:cfgB')).toHaveAttribute('data-in-run', 'false');
+      expect(await screen.findByTestId('run-map-node-n1')).toHaveAttribute('data-in-run', 'true');
+      expect(screen.getByTestId('run-map-node-n2')).toHaveAttribute('data-in-run', 'true');
       expect(screen.getAllByTestId(/^run-map-node-/)).toHaveLength(2);
       expect(screen.getByTestId('run-map-summary')).toHaveTextContent(
-        'This run: 0 models, 0 links. 2 selected models are not in this run.',
+        'This run: 2 models, 0 links.',
       );
+      expect(screen.getByTestId('run-map-summary')).not.toHaveTextContent('not in this run');
     });
 
     it('adds nothing when the thread has no models and no graph', async () => {
@@ -858,7 +856,11 @@ describe('ModelsStep', () => {
 
     it('opens a node’s contracts on click and hints at the adapter stages to the outcome', async () => {
       server.use(
-        http.get('http://em.test/v1/threads/t1/graph', () => HttpResponse.json({ graph: null })),
+        http.get('http://em.test/v1/threads/t1/graph', () =>
+          HttpResponse.json({
+            graph: { nodes: [{ key: '1', model_id: 'other-model', kind: 'flow' }], links: [] },
+          }),
+        ),
       );
       renderWithProviders(
         <ModelsStep
@@ -889,7 +891,11 @@ describe('ModelsStep', () => {
 
     it('cannot add a flow with a pausing step, and says why', async () => {
       server.use(
-        http.get('http://em.test/v1/threads/t1/graph', () => HttpResponse.json({ graph: null })),
+        http.get('http://em.test/v1/threads/t1/graph', () =>
+          HttpResponse.json({
+            graph: { nodes: [{ key: '1', model_id: 'other-model', kind: 'flow' }], links: [] },
+          }),
+        ),
       );
       const pausingTree: MockedResponse = {
         request: { query: GetModelTreeWithRegionsDocument },
@@ -934,6 +940,127 @@ describe('ModelsStep', () => {
       expect(screen.getByTestId('run-map-add-reason-m:flowP')).toHaveTextContent(
         'pauses for review; not allowed in a graph',
       );
+    });
+
+    describe('deselecting a model on a saved graph', () => {
+      const savedGraph = {
+        nodes: [
+          { key: 'n1', model_id: 'cfgA', kind: 'flow' },
+          { key: 'n2', model_id: 'cfgB', kind: 'flow' },
+        ],
+        links: [{ from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-1' } }],
+        edits: [],
+        updated_at: '2026-12-03T10:00:00Z',
+      };
+
+      function setup(order: string[], putStatus = 200) {
+        const puts: Record<string, unknown>[] = [];
+        server.use(
+          http.get('http://em.test/v1/threads/t1/graph', () =>
+            HttpResponse.json({ graph: savedGraph }),
+          ),
+          http.put('http://em.test/v1/threads/t1/graph', async ({ request }) => {
+            puts.push((await request.json()) as Record<string, unknown>);
+            order.push('graph');
+            return putStatus === 200
+              ? HttpResponse.json({ graph: savedGraph })
+              : HttpResponse.json({ code: 'GRAPH_STALE', message: 'x' }, { status: putStatus });
+          }),
+        );
+        const sent: Record<string, unknown>[] = [];
+        const save: MockedResponse = {
+          request: { query: SetThreadModelsDocument },
+          maxUsageCount: Number.MAX_SAFE_INTEGER,
+          variableMatcher: (vars) => {
+            sent.push(vars);
+            order.push('models');
+            return true;
+          },
+          result: {
+            data: {
+              delete_thread_model_execution_summary: { affected_rows: 0 },
+              delete_thread_model_execution: { affected_rows: 0 },
+              delete_thread_model_io: { affected_rows: 0 },
+              delete_thread_model_parameter: { affected_rows: 0 },
+              delete_thread_model: { affected_rows: 1 },
+              insert_thread_model: { returning: [] },
+              insert_thread_provenance_one: { thread_id: 't1' },
+            },
+          },
+        };
+        const onContinue = vi.fn();
+        renderWithProviders(
+          <ModelsStep
+            thread={makeThread({
+              thread_models: [threadModel('tm-a', 'cfgA'), threadModel('tm-b', 'cfgB')],
+            })}
+            onUpdated={vi.fn()}
+            onContinue={onContinue}
+            onBack={vi.fn()}
+          />,
+          { apolloMocks: [treeMock, emptyAdapterMock, save] },
+        );
+        return { puts, sent, onContinue };
+      }
+
+      it('confirms, saves the pruned graph, then the thread models', async () => {
+        const order: string[] = [];
+        const { puts, sent, onContinue } = setup(order);
+        await screen.findByTestId('run-map-node-n2');
+        await userEvent.click(screen.getByLabelText(/select Crop Model B/i));
+        await userEvent.click(screen.getByTestId('step-continue'));
+
+        const dialog = await screen.findByTestId('models-prune-confirm');
+        expect(dialog).toHaveTextContent('Crop Model B');
+        expect(dialog).toHaveTextContent('1 link goes with it');
+        expect(puts).toHaveLength(0);
+        expect(sent).toHaveLength(0);
+
+        await userEvent.click(screen.getByTestId('models-prune-confirm-action'));
+        await waitFor(() => expect(onContinue).toHaveBeenCalled());
+        expect(order).toEqual(['graph', 'models']);
+        expect(puts[0]).toEqual({
+          nodes: [{ key: 'n1', model_id: 'cfgA', kind: 'flow' }],
+          links: [],
+          edits: [],
+          base_updated_at: '2026-12-03T10:00:00Z',
+        });
+        expect(sent[0]).toMatchObject({ removedIds: ['tm-b'] });
+      });
+
+      it('changes nothing when the confirmation is cancelled', async () => {
+        const order: string[] = [];
+        const { onContinue } = setup(order);
+        await screen.findByTestId('run-map-node-n2');
+        await userEvent.click(screen.getByLabelText(/select Crop Model B/i));
+        await userEvent.click(screen.getByTestId('step-continue'));
+        await screen.findByTestId('models-prune-confirm');
+        await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+        expect(order).toEqual([]);
+        expect(onContinue).not.toHaveBeenCalled();
+      });
+
+      it('leaves the selection unsaved when the graph save fails, and says why', async () => {
+        toastSpy.mockClear();
+        const order: string[] = [];
+        const { sent, onContinue } = setup(order, 409);
+        await screen.findByTestId('run-map-node-n2');
+        await userEvent.click(screen.getByLabelText(/select Crop Model B/i));
+        await userEvent.click(screen.getByTestId('step-continue'));
+        await userEvent.click(await screen.findByTestId('models-prune-confirm-action'));
+
+        await waitFor(() =>
+          expect(toastSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+              title: 'The Run map could not be updated',
+              description: expect.stringContaining('Someone else saved the Run map'),
+            }),
+          ),
+        );
+        expect(order).toEqual(['graph']);
+        expect(sent).toHaveLength(0);
+        expect(onContinue).not.toHaveBeenCalled();
+      });
     });
   });
 });

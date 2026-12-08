@@ -14,8 +14,10 @@ import { Button } from '@/components/ui/button';
 import { StatusBadge } from '@/components/ui/status-badge';
 import type { ThreadExecutionData } from '@/graphql/generated/execution';
 import type { ThreadGraph, UnifiedRunSnapshot } from '@/lib/ensemble-manager';
+import { effectiveNodes } from '@/lib/run-map';
 import { userParameters } from '@/lib/secret-parameters';
 import type { LinkedInputs } from '@/lib/thread-graph';
+import { slugFromUri } from '@/lib/uri';
 import { assignmentsFromBindings } from './DatasetsStep';
 import { GraphRunControls } from './GraphRunControls';
 import { RunPrerequisitesNotice } from './RunPrerequisitesNotice';
@@ -28,14 +30,19 @@ export interface ReviewGap {
   inputId: string;
 }
 
-/** The models that run: the saved graph's nodes, or every model when there is no graph. */
+/**
+ * The models that run: the saved graph's nodes, or every model when there is no graph. The Run
+ * map reads the same selector (`effectiveNodes`), so the two never disagree.
+ */
 export function runningModelIds(
   graph: ThreadGraph | null,
   threadData: ThreadExecutionData,
 ): string[] {
   const all = Object.keys(threadData.models);
-  if (!graph || graph.nodes.length === 0) return all;
-  return graph.nodes.map((node) => node.model_id).filter((id) => all.includes(id));
+  const models = all.map((id) => ({ id, isFlow: Boolean(threadData.models[id]?.isFlow) }));
+  return effectiveNodes(graph, models)
+    .map((node) => node.model_id)
+    .filter((id) => all.includes(id));
 }
 
 /** What is still missing before the run can be prepared. */
@@ -62,17 +69,19 @@ function EditLink({
   step,
   onEdit,
   label,
+  testId,
 }: {
   step: WizardStepId;
   onEdit: (step: WizardStepId) => void;
   label: string;
+  testId?: string;
 }) {
   return (
     <button
       type="button"
       className="text-sm font-medium text-foreground underline hover:no-underline"
       onClick={() => onEdit(step)}
-      data-testid={`review-edit-${step}`}
+      data-testid={testId ?? `review-edit-${step}`}
     >
       {label}
     </button>
@@ -157,10 +166,13 @@ export function ReviewRunStep({
   const assignments = assignmentsFromBindings(threadData.model_ensembles, threadData.data);
   const names = Object.fromEntries(Object.entries(models).map(([id, m]) => [id, m.name ?? id]));
 
+  const missingNames = missingFromThread.map((node) => slugFromUri(node.model_id) || node.model_id);
+  const missingText = missingNames.join(', ');
+
   const blockedReason = activeGraphRunId
     ? 'A run is still in progress. Wait for it to finish, or cancel it in Monitor & results.'
     : missingFromThread.length > 0
-      ? 'A model on the Run map is no longer on this sub-task. Fix the map first.'
+      ? `${missingText} ${missingFromThread.length === 1 ? 'is' : 'are'} on the Run map but no longer on this sub-task. Remove ${missingFromThread.length === 1 ? 'it' : 'them'} in Build the run first.`
       : gaps.length > 0
         ? `${gaps.length} input${gaps.length === 1 ? ' needs' : 's need'} a dataset first.`
         : null;
@@ -172,7 +184,20 @@ export function ReviewRunStep({
         description="Check what will run, then start it."
         onBack={onBack}
       >
-        <Alert variant="info">Add a model in Build the run first.</Alert>
+        {missingFromThread.length > 0 ? (
+          <Alert variant="warning" data-testid="review-missing-models">
+            {missingText} {missingFromThread.length === 1 ? 'is' : 'are'} on the Run map but no
+            longer on this sub-task.{' '}
+            <EditLink
+              step="models"
+              onEdit={onEdit}
+              label="Fix in Build the run"
+              testId="review-fix-missing"
+            />
+          </Alert>
+        ) : (
+          <Alert variant="info">Add a model in Build the run first.</Alert>
+        )}
       </StepShell>
     );
   }
@@ -219,9 +244,15 @@ export function ReviewRunStep({
             </div>
           )}
           {missingFromThread.length > 0 && (
-            <Alert variant="warning" className="mt-2">
-              {missingFromThread.length === 1 ? 'A model' : 'Models'} on the Run map{' '}
-              {missingFromThread.length === 1 ? 'is' : 'are'} no longer on this sub-task.
+            <Alert variant="warning" className="mt-2" data-testid="review-missing-models">
+              {missingText} {missingFromThread.length === 1 ? 'is' : 'are'} on the Run map but no
+              longer on this sub-task.{' '}
+              <EditLink
+                step="models"
+                onEdit={onEdit}
+                label="Fix in Build the run"
+                testId="review-fix-missing"
+              />
             </Alert>
           )}
         </Section>

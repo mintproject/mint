@@ -29,6 +29,7 @@ import { createContext, useContext, type KeyboardEvent, type ReactNode } from 'r
 import '@xyflow/react/dist/style.css';
 
 import { FlowBadge } from '@/components/common/FlowBadge';
+import { Button } from '@/components/ui/button';
 import { StatusBadge, type StatusTone } from '@/components/ui/status-badge';
 import { displayVariable } from '@/lib/model-map';
 import {
@@ -99,6 +100,8 @@ interface RunMapActions {
   onAcceptSuggestion: (item: RunMapSuggestionView) => void;
   onSelect: (id: string) => void;
   selectedId: string | null;
+  /** Take every node whose model left the thread off the map in one save. */
+  onRemoveMissing?: () => void;
   /**
    * Draw a run instead of the map to edit: each node's state by node id, and nothing to add,
    * remove or link. A node with no entry has not been heard from yet.
@@ -168,6 +171,11 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
             {node.name}
           </button>
           {node.isFlow && !node.missing && <FlowBadge />}
+          {node.retired && (
+            <StatusBadge tone="warning" data-testid={`run-map-retired-${node.id}`}>
+              Retired
+            </StatusBadge>
+          )}
           {!node.isFlow && (
             <span
               className="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-normal text-sky-800"
@@ -192,9 +200,10 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
             </>
           )}
           {!monitoring && !node.inRun && (
-            <button
+            <Button
               type="button"
-              className="rounded border border-blue-300 bg-white px-1.5 py-0.5 text-xs text-blue-800 disabled:cursor-not-allowed disabled:opacity-50"
+              size="sm"
+              variant="outline"
               disabled={locked || node.addReason !== null}
               aria-label={`Add ${node.name} to run`}
               onClick={() => actions.onAdd(node)}
@@ -202,12 +211,13 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
               data-testid={`run-map-add-${node.id}`}
             >
               Add to run
-            </button>
+            </Button>
           )}
           {!monitoring && node.inRun && (
-            <button
+            <Button
               type="button"
-              className="rounded border border-gray-300 bg-white px-1.5 py-0.5 text-xs text-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
+              size="sm"
+              variant="outline"
               disabled={locked || node.removeReason !== null}
               aria-label={`Remove ${node.name} from run`}
               onClick={() => actions.onRemoveNode(node)}
@@ -215,7 +225,7 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
               data-testid={`run-map-remove-node-${node.id}`}
             >
               Remove from run
-            </button>
+            </Button>
           )}
         </div>
       </div>
@@ -595,7 +605,8 @@ export function RunMapDetails({ node }: { node: RunMapNodeView }) {
 export function RunMap(
   props: RunMapActions & { outcomeLabel?: string | null; onCancel: () => void },
 ) {
-  const { view, outcomeLabel, onCancel } = props;
+  const { view, outcomeLabel, onCancel, onRemoveMissing, locked, monitor } = props;
+  const missingNames = view.nodes.filter((node) => node.missing).map((node) => node.name);
   const byId = new Map(view.nodes.map((node) => [node.id, node]));
   const nameOf = (id: string) => byId.get(id)?.name ?? id;
 
@@ -700,6 +711,26 @@ export function RunMap(
   const shape = view.nodes.map((node) => `${node.id}@${node.x},${node.y},${node.height}`).join('|');
   return (
     <ActionsContext.Provider value={props}>
+      {onRemoveMissing && monitor === undefined && missingNames.length > 0 && (
+        <div
+          className="mb-2 flex flex-wrap items-center gap-2 text-sm"
+          data-testid="run-map-missing"
+        >
+          <span className="text-foreground">
+            Not on this sub-task any more: {missingNames.join(', ')}.
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={locked}
+            onClick={onRemoveMissing}
+            data-testid="run-map-remove-missing"
+          >
+            Remove missing models
+          </Button>
+        </div>
+      )}
       <div
         className="rounded border border-gray-200 bg-white"
         style={{ height: Math.min(900, Math.max(480, view.height)) }}
@@ -715,7 +746,8 @@ export function RunMap(
           nodeTypes={nodeTypes}
           edgeTypes={edgeTypes}
           fitView
-          fitViewOptions={{ padding: 0.1, minZoom: 0.7, maxZoom: 1 }}
+          minZoom={0.1}
+          fitViewOptions={{ padding: 0.1, minZoom: 0.1, maxZoom: 1 }}
           nodesDraggable={false}
           nodesConnectable={false}
           nodesFocusable={false}

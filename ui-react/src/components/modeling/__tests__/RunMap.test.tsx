@@ -302,3 +302,59 @@ describe('RunMapDetails', () => {
     expect(screen.getByTestId('run-map-details')).toHaveTextContent('not part of the thread');
   });
 });
+
+describe('RunMap controls and flags', () => {
+  const drawn = (over: Partial<Parameters<typeof buildRunMapView>[0]> = {}) =>
+    buildRunMapView({
+      graph: {
+        ...graph,
+        nodes: [...graph.nodes, { key: 'n3', model_id: 'gone', kind: 'flow' }],
+      },
+      models: [trans, dict, narr],
+      ...over,
+    });
+
+  function renderMap(view: ReturnType<typeof drawn>, onRemoveMissing = vi.fn()) {
+    render(
+      <RunMap
+        view={view}
+        pending={null}
+        locked={false}
+        selectedId={null}
+        onPickOutput={vi.fn()}
+        onPickTarget={vi.fn()}
+        onAdd={vi.fn()}
+        onRemoveNode={vi.fn()}
+        onRemoveLink={vi.fn()}
+        onAcceptSuggestion={vi.fn()}
+        onSelect={vi.fn()}
+        onRemoveMissing={onRemoveMissing}
+        onCancel={vi.fn()}
+      />,
+    );
+    return onRemoveMissing;
+  }
+
+  it('draws Add to run and Remove from run as labelled buttons', () => {
+    renderMap(drawn());
+    const add = screen.getByRole('button', { name: 'Add Narrative to run' });
+    expect(add).toHaveTextContent('Add to run');
+    expect(screen.getByRole('button', { name: 'Remove Dictionary from run' })).toHaveTextContent(
+      'Remove from run',
+    );
+  });
+
+  it('offers one Remove missing models button that names the missing models', async () => {
+    const onRemoveMissing = renderMap(drawn({ catalog: { gone: { name: 'Old model' } } }));
+    expect(screen.getByTestId('run-map-missing')).toHaveTextContent('Old model');
+    expect(screen.getByTestId('run-map-node-n3')).toHaveTextContent('Old model');
+    await userEvent.click(screen.getByRole('button', { name: 'Remove missing models' }));
+    expect(onRemoveMissing).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows a Retired badge on a retired configuration', () => {
+    renderMap(drawn({ models: [{ ...trans, retired: true }, dict, narr] }));
+    expect(screen.getByTestId('run-map-retired-n1')).toHaveTextContent('Retired');
+    expect(screen.queryByTestId('run-map-retired-n2')).not.toBeInTheDocument();
+  });
+});

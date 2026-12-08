@@ -235,4 +235,25 @@ describe('ReviewRunStep: required settings', () => {
     await user.click(screen.getByTestId('run-missing-settings-edit'));
     expect(onEdit).toHaveBeenCalledWith('parameters');
   });
+
+  it('names a model that left the thread and links to Build the run', async () => {
+    const onEdit = vi.fn();
+    const user = userEvent.setup();
+    const withGone = {
+      ...graph,
+      nodes: [...graph.nodes, { key: '3', model_id: 'https://example.org/models/old-model' }],
+    } as ThreadGraph;
+    renderStep({ graph: withGone, onEdit });
+    const alert = await screen.findByTestId('review-missing-models');
+    expect(alert).toHaveTextContent('old-model');
+    expect(screen.getByTestId('review-start')).toHaveTextContent(
+      'old-model is on the Run map but no longer on this sub-task. Remove it in Build the run first.',
+    );
+    await user.click(screen.getByTestId('review-fix-missing'));
+    expect(onEdit).toHaveBeenCalledWith('models');
+  });
+
+  it('reads the same set as the Run map when no graph is saved', () => {
+    expect(runningModelIds({ nodes: [], links: [] }, threadData)).toEqual(['a', 'b', 'c']);
+  });
 });
