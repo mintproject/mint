@@ -363,8 +363,10 @@ the adapter chooses the run's id first, finds the caller's scratch root on
 `tapis_exec_system`, and passes `flow_staging_uri` =
 `tapis://<exec system>/<scratch root>/dynamo-runs/<run id>`. If the scratch root cannot be
 found: 422 `FLOW_STAGING_UNRESOLVED` ("could not find your scratch folder on <system>: run
-any job there once"), and no run is recorded. A dry run does not look for it and says it
-would (`flow_staging`). `flow_staging_uri` is never the caller's to send
+any job there once"), and no run is recorded. The refusal carries `reason`
+(`no_job_history`, or `not_signed_in` when no token Tapis accepts was sent; a client should
+treat any other value as unexplained), `system` and `system_label`; `INPUT_STAGING_UNRESOLVED` carries the same fields. A dry run does not look
+for it and says it would (`flow_staging`); `GET /run-prerequisites` checks it now. `flow_staging_uri` is never the caller's to send
 (`FLOW_ARGUMENT_FIXED`). A required setting named exactly `output_uri` that has no flow
 default is, in a plan with a collection, marked `required: false`,
 `default_source: "run_folder"`, and defaults at submit to `<flow_staging_uri>/outputs`
@@ -1154,6 +1156,7 @@ A contract's `format` is stored as a canonical name, whichever way the author sp
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/run-prerequisites` | What the caller needs before a run can execute on the default execution system (`tapis_exec_system`), checked as the caller. `system_access`: Tapis can sign in to the system as them (`ok`; `rejected` when the system refuses their own login, as for a new TACC account not yet set up there; `unknown` when the check could not tell, such as a 401 on the token itself; read from Tapis's message, since Files answers a missing login with a 401 too). `ok` proves the login only, not a usable allocation or queue. `scratch_folder`: their scratch folder there is known, learned from an earlier job (`ok`, `missing`, or `not_checked` after a rejected login). Also returns `system`, `system_label` (such as Lonestar6), `allocation` (the deployment setting runs are charged to, stated and not checked; per-user allocations are #177), `contact` (who to ask for access, `support_contact`) and `ready` (every check `ok`; about the account, not one run, since a run with no flow needs no scratch folder). A model that executes on another system is not covered. Records nothing, but on a TMS_KEYS system the login check may be what makes Tapis create the user's keys, as a first job would. `no-store`; 401 without a token Tapis accepts. Reached through the Ensemble Manager forward. |
 | POST | `/workflows/generate` | Generate and persist a Tapis Workflows definition for a plan. |
 | POST | `/workflows/submit` | Register/run a generated adapter workflow, or return a dry-run. Deferred plans require a coordinator-owned `execution_id` and a concrete, already-resolved `source_uri`; mismatches return `DEFERRED_EXECUTION_ID_MISMATCH`. Internal Ensemble Manager composite submissions may include a server-generated `model_task`; the adapter then submits/polls that model job, discovers the declared output, and hands its URI to the first transform task. Composite descriptors require Ensemble Manager authentication, an `execution_id`, and contain no bearer credentials. Tapis submission failures are persisted and returned with `TAPIS_WORKFLOW_SUBMISSION_FAILED` plus a run ID. Accepts `Idempotency-Key` (or the equivalent `idempotency_key` body field) for replay-safe submissions. |
 | GET | `/runs` | List recent adapter workflow runs. |

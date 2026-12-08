@@ -915,6 +915,9 @@ def test_a_run_whose_scratch_folder_cannot_be_found_is_refused_with_what_to_do(m
     detail = refused(response, "FLOW_STAGING_UNRESOLVED")
     assert detail["message"] == (
         f"could not find your scratch folder on {settings.tapis_exec_system}: run any job there once")
+    assert detail["reason"] == "no_job_history"
+    assert detail["system"] == settings.tapis_exec_system
+    assert detail["system_label"] == tapis.system_label(settings.tapis_exec_system)
     assert submitting["submits"] == []
     assert client.get("/runs", headers=AUTH).json()["runs"] == []  # nothing was recorded
 

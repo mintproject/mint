@@ -5069,22 +5069,47 @@ def _input_source_arg(source: dict[str, Any]) -> str:
 INPUT_STEP_TRANSFORM_TYPES = input_plan.INPUT_STEP_TRANSFORM_TYPES
 
 
-async def _scratch_root(token: str | None, system: str) -> str | None:
-    """The caller's scratch root on ``system``, or None when it cannot be found."""
-    username = await run_in_threadpool(tapis.userinfo_username, token) if token else None
-    return (await run_in_threadpool(tapis.resolve_scratch_root, token, username, system)
-            if token and username else None)
+# Why a run's staging folder cannot be named; sent as ``reason`` on the staging 422s.
+STAGING_NOT_SIGNED_IN = "not_signed_in"    # no token Tapis accepts
+STAGING_NO_JOB_HISTORY = "no_job_history"  # no earlier job on the system to learn it from
+
+
+async def _scratch_root(token: str | None, system: str,
+                        username: str | None = None) -> tuple[str | None, str | None]:
+    """The caller's scratch root on ``system`` as ``(root, None)``, or ``(None, reason)``
+    with one of the ``STAGING_*`` reasons. ``username``, when the caller has already
+    been verified, saves a second Tapis userinfo call."""
+    if username is None and token:
+        username = await run_in_threadpool(tapis.userinfo_username, token)
+    if not token or not username:
+        return None, STAGING_NOT_SIGNED_IN
+    root = await run_in_threadpool(tapis.resolve_scratch_root, token, username, system)
+    return (root, None) if root else (None, STAGING_NO_JOB_HISTORY)
+
+
+def _staging_refusal(code: str, system: str, reason: str, message: str) -> HTTPException:
+    """A 422 for a run whose staging folder cannot be named, with why (``reason``)
+    and the execution system it was looked for on."""
+    return HTTPException(422, detail={"code": code, "reason": reason, "system": system,
+                                      "system_label": tapis.system_label(system),
+                                      "message": message})
 
 
 async def _resolve_flow_staging(token: str | None, run_id: str) -> str:
     """Where this run of a flow stages what its gather tasks copy:
     ``tapis://<exec system>/<scratch root>/dynamo-runs/<run id>``, or 422."""
     system = settings.tapis_exec_system
-    root = await _scratch_root(token, system)
-    if not root or not _EXECUTION_ID_RE.match(run_id):
+    if not _EXECUTION_ID_RE.match(run_id):
         raise HTTPException(422, detail={
             "code": "FLOW_STAGING_UNRESOLVED",
-            "message": f"could not find your scratch folder on {system}: run any job there once"})
+            "message": "the run id is not safe to use in a staging path"})
+    root, reason = await _scratch_root(token, system)
+    if reason == STAGING_NOT_SIGNED_IN:
+        raise _staging_refusal("FLOW_STAGING_UNRESOLVED", system, reason,
+                               f"a signed-in Tapis token is needed to find your scratch folder on {system}")
+    if not root:
+        raise _staging_refusal("FLOW_STAGING_UNRESOLVED", system, STAGING_NO_JOB_HISTORY,
+                               f"could not find your scratch folder on {system}: run any job there once")
     return f"tapis://{system}/{root.strip('/')}/dynamo-runs/{run_id}"
 
 
@@ -5101,11 +5126,65 @@ async def _resolve_input_staging(
         raise unresolved(f"the model job definition has no execSystemId to stage {inputs} on")
     if not _EXECUTION_ID_RE.match(execution_id):
         raise unresolved("execution_id is not safe to use in a staging path")
-    root = await _scratch_root(token, system)
+    root, reason = await _scratch_root(token, system)
+    if reason == STAGING_NOT_SIGNED_IN:
+        raise _staging_refusal(
+            "INPUT_STAGING_UNRESOLVED", system, reason,
+            f"a signed-in Tapis token is needed to find your scratch directory on {system}, "
+            f"or bind a dataset to {inputs}")
     if not root:
-        raise unresolved(f"could not find your scratch directory on {system}: run any job on "
-                         f"{system} once, or bind a dataset to {inputs}")
+        raise _staging_refusal(
+            "INPUT_STAGING_UNRESOLVED", system, STAGING_NO_JOB_HISTORY,
+            f"could not find your scratch directory on {system}: run any job on "
+            f"{system} once, or bind a dataset to {inputs}")
     return f"{root}/dynamo-runs/{execution_id}/inputs"
+
+
+@app.get("/run-prerequisites", tags=["Core: Workflows"])
+async def run_prerequisites(authorization: str | None = Header(None)):
+    """What the caller needs before a run can execute on the default execution
+    system (``tapis_exec_system``), checked as the caller.
+
+    - ``system_access``: Tapis can sign in to the system as the caller: ``ok``,
+      ``rejected`` (the system refused the user's own login, as for a new TACC
+      account whose access there is not set up), or ``unknown`` when the check
+      could not tell. ``ok`` proves the login only, not a usable allocation or queue.
+    - ``scratch_folder``: the caller's scratch folder there is known, which a run of
+      a flow or a graph stages its files in: ``ok`` or ``missing`` (learned from an
+      earlier job on the system), ``not_checked`` when access was rejected.
+
+    ``ready`` is true only when every check is ``ok``; it is about the account, not
+    one run: a run with no flow does not need the scratch folder. ``allocation`` is
+    the deployment's setting that runs are charged to, stated and not checked;
+    ``contact`` is who to ask for access (``support_contact``).
+    A model that executes on another system is not covered.
+
+    Nothing is recorded, but the login check is not free of effect: on a TMS_KEYS
+    system the listing may be what makes Tapis create the user's keys, as a first
+    job would. 401 without a token Tapis accepts.
+    """
+    token = _bearer(authorization)
+    username = await _caller_or_none(token)
+    if not token or not username:
+        raise HTTPException(401, detail={
+            "code": "TAPIS_AUTH_REQUIRED",
+            "message": "a valid Tapis bearer token is required",
+        })
+    system = settings.tapis_exec_system
+    access, (root, _reason) = await asyncio.gather(
+        run_in_threadpool(tapis.check_system_access, token, system),
+        _scratch_root(token, system, username))
+    scratch = "not_checked" if access == "rejected" else ("ok" if root else "missing")
+    checks = [{"id": "system_access", "status": access},
+              {"id": "scratch_folder", "status": scratch}]
+    return JSONResponse({
+        "system": system,
+        "system_label": tapis.system_label(system),
+        "allocation": settings.tapis_allocation,
+        "contact": settings.support_contact,
+        "ready": all(check["status"] == "ok" for check in checks),
+        "checks": checks,
+    }, headers=_NO_STORE)
 
 
 def _arg_given(args: dict[str, Any], name: str) -> bool:
@@ -6305,7 +6384,8 @@ async def submit_workflow(
                     "resolved": False,
                     "message": "a real submission finds your scratch folder on "
                                f"{settings.tapis_exec_system} and stages gathered inputs under "
-                               "dynamo-runs/<run id>/inputs/"}}
+                               "dynamo-runs/<run id>/inputs/; GET /run-prerequisites says now "
+                               "whether it can be found"}}
                    if needs_run_folder else {}),
                 **({"secrets": secret_report} if secret_report is not None else {})}
 

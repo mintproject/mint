@@ -181,6 +181,9 @@ class Settings(BaseSettings):
     # Keep adapter workflows aligned with Ensemble Manager's Tapis job runs.
     # Deployments may override this without changing the plan contract.
     tapis_allocation: str = "PT2050-DataX"
+    # Who a user asks for access to the allocation and the execution system; shown
+    # by GET /run-prerequisites when the system refuses their login.
+    support_contact: str = "dso@tacc.utexas.edu"
 
     request_timeout_seconds: float = 30.0
 
