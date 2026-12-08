@@ -11,7 +11,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 TABLES = ROOT / "metadata" / "tables.yaml"
-SECRET_TABLES = {"secret", "secret_event"}
+SECRET_TABLES = {"secret", "secret_event", "secret_version"}
 KINDS = ("select", "insert", "update", "delete")
 
 
