@@ -56,7 +56,7 @@ import {
   runParamValue,
   splitRunParams,
 } from '@/lib/modeling/run-settings';
-import { flowErrorMessage, type FlowErrorMessage } from '@/lib/flow-errors';
+import { flowErrorMessage, runGroupRefusal, type FlowErrorMessage } from '@/lib/flow-errors';
 import { inputResourceCount } from '@/lib/thread-execution';
 import { secretErrorMessage, userParameters } from '@/lib/secret-parameters';
 import { ExecutionFilesDialog } from './ExecutionFilesDialog';
@@ -1493,7 +1493,9 @@ export function MintRuns({
         else await onSubmitRuns(mid, minutes);
         if (threadData.models[mid]?.isFlow) onFetchRuns(mid, pages[mid] ?? 1, PAGE_SIZE);
       } catch (error) {
-        const refusal = threadData.models[mid]?.isFlow ? flowErrorMessage(error) : null;
+        const refusal = threadData.models[mid]?.isFlow
+          ? flowErrorMessage(error)
+          : runGroupRefusal(error);
         if (refusal) {
           setFlowRefusals((refusals) => ({ ...refusals, [mid]: refusal }));
         } else {

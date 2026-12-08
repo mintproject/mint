@@ -27,7 +27,8 @@ def fresh_callers():
 @pytest.fixture
 def tapis_answers(monkeypatch):
     """The three Tapis reads the route makes, each set per test."""
-    state = {"user": "alice", "access": "ok", "root": "/scratch/01234/alice", "calls": []}
+    state = {"user": "alice", "access": "ok", "root": "/scratch/01234/alice", "group": "ok",
+             "calls": []}
     monkeypatch.setattr(main_module.tapis, "userinfo_username",
                         lambda token: state["user"] if token == "tok" else None)
 
@@ -39,6 +40,11 @@ def tapis_answers(monkeypatch):
         state["calls"].append(("root", user, system))
         return state["root"]
 
+    def group(token, group_id):
+        state["calls"].append(("group", group_id))
+        return state["group"]
+
+    monkeypatch.setattr(main_module.tapis, "run_group_membership", group)
     monkeypatch.setattr(main_module.tapis, "check_system_access", access)
     monkeypatch.setattr(main_module.tapis, "resolve_scratch_root", root)
     return state
@@ -54,11 +60,13 @@ def test_a_ready_user_gets_every_check_ok(tapis_answers):
     assert response.headers["cache-control"] == "no-store"
     body = response.json()
     assert body["ready"] is True
-    assert statuses(body) == {"system_access": "ok", "scratch_folder": "ok"}
+    assert statuses(body) == {"system_access": "ok", "scratch_folder": "ok", "run_group": "ok"}
     assert body["system"] == settings.tapis_exec_system
     assert body["allocation"] == settings.tapis_allocation
     assert body["contact"] == settings.support_contact
+    assert body["run_group"] == settings.tapis_workflow_group
     assert sorted(tapis_answers["calls"]) == [("access", settings.tapis_exec_system),
+                                              ("group", settings.tapis_workflow_group),
                                               ("root", "alice", settings.tapis_exec_system)]
 
 
@@ -66,21 +74,22 @@ def test_a_rejected_login_leaves_the_scratch_folder_unreported(tapis_answers):
     tapis_answers["access"] = "rejected"
     body = client.get("/run-prerequisites", headers=AUTH).json()
     assert body["ready"] is False
-    assert statuses(body) == {"system_access": "rejected", "scratch_folder": "not_checked"}
+    assert statuses(body) == {"system_access": "rejected", "scratch_folder": "not_checked",
+                            "run_group": "ok"}
 
 
 def test_a_user_with_no_job_history_is_missing_the_scratch_folder(tapis_answers):
     tapis_answers["root"] = None
     body = client.get("/run-prerequisites", headers=AUTH).json()
     assert body["ready"] is False
-    assert statuses(body) == {"system_access": "ok", "scratch_folder": "missing"}
+    assert statuses(body) == {"system_access": "ok", "scratch_folder": "missing", "run_group": "ok"}
 
 
 def test_an_access_check_that_cannot_tell_still_looks_for_the_folder(tapis_answers):
     tapis_answers["access"] = "unknown"
     body = client.get("/run-prerequisites", headers=AUTH).json()
     assert body["ready"] is False
-    assert statuses(body) == {"system_access": "unknown", "scratch_folder": "ok"}
+    assert statuses(body) == {"system_access": "unknown", "scratch_folder": "ok", "run_group": "ok"}
 
 
 def test_the_check_needs_a_token_tapis_accepts(tapis_answers):

@@ -37,6 +37,7 @@ import executionEnginesRouter from "@/api/api-v1/paths/executionEngines/tapis";
 import problemStatementsRouter from "@/api/api-v1/paths/problemStatements";
 import unifiedExecutionRouter from "@/api/api-v1/paths/unifiedExecution";
 import regionsRouter from "@/api/api-v1/paths/regions";
+import adminRunGroupRouter from "@/api/api-v1/paths/adminRunGroup";
 import {
     adapterForwardRouter,
     piecesRouter,
@@ -46,6 +47,7 @@ import {
 import { warnIfAdapterSecretMissing } from "@/api/api-v1/services/adapterConfig";
 import { createAdapterFrontService } from "@/api/api-v1/services/adapterFrontService";
 import regionsService from "@/api/api-v1/services/regionsService";
+import runGroupService from "@/api/api-v1/services/runGroupService";
 import { createScenarioService, defaultScenarioDeps } from "@/api/api-v1/services/scenarioService";
 import { createHasuraUnifiedExecutionStore } from "@/api/api-v1/services/unifiedExecutionStore";
 import executionsTapisService from "@/api/api-v1/services/executionsTapisService";
@@ -120,6 +122,7 @@ app.use(`/${version}/executionEngines`, executionEnginesRouter());
 app.use(`/${version}/modelBindings`, modelBindingsRouter());
 app.use(`/${version}/tapis`, tapisRouter());
 app.use(`/${version}/regions`, regionsRouter(regionsService));
+app.use(`/${version}/admin/run-group`, adminRunGroupRouter(runGroupService));
 warnIfAdapterSecretMissing(console);
 const adapterFrontService = createAdapterFrontService();
 app.use(`/${version}/spatial`, spatialRouter(adapterFrontService));

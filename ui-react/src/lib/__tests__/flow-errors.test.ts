@@ -5,6 +5,7 @@ import {
   FLOW_ERROR_CODES,
   FlowSettingsMissingError,
   missingFlowSettings,
+  runGroupRefusal,
   stepErrorText,
 } from '@/lib/flow-errors';
 
@@ -229,5 +230,48 @@ describe('collection and gather refusals', () => {
   it('rewrites a step error that carries a gather code and leaves others alone', () => {
     expect(stepErrorText('GATHER_TOO_LARGE: 2 GB')).toContain('too large');
     expect(stepErrorText('plain failure')).toBe('plain failure');
+  });
+});
+
+describe('runGroupRefusal', () => {
+  const refused = (code: string, details?: unknown) =>
+    new EnsembleManagerError(403, 'server text', code, details);
+
+  it('names the group and the contact for a user who is not in the run group', () => {
+    const m = runGroupRefusal(
+      refused('RUN_GROUP_NOT_MEMBER', { group: 'adapter-ops', contact: 'help@example.org' }),
+    );
+    expect(m?.title).toBe('You cannot run workflows yet');
+    expect(m?.lines).toEqual([
+      'You are not in the run group adapter-ops. Ask a DYNAMO admin to add you.',
+      'Or write to help@example.org.',
+    ]);
+  });
+
+  it('covers both causes when Tapis refused the group read for another reason', () => {
+    const m = runGroupRefusal(
+      refused('RUN_GROUP_NO_ACCESS', { group: 'adapter-ops', contact: 'help@example.org' }),
+    );
+    expect(m?.lines.join(' ')).toContain(
+      'You are not in the run group adapter-ops, or your account cannot use Tapis Workflows.',
+    );
+    expect(m?.lines.join(' ')).toContain('write to help@example.org');
+  });
+
+  it('still reads without details, as a stored run failure has none', () => {
+    const m = runGroupRefusal(new EnsembleManagerError(0, '', 'RUN_GROUP_NOT_MEMBER'));
+    expect(m?.lines).toEqual(['You are not in the run group. Ask a DYNAMO admin to add you.']);
+  });
+
+  it('never shows the server text, and ignores other errors', () => {
+    const m = runGroupRefusal(refused('RUN_GROUP_NOT_MEMBER'));
+    expect(JSON.stringify(m)).not.toContain('server text');
+    expect(runGroupRefusal(refused('FLOW_FAILED'))).toBeNull();
+    expect(runGroupRefusal(new Error('boom'))).toBeNull();
+  });
+
+  it('is what flowErrorMessage answers for a flow run refused the same way', () => {
+    const error = refused('RUN_GROUP_NOT_MEMBER', { group: 'g' });
+    expect(flowErrorMessage(error)).toEqual(runGroupRefusal(error));
   });
 });

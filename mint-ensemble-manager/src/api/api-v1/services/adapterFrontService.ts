@@ -47,7 +47,14 @@ const adapterError = (status: number, code: string, message: string): AdapterAns
  */
 export async function adapterForward(
     path: string,
-    init: { method?: string; body?: unknown },
+    init: {
+        method?: string;
+        body?: unknown;
+        /** Give up after this long (default: no limit of its own). */
+        timeoutMs?: number;
+        /** Refuse redirects (default: follow them, as fetch does). */
+        noRedirect?: boolean;
+    },
     authorization?: string
 ): Promise<AdapterAnswer> {
     const base = adapterBaseUrl();
@@ -56,9 +63,13 @@ export async function adapterForward(
     }
     const secret = adapterInternalSecret();
     let response: Response;
+    const controller = init.timeoutMs ? new AbortController() : undefined;
+    const timer = controller ? setTimeout(() => controller.abort(), init.timeoutMs) : undefined;
     try {
         response = await fetch(`${base}${path}`, {
             method: init.method || "GET",
+            ...(init.noRedirect ? { redirect: "error" as const } : {}),
+            ...(controller ? { signal: controller.signal } : {}),
             headers: {
                 "Content-Type": "application/json",
                 // Not X-Ensemble-Manager-Secret: that header also lets the adapter read
@@ -70,13 +81,16 @@ export async function adapterForward(
             ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) })
         });
     } catch {
+        if (timer) clearTimeout(timer);
         return adapterError(502, "SVO_ADAPTER_UNREACHABLE", "The SVO adapter could not be reached");
     }
-    return {
+    const answer = {
         status: response.status,
         body: await response.text().catch(() => ""),
         retryAfter: response.headers?.get?.("retry-after") ?? undefined
     };
+    if (timer) clearTimeout(timer);
+    return answer;
 }
 
 /**

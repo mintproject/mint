@@ -27,7 +27,7 @@ import { RunDiagnosticsPage } from './pages/modeling/RunDiagnosticsPage';
 import { GuidedModelSetup } from './pages/modeling/GuidedModelSetup';
 
 // Pages — datasets
-import { CatalogAccessPage } from './pages/datasets/CatalogAccessPage';
+import { AccessAdminPage } from './pages/admin/AccessAdminPage';
 import { DatasetsHome } from './pages/datasets/DatasetsHome';
 import { DatasetsBrowse } from './pages/datasets/DatasetsBrowse';
 import { DatasetUploadPage } from './pages/datasets/DatasetUploadPage';
@@ -216,11 +216,12 @@ export function App() {
               </ProtectedRoute>
             }
           />
+          <Route path="/datasets/access" element={<Navigate to="/admin/access" replace />} />
           <Route
-            path="/datasets/access"
+            path="/admin/access"
             element={
               <ProtectedRoute>
-                <CatalogAccessPage />
+                <AccessAdminPage />
               </ProtectedRoute>
             }
           />

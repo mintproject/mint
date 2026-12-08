@@ -1060,3 +1060,59 @@ def test_a_resume_is_refused_when_the_app_step_is_no_longer_the_runners_own(monk
     failed = resume(run_id)
     assert failed.status_code == 403 and code_of(failed) == "APP_STEP_NOT_APPROVED"
     assert len(tapis_stub["submits"]) == 1
+
+
+# ================================ run group refusal =============================================
+
+def _refuse_run_group(monkeypatch, reason):
+    def refuse(pipeline, args, **kwargs):
+        raise tapis.RunGroupAccessError("adapter-ops", reason)
+    monkeypatch.setattr(main_module.tapis, "submit_tapis_workflow", refuse)
+
+
+def _check_refusal(response, run_id_of, code, reason, caplog):
+    assert response.status_code == 403, response.text
+    detail = response.json()["detail"]
+    run_id = run_id_of(detail)
+    assert detail == {"code": code, "message": detail["message"], "group": "adapter-ops",
+                      "contact": settings.support_contact, "run_id": run_id}
+    expected = ("You are not in the run group adapter-ops. Ask a DYNAMO admin to add you."
+                if reason == "not_member" else
+                "You are not in the run group adapter-ops, or your account cannot use Tapis "
+                f"Workflows. Ask a DYNAMO admin, or write to {settings.support_contact}.")
+    assert detail["message"] == expected
+    assert STORE.run[run_id]["status"] == "failed" and STORE.run[run_id]["error_message"] == expected
+    failed = [e for e in STORE.provenance
+              if e.get("workflow_run_id") == run_id and e["event_type"] == "workflow_submit_failed"]
+    assert [e["payload_json"] for e in failed] == [{"code": code, "error_message": expected}]
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("run_group_refused ")]
+    assert len(lines) == 1
+    record = json.loads(lines[0].split(" ", 1)[1])
+    assert record["user"] == "alice" and record["group"] == "adapter-ops" and record["status"] == 403
+    assert record["reason"] == reason and record["run_id"] == run_id and record["time"]
+    assert "tok-alice" not in lines[0] and "Bearer" not in lines[0]
+
+
+@pytest.mark.parametrize("reason,code", [("not_member", "RUN_GROUP_NOT_MEMBER"),
+                                         ("no_access", "RUN_GROUP_NO_ACCESS")])
+def test_a_run_refused_the_run_group_is_a_403_with_the_clear_message(
+        reason, code, monkeypatch, tapis_stub, caplog):
+    stored_flow(monkeypatch)
+    plan_id = plan().json()["plan_id"]
+    _refuse_run_group(monkeypatch, reason)
+    caplog.set_level("INFO", logger="app.main")
+    response = submit(plan_id)
+    _check_refusal(response, lambda d: d["run_id"], code, reason, caplog)
+
+
+@pytest.mark.parametrize("reason,code", [("not_member", "RUN_GROUP_NOT_MEMBER"),
+                                         ("no_access", "RUN_GROUP_NO_ACCESS")])
+def test_a_resume_refused_the_run_group_is_a_403_with_the_clear_message(
+        reason, code, monkeypatch, tapis_stub, caplog):
+    _, run_id, _ = paused(monkeypatch, tapis_stub)
+    _refuse_run_group(monkeypatch, reason)
+    caplog.set_level("INFO", logger="app.main")
+    response = resume(run_id)
+    _check_refusal(response, lambda d: d["run_id"], code, reason, caplog)
+    # The failed row is the resume's own child run, not the paused run.
+    assert response.json()["detail"]["run_id"] != run_id

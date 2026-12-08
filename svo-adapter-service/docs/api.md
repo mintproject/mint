@@ -1156,7 +1156,8 @@ A contract's `format` is stored as a canonical name, whichever way the author sp
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/run-prerequisites` | What the caller needs before a run can execute on the default execution system (`tapis_exec_system`), checked as the caller. `system_access`: Tapis can sign in to the system as them (`ok`; `rejected` when the system refuses their own login, as for a new TACC account not yet set up there; `unknown` when the check could not tell, such as a 401 on the token itself; read from Tapis's message, since Files answers a missing login with a 401 too). `ok` proves the login only, not a usable allocation or queue. `scratch_folder`: their scratch folder there is known, learned from an earlier job (`ok`, `missing`, or `not_checked` after a rejected login). Also returns `system`, `system_label` (such as Lonestar6), `allocation` (the deployment setting runs are charged to, stated and not checked; per-user allocations are #177), `contact` (who to ask for access, `support_contact`) and `ready` (every check `ok`; about the account, not one run, since a run with no flow needs no scratch folder). A model that executes on another system is not covered. `scratch_setup`: `available` when `POST /run-prerequisites/scratch-folder` is turned on, else `off` (not a check; not part of `ready`). Records nothing, but on a TMS_KEYS system the login check may be what makes Tapis create the user's keys, as a first job would. `no-store`; 401 without a token Tapis accepts. Reached through the Ensemble Manager forward. |
+| GET | `/run-prerequisites` | What the caller needs before a run can execute on the default execution system (`tapis_exec_system`), checked as the caller. `system_access`: Tapis can sign in to the system as them (`ok`; `rejected` when the system refuses their own login, as for a new TACC account not yet set up there; `unknown` when the check could not tell, such as a 401 on the token itself; read from Tapis's message, since Files answers a missing login with a 401 too). `ok` proves the login only, not a usable allocation or queue. `scratch_folder`: their scratch folder there is known, learned from an earlier job (`ok`, `missing`, or `not_checked` after a rejected login). `run_group`: they are in the Tapis Workflows group runs are submitted under (`ok`; `not_member`; `no_access` for an account that cannot use Tapis Workflows; `unknown` when the check could not tell, such as a 401, 404, 5xx or timeout, and then no message is shown). It is read as the caller, at the same time as the other checks, with a short timeout. A `not_member` or `no_access` answer is logged as one `run_group_check` JSON line (user, group, status, reason, time; never the token). Also returns `run_group` (the group's name, from `tapis_workflow_group`, never from Tapis), `system`, `system_label` (such as Lonestar6), `allocation` (the deployment setting runs are charged to, stated and not checked; per-user allocations are #177), `contact` (who to ask for access, `support_contact`) and `ready` (every check `ok`; about the account, not one run, since a run with no flow needs no scratch folder). A model that executes on another system is not covered. `scratch_setup`: `available` when `POST /run-prerequisites/scratch-folder` is turned on, else `off` (not a check; not part of `ready`). Records nothing, but on a TMS_KEYS system the login check may be what makes Tapis create the user's keys, as a first job would. `no-store`; 401 without a token Tapis accepts. Reached through the Ensemble Manager forward. |
+| GET | `/run-group` | The Tapis Workflows group runs are submitted under, `{"group": "..."}`, from the `tapis_workflow_group` setting. Needs no caller token. Read by the Ensemble Manager, which manages membership of it; like other service routes it needs the front-door secret when the front door is on. `no-store`. |
 | POST | `/run-prerequisites/scratch-folder` | Workspace setup: find the caller's scratch folder on `tapis_exec_system` by submitting a do-nothing setup job as them, then cancelling it. Off by default. See "Workspace setup" below. Reached through the Ensemble Manager forward. |
 | POST | `/workflows/generate` | Generate and persist a Tapis Workflows definition for a plan. |
 | POST | `/workflows/submit` | Register/run a generated adapter workflow, or return a dry-run. Deferred plans require a coordinator-owned `execution_id` and a concrete, already-resolved `source_uri`; mismatches return `DEFERRED_EXECUTION_ID_MISMATCH`. Internal Ensemble Manager composite submissions may include a server-generated `model_task`; the adapter then submits/polls that model job, discovers the declared output, and hands its URI to the first transform task. Composite descriptors require Ensemble Manager authentication, an `execution_id`, and contain no bearer credentials. Tapis submission failures are persisted and returned with `TAPIS_WORKFLOW_SUBMISSION_FAILED` plus a run ID. Accepts `Idempotency-Key` (or the equivalent `idempotency_key` body field) for replay-safe submissions. |
@@ -1168,6 +1169,29 @@ A contract's `format` is stored as a canonical name, whichever way the author sp
 | POST | `/runs/{run_id}/cancel` | Terminate the Workflows run and, when the job uuid has been verified, cancel the Tapis job. Bearer token required; the caller (resolved through Tapis `userinfo`) must be the submitter or in `SVO_ADAPTER_CANCEL_ADMINS`. Moves `cancelling` → `cancelled`; a partial failure stays `cancelling` with the error recorded and returns 502. No-op on terminal runs. A run stopped at its pause (see below) has no Tapis run to terminate: it is set `cancelled` with no Tapis call. |
 | POST | `/runs/{run_id}/resume` | Continue a flow run stopped at its pause, on the user's edited file. See "A flow that pauses for an edit". Submitter only. |
 | GET | `/runs/{run_id}/provenance` | Retrieve provenance events for a run. |
+
+#### Run group refusals
+
+Every run is submitted under one Tapis Workflows group (`tapis_workflow_group`), as the
+caller. When Tapis refuses the caller that group, `POST /workflows/submit` and the retry
+of a paused flow's second part (`POST /runs/{run_id}/resume`) answer **403** instead of 502:
+
+```json
+{"detail": {"code": "RUN_GROUP_NOT_MEMBER", "message": "You are not in the run group adapter-ops. Ask a DYNAMO admin to add you.",
+            "group": "adapter-ops", "contact": "<support_contact>", "run_id": "..."}}
+```
+
+- `RUN_GROUP_NOT_MEMBER`: Tapis Workflows said the caller has no access to the group.
+- `RUN_GROUP_NO_ACCESS`: any other 403 from Tapis Workflows. Its message covers both causes
+  (not in the group, or an account that cannot use Tapis Workflows) and names
+  `support_contact`, since only Tapis's wording tells them apart.
+
+The run is marked failed and its `workflow_submit_failed` provenance event carries the same
+code and message. One `run_group_refused` JSON line is logged (user, group, status, reason,
+run_id, time; never the token, a header or Tapis's own text). The group is never created on
+a 403, nor on any answer other than 404: a 401 or 5xx fails with "Tapis Workflows did not
+answer (HTTP n) while checking the run group ... Try again." and the other submit paths
+(piece test, QA/QC, forecast) answer 502 with that message.
 
 #### Workspace setup
 

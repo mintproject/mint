@@ -175,16 +175,26 @@ dataset browse page falls back to CKAN name search. Dataset results are then
 matched against exact MINT Standard Variable annotations on CKAN resources.
 Unit lookup remains local and exact.
 
-## Catalog access
+## Access
 
-**Datasets, Catalog access** (`/datasets/access`) lets a catalog organisation admin
-see who is in their organisation and give people the Editor role (can upload and
-edit datasets) or the Member role (can read the organisation's private datasets).
-It can also change an editor's or member's role and remove them.
+**Access** (`/admin/access`, in the sidebar) is one page for the people who manage who
+can use DYNAMO. The old `/datasets/access` address redirects to it. The sidebar link
+shows only to someone who manages a catalog organisation (an admin or a CKAN sysadmin)
+or is an owner or admin of the run group; a background check decides, a failed check is
+retried when the window regains focus, and the page itself still explains itself when
+opened directly. A person with neither sees "You do not manage catalog access or run
+access." The page shows only the sections the person can act on.
+
+### Catalog access
+
+Lets a catalog organisation admin see who is in their organisation and give people the
+Editor role (can upload and edit datasets) or the Member role (can read the
+organisation's private datasets). It can also change an editor's or member's role and
+remove them.
 
 - Who can use it: CKAN organisation admins, and CKAN sysadmins (who see every
   organisation). An admin of a parent organisation also manages the organisations
-  under it (CKAN's rule). Everyone else sees that they manage no organisation.
+  under it (CKAN's rule).
 - Every call goes from the browser to the catalog (CKAN) with the signed-in
   person's own token, and CKAN enforces every change. DYNAMO stores nothing.
 - Admins are managed in CKAN: the page lists them read-only and cannot give the
@@ -193,6 +203,32 @@ It can also change an editor's or member's role and remove them.
   opening Datasets, Upload in DYNAMO.
 - DYNAMO's pages send `frame-ancestors 'self'` and `X-Frame-Options: SAMEORIGIN`
   (`docker/nginx.conf`, `vercel.json`) so no other site can frame this page.
+
+### Run access
+
+Lets a run group admin choose who may run workflows. That is membership of the Tapis
+Workflows group the adapter submits under; the group name comes from the server.
+
+- Who can use it: the group's owner and admins (the Ensemble Manager's
+  `GET /admin/run-group` reports the role). Before that route is deployed the section
+  says "Run access is not available on this deployment yet".
+- The page lists members as Owner, Run admin or Member. Owner, admin and the signed-in
+  person's own rows have no actions. A member can be removed, after a confirmation.
+- **Add member** checks the username (lower case letters, numbers, dots, hyphens and
+  underscores, up to 64) before sending, and asks to confirm. A name with no Tapis
+  account is refused. If the Ensemble Manager's check is switched off, the page warns to
+  check the spelling instead.
+- **Candidates** are CKAN sysadmins who are not run admins yet, each with **Make run
+  admin** (after a confirmation). The list is read from CKAN as the signed-in person; if
+  CKAN does not say, it shows "Candidate list unavailable". It is a guard rail only; the
+  Ensemble Manager checks it too.
+- Changes go to the Ensemble Manager (`/admin/run-group/...`) with the person's own
+  token, which forwards them to Tapis. Tapis enforces every change; the rules on the
+  page are guard rails, not access controls. The page shows plain messages for each
+  refusal, never the server's own text.
+- Separately, the run check before a run (`run_group` in the adapter's
+  `/run-prerequisites`) tells someone who is not in the group: "You cannot run workflows
+  yet", with the group name and the support contact.
 
 ## Previous runs and provenance
 

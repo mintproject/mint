@@ -2011,16 +2011,76 @@ def _api(client, method: str, path: str, body: dict | None = None):
     )
 
 
+GROUP_NOT_MEMBER = "not_member"
+GROUP_NO_ACCESS = "no_access"
+# What Tapis Workflows says to a signed-in caller who is not in the group.
+_GROUP_NOT_MEMBER_MESSAGE = "you do not have access to this group"
+
+
+class RunGroupAccessError(RuntimeError):
+    """The caller may not use the run group: not a member (``not_member``), or an
+    account that cannot use Tapis Workflows at all (``no_access``). ``str()`` is the
+    message to show the user; it never carries Tapis's own text."""
+
+    def __init__(self, group: str, reason: str, status: int = 403):
+        self.group = group
+        self.reason = reason
+        self.status = status
+        if reason == GROUP_NOT_MEMBER:
+            message = f"You are not in the run group {group}. Ask a DYNAMO admin to add you."
+        else:
+            # The 403 text is all that tells the two apart, so this wording covers both
+            # in case Tapis words a non-member refusal differently.
+            message = (f"You are not in the run group {group}, or your account cannot use "
+                       f"Tapis Workflows. Ask a DYNAMO admin, or write to {settings.support_contact}.")
+        super().__init__(message)
+
+
+def _group_denial(resp) -> str:
+    """Why a 403 on the group read: read from the JSON ``message`` field only."""
+    try:
+        message = str((resp.json() or {}).get("message") or "")
+    except (ValueError, AttributeError):
+        return GROUP_NO_ACCESS
+    return GROUP_NOT_MEMBER if _GROUP_NOT_MEMBER_MESSAGE in message.strip().lower() else GROUP_NO_ACCESS
+
+
+def run_group_membership(token: str, group_id: str) -> str:
+    """Whether the caller is in the run group: ``ok``, ``not_member``, ``no_access``,
+    or ``unknown`` for anything else (401, 404, 5xx, a timeout, a network error)."""
+    import requests
+    base = settings.tapis_base_url.rstrip("/")
+    try:
+        resp = requests.get(f"{base}/v3/workflows/groups/{urllib.parse.quote(group_id, safe='')}",
+                            headers={"X-Tapis-Token": token, "Accept": "application/json"},
+                            timeout=min(settings.request_timeout_seconds, 5))
+        if 200 <= resp.status_code < 300:
+            return "ok"
+        if resp.status_code == 403:
+            return _group_denial(resp)
+    except Exception:  # noqa: BLE001 — any doubt is "unknown", which never blocks
+        return "unknown"
+    return "unknown"
+
+
 def _ensure_group(client, group_id: str) -> None:
     resp = _api(client, "GET", f"/v3/workflows/groups/{group_id}")
     if 200 <= resp.status_code < 300:
         return
+    if resp.status_code == 403:
+        raise RunGroupAccessError(group_id, _group_denial(resp))
+    if resp.status_code != 404:
+        raise RuntimeError(
+            f"Tapis Workflows did not answer (HTTP {resp.status_code}) while checking "
+            f"the run group {group_id}. Try again.")
     create = _api(client, "POST", "/v3/workflows/groups",
                   {"id": group_id, "owner": getattr(client, "username", None) or "user"})
     if not (200 <= create.status_code < 300):
+        # Tapis's text stays in the server log; it never reaches a run's error message.
+        log.warning("could not create Workflows group %s: HTTP %s %s",
+                    group_id, create.status_code, create.text[:300])
         raise RuntimeError(
-            f"could not ensure Workflows group {group_id}: "
-            f"HTTP {create.status_code} {create.text[:300]}"
+            f"could not ensure Workflows group {group_id}: HTTP {create.status_code}"
         )
 
 

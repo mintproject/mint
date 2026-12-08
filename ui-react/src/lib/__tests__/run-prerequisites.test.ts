@@ -17,6 +17,7 @@ const answer = (overrides: Partial<RunPrerequisites> = {}): RunPrerequisites => 
   contact: 'dso@tacc.utexas.edu',
   ready: false,
   scratch_setup: 'off',
+  run_group: 'adapter-ops',
   checks: [
     { id: 'system_access', status: 'ok' },
     { id: 'scratch_folder', status: 'ok' },
@@ -102,6 +103,14 @@ describe('fetchRunPrerequisites', () => {
     expect((await fetchRunPrerequisites('tok', { fresh: true }))?.scratch_setup).toBe('available');
   });
 
+  it('reads run_group, and treats an absent field as empty', async () => {
+    const { run_group: _group, ...old } = answer();
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(old)));
+    expect((await fetchRunPrerequisites('tok', { fresh: true }))?.run_group).toBe('');
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(answer())));
+    expect((await fetchRunPrerequisites('tok', { fresh: true }))?.run_group).toBe('adapter-ops');
+  });
+
   it('falls back to the system id when no label is sent', async () => {
     const { system_label: _label, ...unlabelled } = answer();
     fetchMock.mockResolvedValue(new Response(JSON.stringify(unlabelled)));
@@ -167,6 +176,52 @@ describe('runPrerequisiteProblem', () => {
 
   it('says nothing when the access check could not tell', () => {
     expect(runPrerequisiteProblem(withChecks('unknown', 'ok'), true)).toBeNull();
+  });
+});
+
+describe('runPrerequisiteProblem: run group', () => {
+  const withGroup = (status: string, overrides: Partial<RunPrerequisites> = {}) =>
+    answer({
+      checks: [
+        { id: 'system_access', status: 'ok' },
+        { id: 'scratch_folder', status: 'ok' },
+        { id: 'run_group', status },
+      ],
+      ...overrides,
+    });
+
+  it('tells a non-member which group, whom to ask and whom to write to', () => {
+    const problem = runPrerequisiteProblem(withGroup('not_member'), false);
+    expect(problem?.title).toBe('You cannot run workflows yet');
+    expect(problem?.lines).toEqual([
+      'You are not in the run group adapter-ops. Ask a DYNAMO admin to add you.',
+      'Or write to dso@tacc.utexas.edu.',
+    ]);
+  });
+
+  it('is not gated on the run needing a scratch folder', () => {
+    expect(runPrerequisiteProblem(withGroup('not_member'), false)).not.toBeNull();
+    expect(runPrerequisiteProblem(withGroup('not_member'), true)).not.toBeNull();
+  });
+
+  it('falls back to "the run group" when no name is sent', () => {
+    const problem = runPrerequisiteProblem(withGroup('not_member', { run_group: '' }), false);
+    expect(problem?.lines[0]).toBe('You are not in the run group. Ask a DYNAMO admin to add you.');
+  });
+
+  it('covers both causes for any other refusal, and names the contact', () => {
+    const problem = runPrerequisiteProblem(withGroup('no_access'), false);
+    expect(problem?.title).toBe('You cannot run workflows yet');
+    expect(problem?.lines).toEqual([
+      'You are not in the run group adapter-ops, or your account cannot use Tapis Workflows.',
+      'Ask a DYNAMO admin, or write to dso@tacc.utexas.edu.',
+    ]);
+  });
+
+  it('says nothing for ok, unknown or a missing check', () => {
+    expect(runPrerequisiteProblem(withGroup('ok'), true)).toBeNull();
+    expect(runPrerequisiteProblem(withGroup('unknown'), true)).toBeNull();
+    expect(runPrerequisiteProblem(answer(), true)).toBeNull();
   });
 });
 

@@ -268,6 +268,22 @@ describe("adapterForward", () => {
         expect(init.headers).not.toHaveProperty("X-Ensemble-Manager-Secret");
     });
 
+    it("adds a timeout and refuses redirects only when asked", async () => {
+        mockConfig.svo_adapter_api = "https://adapter.example";
+        const fetchMock = jest.fn().mockResolvedValue({
+            status: 200,
+            text: async () => "{}",
+            headers: { get: () => null }
+        });
+        global.fetch = fetchMock as unknown as typeof fetch;
+        await adapterForward("/plain", {}, BEARER);
+        expect(fetchMock.mock.calls[0][1].redirect).toBeUndefined();
+        expect(fetchMock.mock.calls[0][1].signal).toBeUndefined();
+        await adapterForward("/strict", { timeoutMs: 5000, noRedirect: true }, BEARER);
+        expect(fetchMock.mock.calls[1][1].redirect).toBe("error");
+        expect(fetchMock.mock.calls[1][1].signal).toBeDefined();
+    });
+
     it("answers 503 or 502 in the adapter's shape when it is unset or down", async () => {
         mockConfig.svo_adapter_api = "";
         expect((await adapterForward("/x", {}, BEARER)).status).toBe(503);

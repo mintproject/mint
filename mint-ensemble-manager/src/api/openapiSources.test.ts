@@ -22,4 +22,12 @@ describe("OpenAPI spec built from the route comments", () => {
     it("documents POST /regions, so the request validator lets it through", () => {
         expect(buildSpec().paths?.["/regions"]?.post).toBeDefined();
     });
+
+    it("documents the four run-group operations", () => {
+        const paths = buildSpec().paths ?? {};
+        expect(paths["/admin/run-group"]?.get).toBeDefined();
+        expect(paths["/admin/run-group/members"]?.post).toBeDefined();
+        expect(paths["/admin/run-group/members/{username}"]?.delete).toBeDefined();
+        expect(paths["/admin/run-group/admins"]?.post).toBeDefined();
+    });
 });

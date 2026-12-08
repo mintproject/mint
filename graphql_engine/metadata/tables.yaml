@@ -6800,3 +6800,15 @@
 - table:
     name: secret_event
     schema: adapter
+- table:
+    name: run_group_change
+    schema: public
+  # Insert only, for the signed-in user. Nobody but an admin (console) can read it.
+  insert_permissions:
+  - role: user
+    permission:
+      check: {}
+      # The actor is the session user, never a value the client sends.
+      set:
+        actor: x-hasura-User-Id
+      columns: [request_id, action, step, target, group_id, status, outcome, final_state]

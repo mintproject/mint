@@ -12,6 +12,7 @@ import {
   ORGANIZATION_GONE_MESSAGE,
   adminManagedMessage,
   listAdministeredOrganizations,
+  listCatalogSysadmins,
   listOrganizationMembers,
   lookUpCatalogUser,
   normalizeUsername,
@@ -172,6 +173,30 @@ describe('catalogRequest', () => {
     await catalogRequest('user_list').catch(() => {});
     for (const spy of spies) expect(spy).not.toHaveBeenCalled();
     vi.restoreAllMocks();
+  });
+});
+
+describe('listCatalogSysadmins', () => {
+  it('returns only the names of sysadmins, dropping everything else', async () => {
+    reply(200, {
+      success: true,
+      result: [
+        { name: 'ann', sysadmin: true, email: 'x@y.z', apikey: 'k' },
+        { name: 'bob', sysadmin: false },
+      ],
+    });
+    expect(await listCatalogSysadmins()).toEqual(['ann']);
+    expect(calls[0]!.url).toContain('user_list?limit=1000');
+  });
+
+  it('is null when the answer carries no sysadmin flags', async () => {
+    reply(200, { success: true, result: [{ name: 'ann' }] });
+    expect(await listCatalogSysadmins()).toBeNull();
+  });
+
+  it('throws when the catalog refuses', async () => {
+    reply(403, DENIED_403);
+    await expect(listCatalogSysadmins()).rejects.toMatchObject({ kind: 'refused' });
   });
 });
 
