@@ -1023,16 +1023,21 @@ export function MintThread({
         // An older server sends none of these fields; absent means nothing to do.
         const sendsDataTo = flowPlan.sends_data_to ?? [];
         const secretsNotReady = flowPlan.secrets_ready === false;
-        if (secretsNotReady || hasAuthorSettings || sendsDataTo.length > 0) {
+        // A step that takes the piece owner's credential: the run waits when the owner has not
+        // provided it, and the user can do nothing but ask them.
+        const ownerCredentials = flowPlan.owner_credentials ?? [];
+        const ownerNotReady = flowPlan.owner_credentials_ready === false;
+        if (secretsNotReady || ownerNotReady || hasAuthorSettings || sendsDataTo.length > 0) {
           const proceed = await askFlowAcceptance({
             ...(hasAuthorSettings
               ? { settings: authorSettings, steps: flowPlan.flow_steps ?? [] }
               : {}),
             ...(sendsDataTo.length > 0 ? { sendsDataTo } : {}),
             ...(secretsNotReady ? { requiredSecrets: flowPlan.required_secrets ?? [] } : {}),
+            ...(ownerCredentials.length > 0 ? { ownerCredentials } : {}),
           });
           // Not ready is never submitted: the dialog only offers to close.
-          if (!proceed || secretsNotReady) return false;
+          if (!proceed || secretsNotReady || ownerNotReady) return false;
         }
         const flowRun = await submitExecutionPlan(ensembleManagerApi, {
           plan_id: flowPlan.plan_id,

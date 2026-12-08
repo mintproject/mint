@@ -627,6 +627,15 @@ async def sweep_stalled(now: datetime | None = None) -> list[dict[str, Any]]:
     return flagged
 
 
+async def sweep_superseded_secrets() -> int:
+    """Delete the retained earlier version of a piece owner's credential once no active
+    run is bound to it (design D6). Returns the number deleted."""
+    from .hasura import get_client  # noqa: PLC0415 — deferred to avoid import cycle
+    from . import secrets as secrets_store  # noqa: PLC0415
+
+    return await secrets_store.purge_superseded(get_client(None))
+
+
 async def sweep_paused(now: datetime | None = None) -> list[str]:
     """Cancel runs left paused for an edit longer than ``flow_pause_max_days``.
 
@@ -849,6 +858,10 @@ async def run_poller() -> None:
                 await sweep_paused()
             except Exception as exc:  # noqa: BLE001
                 log.error("sweep: unexpected error in the paused-run sweep: %s", type(exc).__name__)
+        try:
+            await sweep_superseded_secrets()
+        except Exception as exc:  # noqa: BLE001
+            log.error("sweep: unexpected error in the superseded-secret purge: %s", type(exc).__name__)
         if keeper_sweep_enabled:
             try:
                 await renew_run_tokens()

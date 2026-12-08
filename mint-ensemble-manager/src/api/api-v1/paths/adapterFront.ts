@@ -324,6 +324,203 @@ export function piecesRouter(service: AdapterFrontService) {
 }
 
 /**
+ * @openapi
+ * /piece-secrets:
+ *   get:
+ *     summary: The credentials the caller provides for their own pieces.
+ *     description: >
+ *       A piece owner stores one read-only credential per private repository; the steps
+ *       of every approved run of the owner's pieces use it, and no runner stores it (anyone
+ *       who runs the pieces could obtain it). Returns repository, name, field names, dates, expiry and how many runs are
+ *       bound to each, never a value. Served by the SVO adapter with the caller's own
+ *       token; its status codes and bodies are returned as they came.
+ *     operationId: listPieceSecrets
+ *     security:
+ *       - BearerAuth: []
+ *       - oauth2: []
+ *     responses:
+ *       default:
+ *         description: The adapter's answer, unchanged.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               additionalProperties: true
+ * /piece-secrets/{githubOwner}/{repo}/{name}:
+ *   get:
+ *     summary: One credential and its use (run ids, times, counts; not who ran them).
+ *     operationId: getPieceSecret
+ *     security:
+ *       - BearerAuth: []
+ *       - oauth2: []
+ *     parameters:
+ *       - in: path
+ *         name: githubOwner
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: path
+ *         name: repo
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: path
+ *         name: name
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       default:
+ *         description: The adapter's answer, unchanged.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               additionalProperties: true
+ *   put:
+ *     summary: Store or replace the caller's credential for a repository.
+ *     description: >
+ *       The adapter checks the token reads the repository and records its expiry. The
+ *       body confirms the token is read-only and, the first time, acknowledges that
+ *       anyone who runs the owner's approved pieces could obtain it. A classic token is
+ *       refused. A replacement is refused while the caller has a run of their own in
+ *       progress, never by other people's runs; runs already planned keep the version
+ *       they bound.
+ *     operationId: putPieceSecret
+ *     security:
+ *       - BearerAuth: []
+ *       - oauth2: []
+ *     parameters:
+ *       - in: path
+ *         name: githubOwner
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: path
+ *         name: repo
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: path
+ *         name: name
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             additionalProperties: true
+ *             properties:
+ *               fields:
+ *                 type: object
+ *                 additionalProperties:
+ *                   type: string
+ *               read_only_confirmed:
+ *                 type: boolean
+ *               acknowledged:
+ *                 type: boolean
+ *     responses:
+ *       default:
+ *         description: The adapter's answer, unchanged.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               additionalProperties: true
+ *   delete:
+ *     summary: Delete the caller's credential.
+ *     description: >
+ *       Refused with 409 while the caller has a run of their own in progress, or while any run,
+ *       by anyone, is bound to it. With revoke=true it is deleted at once, even while runs are
+ *       bound to it; their steps then fail.
+ *     operationId: deletePieceSecret
+ *     security:
+ *       - BearerAuth: []
+ *       - oauth2: []
+ *     parameters:
+ *       - in: query
+ *         name: revoke
+ *         required: false
+ *         schema:
+ *           type: boolean
+ *       - in: path
+ *         name: githubOwner
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: path
+ *         name: repo
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: path
+ *         name: name
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       default:
+ *         description: The adapter's answer, unchanged.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               additionalProperties: true
+ */
+export function pieceSecretsRouter(service: AdapterFrontService) {
+    const router = Router();
+    // A response that names someone's credentials is never cached.
+    router.use((_req, res, next) => {
+        res.set("Cache-Control", "no-store");
+        next();
+    });
+
+    router.get("/", async (req, res) =>
+        relay(res, await service.listPieceSecrets(req.headers.authorization))
+    );
+    router.get("/:githubOwner/:repo/:name", async (req, res) =>
+        relay(
+            res,
+            await service.getPieceSecret(
+                req.params.githubOwner,
+                req.params.repo,
+                req.params.name,
+                req.headers.authorization
+            )
+        )
+    );
+    router.put("/:githubOwner/:repo/:name", async (req, res) =>
+        relay(
+            res,
+            await service.putPieceSecret(
+                req.params.githubOwner,
+                req.params.repo,
+                req.params.name,
+                req.body,
+                req.headers.authorization
+            )
+        )
+    );
+    router.delete("/:githubOwner/:repo/:name", async (req, res) =>
+        relay(
+            res,
+            await service.deletePieceSecret(
+                req.params.githubOwner,
+                req.params.repo,
+                req.params.name,
+                req.headers.authorization,
+                req.query.revoke === "true"
+            )
+        )
+    );
+
+    return router;
+}
+
+/**
  * The adapter's user routes that the dso-dynamo MCP used to call directly, forwarded
  * with the caller's token and the shared service secret. Only the fixed list in
  * `adapterAllowlist.ts` is served; anything else answers 404. Mounted at `/adapter`,

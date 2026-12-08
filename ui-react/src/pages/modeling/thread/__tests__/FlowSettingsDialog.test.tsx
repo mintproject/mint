@@ -74,4 +74,27 @@ describe('FlowSettingsDialog', () => {
     expect(links).toHaveTextContent('A setting: set by the flow');
     expect(links.textContent).not.toMatch(/[{}"]/);
   });
+
+  it('blocks a run whose step needs a credential the piece owner has not provided, and asks nothing of the runner', () => {
+    open({
+      ownerCredentials: [{ piece: 'Sensemaking: ingest', steps: [1], provided: false }],
+    });
+    const owner = screen.getByTestId('flow-owner-credentials');
+    expect(owner).toHaveTextContent('the piece owner has not provided it yet');
+    expect(owner).toHaveTextContent('You do not need to save anything');
+    expect(owner).toHaveTextContent('Sensemaking: ingest (step 1)');
+    expect(screen.queryByTestId('flow-required-secrets')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Accept and run' })).toBeNull();
+  });
+
+  it('says the owner provides it, and still lets the run go on, when it is there', () => {
+    open({
+      sendsDataTo: [{ service: 'A model server', what: 'passages' }],
+      ownerCredentials: [{ piece: 'ingest', steps: [1], provided: true }],
+    });
+    expect(screen.getByTestId('flow-owner-credentials')).toHaveTextContent(
+      'provided by the piece owner',
+    );
+    expect(screen.getByRole('button', { name: 'Accept and run' })).toBeDisabled(); // outside data still to accept
+  });
 });

@@ -38,6 +38,20 @@ describe('credential refusals', () => {
       'A step could not fetch your saved credential. Check it still exists, then run again.',
     );
   });
+  it("words the library loader's refusal of the piece owner's token in a step", () => {
+    const text = stepErrorText('SSM_LIBRARY_AUTH_REJECTED: GitHub answered 401');
+    expect(text).toContain('owner must replace the token');
+    expect(text).not.toContain('SSM_');
+    expect(stepErrorText('boom SSM_GITHUB_TOKEN_MISSING')).toContain('Ask the owner');
+    for (const code of [
+      'SSM_LIBRARY_DOWNLOAD_REFUSED',
+      'SSM_LIBRARY_DOWNLOAD_FAILED',
+      'SSM_LIBRARY_HASH_MISMATCH',
+      'SSM_LIBRARY_ARCHIVE_LAYOUT',
+    ]) {
+      expect(stepErrorText(`${code}: x`), code).toContain("could not load its piece's code");
+    }
+  });
 });
 
 describe('flowErrorMessage', () => {

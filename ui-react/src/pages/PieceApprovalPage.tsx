@@ -157,9 +157,46 @@ export function PieceApprovalPage() {
               {Object.entries(s.env)
                 .map(([input, field]) => `${input} from ${field}`)
                 .join(', ')}
+              {'. '}
+              {s.source === 'owner'
+                ? "Provided by the piece's owner, once, for everyone who runs it."
+                : 'Provided by each person who runs it, from their own saved credentials.'}
             </p>
           ))
         )}
+        {(piece.owner_credentials ?? []).map((c) => (
+          <div key={c.name} data-testid={`owner-credential-${c.name}`}>
+            <p>
+              Owner credential <strong>{c.name}</strong> for{' '}
+              {c.repository ? (
+                <code>{c.repository}</code>
+              ) : (
+                'no single repository named by the source'
+              )}
+              : {c.provided ? 'the owner has provided it' : 'the owner has not provided it yet'}
+              {c.expires_at ? `, expires ${c.expires_at}` : ''}.
+            </p>
+            {c.expiry_warning && (
+              <p className="text-warning-foreground">
+                {c.expiry_warning === 'expired'
+                  ? 'It has expired.'
+                  : c.expiry_warning === 'expires_today'
+                    ? 'It expires today.'
+                    : 'It expires within 14 days.'}
+              </p>
+            )}
+            {c.repository && (
+              <p>
+                <Link
+                  className="underline"
+                  to={`/account/credentials?owner_repo=${encodeURIComponent(c.repository)}&owner_name=${encodeURIComponent(c.name)}`}
+                >
+                  The piece owner stores it under Saved credentials
+                </Link>
+              </p>
+            )}
+          </div>
+        ))}
       </Section>
 
       <Section title="Arguments">

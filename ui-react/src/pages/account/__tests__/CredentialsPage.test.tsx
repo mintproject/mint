@@ -13,7 +13,7 @@ type Row = { name: string; fields: string[]; updated_at?: string; last_used_at?:
 
 function stubAdapter(opts: { rows?: Row[]; putStatus?: number; putCode?: string } = {}) {
   const rows = opts.rows ?? [];
-  const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
     const json = (status: number, body: unknown) => ({
       ok: status < 400,
       status,
@@ -26,6 +26,8 @@ function stubAdapter(opts: { rows?: Row[]; putStatus?: number; putCode?: string 
       return json(200, { name: 'x', fields: [] });
     }
     if (init?.method === 'DELETE') return json(200, {});
+    // The page also lists the credentials the user provides for their own pieces: none here.
+    if (String(url).includes('/piece-secrets')) return json(200, []);
     return json(200, rows);
   });
   vi.stubGlobal('fetch', fetchMock);

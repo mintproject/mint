@@ -62,7 +62,14 @@ function PreviewPanel({ preview }: { preview: PiecePreview }) {
           </div>
         )}
         {preview.secrets.length > 0 && (
-          <p>Secrets: {preview.secrets.map((s) => s.name).join(', ')}</p>
+          <p>
+            Secrets:{' '}
+            {preview.secrets
+              .map((s) =>
+                s.source === 'owner' ? `${s.name} (provided by you, the owner)` : s.name,
+              )
+              .join(', ')}
+          </p>
         )}
         {preview.sends_data_to.length > 0 && (
           <p>

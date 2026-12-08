@@ -415,6 +415,30 @@ describe('GraphRunControls: saved credentials', () => {
     expect(screen.queryByTestId('run-missing-secrets')).not.toBeInTheDocument();
     expect(screen.getByTestId('start-run')).toBeEnabled();
   });
+
+  it('says the piece owner has not provided a credential, and asks the runner to save nothing', async () => {
+    await prepared({
+      ...barePlan,
+      owner_credentials: [{ piece: 'Sensemaking: ingest', steps: [1], provided: false }],
+      owner_credentials_ready: false,
+    });
+    const alert = screen.getByTestId('run-missing-owner-credentials');
+    expect(alert).toHaveTextContent('the piece owner has not provided it yet');
+    expect(alert).toHaveTextContent('You do not need to save anything');
+    expect(alert).toHaveTextContent('Sensemaking: ingest (step 1)');
+    expect(screen.queryByTestId('run-missing-secrets')).not.toBeInTheDocument();
+    expect(screen.getByTestId('start-run')).toBeDisabled();
+  });
+
+  it('shows nothing about the owner when the owner has provided it', async () => {
+    await prepared({
+      ...barePlan,
+      owner_credentials: [{ piece: 'ingest', steps: [1], provided: true }],
+      owner_credentials_ready: true,
+    });
+    expect(screen.queryByTestId('run-missing-owner-credentials')).not.toBeInTheDocument();
+    expect(screen.getByTestId('start-run')).toBeEnabled();
+  });
 });
 
 describe('GraphRunControls: required settings', () => {

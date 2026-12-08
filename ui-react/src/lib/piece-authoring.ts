@@ -37,6 +37,20 @@ export interface PieceSecret {
   label: string;
   /** Task input name to secret field name. */
   env: Record<string, string>;
+  /** Whose credential it is: absent means each runner's own; `owner` the piece owner's. */
+  source?: 'runner' | 'owner';
+}
+
+/** An owner credential a piece declares: where it points and whether the owner has provided it. */
+export interface PieceOwnerCredentialStatus {
+  name: string;
+  label?: string | null;
+  /** The one repository the piece's code names; null when it names none or several. */
+  repository: string | null;
+  provided: boolean;
+  version?: number;
+  expires_at?: string | null;
+  expiry_warning?: 'expires_soon' | 'expires_today' | 'expired' | null;
 }
 
 export interface PieceSends {
@@ -131,6 +145,8 @@ export interface PieceApprovalDetail extends PieceSummary {
     unknown
   >;
   secrets: PieceSecret[];
+  /** Present when the piece declares credentials the owner provides. */
+  owner_credentials?: PieceOwnerCredentialStatus[];
   sends_data_to: PieceSends[];
   contracts: Array<{
     role: string;

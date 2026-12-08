@@ -1503,6 +1503,72 @@ token, are readable through the Workflows API by whoever Tapis lets read the run
 credential alone opens nothing and is spent by the step's one fetch. A task's output is
 readable by the run's submitter.
 
+### A credential the piece owner provides
+
+A piece whose code is in a private GitHub repository needs a read credential that every
+person who runs it cannot be expected to have. The people who run the piece store nothing
+and are not shown the value, but they are not prevented from obtaining it: a run's pipeline
+arguments, including the per-step fetch credential, are readable by the run's submitter,
+who also holds their own Tapis token. Anyone who runs the owner's approved pieces could
+obtain the token, so it must be read-only, fine-grained and limited to that one repository.
+The owner acknowledges this on first store. The piece declares the secret with
+`"source": "owner"`; the key is absent for the runner's own (the default), and is never
+written into a declaration as a default, so approvals already given do not change:
+
+```json
+"secrets": [{"name": "github_read", "label": "GitHub read token",
+             "env": {"SSM_GITHUB_TOKEN": "token"}, "source": "owner"}]
+```
+
+The owner stores the credential once, with their own Tapis token, for one repository
+(`owner/name`) and the name the piece declares. It is stored with scope `piece_owner`; no
+route returns the value. A step of any approved run of the owner's pieces whose source names
+that repository receives it the way a runner's secret arrives: merged into the task inputs by
+the step's wrapper.
+
+| Method | Path | Purpose |
+|---|---|---|
+| PUT | `/piece-secrets/{github_owner}/{repo}/{name}` | Store or replace. Body `{"fields": {"token": "..."}, "read_only_confirmed": true, "acknowledged": true}`. The token is checked against GitHub (it must read the repository) and its expiry recorded when GitHub reports one. A classic GitHub token is refused with 422 `PIECE_OWNER_TOKEN_CLASSIC` (by prefix, and when GitHub's answer carries scopes). `read_only_confirmed` is required every time; `acknowledged` (that anyone who runs your approved pieces could obtain the token) on first store. Refused with 409 `SECRET_LOCKED_BY_RUN` while you have a run of your own in progress. |
+| GET | `/piece-secrets` | Your credentials: repository, name, field names, dates, `expires_at`, `expires_in_days`, `expiry_warning` (`expires_soon` within 14 days, `expires_today`, `expired`) and `active_runs`. |
+| GET | `/piece-secrets/{github_owner}/{repo}/{name}` | One credential and its use: `issued` (run id, time and version), `issued_count`. Never who ran them. |
+| DELETE | `/piece-secrets/{github_owner}/{repo}/{name}` | Delete. 409 `SECRET_LOCKED_BY_RUN` while you have a run of your own in progress; 409 `PIECE_OWNER_CREDENTIAL_IN_USE` (with `active_runs`) while any run, by anyone, is bound to it (open runs are reconciled with Tapis first). `?revoke=true` deletes the credential and its retained versions even while runs are bound; their steps then fail closed with `SECRET_REMOVED`. Owner only. |
+
+Rules:
+
+- A replacement is never blocked by other people's runs (only by the owner's own run in progress). Runs already planned keep the version they bound;
+  the previous version stays encrypted in `adapter.secret_version` until no active run is bound
+  to it, and the poller purges it then.
+- At submit the piece must be approved as it is now, the runner may run it, its stored source
+  must name exactly one GitHub repository and the owner's row must be for that repository.
+  Refusals: 422 `PIECE_OWNER_CREDENTIAL_MISSING` (the owner has not provided it; the runner
+  can do nothing), `PIECE_OWNER_CREDENTIAL_EXPIRED`, `PIECE_OWNER_PIECE_NOT_APPROVED`,
+  `PIECE_OWNER_REPOSITORY_MISMATCH`; 409 `PIECE_OWNER_CREDENTIAL_CHANGED` (replaced or the piece
+  changed since the plan).
+- At the step's fetch the same facts are checked again against the approval hash the plan
+  recorded: 409 `PIECE_OWNER_APPROVAL_CHANGED`, `PIECE_OWNER_CREDENTIAL_CHANGED`,
+  `PIECE_OWNER_REPOSITORY_MISMATCH`.
+- A plan may not use one name as both a runner's and an owner's credential: 422
+  `SECRET_NAME_BOTH_SOURCES`.
+- Resuming a paused flow binds the credential version current at the resume (the owner may have
+  replaced it while the flow was paused); the credential's owner and the piece's approval hash
+  must still be the ones the plan recorded, and a deleted credential fails as
+  `PIECE_OWNER_CREDENTIAL_MISSING`.
+- The step wrapper removes the token from the task's `inputs` and environment before the piece's
+  code runs, and keeps the value in its own memory so that it can mask it in output. It is not
+  cleared from the process.
+- When the library loader cannot download with the token, the step's error text carries the
+  loader's code: `SSM_LIBRARY_AUTH_REJECTED` (GitHub refused the token; the owner must replace
+  it), `SSM_GITHUB_TOKEN_MISSING`, `SSM_LIBRARY_DOWNLOAD_REFUSED`, `SSM_LIBRARY_DOWNLOAD_FAILED`,
+  `SSM_LIBRARY_HASH_MISMATCH`, `SSM_LIBRARY_ARCHIVE_LAYOUT`. The adapter emits no run-level code
+  for these.
+- A flow plan lists `owner_credentials` (`piece`, `steps`, `provided`) and
+  `owner_credentials_ready`; the runner is not told the name.
+- Registering a piece from a private repository (`POST /pieces/from-repository`) reads the file
+  with the owner's stored credential, only after the unauthenticated read finds nothing and only
+  when the request declares a `source: owner` secret stored for that repository. The credential
+  goes to the GitHub API host only; a redirect is refused.
+
+
 ### Who can read a run
 
 `GET /runs`, `GET /runs/{run_id}`, `GET /runs/{run_id}/provenance` and

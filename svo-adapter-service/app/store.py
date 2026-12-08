@@ -35,6 +35,7 @@ class _Tables:
         self.catalog_configuration: dict[str, dict] = {}  # model-catalog configurations (secret declarations)
         self.secret: dict[str, dict] = {}
         self.secret_event: list[dict] = []
+        self.secret_version: dict[tuple[str, int], dict] = {}  # (secret id, version) -> superseded row
         self.graph_run_node: dict[tuple[str, str], dict] = {}  # (run id, node key) -> row
 
 
@@ -372,6 +373,53 @@ class InMemoryHasura:
                 if r["scope"] == "user" and r["owner_username"] == v["owner"]]
         return {"adapter_secret": [{k: x for k, x in r.items() if k != "ciphertext"}
                                    for r in sorted(rows, key=lambda r: r["name"])]}
+
+    def _op_ListOwnerSecrets(self, v):
+        rows = [r for r in STORE.secret.values()
+                if r["scope"] == "piece_owner" and r["owner_username"] == v["owner"]]
+        return {"adapter_secret": [{k: x for k, x in r.items() if k != "ciphertext"}
+                                   for r in sorted(rows, key=lambda r: (r["configuration_id"], r["name"]))]}
+
+    def _op_InsertSecretVersion(self, v):
+        row = dict(v["obj"])
+        STORE.secret_version[(row["secret_id"], int(row["version"]))] = row
+        return {"insert_adapter_secret_version_one": {"secret_id": row["secret_id"], "version": row["version"]}}
+
+    def _op_GetSecretVersion(self, v):
+        return {"adapter_secret_version_by_pk": STORE.secret_version.get((v["id"], int(v["version"])))}
+
+    def _op_ListSecretVersions(self, v):
+        return {"adapter_secret_version": [
+            {k: r.get(k) for k in ("secret_id", "version", "superseded_at")}
+            for r in list(STORE.secret_version.values())[:v["limit"]]]}
+
+    def _op_DeleteSecretVersion(self, v):
+        STORE.secret_version.pop((v["id"], int(v["version"])), None)
+        return {"delete_adapter_secret_version_by_pk": {"secret_id": v["id"]}}
+
+    def _op_DeleteSecretVersions(self, v):
+        gone = [key for key in STORE.secret_version if key[0] == v["id"]]
+        for key in gone:
+            del STORE.secret_version[key]
+        return {"delete_adapter_secret_version": {"affected_rows": len(gone)}}
+
+    def _op_ActiveRunsBound(self, v):
+        # jsonb @> for the one shape the adapter asks: {"steps": [{"secrets": [{id[, version]}]}]}.
+        wanted = v["contains"]["steps"][0]["secrets"][0]
+
+        def bound(run):
+            steps = (run.get("bound_secrets") or {}).get("steps") if isinstance(run.get("bound_secrets"), dict) else None
+            return any(all(item.get(k) == w for k, w in wanted.items())
+                       for step in steps or [] for item in step.get("secrets") or [])
+        return {"adapter_workflow_run": [
+            {k: r.get(k) for k in ("id", "tapis_workflow_id", "tapis_run_id")} for r in STORE.run.values()
+            if r.get("status") in ("submitting", "running") and bound(r)][:v["limit"]]}
+
+    def _op_ListSecretIssued(self, v):
+        rows = [e for e in STORE.secret_event if e.get("secret_id") == v["id"] and e.get("event") == "issued"]
+        return {"adapter_secret_event": [
+            {"run_id": e.get("run_id"), "at": e.get("at") or "", "secret_version": e.get("secret_version")}
+            for e in reversed(rows)][:v["limit"]]}
 
     def _op_UserActiveRun(self, v):
         rows = [{k: r.get(k) for k in ("id", "tapis_workflow_id", "tapis_run_id")}

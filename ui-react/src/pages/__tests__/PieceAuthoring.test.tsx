@@ -228,6 +228,32 @@ describe('Approval page', () => {
     expect(screen.getByText(/def run/)).toBeInTheDocument();
   });
 
+  it('shows whose credential a secret is and whether the owner has provided one', async () => {
+    open({
+      secrets: [
+        {
+          name: 'github_read',
+          label: 'GitHub read token',
+          env: { SSM_GITHUB_TOKEN: 'token' },
+          source: 'owner',
+        },
+      ],
+      owner_credentials: [{ name: 'github_read', repository: 'acme/private-lib', provided: false }],
+    });
+    await screen.findByText(/what an approval covers/i);
+    expect(screen.getByText(/Provided by the piece's owner, once/)).toBeInTheDocument();
+    const status = screen.getByTestId('owner-credential-github_read');
+    expect(status).toHaveTextContent('acme/private-lib');
+    expect(status).toHaveTextContent('the owner has not provided it yet');
+  });
+
+  it("says a secret without a source is each runner's own", async () => {
+    open({});
+    await screen.findByText(/what an approval covers/i);
+    expect(screen.getByText(/Provided by each person who runs it/)).toBeInTheDocument();
+    expect(screen.queryByTestId('owner-credential-k')).toBeNull();
+  });
+
   it('lets an admin approve only after a confirmation, sending the hash shown', async () => {
     const calls = open({});
     fireEvent.click(await screen.findByRole('button', { name: /approve this piece/i }));

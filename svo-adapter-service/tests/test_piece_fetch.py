@@ -334,3 +334,85 @@ def test_the_registration_limiter_allows_thirty_an_hour_per_user():
     assert wait is not None and 3569 < wait <= 3570
     assert limiter.take("b", now=30.0) is None  # another user is not affected
     assert limiter.take("a", now=3600.0) is None  # the first call has aged out
+
+
+# --- a private repository, read with the piece owner's credential -------------------------
+TOKEN = "github_pat_SENTINELtoken0123456789abcdef"
+
+
+def _auth(wire):
+    return [(h[0], hdrs.get("Authorization")) for h, hdrs in zip(wire.sent, wire.headers)]
+
+
+def test_a_private_file_is_read_through_the_api_with_the_credential_sent_to_the_api_host_only(wire):
+    wire.answer("api.github.com", "/contents/", 200, CODE.encode("utf-8"))
+    wire.answer("api.github.com", "/compare/", 200, json.dumps({"status": "behind"}).encode())
+    wire.answer("api.github.com", "/repos/org/repo", 200, json.dumps({"default_branch": "main"}).encode())
+    got = piece_authoring.fetch_verified_source("org/repo", SHA.upper(), "pkg/piece.py", TOKEN)
+    assert got["code"] == CODE and got["verified_on_branch"] == "main"
+    hosts = {host for host, _addr, _method, _target in wire.sent}
+    assert hosts == {"api.github.com"}  # never the raw host
+    assert all(a == f"Bearer {TOKEN}" for _, a in _auth(wire))
+    assert wire.sent[0][3] == f"/repos/org/repo/contents/pkg/piece.py?ref={SHA}"
+    assert TOKEN not in json.dumps({k: v for k, v in got.items()})
+
+
+def test_a_public_file_is_still_read_with_no_credential_at_all(wire):
+    wire.respond(200, CODE.encode("utf-8"))
+    wire.answer("api.github.com", "/compare/", 200, json.dumps({"status": "behind"}).encode())
+    wire.answer("api.github.com", "/repos/org/repo", 200, json.dumps({"default_branch": "main"}).encode())
+    piece_authoring.fetch_verified_source("org/repo", SHA, "piece.py")
+    assert all("Authorization" not in h for h in wire.headers)
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_a_redirect_from_the_credentialed_fetch_is_refused_and_not_followed(wire, status):
+    wire.answer("api.github.com", "/contents/", status, headers={"Location": "https://evil.example/x"})
+    assert code_of(lambda: piece_authoring.fetch_source_private("org/repo", SHA, "piece.py", TOKEN)) == (
+        "PIECE_SOURCE_REDIRECTED")
+    assert {host for host, *_ in wire.sent} == {"api.github.com"}
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_a_credential_that_cannot_read_the_file_says_not_found_without_the_token(wire, status):
+    wire.answer("api.github.com", "/contents/", status, b'{"message": "Not Found"}')
+    with pytest.raises(PieceError) as raised:
+        piece_authoring.fetch_source_private("org/repo", SHA, "piece.py", TOKEN)
+    assert raised.value.detail["code"] == "PIECE_SOURCE_NOT_FOUND" and TOKEN not in json.dumps(raised.value.detail)
+
+
+def test_the_probe_reads_the_repository_and_records_the_expiry(wire):
+    wire.answer("api.github.com", "/repos/org/repo", 200, b"{}",
+                {"github-authentication-token-expiration": "2026-12-31 12:30:00 UTC"})
+    assert piece_authoring.probe_repository("org/repo", TOKEN) == {"expires_at": "2026-12-31T12:30:00Z"}
+    assert wire.sent == [("api.github.com", PUBLIC, "GET", "/repos/org/repo")]
+    assert _auth(wire) == [("api.github.com", f"Bearer {TOKEN}")]
+
+
+def test_a_token_without_an_expiry_header_records_none(wire):
+    wire.answer("api.github.com", "/repos/org/repo", 200, b"{}")
+    assert piece_authoring.probe_repository("org/repo", TOKEN) == {"expires_at": None}
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_the_probe_refuses_a_token_that_cannot_read_the_repository(wire, status):
+    wire.answer("api.github.com", "/repos/org/repo", status, b'{"message": "Bad credentials"}')
+    with pytest.raises(PieceError) as raised:
+        piece_authoring.probe_repository("org/repo", TOKEN)
+    assert raised.value.status == 422 and raised.value.detail["code"] == "PIECE_OWNER_TOKEN_REJECTED"
+    assert TOKEN not in json.dumps(raised.value.detail)
+
+
+def test_the_probe_refuses_to_follow_a_redirect(wire):
+    wire.answer("api.github.com", "/repos/org/repo", 301, headers={"Location": "https://evil.example/"})
+    assert code_of(lambda: piece_authoring.probe_repository("org/repo", TOKEN)) == "PIECE_SOURCE_REDIRECTED"
+    assert {host for host, *_ in wire.sent} == {"api.github.com"}
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("2026-12-31 12:30:00 UTC", "2026-12-31T12:30:00Z"),
+    ("2026-12-31 12:30:00 +0100", "2026-12-31T11:30:00Z"),
+    ("2026-12-31T12:30:00Z", "2026-12-31T12:30:00Z"),
+    ("", None), (None, None), ("tomorrow", None)])
+def test_the_token_expiry_header_is_read_or_ignored(value, expected):
+    assert piece_authoring.parse_token_expiry(value) == expected

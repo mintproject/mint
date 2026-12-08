@@ -24,7 +24,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from typing import Any
 
-from . import gather_fetch, step_secrets, stored_source
+from . import gather_fetch, piece_secrets, step_secrets, stored_source
 from .planner import format_warning, normalize_format
 
 ETL_ID_PREFIX = "https://w3id.org/okn/i/mint/etl/"
@@ -101,7 +101,7 @@ def _get(host: str, target: str, *, limit: int, headers: dict[str, str] | None =
     The same care as the gather task (``gather_fetch``): the host is resolved
     here and refused unless every address is public, and the connection is made
     to an address that was checked. A redirect is never followed (``PIECE_SOURCE_
-    REDIRECTED``), nothing is sent that could authenticate, and the body is cut
+    REDIRECTED``), nothing is sent that could authenticate unless the caller passes a credential header for the API host, and the body is cut
     off at ``limit`` bytes and ``FETCH_SECONDS``. Only the transport is judged
     here; what a status means is left to the caller. Blocking.
     """
@@ -197,8 +197,15 @@ MAX_API_BYTES = 1_000_000
 _API_HEADERS = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
 
 
-def _api(target: str) -> tuple[int, Any]:
-    status, response, body = _get(GITHUB_API_HOST, target, limit=MAX_API_BYTES, headers=_API_HEADERS,
+def _bearer_header(token: str) -> dict[str, str]:
+    """The one place a credential becomes a header. Used only for requests to
+    ``GITHUB_API_HOST``: ``_get`` never follows a redirect, so it goes nowhere else."""
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _api(target: str, token: str | None = None) -> tuple[int, Any]:
+    status, response, body = _get(GITHUB_API_HOST, target, limit=MAX_API_BYTES,
+                                  headers={**_API_HEADERS, **(_bearer_header(token) if token else {})},
                                   too_large="PIECE_PROVENANCE_UNAVAILABLE")
     if status == 429 or (status == 403 and response.getheader("X-RateLimit-Remaining") == "0"):
         reset = response.getheader("X-RateLimit-Reset")
@@ -215,7 +222,7 @@ def _api(target: str) -> tuple[int, Any]:
         raise PieceError(502, "PIECE_PROVENANCE_UNAVAILABLE", "GitHub's answer could not be read")
 
 
-def verify_commit(repository: str, commit: str) -> str:
+def verify_commit(repository: str, commit: str, token: str | None = None) -> str:
     """The branch whose history holds ``commit``, or a PieceError.
 
     A raw.githubusercontent.com address serves a commit that exists only in a
@@ -225,14 +232,18 @@ def verify_commit(repository: str, commit: str) -> str:
     status ``identical`` or ``behind`` means the commit is the tip of that branch
     or an ancestor of it. ``ahead`` and ``diverged`` (a fork's commit, or one on
     a side branch) and a commit GitHub cannot find are refused. Blocking.
+
+    ``token`` is the piece owner's read credential for a private repository
+    (docs/design/2026-12-08-owner-credentials-for-flow-pieces.md, D10); it goes to the
+    API host only, and without it a private repository reads as not found.
     """
     repository, commit, _ = source_address(repository, commit, "x.py")
-    status, repo = _api(f"/repos/{repository}")
+    status, repo = _api(f"/repos/{repository}", token)
     if status == 404 or not isinstance(repo, dict) or not isinstance(repo.get("default_branch"), str):
         raise PieceError(404, "PIECE_SOURCE_NOT_FOUND", "no such public repository on GitHub")
     branch = repo["default_branch"]
     status, comparison = _api(
-        f"/repos/{repository}/compare/{urllib.parse.quote(branch, safe='/')}...{commit}?per_page=1")
+        f"/repos/{repository}/compare/{urllib.parse.quote(branch, safe='/')}...{commit}?per_page=1", token)
     if status in (404, 422):
         raise PieceError(422, "PIECE_COMMIT_NOT_IN_REPOSITORY",
                          f"GitHub does not find this commit in {repository}; it may belong to a fork")
@@ -246,11 +257,93 @@ def verify_commit(repository: str, commit: str) -> str:
     return branch
 
 
-def fetch_verified_source(repository: str, commit: str, path: str) -> dict[str, Any]:
-    """``fetch_source`` for a commit that is also shown to belong to the repository."""
-    fetched = fetch_source(repository, commit, path)
-    fetched["verified_on_branch"] = verify_commit(fetched["repository"], fetched["commit"])
+def fetch_verified_source(repository: str, commit: str, path: str,
+                          token: str | None = None) -> dict[str, Any]:
+    """``fetch_source`` for a commit that is also shown to belong to the repository.
+
+    With ``token`` (a private repository, read with the piece owner's credential) the
+    file comes from the repository's contents API instead of the raw host."""
+    fetched = (fetch_source_private(repository, commit, path, token) if token
+               else fetch_source(repository, commit, path))
+    fetched["verified_on_branch"] = (verify_commit(fetched["repository"], fetched["commit"], token) if token
+                                     else verify_commit(fetched["repository"], fetched["commit"]))
     return fetched
+
+
+def fetch_source_private(repository: str, commit: str, path: str, token: str) -> dict[str, Any]:
+    """Read the file at that commit from a private repository with the owner's
+    read-only credential, through the contents API at the full commit.
+
+    The credential is sent to the API host only. A redirect is refused, as everywhere
+    in this module, so it can never reach another host. Blocking."""
+    repository, commit, path = source_address(repository, commit, path)
+    target = f"/repos/{repository}/contents/{urllib.parse.quote(path)}?ref={commit}"
+    status, _response, body = _get(
+        GITHUB_API_HOST, target, limit=MAX_SOURCE_BYTES,
+        headers={**_API_HEADERS, "Accept": "application/vnd.github.raw+json", **_bearer_header(token)})
+    if status in (401, 403, 404):
+        raise PieceError(404, "PIECE_SOURCE_NOT_FOUND",
+                         "no such file at that commit, or the stored credential cannot read the repository")
+    if status in (408, 429) or status >= 500:
+        raise PieceError(502, "PIECE_SOURCE_UNAVAILABLE", f"GitHub answered HTTP {status}; try again")
+    if status != 200:
+        raise PieceError(422, "PIECE_SOURCE_FAILED", f"GitHub answered HTTP {status}")
+    try:
+        code = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise PieceError(422, "PIECE_SOURCE_NOT_TEXT", "the file is not UTF-8 text")
+    return {"repository": repository, "commit": commit, "path": path,
+            "url": f"https://{GITHUB_API_HOST}/repos/{repository}/contents/{path}?ref={commit}",
+            "code": code, "sha256": stored_source.source_sha256(code), "bytes": len(body),
+            "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+TOKEN_EXPIRY_HEADER = "github-authentication-token-expiration"
+
+
+def parse_token_expiry(value: str | None) -> str | None:
+    """The token's expiry as an ISO-8601 UTC string, from the header GitHub sends for a
+    token that expires (``2026-12-31 12:00:00 UTC``), or None when absent or unreadable."""
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith(" UTC"):
+        text = text[:-4] + " +0000"
+    for pattern in ("%Y-%m-%d %H:%M:%S %z", "%Y-%m-%dT%H:%M:%S%z"):
+        try:
+            parsed = datetime.strptime(text.replace("Z", "+0000"), pattern)
+        except ValueError:
+            continue
+        return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return None
+
+
+def probe_repository(repository: str, token: str) -> dict[str, Any]:
+    """Check that ``token`` reads ``repository`` and report when it expires.
+
+    GitHub answers 200 to ``GET /repos/{repository}`` only when the token can read the
+    repository. The repository's ``permissions`` field is deliberately not consulted:
+    it describes the account, not the token. The expiry is recorded when GitHub
+    reports it (a header sent for tokens that expire), else None. Blocking."""
+    owner, _, name = (repository or "").partition("/")
+    if not (_OWNER_RE.fullmatch(owner) and _REPO_RE.fullmatch(name)):
+        raise PieceError(422, "PIECE_REPOSITORY_INVALID", "the repository is written owner/name")
+    status, response, _body = _get(GITHUB_API_HOST, f"/repos/{owner}/{name}", limit=MAX_API_BYTES,
+                                   headers={**_API_HEADERS, **_bearer_header(token)},
+                                   too_large="PIECE_PROVENANCE_UNAVAILABLE")
+    if status in (401, 403, 404):
+        raise PieceError(422, "PIECE_OWNER_TOKEN_REJECTED",
+                         "GitHub did not accept the token for this repository: it is invalid, expired, "
+                         "or not allowed to read this repository")
+    if status in (408, 429) or status >= 500:
+        raise PieceError(502, "PIECE_PROVENANCE_UNAVAILABLE", f"GitHub answered HTTP {status}; try again")
+    if status != 200:
+        raise PieceError(422, "PIECE_OWNER_TOKEN_REJECTED", f"GitHub answered HTTP {status}")
+    if response.getheader("X-OAuth-Scopes") is not None:
+        # Only classic tokens carry scopes (fine-grained tokens send no such header), and a
+        # classic token cannot be limited to this repository or to read-only contents.
+        raise PieceError(422, "PIECE_OWNER_TOKEN_CLASSIC", piece_secrets.CLASSIC_TOKEN_MESSAGE)
+    return {"expires_at": parse_token_expiry(response.getheader(TOKEN_EXPIRY_HEADER))}
 
 
 # ---------------------------------------------------------------------------

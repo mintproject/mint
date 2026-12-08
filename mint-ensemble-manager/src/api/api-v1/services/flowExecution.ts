@@ -395,6 +395,17 @@ export interface FlowRequiredSecret {
     stored: boolean;
 }
 
+/**
+ * A credential a step takes from the piece's owner, not from the runner: which piece
+ * and steps, and whether the owner has provided it. No name and no value: the runner
+ * can do nothing about it but ask the owner.
+ */
+export interface FlowOwnerCredential {
+    piece: string;
+    steps: number[];
+    provided: boolean;
+}
+
 /** What a step says it sends, and to whom, for the runner to read before running. */
 export interface FlowSendsData {
     step: number;
@@ -429,6 +440,8 @@ export function readSecrets(planJson: AdapterPlanJson | null | undefined): {
     required_secrets: FlowRequiredSecret[];
     secrets_ready: boolean;
     sends_data_to: FlowSendsData[];
+    owner_credentials?: FlowOwnerCredential[];
+    owner_credentials_ready?: boolean;
 } {
     const listed = Array.isArray(planJson?.secrets) ? planJson.secrets : [];
     const required_secrets: FlowRequiredSecret[] = listed
@@ -444,7 +457,24 @@ export function readSecrets(planJson: AdapterPlanJson | null | undefined): {
             stored: item.stored === true
         }));
     const sends = Array.isArray(planJson?.sends_data_to) ? planJson.sends_data_to : [];
+    // Only a plan with a step that takes the piece owner's credential carries these.
+    const ownerListed: unknown[] = Array.isArray(planJson?.owner_credentials)
+        ? planJson.owner_credentials
+        : [];
+    const owner_credentials: FlowOwnerCredential[] = ownerListed
+        .filter((item): item is Record<string, unknown> => !!item && typeof item === "object")
+        .map((item) => ({
+            piece: String(item.piece ?? ""),
+            steps: Array.isArray(item.steps) ? item.steps.map(Number) : [],
+            provided: item.provided === true
+        }));
     return {
+        ...(owner_credentials.length > 0
+            ? {
+                  owner_credentials,
+                  owner_credentials_ready: owner_credentials.every((item) => item.provided)
+              }
+            : {}),
         required_secrets,
         secrets_ready:
             typeof planJson?.secrets_ready === "boolean"

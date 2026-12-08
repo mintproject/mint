@@ -3,6 +3,7 @@ import request from "supertest";
 import {
     adapterForwardRouter,
     piecesRouter,
+    pieceSecretsRouter,
     secretsRouter,
     spatialRouter
 } from "@/api/api-v1/paths/adapterFront";
@@ -36,6 +37,7 @@ function app(fake: jest.Mock, forward: jest.Mock = jest.fn()) {
     server.use(express.json());
     server.use("/v1/spatial", spatialRouter(service));
     server.use("/v1/secrets", secretsRouter(service));
+    server.use("/v1/piece-secrets", pieceSecretsRouter(service));
     server.use("/v1/etl-pieces", piecesRouter(service));
     server.use("/v1/adapter", adapterForwardRouter(service));
     return server;
@@ -239,6 +241,96 @@ describe("the piece-authoring routes", () => {
     });
 });
 
+describe("the piece owner's credential routes", () => {
+    const answer = (status: number, body: unknown) =>
+        jest.fn().mockResolvedValue({ status, body: JSON.stringify(body) });
+    const TOKEN = "github_pat_SENTINELtoken0123456789abcdef";
+
+    it("forwards each call to the adapter with the caller's own token, one repository and name each", async () => {
+        const forward = answer(200, { name: "github_read" });
+        const agent = request(app(jest.fn(), forward));
+        await agent.get("/v1/piece-secrets").set("Authorization", BEARER).expect(200);
+        await agent
+            .get("/v1/piece-secrets/acme/private-lib/github_read")
+            .set("Authorization", BEARER)
+            .expect(200);
+        const body = {
+            fields: { token: TOKEN },
+            read_only_confirmed: true,
+            acknowledged: true
+        };
+        await agent
+            .put("/v1/piece-secrets/acme/private-lib/github_read")
+            .set("Authorization", BEARER)
+            .send(body)
+            .expect(200);
+        await agent
+            .delete("/v1/piece-secrets/acme/private-lib/github_read")
+            .set("Authorization", BEARER)
+            .expect(200);
+        await agent
+            .delete("/v1/piece-secrets/acme/private-lib/github_read?revoke=true")
+            .set("Authorization", BEARER)
+            .expect(200);
+        expect(forward.mock.calls).toEqual([
+            ["/piece-secrets", {}, BEARER],
+            ["/piece-secrets/acme/private-lib/github_read", {}, BEARER],
+            ["/piece-secrets/acme/private-lib/github_read", { method: "PUT", body }, BEARER],
+            ["/piece-secrets/acme/private-lib/github_read", { method: "DELETE" }, BEARER],
+            [
+                "/piece-secrets/acme/private-lib/github_read?revoke=true",
+                { method: "DELETE" },
+                BEARER
+            ]
+        ]);
+    });
+
+    it("encodes the path pieces so one cannot reach another route", async () => {
+        const forward = answer(200, {});
+        await request(app(jest.fn(), forward))
+            .get("/v1/piece-secrets/acme/lib%2F..%2Fx/a%20b")
+            .set("Authorization", BEARER)
+            .expect(200);
+        expect(forward.mock.calls[0]![0]).toBe("/piece-secrets/acme/lib%2F..%2Fx/a%20b");
+    });
+
+    it("refuses every call with no token and never calls the adapter", async () => {
+        const forward = jest.fn();
+        const agent = request(app(jest.fn(), forward));
+        for (const call of [
+            agent.get("/v1/piece-secrets"),
+            agent.get("/v1/piece-secrets/a/b/c"),
+            agent.put("/v1/piece-secrets/a/b/c").send({ fields: {} }),
+            agent.delete("/v1/piece-secrets/a/b/c")
+        ]) {
+            const res = await call;
+            expect(res.status).toBe(401);
+            expect(res.body.detail.code).toBe("TAPIS_AUTH_REQUIRED");
+        }
+        expect(forward).not.toHaveBeenCalled();
+    });
+
+    it("passes the adapter's refusal and counts through, uncached", async () => {
+        const refusal = {
+            detail: { code: "PIECE_OWNER_CREDENTIAL_IN_USE", active_runs: 2, message: "in use" }
+        };
+        const res = await request(app(jest.fn(), answer(409, refusal)))
+            .delete("/v1/piece-secrets/acme/private-lib/github_read")
+            .set("Authorization", BEARER);
+        expect(res.status).toBe(409);
+        expect(res.body).toEqual(refusal);
+        expect(res.headers["cache-control"]).toBe("no-store");
+    });
+
+    it("never echoes the token in an answer it makes itself", async () => {
+        const res = await request(app(jest.fn(), jest.fn()))
+            .put("/v1/piece-secrets/acme/private-lib/github_read")
+            .send({ fields: { token: TOKEN } });
+        expect(res.status).toBe(401);
+        expect(JSON.stringify(res.body)).not.toContain(TOKEN);
+    });
+});
+
 describe("adapterForward", () => {
     const realFetch = global.fetch;
     afterEach(() => {
@@ -356,6 +448,8 @@ describe("the allowlisted adapter forward", () => {
         ["POST", "/runs/r1/token"],
         ["GET", "/runs/r1/steps/1/secrets"],
         ["GET", "/secrets"],
+        ["GET", "/piece-secrets"],
+        ["PUT", "/piece-secrets/acme/private-lib/github_read"],
         ["DELETE", "/data-objects"],
         ["PUT", "/runs/r1/poll"],
         ["GET", "/runs/../admin/sync-status"],

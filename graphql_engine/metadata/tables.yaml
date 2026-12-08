@@ -6801,6 +6801,9 @@
     name: secret_event
     schema: adapter
 - table:
+    name: secret_version
+    schema: adapter
+- table:
     name: run_group_change
     schema: public
   # Insert only, for the signed-in user. Nobody but an admin (console) can read it.

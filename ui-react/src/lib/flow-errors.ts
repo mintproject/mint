@@ -63,6 +63,13 @@ export const FLOW_ERROR_CODES = [
   'INPUT_STAGING_UNRESOLVED',
   'FLOW_SECRET_MISSING',
   'FLOW_SECRET_CHANGED',
+  'PIECE_OWNER_CREDENTIAL_MISSING',
+  'PIECE_OWNER_CREDENTIAL_EXPIRED',
+  'PIECE_OWNER_CREDENTIAL_CHANGED',
+  'PIECE_OWNER_PIECE_NOT_APPROVED',
+  'PIECE_OWNER_APPROVAL_CHANGED',
+  'PIECE_OWNER_REPOSITORY_MISMATCH',
+  'SECRET_NAME_BOTH_SOURCES',
   'TAPIS_WORKFLOW_SUBMISSION_FAILED',
   'SECRET_PIECE_UNSUPPORTED',
   'SECRET_PIECE_NOT_TRUSTED',
@@ -319,12 +326,31 @@ const GATHER_CODE = /\bGATHER_[A-Z_]+\b/;
 const SECRET_FETCH_FAILED = 'STEP_SECRET_FETCH_FAILED';
 
 /**
+ * What the pieces' library loader writes in a step's error text when GitHub refuses the
+ * piece owner's token, or the step was given none. The loader runs inside the step, so
+ * these codes reach the user only as step error text, never as a response code.
+ */
+const LIBRARY_AUTH_REJECTED = 'SSM_LIBRARY_AUTH_REJECTED';
+const LIBRARY_TOKEN_MISSING = 'SSM_GITHUB_TOKEN_MISSING';
+const LIBRARY_LOAD_FAILED =
+  /\bSSM_LIBRARY_(?:DOWNLOAD_REFUSED|DOWNLOAD_FAILED|HASH_MISMATCH|ARCHIVE_LAYOUT)\b/;
+
+/**
  * A failed step's error text in plain words when it carries a gather code,
  * otherwise the text unchanged.
  */
 export function stepErrorText(raw: string): string {
   if (raw.includes(SECRET_FETCH_FAILED)) {
     return 'A step could not fetch your saved credential. Check it still exists, then run again.';
+  }
+  if (raw.includes(LIBRARY_AUTH_REJECTED)) {
+    return "A step could not load its piece's code: GitHub did not accept the token the piece owner provided. The owner must replace the token. You do not need to save anything.";
+  }
+  if (raw.includes(LIBRARY_TOKEN_MISSING)) {
+    return "A step was not given the piece owner's token. Ask the owner of the piece to provide it, then run again.";
+  }
+  if (LIBRARY_LOAD_FAILED.test(raw)) {
+    return "A step could not load its piece's code from the repository. Run again; if it fails again, ask the owner of the piece.";
   }
   const code = GATHER_CODE.exec(raw)?.[0];
   if (!code || !(code in GATHER_TITLES)) return raw;
@@ -588,6 +614,45 @@ export function flowErrorMessage(
         ],
       };
     }
+    case 'PIECE_OWNER_CREDENTIAL_MISSING':
+      return {
+        title: 'The piece owner has not provided a credential',
+        lines: [
+          'A step of this flow loads its code with a credential the piece owner provides, and the owner has not provided it yet.',
+          'You do not need to save anything. Ask the owner of the piece, then run again.',
+        ],
+      };
+    case 'PIECE_OWNER_CREDENTIAL_EXPIRED':
+      return {
+        title: "The piece owner's credential no longer works",
+        lines: [
+          'The credential the piece owner provided has expired or was refused. The owner must replace it.',
+          'You do not need to save anything. Ask the owner of the piece, then run again.',
+        ],
+      };
+    case 'PIECE_OWNER_CREDENTIAL_CHANGED':
+    case 'PIECE_OWNER_APPROVAL_CHANGED':
+      return {
+        title: 'A step changed after this run was planned',
+        lines: [
+          "The piece or the piece owner's credential changed after this run was planned. Press Run again.",
+        ],
+      };
+    case 'PIECE_OWNER_PIECE_NOT_APPROVED':
+    case 'PIECE_OWNER_REPOSITORY_MISMATCH':
+      return {
+        title: "A step cannot use the piece owner's credential",
+        lines: [
+          'The piece is not approved as it is now, or its code is not in the repository the credential is for. Ask the owner of the piece to fix it.',
+        ],
+      };
+    case 'SECRET_NAME_BOTH_SOURCES':
+      return {
+        title: 'This flow uses one credential name two ways',
+        lines: [
+          'Two pieces use the same credential name, one from you and one from its owner. Ask the flow owner to fix it.',
+        ],
+      };
     case 'SECRET_PIECE_UNSUPPORTED': {
       const step = text(field(details, 'step'));
       return {

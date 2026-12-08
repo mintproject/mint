@@ -604,6 +604,36 @@ describe("running a flow from a thread", () => {
             ]);
         });
 
+        it("passes on whether the piece owner provides a credential, with no name and no value", async () => {
+            planWith({
+                ...PLAN_JSON,
+                owner_credentials: [
+                    { piece: "lib", steps: [1], provided: false, name: "github_read" }
+                ],
+                owner_credentials_ready: false,
+                secret_bindings: { "p1:github_read": { id: "secret-row-1", owner: "bob" } }
+            });
+            const waiting = await service().createPlan(BODY, AUTH);
+            expect(waiting.owner_credentials).toEqual([
+                { piece: "lib", steps: [1], provided: false }
+            ]);
+            expect(waiting.owner_credentials_ready).toBe(false);
+            expect(waiting.secrets_ready).toBe(true); // the runner has nothing to store
+            expect(JSON.stringify(waiting)).not.toMatch(/github_read|secret-row-1/);
+
+            planWith({
+                ...PLAN_JSON,
+                owner_credentials: [{ piece: "lib", steps: [1], provided: true }]
+            });
+            const ready = await service().createPlan(BODY, AUTH);
+            expect(ready.owner_credentials_ready).toBe(true);
+
+            planWith(PLAN_JSON);
+            const none = await service().createPlan(BODY, AUTH);
+            expect(none.owner_credentials).toBeUndefined();
+            expect(none.owner_credentials_ready).toBeUndefined();
+        });
+
         it.each([
             [
                 422,

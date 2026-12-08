@@ -31,6 +31,14 @@ LABEL_MAX = 100
 # may fill none of them, whatever the case it is written in.
 RESERVED_INPUT_PREFIXES = ("SOURCE_", "TAPIS_", "SVO_")
 
+# Whose credential a secret is. Absent means the runner's own (every declaration
+# written before this existed); "owner" means the piece owner's, stored once for
+# everyone who runs the piece. Never written into a declaration as a default: the
+# raw declaration is what an approval hash covers.
+SOURCE_RUNNER = "runner"
+SOURCE_OWNER = "owner"
+SOURCES = (SOURCE_RUNNER, SOURCE_OWNER)
+
 ADAPTER_FIXED_INPUTS = ("SVO_RUN_ID", "SVO_ADAPTER_URL", "SVO_STEP_SECRET_TOKEN")
 
 # Pipeline arguments the adapter fills in for a step bound to a secret.
@@ -66,7 +74,9 @@ def parse_secrets(value: Any, piece: Any = None) -> list[dict[str, Any]]:
 
     An entry may also carry ``optional``: a list of field names (each a value of
     its ``env``) the step can run without. It is kept only when non-empty, so a
-    declaration without it normalises exactly as it always did."""
+    declaration without it normalises exactly as it always did. It may carry
+    ``source`` (``runner`` or ``owner``); only ``owner`` is kept, so a declaration
+    without it, or with the default spelled out, normalises exactly as it always did."""
     if value in (None, [], ()):
         return []
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_SECRETS:
@@ -75,8 +85,8 @@ def parse_secrets(value: Any, piece: Any = None) -> list[dict[str, Any]]:
     seen_names: set[str] = set()
     seen_env: set[str] = set()
     for entry in value:
-        if not isinstance(entry, dict) or not set(entry) <= {"name", "label", "env", "optional"}:
-            raise _invalid("each secret is an object with name, label, env and optionally optional", piece)
+        if not isinstance(entry, dict) or not set(entry) <= {"name", "label", "env", "optional", "source"}:
+            raise _invalid("each secret is an object with name, label, env and optionally optional and source", piece)
         name = entry.get("name")
         if not isinstance(name, str) or not NAME_RE.match(name):
             raise _invalid("a secret name must match [a-z0-9_-]{1,64}", piece)
@@ -97,7 +107,12 @@ def parse_secrets(value: Any, piece: Any = None) -> list[dict[str, Any]]:
             if key.upper() in seen_env:
                 raise _invalid(f"the task input {key} is filled by two secrets", piece)
             seen_env.add(key.upper())
+        source = entry.get("source", SOURCE_RUNNER)
+        if source not in SOURCES:
+            raise _invalid(f"the source of secret {name!r} must be one of {', '.join(SOURCES)}", piece)
         declared = {"name": name, "label": label, "env": dict(env)}
+        if source == SOURCE_OWNER:
+            declared["source"] = SOURCE_OWNER
         optional = _parse_optional(entry.get("optional"), name, env, piece)
         if optional:
             declared["optional"] = optional
@@ -266,16 +281,64 @@ def secret_steps(plan_json: dict[str, Any]) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # The plan's account of them
 # ---------------------------------------------------------------------------
+def is_owner_secret(declaration: dict[str, Any]) -> bool:
+    return declaration.get("source") == SOURCE_OWNER
+
+
+def refuse_mixed_sources(steps: Iterable[dict[str, Any]]) -> None:
+    """One name may not be both a runner's credential and a piece owner's in one plan:
+    the plan and the store look secrets up by name, so the two would merge and a
+    runner's own credential could stand in for the owner's, or the reverse."""
+    sources: dict[str, set[bool]] = {}
+    for step in steps:
+        for declaration in step.get("secrets") or []:
+            sources.setdefault(declaration["name"], set()).add(is_owner_secret(declaration))
+    both = sorted(name for name, kinds in sources.items() if len(kinds) > 1)
+    if both:
+        raise StepSecretError(422, {
+            "code": "SECRET_NAME_BOTH_SOURCES", "names": both,
+            "message": "a secret name is used both as a credential the runner stores and as one the "
+                       "piece owner provides; the pieces of this plan must use different names"})
+
+
+def owner_needs(steps: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The piece owner's credentials the steps ask for, keyed ``<spec id>:<name>`` (a
+    runner's secret name has no colon, so the keys never meet): its name and label, the
+    spec that declares it, the sorted fields the steps need and their positions."""
+    found: dict[str, dict[str, Any]] = {}
+    for step in steps:
+        spec_id = step.get("transform_spec_id") or (step.get("stored_source") or {}).get("spec_id")
+        for declaration in step.get("secrets") or []:
+            if not is_owner_secret(declaration):
+                continue
+            entry = found.setdefault(f"{spec_id}:{declaration['name']}", {
+                "key": f"{spec_id}:{declaration['name']}", "spec_id": spec_id, "name": declaration["name"],
+                "label": declaration.get("label") or declaration["name"], "piece": step.get("name"),
+                "fields": set(), "optional": set(), "steps": []})
+            skippable = set(declaration.get("optional") or [])
+            entry["fields"].update(set(declaration["env"].values()) - skippable)
+            entry["optional"].update(skippable)
+            entry["steps"].append(step.get("step"))
+    return {key: {**entry, "fields": sorted(entry["fields"]), "steps": sorted(entry["steps"]),
+                  "optional": sorted(entry["optional"] - entry["fields"])}
+            for key, entry in sorted(found.items())}
+
+
 def needs(steps: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """By secret name: its label, the sorted field names the steps need (``fields``),
+    """The runner's own secrets (the piece owner's are ``owner_needs``).
+    By secret name: its label, the sorted field names the steps need (``fields``),
     the sorted fields they only use when present (``optional``, left out when
     there are none, so older plans keep their shape) and the positions of
     the steps that use it. A field any step requires is required. A secret whose
     fields are all optional still has to be stored: ``fields`` is then empty and
     the secret's presence is the whole requirement."""
+    steps = list(steps)
+    refuse_mixed_sources(steps)
     found: dict[str, dict[str, Any]] = {}
     for step in steps:
         for declaration in step.get("secrets") or []:
+            if is_owner_secret(declaration):
+                continue
             entry = found.setdefault(declaration["name"], {
                 "name": declaration["name"], "label": declaration.get("label") or declaration["name"],
                 "fields": set(), "optional": set(), "steps": []})
