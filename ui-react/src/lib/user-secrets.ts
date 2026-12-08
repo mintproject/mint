@@ -40,13 +40,15 @@ const MESSAGES: Record<string, string> = {
   PIECE_OWNER_CONFIRMATION_REQUIRED:
     'Confirm that the token is fine-grained, read-only on contents, limited to this repository and has an expiry date.',
   PIECE_OWNER_ACKNOWLEDGEMENT_REQUIRED:
-    'Acknowledge that every approved run of your pieces holds this token while its steps run.',
+    'Acknowledge that anyone who runs your approved pieces could obtain this token.',
+  PIECE_OWNER_TOKEN_CLASSIC:
+    'That is a classic GitHub token, which cannot be limited to one repository or to read-only access. Create a fine-grained token for this repository and paste that instead.',
   PIECE_OWNER_TOKEN_INVALID:
     'That does not look like a GitHub token. Paste the token and try again.',
   PIECE_OWNER_TOKEN_REJECTED:
     'GitHub did not accept the token for this repository. It may be wrong, expired, or not allowed to read this repository.',
   PIECE_OWNER_CREDENTIAL_IN_USE:
-    'Runs are using this credential right now. Delete it when they have finished. You can replace it at any time.',
+    'Runs are using this credential right now. Delete it when they have finished, or revoke it to stop them using it now.',
   PIECE_PROVENANCE_UNAVAILABLE: 'GitHub could not be reached. Try again in a moment.',
   PIECE_REPOSITORY_INVALID: 'Write the repository as owner/name.',
   TAPIS_AUTH_REQUIRED: 'Your sign-in has expired. Sign in again, then try once more.',
@@ -264,6 +266,16 @@ export async function savePieceOwnerCredential(
   return (await resp.json()) as PieceOwnerCredential;
 }
 
-export async function deletePieceOwnerCredential(repository: string, name: string): Promise<void> {
-  await call(pieceCredentialPath(repository, name), { method: 'DELETE' });
+/**
+ * Delete the credential. With `revoke` it is deleted even while runs are using it (their steps
+ * then fail), for a token that may have leaked; without it the server refuses while any run is
+ * bound to it.
+ */
+export async function deletePieceOwnerCredential(
+  repository: string,
+  name: string,
+  options: { revoke?: boolean } = {},
+): Promise<void> {
+  const query = options.revoke ? '?revoke=true' : '';
+  await call(`${pieceCredentialPath(repository, name)}${query}`, { method: 'DELETE' });
 }

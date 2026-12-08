@@ -1,12 +1,14 @@
 /**
  * Credentials the signed-in user provides for their own pieces: one read-only GitHub token per
  * private repository that holds a piece's code. Every approved run of the user's pieces uses it,
- * so the people who run them store nothing and never see it.
+ * so the people who run them store nothing. They are not shown it, but a run's arguments are
+ * readable by whoever submits it, so anyone who runs the pieces could obtain it.
  *
  * The token is typed into a password field, sent once and never shown again. The owner says, each
  * time, that it is read-only (the repository's own permission list cannot show that for a token),
- * and acknowledges once that other people's runs hold it while their steps run. What the page
- * shows of its use is counts, times and run ids, never who ran them.
+ * and acknowledges once that anyone who runs their approved pieces could obtain it. What the page
+ * shows of its use is counts, times and run ids, never who ran them. A token that may have leaked
+ * can be revoked at once, even while runs are using it.
  */
 import { useCallback, useEffect, useState } from 'react';
 
@@ -72,6 +74,7 @@ export function PieceOwnerCredentials({ prefillRepository, prefillName }: Props)
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [toDelete, setToDelete] = useState<PieceOwnerCredential | null>(null);
+  const [toRevoke, setToRevoke] = useState<PieceOwnerCredential | null>(null);
   const [shown, setShown] = useState(false);
   const [usage, setUsage] = useState<Record<string, PieceOwnerCredential>>({});
 
@@ -134,7 +137,7 @@ export function PieceOwnerCredentials({ prefillRepository, prefillName }: Props)
     }
     if (form.mode === 'add' && !form.acknowledged) {
       return setFormError(
-        'Acknowledge that every approved run of your pieces holds this token while its steps run.',
+        'Acknowledge that anyone who runs your approved pieces could obtain this token.',
       );
     }
     setSaving(true);
@@ -170,6 +173,21 @@ export function PieceOwnerCredentials({ prefillRepository, prefillName }: Props)
     }
   };
 
+  const confirmRevoke = async () => {
+    const target = toRevoke;
+    if (!target) return;
+    setNotice(null);
+    try {
+      await deletePieceOwnerCredential(target.repository, target.name, { revoke: true });
+      setNotice(
+        `The credential for ${target.repository} was revoked. Runs that were using it will fail. Revoke the token on GitHub too.`,
+      );
+      await reload();
+    } catch (error) {
+      setLoadError(sentence(error));
+    }
+  };
+
   const showUsage = async (credential: PieceOwnerCredential) => {
     try {
       const detail = await getPieceOwnerCredential(credential.repository, credential.name);
@@ -186,8 +204,10 @@ export function PieceOwnerCredentials({ prefillRepository, prefillName }: Props)
         <p className="text-sm text-muted-foreground">
           If the code of a piece you own is in a private GitHub repository, save one read-only token
           here. Every approved run of your pieces uses it to load the code, so the people who run
-          them store nothing and never see it. Create the token as a fine-grained token with
-          read-only access to contents, for that one repository only, and give it an expiry date.
+          them store nothing. They are not shown the token, but anyone who runs your approved pieces
+          could obtain it, so give it read access to nothing else. Create the token as a
+          fine-grained token with read-only access to contents, for that one repository only, and
+          give it an expiry date.
         </p>
       </header>
 
@@ -237,6 +257,9 @@ export function PieceOwnerCredentials({ prefillRepository, prefillName }: Props)
                 </Button>
                 <Button variant="outline" size="sm" onClick={() => setToDelete(c)}>
                   Delete
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => setToRevoke(c)}>
+                  Revoke
                 </Button>
               </div>
             </div>
@@ -339,7 +362,7 @@ export function PieceOwnerCredentials({ prefillRepository, prefillName }: Props)
             <Checkbox
               checked={form.acknowledged}
               onChange={(e) => setForm({ ...form, acknowledged: e.target.checked })}
-              label="I understand that every approved run of my pieces, by anyone, holds this token while its steps run."
+              label="I understand that anyone who runs my approved pieces could obtain this token."
             />
           )}
           {formError && <Alert variant="error">{formError}</Alert>}
@@ -362,6 +385,15 @@ export function PieceOwnerCredentials({ prefillRepository, prefillName }: Props)
         confirmLabel="Delete"
         variant="destructive"
         onConfirm={() => void confirmDelete()}
+      />
+      <ConfirmDialog
+        open={toRevoke !== null}
+        onOpenChange={(o) => !o && setToRevoke(null)}
+        title="Revoke this credential now?"
+        description={`The credential for "${toRevoke?.repository ?? ''}" will be removed at once, even while runs are using it. Those runs will fail. Use this if the token may have leaked, and revoke the token on GitHub too.`}
+        confirmLabel="Revoke"
+        variant="destructive"
+        onConfirm={() => void confirmRevoke()}
       />
     </section>
   );

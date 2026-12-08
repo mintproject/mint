@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 
 vi.mock('@/lib/auth/token-store', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/auth/token-store')>()),
@@ -114,9 +114,11 @@ describe('PieceOwnerCredentials', () => {
     expect(await screen.findByText(/Confirm that the token is fine-grained/)).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText(/fine-grained, read-only on contents/));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    expect(await screen.findByText(/Acknowledge that every approved run/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/Acknowledge that anyone who runs your approved pieces/),
+    ).toBeInTheDocument();
     expect(puts(fetchMock)).toHaveLength(0);
-    fireEvent.click(screen.getByLabelText(/I understand that every approved run/));
+    fireEvent.click(screen.getByLabelText(/I understand that anyone who runs my approved/));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(puts(fetchMock)).toHaveLength(1));
     const [url, init] = puts(fetchMock)[0] as unknown as [string, RequestInit];
@@ -137,7 +139,7 @@ describe('PieceOwnerCredentials', () => {
     await screen.findByRole('form', { name: 'Add piece credential' });
     fireEvent.change(screen.getByLabelText('GitHub token'), { target: { value: TOKEN } });
     fireEvent.click(screen.getByLabelText(/fine-grained, read-only on contents/));
-    fireEvent.click(screen.getByLabelText(/I understand that every approved run/));
+    fireEvent.click(screen.getByLabelText(/I understand that anyone who runs my approved/));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(await screen.findByText(/did not accept the token/)).toBeInTheDocument();
     expect(document.body.textContent).not.toContain('SENTINEL');
@@ -148,10 +150,37 @@ describe('PieceOwnerCredentials', () => {
     renderWithProviders(<PieceOwnerCredentials />);
     await screen.findByTestId('piece-credential-acme/private-lib/github_read');
     fireEvent.click(screen.getByRole('button', { name: 'Replace' }));
-    expect(screen.queryByLabelText(/I understand that every approved run/)).toBeNull();
+    expect(screen.queryByLabelText(/I understand that anyone who runs my approved/)).toBeNull();
     fireEvent.change(screen.getByLabelText('GitHub token'), { target: { value: TOKEN } });
     fireEvent.click(screen.getByLabelText(/fine-grained, read-only on contents/));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(puts(fetchMock)).toHaveLength(1));
+  });
+
+  it('revokes only after a warning, with the revoke option, and says what happens', async () => {
+    const fetchMock = stub({ rows: [row] });
+    renderWithProviders(<PieceOwnerCredentials />);
+    await screen.findByTestId('piece-credential-acme/private-lib/github_read');
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
+    expect(await screen.findByText(/Those runs will fail/)).toBeInTheDocument();
+    const deletes = () =>
+      fetchMock.mock.calls.filter(
+        ([, init]) => (init as RequestInit | undefined)?.method === 'DELETE',
+      );
+    expect(deletes()).toHaveLength(0);
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Revoke' }));
+    await waitFor(() => expect(deletes()).toHaveLength(1));
+    expect(String(deletes()[0]![0])).toBe(
+      'http://em/v1/piece-secrets/acme/private-lib/github_read?revoke=true',
+    );
+    expect(await screen.findByText(/was revoked/)).toBeInTheDocument();
+  });
+
+  it('tells the owner that anyone who runs the pieces could obtain the token', async () => {
+    stub();
+    renderWithProviders(<PieceOwnerCredentials />);
+    expect(await screen.findByText(/could obtain it/)).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/never see/i);
   });
 });

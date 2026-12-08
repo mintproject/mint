@@ -140,6 +140,7 @@ describe("a piece owner's credential API", () => {
     [422, 'PIECE_OWNER_CONFIRMATION_REQUIRED', /read-only/i],
     [422, 'PIECE_OWNER_ACKNOWLEDGEMENT_REQUIRED', /acknowledge/i],
     [422, 'PIECE_OWNER_TOKEN_REJECTED', /did not accept the token/i],
+    [422, 'PIECE_OWNER_TOKEN_CLASSIC', /classic GitHub token/i],
     [409, 'PIECE_OWNER_CREDENTIAL_IN_USE', /using this credential/i],
   ])('maps %s %s to a sentence without the token', async (status, code, pattern) => {
     vi.stubGlobal('fetch', respond(status, { detail: { code, message: TOKEN } }));
