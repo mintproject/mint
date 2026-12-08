@@ -31,6 +31,7 @@ import monitorsRoutes from "@/api/api-v1/paths/monitors";
 import registrationRoutes from "@/api/api-v1/paths/registration";
 import threadsRoutes from "@/api/api-v1/paths/threads";
 import apiDocComponents from "@/api/api-doc";
+import { OPENAPI_SOURCES } from "@/api/openapiSources";
 import tapisRouter from "@/api/api-v1/paths/tapis";
 import executionEnginesRouter from "@/api/api-v1/paths/executionEngines/tapis";
 import problemStatementsRouter from "@/api/api-v1/paths/problemStatements";
@@ -80,7 +81,7 @@ const swaggerOptions = {
         servers: CONFIG_SERVERS,
         components: apiDocComponents.components
     },
-    apis: ["./src/api/api-v1/paths/*.ts", "./src/api/api-v1/paths/**/*.ts", "./src/api/api-doc.ts"]
+    apis: OPENAPI_SOURCES
 };
 const swaggerSpec = swaggerJSDoc(swaggerOptions);
 fs.writeFileSync("./swagger.json", JSON.stringify(swaggerSpec, null, 2));
