@@ -380,3 +380,8 @@ recommendations and concise match evidence, not the retrieval pipeline.
   upload's close matches).
 - The upload's variable is not written to the thread as its driving variable:
   the thread wizard treats a driver as a setting for plain models only.
+- Follow-up after the dev deploy: with the suggestions skipped, nothing read the
+  outcome field. When models are already chosen, the outcomes they produce
+  (`useProducedVariables`) are listed under it; the one picked is saved as the
+  thread's response variable. Models that declare no outputs get a sentence
+  saying so.

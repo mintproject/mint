@@ -15,6 +15,7 @@ const {
   updateThread,
   setThreadModels,
   provisionTask,
+  useProducedVariables,
 } = vi.hoisted(() => ({
   recommendProblemStatement: vi.fn(),
   findDatasetsByVariables: vi.fn(),
@@ -24,6 +25,7 @@ const {
   updateThread: vi.fn(),
   setThreadModels: vi.fn(),
   provisionTask: vi.fn(),
+  useProducedVariables: vi.fn(),
 }));
 
 vi.mock('@/lib/ensemble-manager', () => ({ ensureDatasetAreaRegion }));
@@ -52,6 +54,7 @@ vi.mock('@/graphql/generated/modeling', () => ({
 vi.mock('@/lib/modeling/provisionTask', () => ({
   provisionTask,
 }));
+vi.mock('@/hooks/useProducedVariables', () => ({ useProducedVariables }));
 
 describe('GuidedModelSetup', () => {
   beforeEach(() => {
@@ -90,6 +93,8 @@ describe('GuidedModelSetup', () => {
     setThreadModels.mockReset();
     provisionTask.mockReset();
     provisionTask.mockResolvedValue({ taskId: 'task-1', threadId: 'thread-1' });
+    useProducedVariables.mockReset();
+    useProducedVariables.mockReturnValue({ variables: [], loading: false });
   });
 
   it('asks framing questions before requesting recommendations', async () => {
@@ -111,6 +116,7 @@ describe('GuidedModelSetup', () => {
     expect(screen.getByRole('button', { name: 'Find recommendations' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: /confirm and start setup/i })).toBeNull();
     expect(screen.queryByTestId('models-settled-note')).toBeNull();
+    expect(screen.queryByTestId('produced-outcomes')).toBeNull();
     await user.type(
       screen.getByLabelText(/what are you trying/i),
       'Understand groundwater availability',
@@ -591,6 +597,57 @@ describe('GuidedModelSetup', () => {
       expect(screen.getAllByRole('button', { name: /Rain flow/ })).toHaveLength(1);
       expect(screen.getAllByRole('button', { name: /Wet flow/ })).toHaveLength(1);
       expect(screen.getByText('3. Choose where to save this setup')).toBeInTheDocument();
+    });
+
+    it('lists the outcomes the chosen models produce and saves the one picked', async () => {
+      const user = userEvent.setup();
+      useProducedVariables.mockReturnValue({
+        variables: [
+          {
+            id: 'sv-frames',
+            label: 'document_collection_narrative_frame__description',
+            description: null,
+            producers: 2,
+          },
+          {
+            id: 'sv-report',
+            label: 'document_collection__sensemaking_report',
+            description: null,
+            producers: 1,
+          },
+        ],
+        loading: false,
+      });
+      renderWithProviders(<GuidedModelSetup />, {
+        initialEntries: [settledEntry],
+        apolloMocks: [regionsMock],
+      });
+      expect(useProducedVariables).toHaveBeenLastCalledWith(['flow-1', 'model-1']);
+      const outcomes = screen.getByTestId('produced-outcomes');
+      expect(outcomes).toHaveTextContent('Outcomes your models produce');
+      const report = screen.getByRole('button', {
+        name: 'document_collection__sensemaking_report',
+      });
+      expect(report).toHaveAttribute('aria-pressed', 'false');
+      await user.click(report);
+      expect(report).toHaveAttribute('aria-pressed', 'true');
+
+      await writeGoal(user);
+      await user.click(screen.getByRole('button', { name: /confirm and start setup/i }));
+
+      await waitFor(() => expect(updateThread).toHaveBeenCalled());
+      expect(updateThread.mock.calls[0]?.[0].variables.responseVariableId).toBe('sv-report');
+      expect(recommendProblemStatement).not.toHaveBeenCalled();
+    });
+
+    it('says when the chosen models declare no outputs instead of showing nothing', () => {
+      renderWithProviders(<GuidedModelSetup />, {
+        initialEntries: [settledEntry],
+        apolloMocks: [regionsMock],
+      });
+      expect(screen.getByTestId('produced-outcomes')).toHaveTextContent(
+        'Your models declare no outputs, so there is no outcome to pick here.',
+      );
     });
 
     it('keeps a model the user unticked unticked after finding more', async () => {

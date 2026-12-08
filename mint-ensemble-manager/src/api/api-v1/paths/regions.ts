@@ -81,7 +81,9 @@ import { RegionsService } from "@/api/api-v1/services/regionsService";
  *             schema:
  *               $ref: '#/components/schemas/UnifiedExecutionError'
  *       409:
- *         description: dataset_area only: the derived region id belongs to another category ("region id conflict").
+ *         description: >
+ *           dataset_area only: the derived region id belongs to another category
+ *           ("region id conflict").
  *         content:
  *           application/json:
  *             schema:

@@ -49,6 +49,7 @@ import { spatialCoverageBoundingBox } from '@/lib/datasets/spatial';
 import type { Dataset } from '@/lib/datasets/types';
 import { boundingBoxesOverlap, unionBoundingBox, type BoundingBox } from '@/lib/geo/bbox';
 import { useAuth } from '@/lib/auth/useAuth';
+import { useProducedVariables } from '@/hooks/useProducedVariables';
 
 interface Region {
   id: string;
@@ -127,6 +128,9 @@ function formatBoundingBox(box: BoundingBox): string {
     box.xmax,
   )}, N ${formatCoordinate(box.ymax)}`;
 }
+
+/** Stable empty list, so the produced-outcomes query is skipped without a new array each render. */
+const NO_MODEL_IDS: string[] = [];
 
 /** Region select value for a dataset's own area. It cannot collide with a region id. */
 const DATASET_AREA_PREFIX = 'dataset-area:';
@@ -270,6 +274,12 @@ export function GuidedModelSetup({
   );
   const [selectedDatasetIds, setSelectedDatasetIds] = useState<Set<string>>(
     () => new Set(startingDatasetIds),
+  );
+  // With the models already chosen, what they produce answers "what should the model
+  // produce?" without a search.
+  const selectedModelList = useMemo(() => [...selectedModelIds], [selectedModelIds]);
+  const { variables: producedOutcomes, loading: producedLoading } = useProducedVariables(
+    modelsSettled ? selectedModelList : NO_MODEL_IDS,
   );
   const [loadingRecommendations, setLoadingRecommendations] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -721,6 +731,42 @@ export function GuidedModelSetup({
             <p className="text-xs text-muted-foreground">
               This helps identify the response variable and models that can produce it.
             </p>
+            {modelsSettled && (
+              <div className="space-y-1.5 pt-1" data-testid="produced-outcomes">
+                {producedLoading ? (
+                  <p className="text-xs text-muted-foreground">Reading what your models produce…</p>
+                ) : producedOutcomes.length > 0 ? (
+                  <>
+                    <p className="text-xs text-muted-foreground">
+                      Outcomes your models produce. Pick one to record it as the outcome.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {producedOutcomes.map((variable) => (
+                        <Button
+                          key={variable.id}
+                          type="button"
+                          size="sm"
+                          variant={selectedSvoId === variable.id ? 'default' : 'outline'}
+                          aria-pressed={selectedSvoId === variable.id}
+                          onClick={() =>
+                            setSelectedSvoId((previous) =>
+                              previous === variable.id ? null : variable.id,
+                            )
+                          }
+                        >
+                          {displayLabel(variable.id, variable.label)}
+                        </Button>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    Your models declare no outputs, so there is no outcome to pick here. Find more
+                    models to get outcome suggestions.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="guided-region">Region *</Label>
