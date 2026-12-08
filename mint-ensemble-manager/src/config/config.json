@@ -29,6 +29,9 @@
         "parallelism": 2,
         "basePath": "https://portals.tapis.io"
     },
+    "run_group": {
+        "verify_usernames": false
+    },
     "localex": {
         "codedir": "/Users/varun/mintproject/data/code",
         "datadir": "/Users/varun/mintproject/data/data",

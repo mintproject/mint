@@ -117,6 +117,12 @@ export interface MintPreferences {
     // Tapis Preferences
     tapis?: TapisConfig;
 
+    /** Run-group access page (the Tapis Workflows group the adapter submits under). */
+    run_group?: {
+        /** Look a new username up in Tapis before adding it (needs the lookup to work for admins). */
+        verify_usernames?: boolean;
+    };
+
     // Remove unused fields
     wings_api?: string;
     google_maps_key?: string;
