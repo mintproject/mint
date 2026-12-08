@@ -34,6 +34,7 @@ import {
 } from '@/lib/modeling/outcome-driver-inference';
 import { StepShell } from './StepShell';
 import { FilteredByBanner } from './FilteredByBanner';
+import { RunPrerequisitesNotice } from './RunPrerequisitesNotice';
 import { ThreadGraphSection } from './ThreadGraphSection';
 
 export const ModelOutcomeAdapterInferenceDocument = gql`
@@ -485,6 +486,12 @@ export function ModelsStep({
     );
   }, [allRows, indicator, indicatorLabel, inferredModelIds, selectedIds]);
 
+  // A flow keeps its files in the user's scratch folder on the computing system.
+  const selectionIncludesFlow = useMemo(
+    () => allRows.some((row) => row.isFlow && selectedIds.has(row.id)),
+    [allRows, selectedIds],
+  );
+
   const toggleModel = useCallback((id: string, checked: boolean) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -578,6 +585,12 @@ export function ModelsStep({
         chips={banner.chips}
         onEdit={indicator ? onEditIndicator : undefined}
         editLabel="edit outcome"
+      />
+
+      <RunPrerequisitesNotice
+        enabled={selectedIds.size > 0}
+        needsRunFolder={selectionIncludesFlow}
+        className="mb-3"
       />
 
       {!loading && (

@@ -18,6 +18,7 @@ import { userParameters } from '@/lib/secret-parameters';
 import type { LinkedInputs } from '@/lib/thread-graph';
 import { assignmentsFromBindings } from './DatasetsStep';
 import { GraphRunControls } from './GraphRunControls';
+import { RunPrerequisitesNotice } from './RunPrerequisitesNotice';
 import { StepShell } from './StepShell';
 import type { WizardStepId } from './types';
 
@@ -176,6 +177,10 @@ export function ReviewRunStep({
       onBack={onBack}
     >
       <div className="space-y-3">
+        <RunPrerequisitesNotice
+          enabled={running.length > 0}
+          needsRunFolder={running.some((id) => models[id]?.isFlow)}
+        />
         <Section
           title="What runs"
           testId="review-what-runs"

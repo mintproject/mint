@@ -480,6 +480,8 @@ def test_submit_without_job_history_is_a_structured_422_and_queues_nothing(submi
     detail = response.json()["detail"]
     assert detail["code"] == "INPUT_STAGING_UNRESOLVED"
     assert "run any job on ls6 once, or bind a dataset to aoi-geojson" in detail["message"]
+    assert detail["reason"] == "no_job_history" and detail["system"] == "ls6"
+    assert detail["system_label"] == "Lonestar6"
     assert not STORE.run and not submit["submits"]
 
 

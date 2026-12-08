@@ -1121,6 +1121,12 @@ function SubmitProblems({
               <li key={index}>{line}</li>
             ))}
           </ul>
+          {refusal.detail && (
+            <details data-testid={`flow-refusal-detail-${modelId}`}>
+              <summary className="cursor-pointer">Details</summary>
+              <p className="mt-1 break-words font-mono">{refusal.detail}</p>
+            </details>
+          )}
           {refusal.runId && onOpenFlowRun && (
             <button
               type="button"

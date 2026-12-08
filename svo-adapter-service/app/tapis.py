@@ -2109,6 +2109,58 @@ def resolve_scratch_root(token: str, username: str, system: str) -> str | None:
     return None
 
 
+# How a person knows the TACC systems a run can execute on; any other id is shown as is.
+_SYSTEM_LABELS = {"ls6": "Lonestar6", "frontera": "Frontera", "stampede3": "Stampede3",
+                  "vista": "Vista"}
+
+
+def system_label(system: str) -> str:
+    """The name a person knows ``system`` by, such as Lonestar6 for ls6."""
+    return _SYSTEM_LABELS.get(system, system)
+
+
+# What a Tapis error says when the system refused the user's own login (Tapis has
+# no keys for them, or the system would not take them): the codes seen for ls6 in
+# #524 (Jobs: SYSAPI_CRED_VALID_FAIL; Files, as a 401: SSH_POOL_MISSING_CREDENTIALS)
+# and the SSH client's own words. Kept narrow on purpose: a 401 for the token itself,
+# or anything else, is ``unknown``, not ``rejected``.
+_LOGIN_REFUSED = re.compile(
+    r"CRED_VALID_FAIL|MISSING_CREDENTIALS|no more authentication methods|\bauth fail\b"
+    r"|permission denied \(publickey",
+    re.IGNORECASE)
+
+
+def check_system_access(token: str, system: str) -> str:
+    """Whether Tapis can sign in to ``system`` as the caller: ``ok``, ``rejected``
+    or ``unknown``.
+
+    Lists one entry of the system's root folder. Every job of a run signs in to the
+    system the same way, so a refused login here is the one a run would meet (a new
+    TACC account whose access to the system is not set up yet). On a TMS_KEYS system
+    the listing may be what makes Tapis create the user's keys, as a first job would.
+    The answer is read from Tapis's message, not its status: Files answers a missing
+    login with a 401, the same status as a bad token. Anything that does not name a
+    refused login is ``unknown``: the check cannot tell, and a run is still refused on
+    its own if it must be.
+    """
+    import requests
+    base = settings.tapis_base_url.rstrip("/")
+    try:
+        resp = requests.get(f"{base}/v3/files/ops/{urllib.parse.quote(system, safe='')}/",
+                            params={"limit": "1"},
+                            headers={"X-Tapis-Token": token, "Accept": "application/json"},
+                            timeout=settings.request_timeout_seconds)
+    except requests.RequestException:
+        return "unknown"
+    if resp.ok:
+        return "ok"
+    try:
+        message = str((resp.json() or {}).get("message") or "")
+    except ValueError:
+        message = resp.text or ""
+    return "rejected" if _LOGIN_REFUSED.search(message) else "unknown"
+
+
 def get_job(token: str, job_uuid: str) -> dict[str, Any] | None:
     """Tapis Jobs record for ``job_uuid`` as the caller sees it, or None."""
     try:

@@ -44,7 +44,9 @@ export const ALLOWED_ADAPTER_ROUTES: AllowedRoute[] = [
     route("GET", "/runs"),
     route("POST", `/runs/${ID}/poll`),
     route("GET", `/runs/${ID}/provenance`),
-    route("POST", "/workflows/generate")
+    route("POST", "/workflows/generate"),
+    // what the caller needs before a run can execute (read-only, as the caller)
+    route("GET", "/run-prerequisites")
 ];
 
 /** Body fields only the Ensemble Manager's own server-owned calls may set. */
