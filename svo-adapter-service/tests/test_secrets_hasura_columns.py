@@ -82,7 +82,10 @@ PARAMETER = _create_table_columns(_migration("1771105509000_modelcatalog_schema"
                                   "modelcatalog_parameter") | _added_columns(
     "modelcatalog_parameter", "1771200002000_modelcatalog_parameter_accepted_values")
 SECRET_SQL = _migration("1771300000036_adapter_secret")
-SECRET = _create_table_columns(SECRET_SQL, "adapter.secret")
+PIECE_OWNER_SQL = "1771300000054_piece_owner_secret"
+SECRET = (_create_table_columns(SECRET_SQL, "adapter.secret")
+          | _added_columns("adapter.secret", PIECE_OWNER_SQL))
+SECRET_VERSION = _create_table_columns(_migration(PIECE_OWNER_SQL), "adapter.secret_version")
 SECRET_EVENT = _create_table_columns(SECRET_SQL, "adapter.secret_event")
 RUN_ADDED = _added_columns("adapter.workflow_run", "1771300000036_adapter_secret")
 CONFIGURATION_ADDED = _added_columns(
@@ -134,3 +137,20 @@ def test_secret_event_rows_written_by_the_store_use_real_columns():
     keys = set(re.findall(r'"(\w+)":', source)) - {"obj"}  # "obj" is the GraphQL variable
     assert keys, "record_event builds no row dict"
     assert keys <= SECRET_EVENT, f"unknown secret_event columns: {keys - SECRET_EVENT}"
+
+
+def test_secret_version_queries_use_real_columns():
+    assert {"secret_id", "version", "ciphertext", "fields", "superseded_at"} <= SECRET_VERSION
+    written = _block_fields(hasura.GET_SECRET_VERSION, "adapter_secret_version_by_pk(secret_id: $id, version: $version)")
+    assert written <= SECRET_VERSION, written - SECRET_VERSION
+    listed = _block_fields(hasura.LIST_SECRET_VERSIONS, "adapter_secret_version(limit: $limit)")
+    assert listed <= SECRET_VERSION, listed - SECRET_VERSION
+    assert {"repository", "expires_at"} <= SECRET
+
+
+def test_the_bound_run_and_issued_event_queries_use_real_columns():
+    issued = _block_fields(hasura.LIST_SECRET_ISSUED, "adapter_secret_event(")
+    assert issued <= SECRET_EVENT | {"where", "order_by", "limit"}, issued
+    for name in ("secret_id", "event", "at", "run_id", "secret_version"):
+        assert name in SECRET_EVENT
+    assert "bound_secrets" in hasura.ACTIVE_RUNS_BOUND and "bound_secrets" in RUN_ADDED

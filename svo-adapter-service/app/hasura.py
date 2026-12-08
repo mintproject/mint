@@ -557,7 +557,8 @@ query GetSyncStatus {
 # no Hasura permissions for any role, so only the admin-secret client reads them.
 # ---------------------------------------------------------------------------
 _SECRET_META = """id scope owner_username name configuration_id pinned_app_id
-    pinned_app_version fields version created_at updated_at last_used_at"""
+    pinned_app_version fields version created_at updated_at last_used_at
+    repository expires_at acknowledged_at"""
 
 GET_SECRET_CONFIGURATION = """
 query GetSecretConfiguration($id: String!) {
@@ -631,6 +632,72 @@ mutation TouchSecret($id: uuid!, $at: timestamptz!) {
 DELETE_SECRET = """
 mutation DeleteSecret($id: uuid!) {
   delete_adapter_secret_by_pk(id: $id) { id }
+}
+"""
+
+LIST_OWNER_SECRETS = """
+query ListOwnerSecrets($owner: String!) {
+  adapter_secret(
+    where: {scope: {_eq: "piece_owner"}, owner_username: {_eq: $owner}}
+    order_by: [{configuration_id: asc}, {name: asc}]
+  ) { %s }
+}
+""" % _SECRET_META
+
+# A replaced piece_owner credential keeps its previous version until no active run is
+# bound to it (migration 1771300000054).
+INSERT_SECRET_VERSION = """
+mutation InsertSecretVersion($obj: adapter_secret_version_insert_input!) {
+  insert_adapter_secret_version_one(
+    object: $obj
+    on_conflict: {constraint: secret_version_pkey, update_columns: [ciphertext, fields, superseded_at]}
+  ) { secret_id version }
+}
+"""
+
+GET_SECRET_VERSION = """
+query GetSecretVersion($id: uuid!, $version: Int!) {
+  adapter_secret_version_by_pk(secret_id: $id, version: $version) { secret_id version ciphertext }
+}
+"""
+
+LIST_SECRET_VERSIONS = """
+query ListSecretVersions($limit: Int!) {
+  adapter_secret_version(limit: $limit) { secret_id version superseded_at }
+}
+"""
+
+DELETE_SECRET_VERSION = """
+mutation DeleteSecretVersion($id: uuid!, $version: Int!) {
+  delete_adapter_secret_version_by_pk(secret_id: $id, version: $version) { secret_id }
+}
+"""
+
+DELETE_SECRET_VERSIONS = """
+mutation DeleteSecretVersions($id: uuid!) {
+  delete_adapter_secret_version(where: {secret_id: {_eq: $id}}) { affected_rows }
+}
+"""
+
+# Runs, by anyone, still submitting or running whose bound_secrets holds a secret
+# (``contains`` is {"steps": [{"secrets": [{"id": ..., "version": ...}]}]}).
+ACTIVE_RUNS_BOUND = """
+query ActiveRunsBound($contains: jsonb!, $limit: Int!) {
+  adapter_workflow_run(
+    where: {status: {_in: ["submitting", "running"]}, bound_secrets: {_contains: $contains}}
+    limit: $limit
+  ) { id }
+}
+"""
+
+# What a credential was used for: ids, times and versions only, never who ran it.
+LIST_SECRET_ISSUED = """
+query ListSecretIssued($id: uuid!, $limit: Int!) {
+  adapter_secret_event(
+    where: {secret_id: {_eq: $id}, event: {_eq: "issued"}}
+    order_by: {at: desc}
+    limit: $limit
+  ) { run_id at secret_version }
 }
 """
 

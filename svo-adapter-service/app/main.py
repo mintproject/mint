@@ -59,7 +59,7 @@ if not logging.getLogger().handlers:
 
 log = logging.getLogger(__name__)
 
-from . import app_approval, app_pinning, flow_graph, flow_propose, flow_run, flow_segments, flow_settings, gather_fetch, graph_plan, graph_reuse, graph_run, input_plan, ntgam, piece_authoring, publication, qaqc, run_state, run_tokens, stac, step_secrets, stored_source, tapis
+from . import app_approval, app_pinning, flow_graph, flow_propose, flow_run, flow_segments, flow_settings, gather_fetch, graph_plan, graph_reuse, graph_run, input_plan, ntgam, piece_authoring, piece_secrets, publication, qaqc, run_state, run_tokens, stac, step_secrets, stored_source, tapis
 from . import secrets as secrets_store
 from .config import settings
 from .hasura import (
@@ -1708,6 +1708,30 @@ def _catalog_write_error(error: Exception) -> HTTPException:
         "code": "CATALOG_WRITE_FAILED", "message": "the catalog could not be written; nothing was changed"})
 
 
+async def _owner_registration_token(body: PieceFromRepositoryIn, username: str) -> str | None:
+    """The caller's stored credential for the repository named, when the request declares
+    a secret with ``source: owner`` (design D10). None when it declares none, none is
+    stored, or the stored one lacks the token field. Never returned to the caller."""
+    try:
+        declared = [d for d in step_secrets.parse_secrets(body.secrets) if step_secrets.is_owner_secret(d)]
+        repository = piece_secrets.normalize_repository(body.repository)
+    except (step_secrets.StepSecretError, secrets_store.SecretError):
+        return None
+    store = secrets_store.FernetSecretStore(get_client(None))
+    for declaration in declared:
+        row = await store.find(secrets_store.SCOPE_PIECE_OWNER, username, declaration["name"], repository)
+        if not row or piece_secrets._expired(row):
+            continue
+        try:
+            found = await store.get(row["id"])
+        except secrets_store.SecretError:
+            return None
+        token = (found[1] if found else {}).get(piece_secrets.TOKEN_FIELD)
+        if token:
+            return token
+    return None
+
+
 @app.post("/pieces/from-repository", tags=["Core: Registry"])
 async def register_piece_from_repository(
     body: PieceFromRepositoryIn, authorization: str | None = Header(None),
@@ -1743,8 +1767,19 @@ async def register_piece_from_repository(
             "code": "PIECE_LIMIT_REACHED",
             "message": f"you own {piece_authoring.MAX_PIECES_PER_OWNER} pieces, the most one user may register"})
     try:
-        fetched = await run_in_threadpool(
-            piece_authoring.fetch_verified_source, body.repository, body.commit, body.path)
+        try:
+            fetched = await run_in_threadpool(
+                piece_authoring.fetch_verified_source, body.repository, body.commit, body.path)
+        except piece_authoring.PieceError as error:
+            # A public repository is read with no credential. Only when it cannot be read
+            # that way, and the caller declares a credential they provide as the owner and
+            # have stored for this repository, is it read with that credential.
+            token = (await _owner_registration_token(body, username)
+                     if error.detail.get("code") == "PIECE_SOURCE_NOT_FOUND" else None)
+            if not token:
+                raise
+            fetched = await run_in_threadpool(
+                piece_authoring.fetch_verified_source, body.repository, body.commit, body.path, token)
         # The id is always the adapter's own: it becomes a key of the adapter's
         # registry, so a caller must not choose it.
         process_id = piece_authoring.new_process_id(body.label)
@@ -1857,7 +1892,15 @@ async def get_piece_approval(spec_id: str, authorization: str | None = Header(No
     events = (await get_client(None).execute(
         APPROVAL_EVENTS_QUERY, {"contains": {"transform_spec_id": spec_id}, "limit": 50}
     )).get("adapter_provenance_event") or []
-    return {"is_admin": is_admin, **piece_authoring.piece_detail(spec, events)}
+    try:
+        # What the approver is approving: the credentials the piece takes from its owner, and
+        # whether the owner has provided each (no value).
+        owner_credentials = await piece_secrets.credential_status(
+            secrets_store.FernetSecretStore(get_client(None)), spec)
+    except step_secrets.StepSecretError:
+        owner_credentials = []
+    return {"is_admin": is_admin, **piece_authoring.piece_detail(spec, events),
+            **({"owner_credentials": owner_credentials} if owner_credentials else {})}
 
 
 @app.put("/transform-specs/{spec_id:path}/approval", tags=["Core: Registry"])
@@ -3378,7 +3421,8 @@ def _check_pause_builds(plan_json: dict[str, Any], flow_id: str) -> None:
             "message": f"the flow's segments do not build into pipelines: {error}"}) from error
 
 
-async def _flow_secret_plan(steps: list[dict[str, Any]], caller: str) -> dict[str, Any]:
+async def _flow_secret_plan(steps: list[dict[str, Any]], caller: str,
+                            registry: list[dict[str, Any]]) -> dict[str, Any]:
     """What a flow plan says about the secrets its pieces ask for: each one's name,
     fields and steps, whether the caller has stored it, whether all are, and what
     each step sends to whom. The row's id and version are kept so that submit can
@@ -3392,9 +3436,15 @@ async def _flow_secret_plan(steps: list[dict[str, Any]], caller: str) -> dict[st
         listed.append({**need, "stored": bool(row) and set(need["fields"]) <= have})
         if row:
             versions[name] = {"id": str(row["id"]), "version": int(row["version"]), "owner": caller}
+    # Credentials the piece owners provide: the runner is told only whether each is there.
+    # Their bindings share the dict, keyed "<spec id>:<name>" (a runner's name has no colon).
+    owner_listed, owner_bindings = await piece_secrets.plan_listing(store, steps, registry)
+    versions.update(owner_bindings)
     return {
         "secrets": listed,
         "secrets_ready": all(item["stored"] for item in listed),
+        **({"owner_credentials": owner_listed,
+            "owner_credentials_ready": all(item["provided"] for item in owner_listed)} if owner_listed else {}),
         "sends_data_to": step_secrets.sends_data_summary(steps),
         **({"secret_bindings": versions} if versions else {}),
     }
@@ -3749,7 +3799,7 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
     if planned.pausing:
         _check_pause_builds(plan_json, body.flow_id)
     plan_json["planned_by"] = caller
-    plan_json.update(await _flow_secret_plan(plan_json["steps"], caller))
+    plan_json.update(await _flow_secret_plan(plan_json["steps"], caller, registry))
     created = (await h.execute(INSERT_PLAN, {"obj": {
         "source_data_object_id": next(
             (body.inputs[input_id] for input_id in used
@@ -4469,7 +4519,7 @@ async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Heade
                                      for edit in edit_records if edit.get("recorded_by") != caller]}}
            if edit_records else {})}
     plan_json["planned_by"] = caller
-    plan_json.update(await _flow_secret_plan(plan_json["steps"], caller))
+    plan_json.update(await _flow_secret_plan(plan_json["steps"], caller, registry))
     if edit_records:
         await _describe_edit_origins(h, body, plan_json, bearer, caller)
     shown = {**await _graph_reuse_and_sends_data(h, plan_json), "problems": []}
@@ -5824,6 +5874,8 @@ async def _resolve_flow_secrets(
             "message": "this flow plan was made by someone else; plan the flow again to run it"})
 
     store = secrets_store.FernetSecretStore(get_client(None))
+    recorded = plan_json.get("secret_bindings") or {}
+    owner_bound = await piece_secrets.resolve(store, steps, registry, submitter, recorded)
     rows: dict[str, dict[str, Any]] = {}
     missing: list[dict[str, Any]] = []
     for name, need in step_secrets.needs(steps).items():
@@ -5836,7 +5888,6 @@ async def _resolve_flow_secrets(
         raise HTTPException(422, detail={
             "code": "FLOW_SECRET_MISSING", "secrets": missing,
             "message": "this flow needs credentials you have not stored; store them with PUT /secrets/{name}"})
-    recorded = plan_json.get("secret_bindings") or {}
     for name, row in rows.items():
         was = recorded.get(name) or {}
         # No record at all means the secret was stored after the plan: plan again.
@@ -5850,10 +5901,16 @@ async def _resolve_flow_secrets(
         raise HTTPException(503, detail={
             "code": "STEP_SECRETS_NOT_CONFIGURED",
             "message": "this service is not set up to hand secrets to a step"})
-    return [step_secrets.bound_entry(step["step"], [
-        {"id": str(rows[d["name"]]["id"]), "version": int(rows[d["name"]]["version"]),
-         "name": d["name"], "env": d["env"],
-         **({"optional": d["optional"]} if d.get("optional") else {})} for d in step["secrets"]]) for step in steps]
+    def item(step: dict[str, Any], declaration: dict[str, Any]) -> dict[str, Any]:
+        if step_secrets.is_owner_secret(declaration):
+            spec_id = step.get("transform_spec_id") or (step.get("stored_source") or {}).get("spec_id")
+            return piece_secrets.bound_item(declaration, owner_bound[f"{spec_id}:{declaration['name']}"])
+        row = rows[declaration["name"]]
+        return {"id": str(row["id"]), "version": int(row["version"]),
+                "name": declaration["name"], "env": declaration["env"],
+                **({"optional": declaration["optional"]} if declaration.get("optional") else {})}
+
+    return [step_secrets.bound_entry(step["step"], [item(step, d) for d in step["secrets"]]) for step in steps]
 
 
 async def _bind_flow_secrets_and_check_conflict(
@@ -6498,8 +6555,7 @@ async def submit_workflow(
     for entry in flow_bound if not body.dry_run else []:
         for item in entry["secrets"]:
             await secrets_store.record_event(
-                h, "bound", {"id": item["id"], "scope": secrets_store.SCOPE_USER, "name": item["name"],
-                             "owner_username": submitted_by, "configuration_id": ""},
+                h, "bound", _bound_event_row(item, submitted_by),
                 run_id=run["id"], actor=submitted_by or "unknown", version=item["version"])
     # What the caller said the run is about (time period, area), whether or not
     # a piece reads it. Values a caller supplied only; nothing is inferred.
@@ -7171,6 +7227,16 @@ async def fetch_run_credentials(
 _STEP_SECRET_ACTIVE = frozenset({"submitting", "running"})
 
 
+def _bound_event_row(item: dict[str, Any], submitter: str | None) -> dict[str, Any]:
+    """The audit row for one bound secret: the runner's own, or a piece owner's (whose
+    owner and repository the item records)."""
+    if item.get("scope") == secrets_store.SCOPE_PIECE_OWNER:
+        return {"id": item["id"], "scope": secrets_store.SCOPE_PIECE_OWNER, "name": item["name"],
+                "owner_username": item.get("owner"), "configuration_id": item.get("repository") or ""}
+    return {"id": item["id"], "scope": secrets_store.SCOPE_USER, "name": item["name"],
+            "owner_username": submitter, "configuration_id": ""}
+
+
 def _refuse(status: int, code: str, **extra: Any) -> HTTPException:
     """A refusal with a code and nothing else about secrets, whoever asks."""
     return HTTPException(status, detail={"code": code, **extra}, headers=_NO_STORE)
@@ -7271,15 +7337,27 @@ async def fetch_step_secrets(
     store = secrets_store.FernetSecretStore(h)
     values: dict[str, str] = {}
     rows: list[tuple[dict[str, Any], int]] = []
+    specs = {str(spec.get("id")): spec for spec in registry}
     for item in entry["secrets"]:
+        owner_provided = item.get("scope") == secrets_store.SCOPE_PIECE_OWNER
         try:
-            found = await store.get(item["id"])
+            # A piece owner's credential is read at the version the run bound, which a
+            # replacement since then may have moved to a retained earlier version.
+            found = await store.get(item["id"], int(item["version"]) if owner_provided else None)
         except secrets_store.SecretError:
             raise _refuse(503, "SECRET_UNREADABLE")
         if found is None:
             raise _refuse(409, "SECRET_REMOVED")
         row, fields = found
-        if (row.get("scope") != secrets_store.SCOPE_USER or row.get("owner_username") != caller
+        if owner_provided:
+            # Not the caller's row: the owner's, handed over only while the piece is
+            # still the approved piece the plan bound (rules in piece_secrets).
+            refusal = piece_secrets.check_at_fetch(item, row, specs.get(str(item.get("spec_id"))), caller)
+            if refusal:
+                raise _refuse(409 if refusal.endswith(("CHANGED", "MISMATCH")) else 403, refusal, step=step)
+            if piece_secrets._expired(row) and int(row["version"]) == int(item["version"]):
+                raise _refuse(409, "PIECE_OWNER_CREDENTIAL_EXPIRED", step=step)
+        elif (row.get("scope") != secrets_store.SCOPE_USER or row.get("owner_username") != caller
                 or row.get("name") != item.get("name") or row.get("configuration_id") != ""
                 or int(row["version"]) != int(item["version"])):
             raise _refuse(409, "FLOW_SECRET_CHANGED")
@@ -7291,7 +7369,7 @@ async def fetch_step_secrets(
                 values[env_key] = fields[field_name]
         except KeyError:
             raise _refuse(409, "SECRET_FIELDS_INCOMPLETE")
-        rows.append((row, int(row["version"])))
+        rows.append((row, int(item["version"])))
 
     # The audit event is written first, as the intent to release: a failure after the
     # claim can never leave a release unrecorded. A response lost after the claim is
@@ -7357,7 +7435,7 @@ async def _validation_error_handler(request: Request, exc: RequestValidationErro
     """FastAPI's default 422 echoes each offending ``input``; on the secret
     routes that would reflect the credential back, so strip it (and ``ctx``)."""
     errors = exc.errors()
-    if request.url.path.startswith(("/admin/secrets", "/secrets")):
+    if request.url.path.startswith(("/admin/secrets", "/secrets", "/piece-secrets")):
         errors = [{k: v for k, v in e.items() if k not in {"input", "ctx", "url"}} for e in errors]
     return JSONResponse({"detail": jsonable_encoder(errors)}, status_code=422)
 
@@ -7564,6 +7642,142 @@ async def delete_user_secret(name: str, authorization: str | None = Header(None)
         raise HTTPException(404, detail={"code": "SECRET_NOT_FOUND"}, headers=_NO_STORE)
     await store.delete(row, actor=username)
     return JSONResponse(jsonable_encoder(_user_secret_summary(row)), headers=_NO_STORE)
+
+
+# --- a piece owner's credential for a private repository ----------------------------
+# Design: docs/design/2026-12-08-owner-credentials-for-flow-pieces.md. The owner stores one
+# read-only credential per repository and name; the steps of every approved run of their
+# pieces use it, and no runner stores or sees it. Values are never returned.
+class PieceOwnerSecretIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fields: dict[str, StrictStr]
+    # The owner's confirmation that the token is fine-grained, read-only on contents and
+    # limited to this repository. GitHub's repository "permissions" cannot show it.
+    read_only_confirmed: bool = False
+    # Once, on first store: that others' runs hold the token while their steps run.
+    acknowledged: bool = False
+
+
+def _piece_secret_target(github_owner: str, repo: str, name: str) -> tuple[str, str]:
+    """(repository, name) from a route, or a 422."""
+    try:
+        secrets_store.validate_name(name)
+        return piece_secrets.normalize_repository(f"{github_owner}/{repo}"), name
+    except secrets_store.SecretError as exc:
+        raise HTTPException(422, detail={"code": "SECRET_INVALID", "message": str(exc)})
+
+
+async def _owner_secret_view(h, row: dict[str, Any], *, usage: bool = False) -> dict[str, Any]:
+    out = {**piece_secrets.summary(row),
+           "active_runs": len(await secrets_store.active_runs_bound(h, row["id"]))}
+    if usage:
+        issued = await secrets_store.issued_events(h, row["id"])
+        out["issued"] = [{"run_id": e.get("run_id"), "at": e.get("at"), "version": e.get("secret_version")}
+                         for e in issued]
+        out["issued_count"] = len(issued)
+    return out
+
+
+@app.put("/piece-secrets/{github_owner}/{repo}/{name}", tags=["Integrations"])
+async def put_piece_owner_secret(
+    github_owner: str, repo: str, name: str, body: PieceOwnerSecretIn,
+    authorization: str | None = Header(None),
+):
+    """Store or replace the caller's credential for a repository. Returns names and
+    dates, never values.
+
+    The token is checked against GitHub first (it must read the repository; its expiry
+    is recorded when GitHub reports one). A replacement is allowed at any time: runs
+    already planned keep the version they bound, which stays until the last of them ends."""
+    secrets_store.register_values(body.fields.values())
+    username = await _secret_caller(authorization)
+    repository, name = _piece_secret_target(github_owner, repo, name)
+    if not _secret_change_rate_ok(username, time.time()):
+        raise HTTPException(429, detail={"code": "SECRET_RATE_LIMITED"}, headers=_NO_STORE)
+    token = body.fields.get(piece_secrets.TOKEN_FIELD)
+    if not isinstance(token, str) or not piece_secrets.TOKEN_RE.fullmatch(token.strip()):
+        raise HTTPException(422, detail={
+            "code": "PIECE_OWNER_TOKEN_INVALID",
+            "message": f"the credential needs a {piece_secrets.TOKEN_FIELD!r} field holding a GitHub token"})
+    if not body.read_only_confirmed:
+        raise HTTPException(422, detail={
+            "code": "PIECE_OWNER_CONFIRMATION_REQUIRED",
+            "message": "confirm that the token is fine-grained, read-only on contents, limited to this "
+                       "repository and has an expiry date"})
+    h = get_client(None)
+    store = secrets_store.FernetSecretStore(h)
+    existing = await store.find(secrets_store.SCOPE_PIECE_OWNER, username, name, repository)
+    if existing is None and not body.acknowledged:
+        raise HTTPException(422, detail={
+            "code": "PIECE_OWNER_ACKNOWLEDGEMENT_REQUIRED",
+            "message": "acknowledge that every approved run of your pieces holds this token while its "
+                       "steps run"})
+    try:
+        checked = await run_in_threadpool(piece_authoring.probe_repository, repository, token.strip())
+        saved = await store.put(
+            scope=secrets_store.SCOPE_PIECE_OWNER, owner=username, name=name, configuration_id=repository,
+            pinned_app_id="", pinned_app_version="", fields=body.fields, actor=username,
+            repository=repository, expires_at=checked.get("expires_at"))
+    except piece_authoring.PieceError as error:
+        raise _piece_error(error)
+    except secrets_store.SecretError as exc:
+        raise HTTPException(422, detail={"code": "SECRET_INVALID", "message": str(exc)})
+    try:
+        await secrets_store.purge_superseded(h)
+    except Exception as error:  # noqa: BLE001 — the poller purges too
+        log.warning("superseded secret purge failed: %s", safe_error_message(error, limit=200))
+    return JSONResponse(jsonable_encoder(await _owner_secret_view(h, saved)), headers=_NO_STORE)
+
+
+@app.get("/piece-secrets", tags=["Integrations"])
+async def list_piece_owner_secrets(authorization: str | None = Header(None)):
+    """The caller's credentials for their pieces: repository, name, field names, dates,
+    expiry and how many runs are bound to each. Never values."""
+    username = await _secret_caller(authorization)
+    h = get_client(None)
+    rows = await secrets_store.list_owner_secrets(h, username)
+    return JSONResponse(jsonable_encoder([await _owner_secret_view(h, r) for r in rows]), headers=_NO_STORE)
+
+
+@app.get("/piece-secrets/{github_owner}/{repo}/{name}", tags=["Integrations"])
+async def get_piece_owner_secret(
+    github_owner: str, repo: str, name: str, authorization: str | None = Header(None),
+):
+    """One credential and its use: when it was handed to a step (run id, time, version) and
+    how many runs are bound to it now. Not who ran them."""
+    username = await _secret_caller(authorization)
+    repository, name = _piece_secret_target(github_owner, repo, name)
+    h = get_client(None)
+    row = await secrets_store.FernetSecretStore(h).find(
+        secrets_store.SCOPE_PIECE_OWNER, username, name, repository)
+    if not row:
+        raise HTTPException(404, detail={"code": "SECRET_NOT_FOUND"}, headers=_NO_STORE)
+    return JSONResponse(jsonable_encoder(await _owner_secret_view(h, row, usage=True)), headers=_NO_STORE)
+
+
+@app.delete("/piece-secrets/{github_owner}/{repo}/{name}", tags=["Integrations"])
+async def delete_piece_owner_secret(
+    github_owner: str, repo: str, name: str, authorization: str | None = Header(None),
+):
+    """Delete the caller's credential. Refused while any run, by anyone, is bound to any
+    version of it; the answer carries a count, never who."""
+    username = await _secret_caller(authorization)
+    repository, name = _piece_secret_target(github_owner, repo, name)
+    if not _secret_change_rate_ok(username, time.time()):
+        raise HTTPException(429, detail={"code": "SECRET_RATE_LIMITED"}, headers=_NO_STORE)
+    h = get_client(None)
+    store = secrets_store.FernetSecretStore(h)
+    row = await store.find(secrets_store.SCOPE_PIECE_OWNER, username, name, repository)
+    if not row:
+        raise HTTPException(404, detail={"code": "SECRET_NOT_FOUND"}, headers=_NO_STORE)
+    bound = await secrets_store.active_runs_bound(h, row["id"])
+    if bound:
+        raise HTTPException(409, detail={
+            "code": "PIECE_OWNER_CREDENTIAL_IN_USE", "active_runs": len(bound),
+            "message": f"{len(bound)} run(s) are using this credential; delete it when they have finished"},
+            headers=_NO_STORE)
+    await store.delete(row, actor=username)
+    return JSONResponse(jsonable_encoder(piece_secrets.summary(row)), headers=_NO_STORE)
 
 
 _TOKEN_FETCH_RATE: dict[str, list[float]] = {}
@@ -7996,8 +8210,7 @@ async def _start_second_segment(
     for entry in flow_bound:
         for item in entry["secrets"]:
             await secrets_store.record_event(
-                h, "bound", {"id": item["id"], "scope": secrets_store.SCOPE_USER, "name": item["name"],
-                             "owner_username": username, "configuration_id": ""},
+                h, "bound", _bound_event_row(item, username),
                 run_id=child["id"], actor=username, version=item["version"])
     await h.execute(INSERT_PROVENANCE, {"obj": {
         "workflow_run_id": run_id, "event_type": "run.resumed",

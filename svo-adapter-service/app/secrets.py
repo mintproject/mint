@@ -25,13 +25,19 @@ from typing import Any, Protocol
 
 from .config import settings
 from .hasura import (
-    DELETE_SECRET, FIND_SECRET, GET_SECRET, GET_SECRET_CONFIGURATION,
-    INSERT_SECRET, INSERT_SECRET_EVENT, LIST_USER_SECRETS, TOUCH_SECRET, UPDATE_SECRET,
-    USER_ACTIVE_RUN,
+    ACTIVE_RUNS_BOUND, DELETE_SECRET, DELETE_SECRET_VERSION, DELETE_SECRET_VERSIONS, FIND_SECRET,
+    GET_SECRET, GET_SECRET_CONFIGURATION, GET_SECRET_VERSION, INSERT_SECRET, INSERT_SECRET_EVENT,
+    INSERT_SECRET_VERSION, LIST_OWNER_SECRETS, LIST_SECRET_ISSUED, LIST_SECRET_VERSIONS,
+    LIST_USER_SECRETS, TOUCH_SECRET, UPDATE_SECRET, USER_ACTIVE_RUN,
 )
 
 SCOPE_MODEL_OWNER = "model_owner"
 SCOPE_USER = "user"  # a runner's own secret: configuration_id is always ""
+# A piece owner's credential for the repository their pieces' code lives in
+# (docs/design/2026-12-08-owner-credentials-for-flow-pieces.md). configuration_id is
+# the repository (owner/name, lower case); every approved run of the owner's pieces
+# whose code is in that repository uses it.
+SCOPE_PIECE_OWNER = "piece_owner"
 SOURCE_OWNER_ONLY = "owner_only"
 SECRET_PARAMETER_TYPE = "secret"
 
@@ -201,9 +207,10 @@ def _metadata(row: dict[str, Any]) -> dict[str, Any]:
 class SecretStore(Protocol):
     async def put(self, *, scope: str, owner: str, name: str, configuration_id: str,
                   pinned_app_id: str, pinned_app_version: str,
-                  fields: dict[str, str], actor: str) -> dict[str, Any]: ...
+                  fields: dict[str, str], actor: str, repository: str | None = None,
+                  expires_at: str | None = None) -> dict[str, Any]: ...
 
-    async def get(self, secret_id: str) -> tuple[dict[str, Any], dict[str, str]] | None: ...
+    async def get(self, secret_id: str, version: int | None = None) -> tuple[dict[str, Any], dict[str, str]] | None: ...
 
     async def delete(self, row: dict[str, Any], *, actor: str) -> None: ...
 
@@ -222,7 +229,8 @@ class FernetSecretStore:
         return rows[0] if rows else None
 
     async def put(self, *, scope, owner, name, configuration_id, pinned_app_id,
-                  pinned_app_version, fields, actor) -> dict[str, Any]:
+                  pinned_app_version, fields, actor, repository=None,
+                  expires_at=None) -> dict[str, Any]:
         validate_name(name)
         fields = validate_fields(fields)
         existing = await self.find(scope, owner, name, configuration_id)
@@ -238,6 +246,13 @@ class FernetSecretStore:
             "ciphertext": seal(row, fields), "fields": pg_text_array(sorted(fields)),
             "acknowledged_at": now, "updated_at": now,
         }
+        if scope == SCOPE_PIECE_OWNER:
+            columns.update(repository=repository, expires_at=expires_at)
+            if existing:
+                # Runs already planned keep the version they bound: keep it readable
+                # until the last of them ends. Before the live row changes, so a failure
+                # here leaves the credential as it was.
+                await self._retain(existing)
         if existing:
             saved = (await self._h.execute(UPDATE_SECRET, {
                 "id": row["id"], "set": {"version": row["version"], **columns},
@@ -251,17 +266,40 @@ class FernetSecretStore:
         await record_event(self._h, "replaced" if existing else "created", saved, actor=actor)
         return saved
 
-    async def get(self, secret_id: str):
-        """(row, decrypted fields) or None when the row is gone."""
+    async def _retain(self, existing: dict[str, Any]) -> None:
+        """Keep the current version's ciphertext as a superseded version."""
+        row = (await self._h.execute(GET_SECRET, {"id": existing["id"]}))["adapter_secret_by_pk"]
+        if not row:
+            return
+        await self._h.execute(INSERT_SECRET_VERSION, {"obj": {
+            "secret_id": row["id"], "version": int(row["version"]), "ciphertext": row["ciphertext"],
+            "fields": pg_text_array(text_array(row.get("fields"))),
+            "superseded_at": datetime.now(tz=timezone.utc).isoformat()}})
+
+    async def get(self, secret_id: str, version: int | None = None):
+        """(row, decrypted fields) or None when the row is gone.
+
+        With ``version``, the fields of that version: the live row's when it is the
+        current one, else the retained superseded version (None when it was purged).
+        The returned row is always the live one, so its version is the current one."""
         row = (await self._h.execute(GET_SECRET, {"id": secret_id}))["adapter_secret_by_pk"]
         if not row:
             return None
-        fields = open_(row)
+        if version is None or int(row["version"]) == int(version):
+            fields = open_(row)
+        else:
+            old = (await self._h.execute(GET_SECRET_VERSION, {
+                "id": secret_id, "version": int(version)}))["adapter_secret_version_by_pk"]
+            if not old:
+                return None
+            fields = open_({**row, "version": int(version)}, old["ciphertext"])
         register_values(fields.values())
         return _metadata(row), fields
 
     async def delete(self, row: dict[str, Any], *, actor: str) -> None:
         await self._h.execute(DELETE_SECRET, {"id": row["id"]})
+        if row.get("scope") == SCOPE_PIECE_OWNER:
+            await self._h.execute(DELETE_SECRET_VERSIONS, {"id": row["id"]})
         await record_event(self._h, "deleted", row, actor=actor)
 
     async def touch(self, secret_id: str) -> None:
@@ -273,6 +311,49 @@ async def list_user_secrets(hasura, owner: str) -> list[dict[str, Any]]:
     """The caller's own ``user``-scope rows, metadata only, sorted by name."""
     rows = (await hasura.execute(LIST_USER_SECRETS, {"owner": owner}))["adapter_secret"]
     return [_metadata(r) for r in rows]
+
+
+async def list_owner_secrets(hasura, owner: str) -> list[dict[str, Any]]:
+    """The caller's own ``piece_owner`` rows, metadata only, sorted by repository and name."""
+    rows = (await hasura.execute(LIST_OWNER_SECRETS, {"owner": owner}))["adapter_secret"]
+    return [_metadata(r) for r in rows]
+
+
+ACTIVE_RUN_LIMIT = 1000
+
+
+def _bound_filter(secret_id: str, version: int | None) -> dict[str, Any]:
+    item: dict[str, Any] = {"id": str(secret_id)}
+    if version is not None:
+        item["version"] = int(version)
+    return {"steps": [{"secrets": [item]}]}
+
+
+async def active_runs_bound(hasura, secret_id: str, version: int | None = None) -> list[str]:
+    """Ids of the runs, by anyone, still active whose steps are bound to this secret
+    (to one version when given). Stored status, not live: a run that finished in Tapis
+    counts until the poller closes it."""
+    rows = (await hasura.execute(ACTIVE_RUNS_BOUND, {
+        "contains": _bound_filter(secret_id, version), "limit": ACTIVE_RUN_LIMIT}))["adapter_workflow_run"]
+    return [r["id"] for r in rows]
+
+
+async def issued_events(hasura, secret_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    """When a credential was handed to a step: run id, time and version. Not who ran it."""
+    return (await hasura.execute(LIST_SECRET_ISSUED, {"id": secret_id, "limit": limit}))["adapter_secret_event"]
+
+
+async def purge_superseded(hasura) -> int:
+    """Delete each superseded version no active run is bound to any more. Returns the
+    number deleted. A version with a run still bound stays, whatever its age."""
+    rows = (await hasura.execute(LIST_SECRET_VERSIONS, {"limit": ACTIVE_RUN_LIMIT}))["adapter_secret_version"]
+    purged = 0
+    for row in rows:
+        if await active_runs_bound(hasura, row["secret_id"], row["version"]):
+            continue
+        await hasura.execute(DELETE_SECRET_VERSION, {"id": row["secret_id"], "version": row["version"]})
+        purged += 1
+    return purged
 
 
 async def user_active_runs(hasura, username: str) -> list[dict[str, Any]]:
