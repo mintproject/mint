@@ -6,7 +6,8 @@
  * - `system_access`: Tapis can sign in to the execution system (Lonestar6) as the
  *   user. A new TACC account is refused until its access there is set up.
  * - `scratch_folder`: the user's scratch folder there is known. A run of a flow
- *   keeps its files in it, and the adapter learns it from an earlier job.
+ *   keeps its files in it, and the adapter learns it from an earlier job, or from
+ *   a one-minute setup job it submits as the user when they ask (`setUpScratchFolder`).
  *
  * A courtesy check, like flow availability: submit refuses a run that cannot go
  * all the same. Every way this check can fail (no token, no Ensemble Manager, a
@@ -26,6 +27,11 @@ export interface RunPrerequisites {
   /** Every check is ok. About the account, not one run: see `runPrerequisiteProblem`. */
   ready: boolean;
   /**
+   * Whether the adapter can set up the scratch folder on request. An adapter that
+   * predates the setup, or sends anything else, counts as `off`.
+   */
+  scratch_setup: 'available' | 'off';
+  /**
    * Looked up by `id`, never by position. Known ids are `system_access` (ok, rejected,
    * unknown) and `scratch_folder` (ok, missing, not_checked); any other id or status
    * is ignored, so the adapter can add one without breaking this page.
@@ -37,6 +43,8 @@ export interface RunPrerequisites {
 export interface RunPrerequisiteProblem {
   title: string;
   lines: string[];
+  /** The user can fix this by asking the adapter to set up their scratch folder. */
+  canSetUp?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -72,6 +80,7 @@ async function requestRunPrerequisites(
       system_label: typeof json.system_label === 'string' ? json.system_label : json.system,
       allocation: typeof json.allocation === 'string' ? json.allocation : '',
       contact: typeof json.contact === 'string' ? json.contact : '',
+      scratch_setup: json.scratch_setup === 'available' ? 'available' : 'off',
     };
   } catch {
     return null;
@@ -110,6 +119,11 @@ export function resetRunPrerequisitesCache(): void {
   shared = null;
 }
 
+/** "ask dso@tacc.utexas.edu", or "ask your project contact" when none is set. */
+function askContact(contact: string | undefined): string {
+  return contact ? `ask ${contact}` : 'ask your project contact';
+}
+
 function status(prerequisites: RunPrerequisites, id: string): string | undefined {
   return prerequisites.checks.find((check) => check.id === id)?.status;
 }
@@ -129,7 +143,7 @@ export function runPrerequisiteProblem(
   const label = prerequisites.system_label || prerequisites.system;
   if (status(prerequisites, 'system_access') === 'rejected') {
     const allocation = prerequisites.allocation;
-    const ask = prerequisites.contact ? `ask ${prerequisites.contact}` : 'ask your project contact';
+    const ask = askContact(prerequisites.contact);
     const Ask = ask.charAt(0).toUpperCase() + ask.slice(1);
     return {
       title: `Tapis could not sign in to ${label} as you`,
@@ -144,6 +158,15 @@ export function runPrerequisiteProblem(
     };
   }
   if (needsRunFolder && status(prerequisites, 'scratch_folder') === 'missing') {
+    if (prerequisites.scratch_setup === 'available') {
+      return {
+        title: `We need to find your ${label} scratch folder`,
+        lines: [
+          'Set it up once: DYNAMO submits a one-minute job named dynamo-scratch-setup as you and cancels it straight away.',
+        ],
+        canSetUp: true,
+      };
+    }
     return {
       title: `We cannot find your ${label} scratch folder yet`,
       lines: [
@@ -153,4 +176,95 @@ export function runPrerequisiteProblem(
     };
   }
   return null;
+}
+
+/** The outcome of asking the adapter to set up the scratch folder. */
+export type ScratchSetupResult = { ok: true } | { ok: false; message: RunPrerequisiteProblem };
+
+/** The fields of the adapter's error body this page reads. Raw text is never shown. */
+async function errorDetail(
+  response: Response,
+): Promise<{ code?: string; reason?: string; retryAfterSeconds?: number }> {
+  const json: unknown = await response.json().catch(() => null);
+  const detail = isRecord(json) ? json.detail : null;
+  if (!isRecord(detail)) return {};
+  return {
+    code: typeof detail.code === 'string' ? detail.code : undefined,
+    reason: typeof detail.reason === 'string' ? detail.reason : undefined,
+    retryAfterSeconds:
+      typeof detail.retry_after_seconds === 'number' ? detail.retry_after_seconds : undefined,
+  };
+}
+
+function setUpFailure(
+  prerequisites: RunPrerequisites | null,
+  status: number,
+  detail: { code?: string; reason?: string; retryAfterSeconds?: number },
+): RunPrerequisiteProblem {
+  const label = prerequisites?.system_label || prerequisites?.system || 'Lonestar6';
+  const ask = askContact(prerequisites?.contact);
+  if (
+    status === 403 &&
+    (detail.code === 'SYSTEM_ACCESS_REJECTED' || detail.reason === 'system_access_rejected')
+  ) {
+    return {
+      title: `Tapis could not sign in to ${label} as you`,
+      lines: [
+        `This usually means TACC has not finished setting up your ${label} access. ${
+          ask.charAt(0).toUpperCase() + ask.slice(1)
+        } for access, then check again.`,
+      ],
+    };
+  }
+  if (
+    status === 404 ||
+    status === 503 ||
+    detail.code === 'SCRATCH_SETUP_OFF' ||
+    detail.code === 'SCRATCH_SETUP_UNAVAILABLE'
+  ) {
+    return {
+      title: 'Workspace setup is not available right now',
+      lines: [`Run any job on ${label} once, then check again.`],
+    };
+  }
+  if (status === 429) {
+    const minutes = Math.max(1, Math.ceil((detail.retryAfterSeconds ?? 0) / 60));
+    return {
+      title: 'Workspace setup failed a moment ago',
+      lines: [`Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`],
+    };
+  }
+  return {
+    title: `We could not set up your ${label} workspace`,
+    lines: [`Try again in a few minutes. If it fails again, ${ask}.`],
+  };
+}
+
+/**
+ * Ask the adapter to set up the user's scratch folder: it submits a one-minute job
+ * as the user, reads the folder off it and cancels it, which can take about 20
+ * seconds. `prerequisites` (the last answer) only supplies the system name and
+ * contact for the failure copy. Never throws: every failure is a message to show.
+ * The shared answer is dropped on success, so the next check sees the new folder.
+ */
+export async function setUpScratchFolder(
+  token: string | null,
+  prerequisites: RunPrerequisites | null = null,
+): Promise<ScratchSetupResult> {
+  const base = getEnsembleManagerApiUrl();
+  if (!base || !token) return { ok: false, message: setUpFailure(prerequisites, 0, {}) };
+  try {
+    const response = await fetch(`${base}/adapter/run-prerequisites/scratch-folder`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (response.ok) {
+      resetRunPrerequisitesCache();
+      return { ok: true };
+    }
+    const detail = await errorDetail(response);
+    return { ok: false, message: setUpFailure(prerequisites, response.status, detail) };
+  } catch {
+    return { ok: false, message: setUpFailure(prerequisites, 0, {}) };
+  }
 }

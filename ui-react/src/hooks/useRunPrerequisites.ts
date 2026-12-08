@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useAuth } from '@/lib/auth/useAuth';
 import {
   fetchRunPrerequisites,
   runPrerequisiteProblem,
+  setUpScratchFolder,
   type RunPrerequisiteProblem,
 } from '@/lib/run-prerequisites';
 
@@ -13,6 +14,16 @@ export interface RunPrerequisitesState {
   checking: boolean;
   /** Ask the adapter again now, such as after the user was given access. */
   recheck: () => void;
+  /** Set up the user's scratch folder (see `setUpScratchFolder`), then check afresh. */
+  setUp: () => void;
+  settingUp: boolean;
+  /** The name of the computing system, such as Lonestar6, for the setup button. */
+  systemLabel: string;
+  /**
+   * Why the last setup failed, until the next attempt or the user checks again.
+   * Shown only while setup is still on offer.
+   */
+  setUpError: RunPrerequisiteProblem | null;
 }
 
 /**
@@ -24,6 +35,9 @@ export interface RunPrerequisitesState {
  * regains focus, since access is usually granted in another tab; that re-check
  * reuses an answer less than `RUN_PREREQUISITES_REUSE_MS` old, so switching tabs
  * does not cost a Tapis login each time. `recheck` always asks afresh.
+ *
+ * `setUp` runs the adapter's scratch-folder setup (about 20 seconds); only one runs
+ * at a time, and a successful one re-checks afresh so the notice clears.
  */
 export function useRunPrerequisites(
   enabled: boolean,
@@ -39,6 +53,17 @@ export function useRunPrerequisites(
     value: Awaited<ReturnType<typeof fetchRunPrerequisites>>;
   } | null>(null);
   const [checking, setChecking] = useState(false);
+  const [settingUp, setSettingUp] = useState(false);
+  const [setUpError, setSetUpError] = useState<RunPrerequisiteProblem | null>(null);
+  // A ref, not the state, so two clicks before a render still submit once.
+  const settingUpRef = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!token) return;
@@ -55,12 +80,27 @@ export function useRunPrerequisites(
     };
   }, [token, request]);
 
-  const recheck = useCallback(
-    () => setRequest((r) => ({ attempt: r.attempt + 1, fresh: true })),
-    [],
-  );
+  // The user's own check (and the one after a setup) starts over: a setup error
+  // from before no longer applies. The focus re-check below keeps it.
+  const recheck = useCallback(() => {
+    setSetUpError(null);
+    setRequest((r) => ({ attempt: r.attempt + 1, fresh: true }));
+  }, []);
   const prerequisites = token !== null && answer?.token === token ? answer.value : null;
   const problem = runPrerequisiteProblem(prerequisites, needsRunFolder);
+  const setUp = useCallback(() => {
+    if (!token || settingUpRef.current) return;
+    settingUpRef.current = true;
+    setSettingUp(true);
+    setSetUpError(null);
+    void setUpScratchFolder(token, prerequisites).then((result) => {
+      settingUpRef.current = false;
+      if (!mounted.current) return;
+      setSettingUp(false);
+      if (result.ok) recheck();
+      else setSetUpError(result.message);
+    });
+  }, [token, prerequisites, recheck]);
   const showing = problem !== null;
 
   useEffect(() => {
@@ -70,5 +110,14 @@ export function useRunPrerequisites(
     return () => window.removeEventListener('focus', onFocus);
   }, [token, showing]);
 
-  return { problem, checking, recheck };
+  const systemLabel = prerequisites?.system_label || prerequisites?.system || '';
+  return {
+    problem,
+    checking,
+    recheck,
+    setUp,
+    settingUp,
+    setUpError: problem?.canSetUp ? setUpError : null,
+    systemLabel,
+  };
 }

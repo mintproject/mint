@@ -181,7 +181,8 @@ describe('collection and gather refusals', () => {
       system_label: 'Lonestar6',
     });
     expect(m?.title).toBe('We cannot find your Lonestar6 scratch folder yet');
-    expect(m?.lines.join(' ')).toContain('Run any job on Lonestar6 once');
+    expect(m?.lines.join(' ')).toContain('Use “Set up my Lonestar6 workspace” in the run checks');
+    expect(m?.lines.join(' ')).toContain('run any job on Lonestar6 once');
     expect(m?.lines.join(' ')).not.toContain('Ensemble manager returned');
     expect(m?.detail).toBeTruthy();
   });

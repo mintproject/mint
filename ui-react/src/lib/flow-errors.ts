@@ -253,7 +253,7 @@ function stagingMessage(code: string, serverMessage: string, details: unknown): 
       title: `We cannot find your ${label} scratch folder yet`,
       lines: [
         `The run keeps its files in your ${label} scratch folder, and we learn where it is from a job you have run there.`,
-        `Run any job on ${label} once, then send the run again.`,
+        `Use “Set up my ${label} workspace” in the run checks (or run any job on ${label} once), then send the run again.`,
         ...(code === 'INPUT_STAGING_UNRESOLVED'
           ? ['Or choose a dataset for that input in the data step.']
           : []),

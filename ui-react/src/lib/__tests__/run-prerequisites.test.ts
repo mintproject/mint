@@ -4,6 +4,7 @@ import {
   fetchRunPrerequisites,
   resetRunPrerequisitesCache,
   runPrerequisiteProblem,
+  setUpScratchFolder,
   RUN_PREREQUISITES_REUSE_MS,
   type RunPrerequisites,
 } from '@/lib/run-prerequisites';
@@ -15,6 +16,7 @@ const answer = (overrides: Partial<RunPrerequisites> = {}): RunPrerequisites => 
   allocation: 'PT2050-DataX',
   contact: 'dso@tacc.utexas.edu',
   ready: false,
+  scratch_setup: 'off',
   checks: [
     { id: 'system_access', status: 'ok' },
     { id: 'scratch_folder', status: 'ok' },
@@ -86,6 +88,20 @@ describe('fetchRunPrerequisites', () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
+  it('reads scratch_setup, and treats an absent or unknown value as off', async () => {
+    const { scratch_setup: _setup, ...old } = answer();
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(old)));
+    expect((await fetchRunPrerequisites('tok', { fresh: true }))?.scratch_setup).toBe('off');
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ...old, scratch_setup: 'maybe' })),
+    );
+    expect((await fetchRunPrerequisites('tok', { fresh: true }))?.scratch_setup).toBe('off');
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ...old, scratch_setup: 'available' })),
+    );
+    expect((await fetchRunPrerequisites('tok', { fresh: true }))?.scratch_setup).toBe('available');
+  });
+
   it('falls back to the system id when no label is sent', async () => {
     const { system_label: _label, ...unlabelled } = answer();
     fetchMock.mockResolvedValue(new Response(JSON.stringify(unlabelled)));
@@ -127,7 +143,130 @@ describe('runPrerequisiteProblem', () => {
     expect(problem?.lines.join(' ')).toContain('Run any job on Lonestar6 once');
   });
 
+  it('offers setup for a missing folder only when the adapter can do it', () => {
+    const available = answer({ ...withChecks('ok', 'missing'), scratch_setup: 'available' });
+    const problem = runPrerequisiteProblem(available, true);
+    expect(problem?.canSetUp).toBe(true);
+    expect(problem?.title).toBe('We need to find your Lonestar6 scratch folder');
+    expect(problem?.lines).toEqual([
+      'Set it up once: DYNAMO submits a one-minute job named dynamo-scratch-setup as you and cancels it straight away.',
+    ]);
+    expect(runPrerequisiteProblem(available, false)).toBeNull();
+    const off = runPrerequisiteProblem(withChecks('ok', 'missing'), true);
+    expect(off?.canSetUp).toBeUndefined();
+    expect(off?.title).toBe('We cannot find your Lonestar6 scratch folder yet');
+  });
+
+  it('never offers setup when the login is rejected', () => {
+    const rejected = answer({
+      ...withChecks('rejected', 'not_checked'),
+      scratch_setup: 'available',
+    });
+    expect(runPrerequisiteProblem(rejected, true)?.canSetUp).toBeUndefined();
+  });
+
   it('says nothing when the access check could not tell', () => {
     expect(runPrerequisiteProblem(withChecks('unknown', 'ok'), true)).toBeNull();
+  });
+});
+
+describe('setUpScratchFolder', () => {
+  const fetchMock = vi.fn();
+  const prerequisites = answer();
+
+  beforeEach(() => {
+    resetRunPrerequisitesCache();
+    setMintConfig({ ENSEMBLE_MANAGER_API: 'https://em.example.org/v1' });
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    fetchMock.mockReset();
+    setMintConfig();
+  });
+
+  const fail = (status: number, detail: Record<string, unknown> = {}) =>
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ detail }), { status }));
+
+  it('posts to the Ensemble Manager forward with the token', async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ outcome: 'ok' })));
+    expect(await setUpScratchFolder('tok', prerequisites)).toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://em.example.org/v1/adapter/run-prerequisites/scratch-folder',
+      expect.objectContaining({ method: 'POST', headers: { Authorization: 'Bearer tok' } }),
+    );
+  });
+
+  it('drops the shared answer on success so the next check is fresh', async () => {
+    fetchMock.mockImplementation(async (url: string) =>
+      url.endsWith('/scratch-folder') ? new Response('{}') : new Response(JSON.stringify(answer())),
+    );
+    await fetchRunPrerequisites('tok');
+    await fetchRunPrerequisites('tok');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await setUpScratchFolder('tok', prerequisites);
+    await fetchRunPrerequisites('tok');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('explains a login the computing system refused', async () => {
+    fail(403, { code: 'SYSTEM_ACCESS_REJECTED', reason: 'system_access_rejected' });
+    const result = await setUpScratchFolder('tok', prerequisites);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.message.title).toBe('Tapis could not sign in to Lonestar6 as you');
+    expect(result.message.lines.join(' ')).toContain('Ask dso@tacc.utexas.edu for access');
+  });
+
+  it.each([
+    [503, { code: 'SCRATCH_SETUP_UNAVAILABLE' }],
+    [404, { code: 'SCRATCH_SETUP_OFF' }],
+    [404, { code: 'ADAPTER_ROUTE_NOT_FORWARDED' }],
+  ])('says setup is unavailable for %s', async (status, detail) => {
+    fail(status, detail);
+    const result = await setUpScratchFolder('tok', prerequisites);
+    expect(result).toEqual({
+      ok: false,
+      message: {
+        title: 'Workspace setup is not available right now',
+        lines: ['Run any job on Lonestar6 once, then check again.'],
+      },
+    });
+  });
+
+  it.each([
+    [1, '1 minute'],
+    [90, '2 minutes'],
+    [600, '10 minutes'],
+    [601, '11 minutes'],
+  ])('rounds a wait of %s seconds up to %s', async (seconds, text) => {
+    fail(429, { code: 'SCRATCH_SETUP_COOLING_DOWN', retry_after_seconds: seconds });
+    const result = await setUpScratchFolder('tok', prerequisites);
+    if (result.ok) throw new Error('expected a failure');
+    expect(result.message.title).toBe('Workspace setup failed a moment ago');
+    expect(result.message.lines).toEqual([`Try again in ${text}.`]);
+  });
+
+  it.each([
+    ['a failed setup', () => fail(502, { code: 'SCRATCH_SETUP_FAILED', message: 'raw words' })],
+    [
+      'a gateway error with no JSON',
+      () => fetchMock.mockResolvedValue(new Response('', { status: 504 })),
+    ],
+    ['a network error', () => fetchMock.mockRejectedValue(new TypeError('offline'))],
+  ])('gives the generic failure for %s, never raw server text', async (_name, arrange) => {
+    arrange();
+    const result = await setUpScratchFolder('tok', prerequisites);
+    if (result.ok) throw new Error('expected a failure');
+    expect(result.message.title).toBe('We could not set up your Lonestar6 workspace');
+    expect(result.message.lines).toEqual([
+      'Try again in a few minutes. If it fails again, ask dso@tacc.utexas.edu.',
+    ]);
+  });
+
+  it('never throws without a token or an Ensemble Manager', async () => {
+    expect((await setUpScratchFolder(null)).ok).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
