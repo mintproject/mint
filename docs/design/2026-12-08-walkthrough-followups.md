@@ -214,6 +214,21 @@ silent. Rollback: see Rollout.
 
 ### C. Setting links, offer only (#536)
 
+> **Superseded 2026-12-08 (user decision, Step 0 finding).** A setting link hands the setting the
+> source output's *location* (`svo-adapter-service/app/main.py` `_flow_setting_link_problem`: "a link
+> hands it a location"), and flow settings carry no standard variable (`flow_settings.py` `_PASSED_ON`).
+> So "text-valued output" is not a sound rule: offers would pair every output with every linkable text
+> setting (a lexicon file into "problem statement"). This PR ships C' instead:
+>
+> - **Review & run** lists each linkable setting of a running flow that is empty, has no default and is
+>   not linked: "Formulation finish: Lexicon is empty and not linked, so the flow uses its own built-in
+>   default." No claim about which default (that needs piece metadata).
+> - **Run map**: a flow node says which of its settings can take a link, so the user can link one by
+>   hand (picking an output already shows them as targets).
+> - **No offers** until settings declare a standard variable (`x-standard-variable`, Open question 4).
+>
+> The text below is the original proposal, kept for the record.
+
 - **Offer, never add.** In `suggestions()` (or a sibling in `run-map.ts`), offer a link from an
   output to a linkable setting when the output is text-valued. The user confirms each link one by one.
   Nothing is added on the user's behalf.
@@ -547,6 +562,9 @@ The user approved revision 2 on 2026-12-08, so every entry below marked "revisio
 - 2026-12-08 (accepted, revision 2): B uses one shared selector (`effectiveNodes`); an empty graph is not
   written on open; the first real edit saves the full set.
 - 2026-12-08 (accepted, revision 2): C offers links only; the user confirms each one; no name or text matching.
+- 2026-12-08 (user, superseding the line above): C' ships instead of offers: Review & run names each
+  empty, unlinked linkable setting and says the flow uses its own default; the Run map shows which
+  settings can take a link; offers wait for settings to declare a standard variable.
 - 2026-12-08 (accepted, revision 2): D's fill is manual; no fill in the EM or the adapter.
 - 2026-12-08 (accepted, revision 2): F is UI only, using the plan's `required_secrets[].stored`; the
   `GET /secrets` comparison is dropped.
@@ -567,3 +585,5 @@ The user approved revision 2 on 2026-12-08, so every entry below marked "revisio
 - 2026-12-08: the Step 0 key spike waits for a fresh account; the A route and button stay out of this
   PR, the A copy ships (Open question 3).
 - 2026-12-08: credential policy is decided later; F ships naming and prefill only (Open question 5).
+- 2026-12-08: after the Step 0 finding (a link passes a location; settings carry no standard variable),
+  the user chose "say it, don't guess" for #536: no link offers in this PR (see C').
