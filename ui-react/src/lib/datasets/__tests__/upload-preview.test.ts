@@ -154,7 +154,7 @@ describe('guidedSetupLink', () => {
   it('does not prefill the framing goal from the dataset', () => {
     const href = guidedSetupLink({
       datasetId: 'ds-1',
-      variable: { label: 'document_collection__text' },
+      variable: { id: 'sv-text', label: 'document_collection__text' },
       exact: [],
       close: [],
       startDate: '2020-01-01',
@@ -164,5 +164,6 @@ describe('guidedSetupLink', () => {
     expect(params.has('goal')).toBe(false);
     expect(params.get('datasetId')).toBe('ds-1');
     expect(params.get('variable')).toBe('document_collection__text');
+    expect(params.get('variableId')).toBe('sv-text');
   });
 });

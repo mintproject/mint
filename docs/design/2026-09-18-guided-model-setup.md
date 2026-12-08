@@ -364,3 +364,19 @@ recommendations and concise match evidence, not the retrieval pipeline.
   in the existing Variables step.
 - Dataset lookup is best effort: a catalog failure leaves SVO/model
   recommendations reviewable and the user can continue manually in the wizard.
+
+### 2026-12-08 — Models already chosen (#526)
+
+- When the page opens with models already chosen, from an upload's **Use in a
+  thread** or from a model's page, the recommendation step is optional. The save
+  step and **Confirm and start setup** appear without it, the button reads **Find
+  more models (optional)**, and a note says why. The confirmation rule above
+  (goal, region, dates, at least one model) is unchanged. Without starting
+  models, recommendations are still how a model is chosen.
+- The upload link passes the variable's id (`variableId`) as well as its label.
+  A recommendation search sends it as `selected_variable_ids`, so the variable's
+  label and description join the query text.
+- Suggestions leave out models the page already offers (starting models and the
+  upload's close matches).
+- The upload's variable is not written to the thread as its driving variable:
+  the thread wizard treats a driver as a setting for plain models only.

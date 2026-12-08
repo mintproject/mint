@@ -23,6 +23,8 @@ Select **Add**. The first part of the form asks you to frame the problem.
 
 Select **Find recommendations**.
 
+If you came here from **Use in a thread** after uploading a dataset, or from a model's page, your models are already chosen and ticked. The button then reads **Find more models (optional)**, and you can go straight to [Choose where to save it](#choose-where-to-save-it). After an upload, **Models that can use your data** lists the models that take your dataset's variable. Search for more only if you want others: the search leaves out the models already listed.
+
 ## Review the suggestions
 
 DYNAMO shows three lists: **Response variables** (what could be measured or predicted), **Models that can help**, and **Datasets**. Each suggestion says why it appears, for example "Related to drawdown" for a model, or "Coverage overlaps your region" for a dataset. Use those reasons to judge whether a suggestion really fits.

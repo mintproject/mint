@@ -221,6 +221,7 @@ export function GuidedModelSetup({
   // An upload hands over what it already knows. These only seed the fields;
   // the user still edits them and confirms.
   const uploadedVariable = searchParams.get('variable');
+  const uploadedVariableId = searchParams.get('variableId');
   const closeModelIds = useMemo(
     () => initialIds(null, searchParams.get('closeModelIds')),
     [searchParams],
@@ -233,6 +234,17 @@ export function GuidedModelSetup({
     (id) => !recommendedForData.includes(id) && !closeModelIds.includes(id),
   );
   const nameOf = (id: string) => displayLabel(id, modelNames[id]);
+  const uploadSectionShown = Boolean(
+    uploadedVariable && (recommendedForData.length > 0 || closeModelIds.length > 0),
+  );
+  // Models chosen before the page opened (by an upload, or from a model's page) already
+  // answer the question the suggestions ask, so suggestions become optional.
+  const modelsSettled = startingModelIds.length > 0;
+  // Offered on this page already, so the suggestions leave them out.
+  const offeredModelIds = useMemo(
+    () => new Set([...startingModelIds, ...(uploadSectionShown ? closeModelIds : [])]),
+    [closeModelIds, startingModelIds, uploadSectionShown],
+  );
 
   const [goal, setGoal] = useState(() => searchParams.get('goal') ?? '');
   const [outcome, setOutcome] = useState('');
@@ -389,31 +401,40 @@ export function GuidedModelSetup({
   }
   const problemStatements = (statementsData?.problem_statement ?? []) as ProblemStatement[];
   const visibleModelRecommendations = useMemo(() => {
-    if (!recommendations || !selectedSvoId) return recommendations?.models ?? [];
+    const models = (recommendations?.models ?? []).filter(
+      (model) => !offeredModelIds.has(model.id),
+    );
+    if (!recommendations || !selectedSvoId) return models;
 
     // Keep models with incomplete output metadata visible. A missing catalog
     // relationship is unknown, not proof that the model cannot produce the
     // selected outcome.
-    const modelsWithOutputMetadata = recommendations.models.filter((model) =>
+    const modelsWithOutputMetadata = models.filter((model) =>
       (model.standard_variables ?? []).some((variable) => variable.role === 'output'),
     );
-    if (modelsWithOutputMetadata.length === 0) return recommendations.models;
+    if (modelsWithOutputMetadata.length === 0) return models;
 
-    return recommendations.models.filter((model) => {
+    return models.filter((model) => {
       const outputs = (model.standard_variables ?? []).filter(
         (variable) => variable.role === 'output',
       );
       return outputs.length === 0 || outputs.some((variable) => variable.id === selectedSvoId);
     });
-  }, [recommendations, selectedSvoId]);
+  }, [offeredModelIds, recommendations, selectedSvoId]);
   const datesValid = Boolean(startDate && endDate && startDate < endDate);
   const framingValid = Boolean(goal.trim() && regionId && datesValid);
   const areaVisibilityNote = selectedArea
     ? "The area's coordinates are visible to other signed-in users."
     : null;
-  const canConfirm = Boolean(
-    recommendations && framingValid && selectedModelIds.size > 0 && !saving,
-  );
+  const showSaveStep = Boolean(recommendations) || modelsSettled;
+  const canConfirm = Boolean(showSaveStep && framingValid && selectedModelIds.size > 0 && !saving);
+  const settledNote = !modelsSettled
+    ? null
+    : uploadSectionShown && recommendedForData.length > 0
+      ? `Your upload already chose the models that take ${uploadedVariable}. Finding more models is optional.`
+      : `You started with ${
+          startingModelIds.length === 1 ? 'a model' : 'models'
+        } already chosen. Finding more models is optional.`;
 
   function toggle(setter: Dispatch<SetStateAction<Set<string>>>, id: string) {
     setter((previous) => {
@@ -438,6 +459,7 @@ export function GuidedModelSetup({
         goals: outcome.trim() ? [outcome.trim()] : [],
         region_id: selectedArea ? null : regionId,
         region_name: selectedArea ? null : (selectedRegion?.name ?? null),
+        selected_variable_ids: uploadedVariableId ? [uploadedVariableId] : [],
         selected_model_configuration_ids: startingModelIds,
         start_date: startDate,
         end_date: endDate,
@@ -463,11 +485,6 @@ export function GuidedModelSetup({
       setRecommendations({
         svo: response.results.svo,
         models: response.results.model_configuration,
-      });
-      setSelectedModelIds((previous) => {
-        const next = new Set(previous);
-        startingModelIds.forEach((id) => next.add(id));
-        return next;
       });
 
       const variableLabels = [
@@ -636,7 +653,7 @@ export function GuidedModelSetup({
         </section>
       )}
 
-      {uploadedVariable && (recommendedForData.length > 0 || closeModelIds.length > 0) && (
+      {uploadSectionShown && (
         <section className="rounded-lg border p-5" aria-label="Models for your uploaded data">
           <h2 className="mb-1 font-semibold">Models that can use your data</h2>
           <p className="mb-4 text-sm text-muted-foreground">
@@ -765,6 +782,7 @@ export function GuidedModelSetup({
         )}
         <Button
           className="mt-5"
+          variant={modelsSettled ? 'outline' : 'default'}
           onClick={loadRecommendations}
           disabled={!framingValid || loadingRecommendations}
         >
@@ -773,8 +791,17 @@ export function GuidedModelSetup({
           ) : (
             <Sparkles className="mr-2 h-4 w-4" />
           )}
-          {loadingRecommendations ? 'Finding recommendations…' : 'Find recommendations'}
+          {loadingRecommendations
+            ? 'Finding recommendations…'
+            : modelsSettled
+              ? 'Find more models (optional)'
+              : 'Find recommendations'}
         </Button>
+        {settledNote && (
+          <p className="mt-2 text-xs text-muted-foreground" data-testid="models-settled-note">
+            {settledNote}
+          </p>
+        )}
       </section>
 
       {recommendations && (
@@ -810,7 +837,9 @@ export function GuidedModelSetup({
               empty={
                 selectedSvoId
                   ? 'No returned model declares this response variable as an output.'
-                  : 'No models suggested.'
+                  : modelsSettled
+                    ? 'No other models suggested.'
+                    : 'No models suggested.'
               }
             >
               {visibleModelRecommendations.map((item) => (
@@ -844,9 +873,11 @@ export function GuidedModelSetup({
         </section>
       )}
 
-      {recommendations && (
+      {showSaveStep && (
         <section className="rounded-lg border p-5">
-          <h2 className="mb-4 font-semibold">3. Choose where to save this setup</h2>
+          <h2 className="mb-4 font-semibold">
+            {recommendations ? '3' : '2'}. Choose where to save this setup
+          </h2>
           <div className="grid gap-3 md:grid-cols-2">
             <label
               className={`cursor-pointer rounded border p-3 ${destination === 'new' ? 'border-blue-500 bg-blue-50' : ''}`}
@@ -921,6 +952,11 @@ export function GuidedModelSetup({
             )}
             {saving ? 'Starting setup…' : 'Confirm and start setup'}
           </Button>
+          {!framingValid && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              Add a goal, a region and a valid time period above to confirm.
+            </p>
+          )}
           {selectedModelIds.size === 0 && (
             <p className="mt-2 text-xs text-amber-700">Select at least one model to continue.</p>
           )}

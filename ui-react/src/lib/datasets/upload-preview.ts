@@ -218,7 +218,7 @@ export function closeConsumers(
 
 export interface GuidedSetupLinkInput {
   datasetId: string;
-  variable: { label: string } | null;
+  variable: { id: string; label: string } | null;
   exact: UploadConsumer[];
   close: CloseConsumer[];
   startDate: string;
@@ -230,9 +230,10 @@ export interface GuidedSetupLinkInput {
 /**
  * The guided model setup URL for a just-uploaded dataset. The exact consumers
  * travel as `modelIds` (recommended), the close matches as `closeModelIds`, and
- * `modelNames` maps ids to readable names. Nothing here confirms anything: the
- * wizard still asks the user to frame the question, so no goal is prefilled (a
- * dataset title is not a question).
+ * `modelNames` maps ids to readable names. The variable travels as its label
+ * (`variable`, shown) and its id (`variableId`, for the recommendation search).
+ * Nothing here confirms anything: the wizard still asks the user to frame the
+ * question, so no goal is prefilled (a dataset title is not a question).
  */
 export function guidedSetupLink(input: GuidedSetupLinkInput): string {
   const params = new URLSearchParams({ datasetId: input.datasetId });
@@ -241,7 +242,10 @@ export function guidedSetupLink(input: GuidedSetupLinkInput): string {
   const names: Record<string, string> = {};
   for (const c of [...input.exact, ...input.close]) names[c.id] = c.name;
   if (Object.keys(names).length) params.set('modelNames', JSON.stringify(names));
-  if (input.variable) params.set('variable', input.variable.label);
+  if (input.variable) {
+    params.set('variable', input.variable.label);
+    params.set('variableId', input.variable.id);
+  }
   if (input.startDate) params.set('startDate', input.startDate);
   if (input.endDate) params.set('endDate', input.endDate);
   if (input.regionId) params.set('regionId', input.regionId);

@@ -572,6 +572,7 @@ describe('DatasetUploadPage', () => {
       expect(params.get('modelIds')?.split(',')).toEqual(['flow-1', 'model-1']);
       expect(params.get('closeModelIds')).toBe('flow-2');
       expect(params.get('variable')).toBe('precipitation_flux');
+      expect(params.get('variableId')).toBe('sv-1');
       // The title is not a question, so the framing goal is left for the user to write.
       expect(params.has('goal')).toBe(false);
       expect(params.get('startDate')).toBe('2020-01-01');

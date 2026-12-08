@@ -13,6 +13,7 @@ const {
   ensureDatasetAreaRegion,
   insertProblemStatement,
   updateThread,
+  setThreadModels,
   provisionTask,
 } = vi.hoisted(() => ({
   recommendProblemStatement: vi.fn(),
@@ -21,6 +22,7 @@ const {
   ensureDatasetAreaRegion: vi.fn(),
   insertProblemStatement: vi.fn(),
   updateThread: vi.fn(),
+  setThreadModels: vi.fn(),
   provisionTask: vi.fn(),
 }));
 
@@ -44,7 +46,7 @@ vi.mock('@/graphql/generated/modeling', () => ({
   useInsertThreadMutation: vi.fn(() => [vi.fn()]),
   useInsertThreadProvenanceMutation: vi.fn(() => [vi.fn()]),
   useListProblemStatementsQuery: vi.fn(() => ({ data: { problem_statement: [] }, loading: false })),
-  useSetThreadModelsMutation: vi.fn(() => [vi.fn()]),
+  useSetThreadModelsMutation: vi.fn(() => [setThreadModels]),
   useUpdateThreadMutation: vi.fn(() => [updateThread]),
 }));
 vi.mock('@/lib/modeling/provisionTask', () => ({
@@ -85,6 +87,7 @@ describe('GuidedModelSetup', () => {
     ensureDatasetAreaRegion.mockReset();
     insertProblemStatement.mockReset();
     updateThread.mockReset();
+    setThreadModels.mockReset();
     provisionTask.mockReset();
     provisionTask.mockResolvedValue({ taskId: 'task-1', threadId: 'thread-1' });
   });
@@ -106,6 +109,8 @@ describe('GuidedModelSetup', () => {
     });
 
     expect(screen.getByRole('button', { name: 'Find recommendations' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /confirm and start setup/i })).toBeNull();
+    expect(screen.queryByTestId('models-settled-note')).toBeNull();
     await user.type(
       screen.getByLabelText(/what are you trying/i),
       'Understand groundwater availability',
@@ -382,7 +387,7 @@ describe('GuidedModelSetup', () => {
     const user = userEvent.setup();
     findDatasetsByVariables.mockResolvedValue([]);
     await chooseArea(user);
-    await user.click(screen.getByRole('button', { name: 'Find recommendations' }));
+    await user.click(screen.getByRole('button', { name: /find more models/i }));
 
     await waitFor(() => expect(recommendProblemStatement).toHaveBeenCalledTimes(1));
     const request = recommendProblemStatement.mock.calls[0]?.[0];
@@ -412,7 +417,6 @@ describe('GuidedModelSetup', () => {
     const user = userEvent.setup();
     ensureDatasetAreaRegion.mockResolvedValue({ region_id: 'dataset-area-abc', created: true });
     await chooseArea(user);
-    await user.click(screen.getByRole('button', { name: 'Find recommendations' }));
     const confirm = await screen.findByRole('button', { name: /confirm and start setup/i });
     expect(ensureDatasetAreaRegion).not.toHaveBeenCalled();
     await user.click(confirm);
@@ -428,7 +432,6 @@ describe('GuidedModelSetup', () => {
     const user = userEvent.setup();
     ensureDatasetAreaRegion.mockRejectedValue(new Error('dataset not found or not visible to you'));
     await chooseArea(user);
-    await user.click(screen.getByRole('button', { name: 'Find recommendations' }));
     await user.click(await screen.findByRole('button', { name: /confirm and start setup/i }));
 
     expect(await screen.findByText(/dataset not found or not visible to you/i)).toBeInTheDocument();
@@ -446,8 +449,9 @@ describe('GuidedModelSetup', () => {
     await user.type(screen.getByLabelText(/what are you trying/i), goalText);
     await user.click(screen.getByRole('combobox', { name: 'Region' }));
     await user.click(await screen.findByRole('option', { name: 'Texas' }));
-    await user.click(screen.getByRole('button', { name: 'Find recommendations' }));
-    await user.click(await screen.findByRole('button', { name: /confirm and start setup/i }));
+    await user.click(screen.getByRole('button', { name: /find more models/i }));
+    await screen.findByText('2. Review suggestions');
+    await user.click(screen.getByRole('button', { name: /confirm and start setup/i }));
 
     await waitFor(() => expect(provisionTask).toHaveBeenCalled());
     expect(ensureDatasetAreaRegion).not.toHaveBeenCalled();
@@ -515,7 +519,112 @@ describe('GuidedModelSetup', () => {
       await user.clear(goal);
       await user.type(goal, 'Something else');
       expect(goal).toHaveValue('Something else');
-      expect(screen.queryByRole('button', { name: /confirm and start setup/i })).toBeNull();
+      expect(screen.getByRole('button', { name: /confirm and start setup/i })).toBeDisabled();
+      expect(screen.getByText(/add a goal, a region and a valid time period/i)).toBeInTheDocument();
+      expect(insertProblemStatement).not.toHaveBeenCalled();
+    });
+
+    // What an upload sends today: no goal (a dataset title is not a question), a catalog region.
+    const settledEntry = `${entry.replace('&goal=Rain%202020', '')}&variableId=sv-precip&regionId=texas`;
+    const writeGoal = (user: ReturnType<typeof userEvent.setup>) =>
+      user.type(screen.getByLabelText(/what are you trying/i), 'Find themes in the interviews');
+
+    it('says the upload settled the models and confirms them without suggestions', async () => {
+      const user = userEvent.setup();
+      renderWithProviders(<GuidedModelSetup />, {
+        initialEntries: [settledEntry],
+        apolloMocks: [regionsMock],
+      });
+      expect(screen.getByTestId('models-settled-note')).toHaveTextContent(
+        'Your upload already chose the models that take precipitation_flux. Finding more models is optional.',
+      );
+      expect(
+        screen.getByRole('button', { name: 'Find more models (optional)' }),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Find recommendations' })).toBeNull();
+      expect(screen.getByText('2. Choose where to save this setup')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /confirm and start setup/i })).toBeDisabled();
+
+      await writeGoal(user);
+      await user.click(screen.getByRole('button', { name: /confirm and start setup/i }));
+
+      await waitFor(() => expect(setThreadModels).toHaveBeenCalled());
+      expect(recommendProblemStatement).not.toHaveBeenCalled();
+      expect(
+        setThreadModels.mock.calls[0]?.[0].variables.models.map(
+          (model: { modelcatalog_configuration_id: string }) => model.modelcatalog_configuration_id,
+        ),
+      ).toEqual(['flow-1', 'model-1']);
+      const thread = updateThread.mock.calls[0]?.[0].variables;
+      expect(thread.regionId).toBe('texas');
+      // The upload's variable is a data input, not the thread's driver or outcome.
+      expect(thread.drivingVariableId).toBeNull();
+      expect(thread.responseVariableId).toBeNull();
+    });
+
+    it('searches with the upload variable and does not suggest models already offered', async () => {
+      const user = userEvent.setup();
+      recommendProblemStatement.mockResolvedValue({
+        status: 'ok',
+        results: {
+          svo: [],
+          model_configuration: [
+            { id: 'flow-1', label: 'Rain flow', description: 'Offered by the upload' },
+            { id: 'flow-2', label: 'Wet flow', description: 'Offered as a close match' },
+            { id: 'model-3', label: 'Runoff model', description: 'Not offered yet' },
+          ],
+        },
+      });
+      renderWithProviders(<GuidedModelSetup />, {
+        initialEntries: [settledEntry],
+        apolloMocks: [regionsMock],
+      });
+
+      await writeGoal(user);
+      await user.click(screen.getByRole('button', { name: 'Find more models (optional)' }));
+
+      await waitFor(() => expect(recommendProblemStatement).toHaveBeenCalledTimes(1));
+      const request = recommendProblemStatement.mock.calls[0]?.[0];
+      expect(request.selected_variable_ids).toEqual(['sv-precip']);
+      expect(request.selected_model_configuration_ids).toEqual(['flow-1', 'model-1']);
+      expect(await screen.findByRole('button', { name: /Runoff model/ })).toBeInTheDocument();
+      expect(screen.getAllByRole('button', { name: /Rain flow/ })).toHaveLength(1);
+      expect(screen.getAllByRole('button', { name: /Wet flow/ })).toHaveLength(1);
+      expect(screen.getByText('3. Choose where to save this setup')).toBeInTheDocument();
+    });
+
+    it('keeps a model the user unticked unticked after finding more', async () => {
+      const user = userEvent.setup();
+      renderWithProviders(<GuidedModelSetup />, {
+        initialEntries: [settledEntry],
+        apolloMocks: [regionsMock],
+      });
+      await user.click(screen.getByRole('button', { name: /Rain flow/ }));
+      await writeGoal(user);
+      await user.click(screen.getByRole('button', { name: 'Find more models (optional)' }));
+      await screen.findByText('2. Review suggestions');
+      expect(screen.getByRole('button', { name: /Rain flow/ })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      );
+    });
+
+    it('says when the suggestions add no other model', async () => {
+      const user = userEvent.setup();
+      recommendProblemStatement.mockResolvedValue({
+        status: 'ok',
+        results: {
+          svo: [],
+          model_configuration: [{ id: 'flow-1', label: 'Rain flow', description: '' }],
+        },
+      });
+      renderWithProviders(<GuidedModelSetup />, {
+        initialEntries: [settledEntry],
+        apolloMocks: [regionsMock],
+      });
+      await writeGoal(user);
+      await user.click(screen.getByRole('button', { name: 'Find more models (optional)' }));
+      expect(await screen.findByText('No other models suggested.')).toBeInTheDocument();
     });
 
     it('lets a close match be added to the selection', async () => {
@@ -530,5 +639,16 @@ describe('GuidedModelSetup', () => {
         'true',
       );
     });
+  });
+
+  it('treats a model picked before the page opened as settled too', () => {
+    renderWithProviders(<GuidedModelSetup />, {
+      initialEntries: ['/modeling/problem-statements/start?modelId=model-1'],
+      apolloMocks: [{ request: { query: LIST_TOP_REGIONS }, result: { data: { region: [] } } }],
+    });
+    expect(screen.getByTestId('models-settled-note')).toHaveTextContent(
+      'You started with a model already chosen. Finding more models is optional.',
+    );
+    expect(screen.getByRole('button', { name: /confirm and start setup/i })).toBeDisabled();
   });
 });
