@@ -111,6 +111,20 @@ interface RunMapActions {
 
 const ActionsContext = createContext<RunMapActions | null>(null);
 
+/**
+ * The card's note on settings a link can fill, by name: an empty one is left to the flow's own
+ * default, so the person should see which they could link.
+ */
+function settingsNote(labels: string[], count: number): string {
+  const named = labels.slice(0, 3);
+  const more = count - named.length;
+  const list =
+    named.length === 0
+      ? `${count} ${count === 1 ? 'setting' : 'settings'}`
+      : `${named.join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+  return `A link can fill ${list}. Pick an output to link one.`;
+}
+
 function useActions(): RunMapActions {
   const actions = useContext(ActionsContext);
   if (!actions) throw new Error('RunMap parts render inside RunMap');
@@ -328,8 +342,7 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
       <div className="space-y-0.5 px-3 pb-2 text-xs">
         {node.hiddenSettings > 0 && !pending && (
           <p className="text-gray-600" data-testid={`run-map-settings-note-${node.id}`}>
-            {node.hiddenSettings} {node.hiddenSettings === 1 ? 'setting' : 'settings'} can take a
-            link
+            {settingsNote(node.hiddenSettingLabels, node.hiddenSettings)}
           </p>
         )}
         {node.missing && node.status && <p className="text-amber-800">{node.status}</p>}

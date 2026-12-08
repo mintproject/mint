@@ -132,6 +132,20 @@ describe('runPrerequisiteProblem', () => {
     expect(problem?.lines.join(' ')).toContain('check again');
   });
 
+  it('tells a user already on the allocation to have their keys set up, not to be added', () => {
+    const problem = runPrerequisiteProblem(withChecks('rejected', 'not_checked'), false);
+    const onAllocation = problem?.lines.find((line) => line.startsWith('If you are on '));
+    expect(onAllocation).toBe(
+      'If you are on PT2050-DataX, your Lonestar6 keys are probably not set up yet: ask dso@tacc.utexas.edu to set them up, then check again.',
+    );
+    expect(onAllocation).not.toContain('add you');
+    // The wait after being added belongs to the not-on-allocation line only.
+    expect(onAllocation).not.toContain('few hours');
+    expect(problem?.lines.find((line) => line.startsWith('If you are not on '))).toContain(
+      'few hours',
+    );
+  });
+
   it('still explains a rejected login when no allocation is known', () => {
     const problem = runPrerequisiteProblem(
       answer({
@@ -141,7 +155,9 @@ describe('runPrerequisiteProblem', () => {
       }),
       false,
     );
-    expect(problem?.lines.join(' ')).toContain('Ask your project contact for access');
+    expect(problem?.lines.join(' ')).toContain(
+      'Ask your project contact to check your Lonestar6 access and set up your keys',
+    );
   });
 
   it('mentions a missing scratch folder only for a run with a flow', () => {
@@ -271,7 +287,8 @@ describe('setUpScratchFolder', () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.message.title).toBe('Tapis could not sign in to Lonestar6 as you');
-    expect(result.message.lines.join(' ')).toContain('Ask dso@tacc.utexas.edu for access');
+    expect(result.message.lines.join(' ')).toContain('Lonestar6 keys may not be set up yet');
+    expect(result.message.lines.join(' ')).toContain('Ask dso@tacc.utexas.edu to set them up');
   });
 
   it.each([

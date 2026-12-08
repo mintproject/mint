@@ -174,14 +174,18 @@ export function runPrerequisiteProblem(
     const Ask = ask.charAt(0).toUpperCase() + ask.slice(1);
     return {
       title: `Tapis could not sign in to ${label} as you`,
-      lines: [
-        allocation
-          ? `Runs execute on ${label} and are charged to the ${allocation} allocation. This usually means TACC has not finished setting up your ${label} access.`
-          : `Runs execute on ${label}. This usually means TACC has not finished setting up your ${label} access.`,
-        allocation
-          ? `If you are not on ${allocation}, ${ask} to add you. Access can take a few hours after you are added; then check again.`
-          : `${Ask} for access. It can take a few hours to be set up; then check again.`,
-      ],
+      // Tapis gives the same answer when the user is on the allocation but has no keys for the
+      // system yet, so the copy covers both cases and never tells such a user to ask to be added.
+      lines: allocation
+        ? [
+            `Runs execute on ${label} and are charged to the ${allocation} allocation.`,
+            `If you are on ${allocation}, your ${label} keys are probably not set up yet: ${ask} to set them up, then check again.`,
+            `If you are not on ${allocation}, ${ask} to add you. Access can take a few hours after you are added; then check again.`,
+          ]
+        : [
+            `Runs execute on ${label}.`,
+            `${Ask} to check your ${label} access and set up your keys. It can take a few hours; then check again.`,
+          ],
     };
   }
   if (needsRunFolder && status(prerequisites, 'scratch_folder') === 'missing') {
@@ -237,9 +241,9 @@ function setUpFailure(
     return {
       title: `Tapis could not sign in to ${label} as you`,
       lines: [
-        `This usually means TACC has not finished setting up your ${label} access. ${
+        `Your ${label} keys may not be set up yet, or TACC has not finished setting up your access. ${
           ask.charAt(0).toUpperCase() + ask.slice(1)
-        } for access, then check again.`,
+        } to set them up, then check again.`,
       ],
     };
   }

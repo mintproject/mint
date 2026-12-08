@@ -739,7 +739,9 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
       },
     };
     render();
-    expect(await screen.findByText('1 setting can take a link')).toBeInTheDocument();
+    expect(
+      await screen.findByText('A link can fill lexicon uri. Pick an output to link one.'),
+    ).toBeInTheDocument();
     await userEvent.click(
       screen.getByRole('button', { name: 'Output clean transcript of Transcribe' }),
     );

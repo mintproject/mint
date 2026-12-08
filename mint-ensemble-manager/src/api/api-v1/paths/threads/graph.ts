@@ -105,6 +105,9 @@ const DETAIL_SHAPES: Record<string, Shape> = {
     host: plain,
     reason: plain,
     system_label: plain,
+    // A run refused the run group: which group, and who to write to.
+    group: plain,
+    contact: plain,
     run_id: plain,
     datasets: plainOrList,
     arguments: plainOrList,

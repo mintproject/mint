@@ -195,11 +195,11 @@ describe('RunMap', () => {
     expect(onPickTarget).toHaveBeenCalledWith('narr', { setting: 'lexicon_uri' });
   });
 
-  it('hides setting ports behind a count until an output is picked', async () => {
+  it('names the settings a link can fill until an output is picked', async () => {
     render(<Harness settings={{ narr: [{ name: 'lexicon_uri', label: 'lexicon uri' }] }} />);
     expect(screen.queryByRole('button', { name: 'Setting lexicon uri of Narrative' })).toBeNull();
     expect(screen.getByTestId('run-map-settings-note-m:narr')).toHaveTextContent(
-      '1 setting can take a link',
+      'A link can fill lexicon uri. Pick an output to link one.',
     );
     await userEvent.click(screen.getByRole('button', { name: 'Output transcript of Transcribe' }));
     expect(screen.getByRole('button', { name: 'Setting lexicon uri of Narrative' })).toBeEnabled();

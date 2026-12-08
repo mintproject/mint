@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import userEvent from '@testing-library/user-event';
 
@@ -6,7 +6,15 @@ import { renderWithProviders, screen } from '@/test/utils/render';
 import { server } from '@/test/msw/server';
 import type { ThreadExecutionData, ThreadModel } from '@/graphql/generated/execution';
 import type { ThreadGraph } from '@/lib/ensemble-manager';
+import type { FlowSettings } from '@/lib/flow-settings';
 import { ReviewRunStep, reviewGaps, runningModelIds } from '../ReviewRunStep';
+
+// Each flow's settings as the adapter describes them; none unless a test sets them.
+const flowSettingsMock = vi.hoisted(() => ({ value: {} as Record<string, FlowSettings> }));
+vi.mock('@/hooks/useFlowSettings', () => ({ useFlowSettings: () => flowSettingsMock.value }));
+beforeEach(() => {
+  flowSettingsMock.value = {};
+});
 
 const EM = 'http://em.test/v1';
 
@@ -172,6 +180,67 @@ describe('ReviewRunStep: required settings', () => {
     parameters: [{ name: 'n1__problem_statement', required: true }],
     parameter_values: {},
   };
+
+  // The adapter's view of flow a's settings: a lexicon file and a problem statement can take a link.
+  function serveFlowSettings() {
+    flowSettingsMock.value = {
+      a: {
+        settings: [
+          {
+            name: 'lexicon',
+            title: 'Lexicon',
+            parameter_id: 'a-lexicon',
+            visibility: 'shown',
+            type: 'string',
+          },
+          { name: 'problem_statement', parameter_id: 'a-ps', visibility: 'shown', type: 'string' },
+          { name: 'top_n', parameter_id: 'a-top', visibility: 'shown', type: 'integer' },
+        ],
+        thread_bound: [],
+      },
+    };
+  }
+
+  it('lists the linkable settings left empty, so the flow uses its own default', async () => {
+    serveFlowSettings();
+    renderStep({ threadData: flowData });
+    const empty = await screen.findByTestId('review-empty-settings');
+    expect(empty).toHaveTextContent('Left to the flow');
+    expect(empty).toHaveTextContent('its own built-in default');
+    expect(empty).toHaveTextContent('Ingest: Lexicon');
+    expect(empty).toHaveTextContent('Ingest: problem statement');
+    expect(empty).not.toHaveTextContent('top n');
+  });
+
+  it('leaves out a setting with a value, one linked from another node, and a required one', async () => {
+    serveFlowSettings();
+    const withValue: ThreadExecutionData = {
+      ...flowData,
+      model_ensembles: {
+        ...flowData.model_ensembles,
+        a: { id: 'ea', bindings: { 'a-in': ['slice1'], 'a-ps': ['How do airports plan?'] } },
+      },
+    };
+    const linkedGraph = {
+      ...graph,
+      links: [
+        ...graph.links,
+        { from: { node: '2', output: 0 }, to: { node: '1', setting: 'lexicon' } },
+      ],
+    } as ThreadGraph;
+    renderStep({ threadData: withValue, graph: linkedGraph });
+    // Both are filled: one by a value, one by a link, so nothing is left to the flow.
+    await screen.findByTestId('review-settings');
+    expect(screen.queryByTestId('review-empty-settings')).not.toBeInTheDocument();
+  });
+
+  it('does not repeat a required setting the prepared run already lists', async () => {
+    serveFlowSettings();
+    renderStep({ threadData: flowData, missingSettings: ['Ingest: problem statement'] });
+    const empty = await screen.findByTestId('review-empty-settings');
+    expect(empty).toHaveTextContent('Ingest: Lexicon');
+    expect(empty).not.toHaveTextContent('problem statement');
+  });
 
   it('keeps "Every setting is at its default." for models with no flow', async () => {
     renderStep({ threadData: atDefaults });

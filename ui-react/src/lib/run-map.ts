@@ -604,6 +604,8 @@ export interface RunMapNodeView {
   settings: Array<SettingPort & { linked: boolean }>;
   /** Linkable settings left off the card; the card says how many. */
   hiddenSettings: number;
+  /** Their labels, so the card can name them (a link fills what the flow would default). */
+  hiddenSettingLabels: string[];
   outputs: OutputPort[];
   /** "runs on its own", "not in this run" and the like. */
   status: string | null;
@@ -752,6 +754,7 @@ export function buildRunMapView(args: {
       })),
       settings: shown,
       hiddenSettings: settings.length - shown.length,
+      hiddenSettingLabels: settings.filter((port) => !shown.includes(port)).map((p) => p.label),
       outputs: outputPorts(model),
       status: node
         ? hasLinks
@@ -780,6 +783,7 @@ export function buildRunMapView(args: {
       inputs: [],
       settings: [],
       hiddenSettings: 0,
+      hiddenSettingLabels: [],
       outputs: [],
       status: 'This model is not part of the thread.',
       addReason: null,
@@ -812,6 +816,8 @@ export function buildRunMapView(args: {
       entry.hint,
       entry.missing ? entry.status : null,
       entry.hiddenSettings > 0 && picking === null ? 'settings' : null,
+      // The settings note names them and says how to link one: allow it a second line.
+      entry.hiddenSettings > 0 && picking === null ? 'settings, second line' : null,
     ].filter(Boolean).length;
     const height = RUN_MAP_HEAD_HEIGHT + 16 + rows * RUN_MAP_ROW_HEIGHT + foot * FOOT_LINE_HEIGHT;
     const top = used.get(col) ?? 24;

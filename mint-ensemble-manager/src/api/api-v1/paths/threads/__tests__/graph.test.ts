@@ -163,6 +163,21 @@ describe("allowedErrorDetails", () => {
         expect(kept).toEqual({ details: { run_id: "r1" } });
     });
 
+    it("keeps the run group and contact a run-group refusal names", () => {
+        const kept = allowedErrorDetails({
+            code: "RUN_GROUP_NOT_MEMBER",
+            message: "not a member",
+            group: "adapter-ops",
+            contact: "help@example.org",
+            run_id: "ue_1"
+        });
+        expect(kept).toEqual({
+            group: "adapter-ops",
+            contact: "help@example.org",
+            run_id: "ue_1"
+        });
+    });
+
     it("caps long strings", () => {
         const kept = allowedErrorDetails({ reason: "x".repeat(2000) });
         expect((kept?.reason as string).length).toBe(500);

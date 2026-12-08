@@ -13,7 +13,10 @@ import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { StatusBadge } from '@/components/ui/status-badge';
 import type { ThreadExecutionData } from '@/graphql/generated/execution';
+import { useFlowSettings } from '@/hooks/useFlowSettings';
+import { emptyUnlinkedSettings } from '@/lib/empty-settings';
 import type { ThreadGraph, UnifiedRunSnapshot } from '@/lib/ensemble-manager';
+import { settingTitle } from '@/lib/flow-settings';
 import { effectiveNodes } from '@/lib/run-map';
 import { userParameters } from '@/lib/secret-parameters';
 import type { LinkedInputs } from '@/lib/thread-graph';
@@ -165,6 +168,21 @@ export function ReviewRunStep({
   const gaps = reviewGaps(running, threadData, linked);
   const assignments = assignmentsFromBindings(threadData.model_ensembles, threadData.data);
   const names = Object.fromEntries(Object.entries(models).map(([id, m]) => [id, m.name ?? id]));
+  // A flow's linkable settings left empty: the flow then uses whatever its piece has built in.
+  const runningFlows = running.filter((id) => models[id]?.isFlow);
+  const flowSettings = useFlowSettings(runningFlows);
+  const emptySettings = emptyUnlinkedSettings({
+    modelIds: runningFlows,
+    names,
+    settingsByModel: flowSettings,
+    bindings: Object.fromEntries(
+      runningFlows.map((id) => [id, threadData.model_ensembles[id]?.bindings ?? {}]),
+    ),
+    graph,
+  }).filter(
+    // A required one is already listed as needing a value.
+    (item) => !missingSettings.includes(`${item.flowName}: ${settingTitle(item.setting)}`),
+  );
 
   const missingNames = missingFromThread.map((node) => slugFromUri(node.model_id) || node.model_id);
   const missingText = missingNames.join(', ');
@@ -336,6 +354,24 @@ export function ReviewRunStep({
                       </li>
                     ))}
                   </ul>
+                )}
+                {emptySettings.length > 0 && (
+                  <Alert
+                    variant="info"
+                    title="Left to the flow"
+                    data-testid="review-empty-settings"
+                  >
+                    <p>
+                      These settings have no value and no link from another flow, so each flow uses
+                      its own built-in default, which may not suit your data. Link one from another
+                      flow&apos;s output on the Run map, or give it a value in Settings.
+                    </p>
+                    <ul className="mt-1 list-disc pl-5">
+                      {emptySettings.map((item) => (
+                        <li key={`${item.modelId}:${item.setting}`}>{item.label}</li>
+                      ))}
+                    </ul>
+                  </Alert>
                 )}
                 {changed.length === 0 && missingSettings.length === 0 && (
                   <p className="text-sm text-muted-foreground">

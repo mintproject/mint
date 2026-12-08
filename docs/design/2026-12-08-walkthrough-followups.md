@@ -2,9 +2,25 @@
 
 ## Status
 
-**Approved (revision 2), implementing.** Approved by the user on 2026-12-08 with the deferred list
-as proposed. Written on `feat/walkthrough-followups` (worktree
-`monorepo.worktrees/fix-upload-org-access`, from `develop` at `de139ba8`).
+**Approved (revision 2); implemented on the branch, not pushed.** Approved by the user on 2026-12-08
+with the deferred list as proposed. Branch `feat/walkthrough-followups` (worktree
+`monorepo.worktrees/fix-upload-org-access`), rebased on `develop` at `e275a2dc` (after #543).
+
+Implementation state (2026-12-08):
+
+- Done: A copy, B, C' (see the superseded note in C), D, E, F, G (UX-03, -06, -07 world view, -08) and
+  the UX-33 username check. The run-group refusals come from #543 through `flowErrorMessage`; the EM
+  graph route keeps their `group` and `contact` details.
+- Deviations found while building:
+  - B: the EM refuses a graph with no nodes (422 `GRAPH_INVALID`), so a deselect that would empty the
+    graph keeps it as saved and says so; "Remove missing models" then replaces an all-missing graph
+    with the thread's models.
+  - B: Review & run names a missing model by its id's last segment; the map and the deselect dialog
+    use catalog names.
+  - B: a 409 `GRAPH_STALE` on the first edit shows the message and refetches; the edit is not replayed.
+  - D: required settings are known only after Prepare run (the flow settings answer has no `required`).
+  - E: an unknown error shows its code only when it looks like one (`^[A-Z][A-Z0-9_]{2,63}$`).
+- Not built: Phase 4 (A route and button), deferred items 1 to 9.
 
 - Scope approved by the user: this batch, one PR, no new GitHub issues. The unfiled findings (G)
   are listed by number only.

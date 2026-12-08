@@ -488,6 +488,7 @@ describe('buildRunMapView layout and ports', () => {
     expect(idle.nodes.find((n) => n.modelId === 'narr')).toMatchObject({
       settings: [],
       hiddenSettings: 1,
+      hiddenSettingLabels: ['lexicon uri'],
     });
     const picking = buildRunMapView({
       graph: saved(),
