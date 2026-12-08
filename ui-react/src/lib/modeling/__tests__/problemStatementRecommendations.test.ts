@@ -41,4 +41,25 @@ describe('recommendProblemStatement', () => {
 
     await expect(recommendProblemStatement({ title: 'water' })).rejects.toThrow('invalid response');
   });
+
+  it('drops the excluded configuration ids and keeps the rest in order', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        status: 'ok',
+        results: {
+          svo: [{ id: 'sv-water' }],
+          model_configuration: [{ id: 'a' }, { id: 'retired' }, { id: 'b' }],
+        },
+      }),
+    } as Response);
+
+    const result = await recommendProblemStatement(
+      { title: 'water' },
+      { excludeConfigurationIds: new Set(['retired']) },
+    );
+
+    expect(result.results.model_configuration.map((item) => item.id)).toEqual(['a', 'b']);
+    expect(result.results.svo.map((item) => item.id)).toEqual(['sv-water']);
+  });
 });

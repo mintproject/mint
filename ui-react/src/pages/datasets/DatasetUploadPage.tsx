@@ -14,6 +14,8 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { useGetModelTreeWithRegionsQuery } from '@/graphql/generated/modeling';
+import { useRetiredConfigurationIds } from '@/hooks/useRetiredConfigurationIds';
+import { withoutRetired } from '@/lib/retired-configurations';
 import { withoutDatasetAreaCategory } from '@/graphql/queries/regions';
 import {
   useListRegionCategoriesQuery,
@@ -161,9 +163,15 @@ export function DatasetUploadPage() {
   // The model tree ranks the suggestions as well as listing who can use the
   // chosen variable, so it loads as soon as either is needed.
   const familyQuery = useMemo(() => fileFamilyQuery(files), [files]);
-  const { data: tree, loading: treeLoading } = useGetModelTreeWithRegionsQuery({
+  const { data: allModels, loading: treeLoading } = useGetModelTreeWithRegionsQuery({
     skip: !variable && !wantsSuggestions && !familyQuery,
   });
+  // A retired model or flow is not offered as a consumer of this data.
+  const { retiredIds } = useRetiredConfigurationIds();
+  const tree = useMemo(
+    () => (allModels ? withoutRetired(allModels, retiredIds) : allModels),
+    [allModels, retiredIds],
+  );
 
   const formats = useMemo(
     () => [...new Set(files.map((f) => formatFromName(f.name) || 'no extension'))],
