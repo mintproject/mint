@@ -209,7 +209,12 @@ vi.mock('@/graphql/generated/modeling', async (importOriginal) => ({
 vi.mock('@/graphql/generated/graphql', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/graphql/generated/graphql')>()),
   useListRegionCategoriesQuery: () => ({
-    data: { region_category: [{ id: 'c1', name: 'Counties' }] },
+    data: {
+      region_category: [
+        { id: 'c1', name: 'Counties' },
+        { id: 'dataset_area', name: 'Dataset area' },
+      ],
+    },
   }),
   useListRegionsByCategoryQuery: () => ({
     data: {
@@ -614,6 +619,14 @@ describe('DatasetUploadPage', () => {
     });
     fireEvent.change(screen.getByLabelText('East'), { target: { value: '-96' } });
     expect(JSON.parse(screen.getByTestId('map-value').textContent!).xmax).toBe(-96);
+  });
+
+  it('does not offer the dataset-area category', async () => {
+    renderPage();
+    await userEvent.selectOptions(screen.getByLabelText('Spatial coverage'), 'region');
+    const picker = screen.getByLabelText('Region category');
+    expect(within(picker).getByRole('option', { name: 'Counties' })).toBeInTheDocument();
+    expect(within(picker).queryByRole('option', { name: 'Dataset area' })).not.toBeInTheDocument();
   });
 
   it('outlines a chosen region on the map', async () => {

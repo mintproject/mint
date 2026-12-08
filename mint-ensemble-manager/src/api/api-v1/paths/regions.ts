@@ -13,6 +13,15 @@ import { RegionsService } from "@/api/api-v1/services/regionsService";
  *       counter-clockwise, holes clockwise, rings starting at their smallest
  *       vertex, MultiPolygon parts sorted), so the same shape always returns the
  *       same `region_id` and `created` is false on a repeat.
+ *
+ *       With `kind: "dataset_area"` the body is `{ kind, dataset_id }` instead. The
+ *       server reads the CKAN dataset with the caller's own bearer token (never the
+ *       service key), takes its spatial extent, rounds the bounding box outward to
+ *       0.01 degrees, and stores it as a region in category `dataset_area` (no size
+ *       cap). The id is derived from the dataset's UUID and the box, so the same
+ *       dataset and extent give the same `region_id`. Any `name`, `geojson`,
+ *       `category_id` or `parent_region_id` in the body is ignored. Any other
+ *       `kind` is rejected.
  *     operationId: createRegion
  *     security:
  *       - BearerAuth: []
@@ -25,6 +34,14 @@ import { RegionsService } from "@/api/api-v1/services/regionsService";
  *             type: object
  *             additionalProperties: true
  *             properties:
+ *               kind:
+ *                 type: string
+ *                 enum: [dataset_area]
+ *                 description: Omit for a user-drawn area. `dataset_area` uses `dataset_id`.
+ *               dataset_id:
+ *                 type: string
+ *                 maxLength: 200
+ *                 description: A CKAN dataset id or name the caller can see (kind dataset_area only).
  *               name:
  *                 type: string
  *               geojson:
@@ -55,8 +72,24 @@ import { RegionsService } from "@/api/api-v1/services/regionsService";
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/UnifiedExecutionError'
+ *       404:
+ *         description: >
+ *           dataset_area only: the dataset does not exist or is not visible to the
+ *           caller ("dataset not found or not visible to you").
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/UnifiedExecutionError'
+ *       409:
+ *         description: dataset_area only: the derived region id belongs to another category ("region id conflict").
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/UnifiedExecutionError'
  *       422:
- *         description: The geometry or request was rejected (code REGION_INVALID).
+ *         description: >
+ *           The geometry or request was rejected (code REGION_INVALID), including an
+ *           unknown `kind`, a bad `dataset_id`, or a dataset with no spatial coverage.
  *         content:
  *           application/json:
  *             schema:

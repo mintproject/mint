@@ -76,7 +76,7 @@ class SemanticSearchContractTests(unittest.TestCase):
 
     def test_region_filter_accepts_legacy_and_catalog_identifiers(self):
         connection = FakeConnection(
-            [("south_sudan", "https://w3id.org/okn/i/mint/South_Sudan")]
+            [("south_sudan", "https://w3id.org/okn/i/mint/South_Sudan", None)]
         )
 
         resolved = main.resolve_region_ids(connection, ["south_sudan"])
@@ -85,6 +85,53 @@ class SemanticSearchContractTests(unittest.TestCase):
             resolved,
             ["https://w3id.org/okn/i/mint/South_Sudan", "south_sudan"],
         )
+
+    def test_region_filter_drops_a_dataset_area(self):
+        connection = FakeConnection([("dataset-area-0123456789abcdef", None, "dataset_area")])
+
+        resolved = main.resolve_region_ids(connection, ["dataset-area-0123456789abcdef"])
+
+        self.assertEqual(resolved, [])
+
+    def _recommend(self, request, region_rows):
+        """Run recommendation_response, capturing the query text and filters it searched with."""
+        calls = []
+
+        def fake_search(conn, target, query, limit, filters):
+            calls.append((query, filters))
+            return []
+
+        with patch.object(main, "search_target", side_effect=fake_search):
+            main.recommendation_response(FakeConnection(region_rows), request)
+        return calls
+
+    def test_a_dataset_area_neither_filters_models_nor_names_the_query(self):
+        request = main.ProblemStatementRequest(
+            title="Wildfire narratives",
+            region_id="dataset-area-0123456789abcdef",
+            region_name="Dataset area (W −73.31, S −31.59, E −29.75, N 0.77)",
+        )
+
+        calls = self._recommend(
+            request, [("dataset-area-0123456789abcdef", None, "dataset_area")]
+        )
+
+        self.assertEqual(len(calls), 2)
+        for query, filters in calls:
+            self.assertEqual(filters.region_ids, [])
+            self.assertNotIn("Dataset area", query)
+            self.assertIn("Wildfire narratives", query)
+
+    def test_a_listed_region_still_filters_and_names_the_query(self):
+        request = main.ProblemStatementRequest(
+            title="Groundwater availability", region_id="texas", region_name="Texas"
+        )
+
+        calls = self._recommend(request, [("texas", None, None)])
+
+        for query, filters in calls:
+            self.assertEqual(filters.region_ids, ["texas"])
+            self.assertIn("Texas", query)
 
     def test_default_svo_search_keeps_unlinked_embedded_rows(self):
         connection = FakeConnection(

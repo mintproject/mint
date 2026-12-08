@@ -4,14 +4,20 @@ import jwt from "jsonwebtoken";
 import regionsRouter from "@/api/api-v1/paths/regions";
 import regionsService, { canonicalizeGeometry } from "./regionsService";
 import { insertRegionIfAbsent } from "@/classes/graphql/graphql_functions";
+import { getRegionCategoryId } from "@/classes/graphql/graphql_functions_v2";
 
 jest.mock("@/classes/mint/mint-functions", () => ({
     getConfiguration: jest.fn().mockReturnValue({
-        auth: { public_key: "test-key", algorithms: ["HS256"] }
+        auth: { public_key: "test-key", algorithms: ["HS256"] },
+        data_catalog_api: "https://ckan.test/",
+        data_catalog_key: "SERVICE-KEY"
     })
 }));
 jest.mock("@/classes/graphql/graphql_functions", () => ({ insertRegionIfAbsent: jest.fn() }));
-jest.mock("@/classes/graphql/graphql_functions_v2", () => ({ checkRegionExistsById: jest.fn() }));
+jest.mock("@/classes/graphql/graphql_functions_v2", () => ({
+    checkRegionExistsById: jest.fn(),
+    getRegionCategoryId: jest.fn()
+}));
 
 const bearer = `Bearer ${jwt.sign({ "tapis/username": "alice" }, "test-key", { algorithm: "HS256" })}`;
 
@@ -366,5 +372,294 @@ describe("regionsService.createRegion and POST /regions", () => {
         expect(none.status).toBe(401);
         expect(forged.status).toBe(401);
         expect(insert).not.toHaveBeenCalled();
+    });
+});
+
+describe("POST /regions with kind dataset_area", () => {
+    const insert = insertRegionIfAbsent as jest.Mock;
+    const categoryOf = getRegionCategoryId as jest.Mock;
+    const app = express().use(express.json()).use("/regions", regionsRouter(regionsService));
+    const fetchMock = jest.fn();
+    const UUID = "11111111-2222-3333-4444-555555555555";
+
+    const box = (xmin: number, ymin: number, xmax: number, ymax: number) => ({
+        type: "Polygon",
+        coordinates: [
+            [
+                [xmin, ymin],
+                [xmax, ymin],
+                [xmax, ymax],
+                [xmin, ymax],
+                [xmin, ymin]
+            ]
+        ]
+    });
+    const ckanOk = (result: Record<string, unknown>) =>
+        fetchMock.mockResolvedValue({
+            ok: true,
+            status: 200,
+            json: async () => ({ success: true, result })
+        });
+    const brazil = box(-73.31, -31.59, -29.75, 0.77);
+    const post = (body: unknown, auth: string | null = bearer) => {
+        const req = request(app).post("/regions");
+        return (auth ? req.set("Authorization", auth) : req).send(body as object);
+    };
+    const bodyOf = () => insert.mock.calls[0][0];
+
+    beforeEach(() => {
+        insert.mockReset().mockResolvedValue(true);
+        categoryOf.mockReset().mockResolvedValue("dataset_area");
+        fetchMock.mockReset();
+        (global as unknown as { fetch: unknown }).fetch = fetchMock;
+    });
+
+    it("reads the dataset as the caller, never with the service key", async () => {
+        ckanOk({ id: UUID, spatial: JSON.stringify(brazil) });
+        const response = await post({ kind: "dataset_area", dataset_id: "my data/set" });
+        expect(response.status).toBe(200);
+        const [url, init] = fetchMock.mock.calls[0];
+        expect(url).toBe("https://ckan.test/api/3/action/package_show?id=my+data%2Fset");
+        expect(init.headers.Authorization).toBe(bearer);
+        expect(init.signal).toBeDefined();
+        expect(JSON.stringify(fetchMock.mock.calls)).not.toContain("SERVICE-KEY");
+    });
+
+    it("does not call CKAN for a missing or forged token", async () => {
+        const forged = `Bearer ${jwt.sign({ "tapis/username": "alice" }, "wrong-key", { algorithm: "HS256" })}`;
+        expect((await post({ kind: "dataset_area", dataset_id: "d" }, null)).status).toBe(401);
+        expect((await post({ kind: "dataset_area", dataset_id: "d" }, forged)).status).toBe(401);
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(insert).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["missing", undefined],
+        ["empty", ""],
+        ["not a string", 5],
+        ["too long", "x".repeat(201)]
+    ])("rejects a dataset_id that is %s", async (_label, dataset_id) => {
+        const response = await post({ kind: "dataset_area", dataset_id });
+        expect(response.status).toBe(422);
+        expect(response.body.code).toBe("REGION_INVALID");
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("rejects an unknown kind", async () => {
+        const response = await post({ kind: "other", dataset_id: "d" });
+        expect(response.status).toBe(422);
+        expect(response.body.code).toBe("REGION_INVALID");
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it.each([403, 404])("answers 404 when CKAN says %s and writes nothing", async (status) => {
+        fetchMock.mockResolvedValue({ ok: false, status, json: async () => ({}) });
+        const response = await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(response.status).toBe(404);
+        expect(response.body.message).toBe("dataset not found or not visible to you");
+        expect(insert).not.toHaveBeenCalled();
+    });
+
+    it("answers 401 when CKAN does not accept the caller's sign-in, and writes nothing", async () => {
+        fetchMock.mockResolvedValue({ ok: false, status: 401, json: async () => ({}) });
+        const response = await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(response.status).toBe(401);
+        expect(response.body.message).toBe("The data catalog did not accept your sign-in");
+        expect(insert).not.toHaveBeenCalled();
+    });
+
+    it("answers 404 when CKAN reports success false", async () => {
+        fetchMock.mockResolvedValue({
+            ok: true,
+            status: 200,
+            json: async () => ({ success: false, error: { message: "Not found" } })
+        });
+        const response = await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(response.status).toBe(404);
+        expect(insert).not.toHaveBeenCalled();
+    });
+
+    it("answers a generic 500 for a CKAN 5xx or a network error", async () => {
+        fetchMock.mockResolvedValue({ ok: false, status: 502, json: async () => ({}) });
+        expect((await post({ kind: "dataset_area", dataset_id: "d" })).status).toBe(500);
+        fetchMock.mockRejectedValue(new Error("connect ECONNREFUSED"));
+        const response = await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(response.status).toBe(500);
+        expect(response.body.code).toBe("REGION_WRITE_FAILED");
+        expect(insert).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["missing", {}],
+        ["unparseable", { spatial: "{not json" }],
+        [
+            "without positions",
+            { spatial: JSON.stringify({ type: "GeometryCollection", geometries: [] }) }
+        ],
+        ["out of range", { spatial: JSON.stringify(box(-200, 0, 10, 10)) }],
+        ["latitude out of range", { spatial: JSON.stringify(box(0, 0, 10, 95)) }]
+    ])("answers 422 when the spatial extent is %s", async (_label, fields) => {
+        ckanOk({ id: UUID, ...fields });
+        const response = await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(response.status).toBe(422);
+        expect(response.body.message).toBe("dataset has no spatial coverage");
+        expect(insert).not.toHaveBeenCalled();
+    });
+
+    it("reads the extent from the spatial field as an object or string", async () => {
+        ckanOk({ id: UUID, spatial: brazil });
+        await post({ kind: "dataset_area", dataset_id: "d" });
+        ckanOk({ id: UUID, spatial: JSON.stringify(brazil) });
+        await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(insert.mock.calls[0][0].id).toBe(insert.mock.calls[1][0].id);
+    });
+
+    it("falls back to the spatial extra", async () => {
+        ckanOk({
+            id: UUID,
+            extras: [
+                { key: "other", value: "x" },
+                { key: "spatial", value: JSON.stringify(brazil) }
+            ]
+        });
+        const response = await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(response.status).toBe(200);
+        expect(bodyOf().name).toBe(
+            "Dataset area (W \u221273.31, S \u221231.59, E \u221229.75, N 0.77)"
+        );
+    });
+
+    it("takes the box over every position of nested geometries", async () => {
+        ckanOk({
+            id: UUID,
+            spatial: {
+                type: "FeatureCollection",
+                features: [
+                    { type: "Feature", geometry: { type: "Point", coordinates: [10, 20] } },
+                    {
+                        type: "Feature",
+                        geometry: {
+                            type: "GeometryCollection",
+                            geometries: [
+                                {
+                                    type: "MultiPoint",
+                                    coordinates: [
+                                        [12, 25],
+                                        [8, 21]
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        });
+        await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(bodyOf().name).toBe("Dataset area (W 8.00, S 20.00, E 12.00, N 25.00)");
+    });
+
+    it("rounds outward to 0.01 without float error", async () => {
+        ckanOk({ id: UUID, spatial: box(-73.311, -31.589, -29.751, 0.769) });
+        await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(bodyOf().name).toBe(
+            "Dataset area (W \u221273.32, S \u221231.59, E \u221229.75, N 0.77)"
+        );
+        const stored = JSON.parse(bodyOf().geometries.data[0].geometry);
+        const xs = stored.coordinates[0].map(([x]: number[]) => x);
+        expect(Math.min(...xs)).toBe(-73.32);
+    });
+
+    it("keeps values already on the 0.01 grid", async () => {
+        ckanOk({ id: UUID, spatial: brazil });
+        await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(bodyOf().name).toBe(
+            "Dataset area (W \u221273.31, S \u221231.59, E \u221229.75, N 0.77)"
+        );
+    });
+
+    it("widens a point to 0.01 degrees and clamps at the edge of the world", async () => {
+        ckanOk({ id: UUID, spatial: { type: "Point", coordinates: [10, 20] } });
+        await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(bodyOf().name).toBe("Dataset area (W 10.00, S 20.00, E 10.01, N 20.01)");
+        insert.mockClear();
+        ckanOk({ id: UUID, spatial: { type: "Point", coordinates: [180, 90] } });
+        await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(bodyOf().name).toBe("Dataset area (W 179.99, S 89.99, E 180.00, N 90.00)");
+    });
+
+    it("accepts a 43 degree wide extent while a 43 degree AOI is still refused", async () => {
+        ckanOk({ id: UUID, spatial: brazil });
+        const area = await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(area.status).toBe(200);
+        insert.mockClear();
+        const aoi = await post({ name: "Brazil", geojson: brazil });
+        expect(aoi.status).toBe(422);
+        expect(aoi.body.message).toMatch(/too large/);
+        expect(insert).not.toHaveBeenCalled();
+    });
+
+    it("gives a name and its UUID the same id, and an edited extent a new one", async () => {
+        ckanOk({ id: UUID, spatial: brazil });
+        const byName = await post({ kind: "dataset_area", dataset_id: "brazil-data" });
+        const byUuid = await post({ kind: "dataset_area", dataset_id: UUID });
+        expect(byName.body.region_id).toMatch(/^dataset-area-[0-9a-f]{16}$/);
+        expect(byUuid.body.region_id).toBe(byName.body.region_id);
+        ckanOk({ id: UUID, spatial: box(-73.31, -31.59, -29.75, 1.5) });
+        const edited = await post({ kind: "dataset_area", dataset_id: UUID });
+        expect(edited.body.region_id).not.toBe(byName.body.region_id);
+    });
+
+    it("sets category, parent and source on the server whatever the body sends", async () => {
+        ckanOk({ id: UUID, title: "Secret title", spatial: brazil });
+        const response = await post({
+            kind: "dataset_area",
+            dataset_id: "d",
+            name: "Mine",
+            geojson: box(0, 0, 1, 1),
+            category_id: "curated_reference",
+            parent_region_id: "texas"
+        });
+        expect(response.body).toEqual({ region_id: bodyOf().id, created: true });
+        expect(bodyOf()).toMatchObject({
+            category_id: "dataset_area",
+            parent_region_id: null,
+            source_dataset_id: UUID
+        });
+        expect(bodyOf().name).not.toContain("Secret");
+        expect(bodyOf().name).not.toContain("Mine");
+        const stored = JSON.parse(bodyOf().geometries.data[0].geometry);
+        expect(stored.type).toBe("Polygon");
+        expect(stored.coordinates[0]).toHaveLength(5);
+        expect(JSON.stringify(stored)).toContain("-73.31");
+    });
+
+    it("reports created false for an existing area of the right category", async () => {
+        ckanOk({ id: UUID, spatial: brazil });
+        insert.mockResolvedValue(false);
+        const response = await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(response.body.created).toBe(false);
+    });
+
+    it("answers a generic 409 when the id exists in another category", async () => {
+        ckanOk({ id: UUID, spatial: brazil });
+        insert.mockResolvedValue(false);
+        categoryOf.mockResolvedValue("subsidence_aoi");
+        const response = await post({ kind: "dataset_area", dataset_id: "d" });
+        expect(response.status).toBe(409);
+        expect(response.body.message).toBe("region id conflict");
+        expect(JSON.stringify(response.body)).not.toContain("subsidence_aoi");
+    });
+
+    it("leaves the AOI path without kind unchanged and without source_dataset_id", async () => {
+        const response = await post({
+            name: "Waco",
+            geojson: { type: "Polygon", coordinates: [square] }
+        });
+        expect(response.status).toBe(200);
+        expect(response.body.region_id).toMatch(/^aoi-[0-9a-f]{16}$/);
+        expect(bodyOf().category_id).toBe("subsidence_aoi");
+        expect(bodyOf()).not.toHaveProperty("source_dataset_id");
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(categoryOf).not.toHaveBeenCalled();
     });
 });

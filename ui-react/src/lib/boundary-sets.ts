@@ -7,6 +7,7 @@
  * fetches shapes only for the set the user picks.
  */
 import { gql, type DocumentNode } from '@apollo/client';
+import { SHARED_REGION_WHERE, SHARED_REGION_WHERE_INPUT } from '@/graphql/queries/regions';
 
 /** One row of the distinct (parent, category) query. */
 export interface BoundarySetRow {
@@ -89,14 +90,20 @@ export function parseRegionUri(uri: string | null | undefined): ParsedRegionUri 
 export function regionWhere(parsed: ParsedRegionUri): RegionWhere {
   if (parsed.kind === 'category') {
     // As before: the category and its child categories, under any parent.
+    // The shared exclusion has its own `_or`, so both go under `_and`.
     return {
       parent_region_id: { _is_null: false },
-      _or: [
-        { category_id: { _eq: parsed.categoryId } },
+      _and: [
+        SHARED_REGION_WHERE_INPUT,
         {
-          region_category: {
-            category_trees: { region_category_parent_id: { _eq: parsed.categoryId } },
-          },
+          _or: [
+            { category_id: { _eq: parsed.categoryId } },
+            {
+              region_category: {
+                category_trees: { region_category_parent_id: { _eq: parsed.categoryId } },
+              },
+            },
+          ],
         },
       ],
     };
@@ -104,6 +111,7 @@ export function regionWhere(parsed: ParsedRegionUri): RegionWhere {
   return {
     parent_region_id: parsed.parentId ? { _eq: parsed.parentId } : { _is_null: true },
     category_id: parsed.categoryId ? { _eq: parsed.categoryId } : { _is_null: true },
+    ...SHARED_REGION_WHERE_INPUT,
   };
 }
 
@@ -111,6 +119,7 @@ export function regionWhere(parsed: ParsedRegionUri): RegionWhere {
 export const LIST_BOUNDARY_SETS = gql`
   query ListBoundarySets {
     region(
+      where: { ${SHARED_REGION_WHERE} }
       distinct_on: [parent_region_id, category_id]
       order_by: [{ parent_region_id: asc }, { category_id: asc }]
     ) {

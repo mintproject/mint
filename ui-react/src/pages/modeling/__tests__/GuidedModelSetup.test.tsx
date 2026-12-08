@@ -6,13 +6,25 @@ import { LIST_TOP_REGIONS } from '@/graphql/queries/regions';
 import { renderWithProviders } from '@/test/utils/render';
 import { GuidedModelSetup } from '../GuidedModelSetup';
 
-const { recommendProblemStatement, findDatasetsByVariables, fetchDatasetDetail } = vi.hoisted(
-  () => ({
-    recommendProblemStatement: vi.fn(),
-    findDatasetsByVariables: vi.fn(),
-    fetchDatasetDetail: vi.fn(),
-  }),
-);
+const {
+  recommendProblemStatement,
+  findDatasetsByVariables,
+  fetchDatasetDetail,
+  ensureDatasetAreaRegion,
+  insertProblemStatement,
+  updateThread,
+  provisionTask,
+} = vi.hoisted(() => ({
+  recommendProblemStatement: vi.fn(),
+  findDatasetsByVariables: vi.fn(),
+  fetchDatasetDetail: vi.fn(),
+  ensureDatasetAreaRegion: vi.fn(),
+  insertProblemStatement: vi.fn(),
+  updateThread: vi.fn(),
+  provisionTask: vi.fn(),
+}));
+
+vi.mock('@/lib/ensemble-manager', () => ({ ensureDatasetAreaRegion }));
 
 vi.mock('@/lib/modeling/problemStatementRecommendations', () => ({
   recommendProblemStatement,
@@ -25,7 +37,7 @@ vi.mock('@/lib/datasets/data-catalog-api', () => ({
 }));
 vi.mock('@/graphql/generated/modeling', () => ({
   generateModelingId: vi.fn(() => 'ps-1'),
-  useInsertProblemStatementMutation: vi.fn(() => [vi.fn()]),
+  useInsertProblemStatementMutation: vi.fn(() => [insertProblemStatement]),
   useInsertProblemStatementProvenanceMutation: vi.fn(() => [vi.fn()]),
   useInsertTaskMutation: vi.fn(() => [vi.fn()]),
   useInsertTaskProvenanceMutation: vi.fn(() => [vi.fn()]),
@@ -33,14 +45,17 @@ vi.mock('@/graphql/generated/modeling', () => ({
   useInsertThreadProvenanceMutation: vi.fn(() => [vi.fn()]),
   useListProblemStatementsQuery: vi.fn(() => ({ data: { problem_statement: [] }, loading: false })),
   useSetThreadModelsMutation: vi.fn(() => [vi.fn()]),
-  useUpdateThreadMutation: vi.fn(() => [vi.fn()]),
+  useUpdateThreadMutation: vi.fn(() => [updateThread]),
 }));
 vi.mock('@/lib/modeling/provisionTask', () => ({
-  provisionTask: vi.fn().mockResolvedValue({ taskId: 'task-1', threadId: 'thread-1' }),
+  provisionTask,
 }));
 
 describe('GuidedModelSetup', () => {
   beforeEach(() => {
+    recommendProblemStatement.mockReset();
+    findDatasetsByVariables.mockReset();
+    fetchDatasetDetail.mockReset();
     recommendProblemStatement.mockResolvedValue({
       status: 'ok',
       results: {
@@ -67,6 +82,11 @@ describe('GuidedModelSetup', () => {
     });
     findDatasetsByVariables.mockResolvedValue([]);
     fetchDatasetDetail.mockResolvedValue(null);
+    ensureDatasetAreaRegion.mockReset();
+    insertProblemStatement.mockReset();
+    updateThread.mockReset();
+    provisionTask.mockReset();
+    provisionTask.mockResolvedValue({ taskId: 'task-1', threadId: 'thread-1' });
   });
 
   it('asks framing questions before requesting recommendations', async () => {
@@ -179,7 +199,272 @@ describe('GuidedModelSetup', () => {
       expect(screen.getByLabelText('End date *')).toHaveValue('2020-12-31');
       expect(screen.getByRole('combobox', { name: 'Region' })).toHaveTextContent('Texas');
     });
-    expect(screen.getByText(/prefilled from the selected dataset metadata/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/region and dates were prefilled from the selected dataset/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/no listed region overlaps/i)).not.toBeInTheDocument();
+  });
+
+  const texasRegionsMock = {
+    request: { query: LIST_TOP_REGIONS },
+    result: {
+      data: {
+        region: [
+          {
+            id: 'texas',
+            name: 'Texas',
+            model_catalog_uri: null,
+            geometries: [
+              {
+                geometry: {
+                  type: 'Polygon',
+                  coordinates: [
+                    [
+                      [-106, 25],
+                      [-93, 25],
+                      [-93, 37],
+                      [-106, 37],
+                      [-106, 25],
+                    ],
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+
+  function datasetDetail(overrides: Record<string, unknown>) {
+    return {
+      id: 'dataset-1',
+      name: 'Corpus',
+      region: '',
+      variables: [],
+      datatype: 'CSV',
+      time_period: {
+        start_date: new Date('2012-01-01T00:00:00Z'),
+        end_date: new Date('2020-12-31T00:00:00Z'),
+      },
+      description: '',
+      version: '',
+      limitations: '',
+      source: { name: '', url: '', type: '' },
+      resources: [],
+      ...overrides,
+    };
+  }
+
+  const BRAZIL = { xmin: -73.31, xmax: -29.75, ymin: -31.59, ymax: 0.77 };
+  const BRAZIL_LABEL = 'W −73.31, S −31.59, E −29.75, N 0.77';
+  const goalText = 'Understand groundwater';
+  const startUrl = (query: string) => `/modeling/problem-statements/start?${query}`;
+
+  it('selects the dataset own area when no listed region overlaps it', async () => {
+    // Brazil, from the 2026-12-07 walkthrough (#523).
+    fetchDatasetDetail.mockResolvedValue(
+      datasetDetail({
+        name: 'Brazil wells',
+        spatial_coverage: { type: 'BoundingBox', value: BRAZIL },
+      }),
+    );
+
+    renderWithProviders(<GuidedModelSetup initialDatasetId="dataset-1" />, {
+      initialEntries: [startUrl('datasetId=dataset-1')],
+      apolloMocks: [texasRegionsMock],
+    });
+
+    expect(
+      await screen.findByText(
+        'No listed region overlaps the area of Brazil wells, so its own area was selected.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Region' })).toHaveTextContent(
+      `Area of Brazil wells (${BRAZIL_LABEL})`,
+    );
+    expect(
+      screen.getByText(/^dates were prefilled from the selected dataset/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/region and dates were prefilled/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByText("The area's coordinates are visible to other signed-in users."),
+    ).toBeInTheDocument();
+  });
+
+  it('lists the dataset area first, then the listed regions', async () => {
+    const user = userEvent.setup();
+    fetchDatasetDetail.mockResolvedValue(
+      datasetDetail({
+        name: 'Brazil wells',
+        spatial_coverage: { type: 'BoundingBox', value: BRAZIL },
+      }),
+    );
+    renderWithProviders(<GuidedModelSetup initialDatasetId="dataset-1" />, {
+      initialEntries: [startUrl('datasetId=dataset-1')],
+      apolloMocks: [texasRegionsMock],
+    });
+    await screen.findByText(/its own area was selected/i);
+    await user.click(screen.getByRole('combobox', { name: 'Region' }));
+    const options = screen.getAllByRole('option').map((option) => option.textContent);
+    expect(options).toEqual([`Area of Brazil wells (${BRAZIL_LABEL})`, 'Texas']);
+  });
+
+  it('keeps a listed region that overlaps as the default and offers the area as an alternative', async () => {
+    const user = userEvent.setup();
+    fetchDatasetDetail.mockResolvedValue(
+      datasetDetail({
+        name: 'Texas wells',
+        spatial_coverage: {
+          type: 'BoundingBox',
+          value: { xmin: -100, xmax: -98, ymin: 30, ymax: 31 },
+        },
+      }),
+    );
+    renderWithProviders(<GuidedModelSetup initialDatasetId="dataset-1" />, {
+      initialEntries: [startUrl('datasetId=dataset-1')],
+      apolloMocks: [texasRegionsMock],
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('combobox', { name: 'Region' })).toHaveTextContent('Texas'),
+    );
+    expect(screen.queryByText(/its own area was selected/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/visible to other signed-in users/i)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('combobox', { name: 'Region' }));
+    expect(screen.getByRole('option', { name: /^Area of Texas wells/ })).toBeInTheDocument();
+  });
+
+  it('prefills nothing and asks for a choice when several datasets overlap no region', async () => {
+    fetchDatasetDetail.mockImplementation(async (id: string) =>
+      datasetDetail({
+        id,
+        name: id === 'dataset-1' ? 'Brazil wells' : 'Chile wells',
+        spatial_coverage: {
+          type: 'BoundingBox',
+          value: id === 'dataset-1' ? BRAZIL : { xmin: -75, xmax: -70, ymin: -40, ymax: -30 },
+        },
+      }),
+    );
+    const user = userEvent.setup();
+    renderWithProviders(<GuidedModelSetup />, {
+      initialEntries: [startUrl('datasetIds=dataset-1,dataset-2')],
+      apolloMocks: [texasRegionsMock],
+    });
+
+    expect(
+      await screen.findByText(/Choose one of their areas or a listed region/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Region' })).toHaveTextContent('Choose a region');
+    await user.click(screen.getByRole('combobox', { name: 'Region' }));
+    expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual([
+      `Area of Brazil wells (${BRAZIL_LABEL})`,
+      'Area of Chile wells (W −75.00, S −40.00, E −70.00, N −30.00)',
+      'Texas',
+    ]);
+  });
+
+  async function chooseArea(user: ReturnType<typeof userEvent.setup>) {
+    fetchDatasetDetail.mockResolvedValue(
+      datasetDetail({
+        name: 'Brazil wells',
+        spatial_coverage: { type: 'BoundingBox', value: BRAZIL },
+      }),
+    );
+    renderWithProviders(<GuidedModelSetup />, {
+      initialEntries: [startUrl('datasetIds=dataset-1&modelId=model-1')],
+      apolloMocks: [texasRegionsMock],
+    });
+    await screen.findByText(/its own area was selected/i);
+    await user.type(screen.getByLabelText(/what are you trying/i), goalText);
+  }
+
+  it('asks for recommendations with no region id and the dataset box', async () => {
+    const user = userEvent.setup();
+    findDatasetsByVariables.mockResolvedValue([]);
+    await chooseArea(user);
+    await user.click(screen.getByRole('button', { name: 'Find recommendations' }));
+
+    await waitFor(() => expect(recommendProblemStatement).toHaveBeenCalledTimes(1));
+    const request = recommendProblemStatement.mock.calls[0]?.[0];
+    expect(request.region_id).toBeNull();
+    expect(request.region_name).toBeNull();
+    expect(request.spatial_conditions).toEqual({
+      spatial_scope_type: 'dataset',
+      dataset_id: 'dataset-1',
+      bbox: [BRAZIL.xmin, BRAZIL.ymin, BRAZIL.xmax, BRAZIL.ymax],
+    });
+    await waitFor(() => expect(findDatasetsByVariables).toHaveBeenCalled());
+    expect(findDatasetsByVariables.mock.calls[0]?.[0].regionGeometry).toEqual({
+      type: 'Polygon',
+      coordinates: [
+        [
+          [BRAZIL.xmin, BRAZIL.ymin],
+          [BRAZIL.xmax, BRAZIL.ymin],
+          [BRAZIL.xmax, BRAZIL.ymax],
+          [BRAZIL.xmin, BRAZIL.ymax],
+          [BRAZIL.xmin, BRAZIL.ymin],
+        ],
+      ],
+    });
+  });
+
+  it('makes the area at confirm and writes its id to the statement, task and thread', async () => {
+    const user = userEvent.setup();
+    ensureDatasetAreaRegion.mockResolvedValue({ region_id: 'dataset-area-abc', created: true });
+    await chooseArea(user);
+    await user.click(screen.getByRole('button', { name: 'Find recommendations' }));
+    const confirm = await screen.findByRole('button', { name: /confirm and start setup/i });
+    expect(ensureDatasetAreaRegion).not.toHaveBeenCalled();
+    await user.click(confirm);
+
+    await waitFor(() => expect(provisionTask).toHaveBeenCalled());
+    expect(ensureDatasetAreaRegion).toHaveBeenCalledWith('dataset-1');
+    expect(insertProblemStatement.mock.calls[0]?.[0].variables.regionId).toBe('dataset-area-abc');
+    expect(provisionTask.mock.calls[0]?.[1].regionId).toBe('dataset-area-abc');
+    expect(updateThread.mock.calls[0]?.[0].variables.regionId).toBe('dataset-area-abc');
+  });
+
+  it('shows the error and writes nothing when the area cannot be made', async () => {
+    const user = userEvent.setup();
+    ensureDatasetAreaRegion.mockRejectedValue(new Error('dataset not found or not visible to you'));
+    await chooseArea(user);
+    await user.click(screen.getByRole('button', { name: 'Find recommendations' }));
+    await user.click(await screen.findByRole('button', { name: /confirm and start setup/i }));
+
+    expect(await screen.findByText(/dataset not found or not visible to you/i)).toBeInTheDocument();
+    expect(insertProblemStatement).not.toHaveBeenCalled();
+    expect(provisionTask).not.toHaveBeenCalled();
+    expect(updateThread).not.toHaveBeenCalled();
+  });
+
+  it('does not call the ensemble manager for a listed region', async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<GuidedModelSetup />, {
+      initialEntries: [startUrl('modelId=model-1')],
+      apolloMocks: [texasRegionsMock],
+    });
+    await user.type(screen.getByLabelText(/what are you trying/i), goalText);
+    await user.click(screen.getByRole('combobox', { name: 'Region' }));
+    await user.click(await screen.findByRole('option', { name: 'Texas' }));
+    await user.click(screen.getByRole('button', { name: 'Find recommendations' }));
+    await user.click(await screen.findByRole('button', { name: /confirm and start setup/i }));
+
+    await waitFor(() => expect(provisionTask).toHaveBeenCalled());
+    expect(ensureDatasetAreaRegion).not.toHaveBeenCalled();
+    expect(recommendProblemStatement.mock.calls[0]?.[0].region_id).toBe('texas');
+    expect(provisionTask.mock.calls[0]?.[1].regionId).toBe('texas');
+  });
+
+  it('says the dataset has no spatial coverage instead of claiming a region', async () => {
+    fetchDatasetDetail.mockResolvedValue(datasetDetail({ spatial_coverage: undefined }));
+
+    renderWithProviders(<GuidedModelSetup initialDatasetId="dataset-1" />, {
+      initialEntries: ['/modeling/problem-statements/start?datasetId=dataset-1'],
+      apolloMocks: [texasRegionsMock],
+    });
+
+    expect(await screen.findByText(/has no spatial coverage/i)).toBeInTheDocument();
+    expect(screen.queryByText(/region and dates were prefilled/i)).not.toBeInTheDocument();
   });
 
   describe('opened from an upload', () => {

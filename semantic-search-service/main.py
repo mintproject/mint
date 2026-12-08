@@ -38,6 +38,8 @@ EMBEDDING_REFRESH_SECONDS = max(float(os.getenv("SVO_EMBEDDING_REFRESH_SECONDS",
 MIN_RECOMMENDATION_CONTEXT_LENGTH = max(
     int(os.getenv("SVO_MIN_RECOMMENDATION_CONTEXT_LENGTH", "1")), 1
 )
+# Regions made from a dataset's own extent (#523). They name coordinates, not a place.
+DATASET_AREA_CATEGORY = "dataset_area"
 log = logging.getLogger(__name__)
 refresh_task: asyncio.Task | None = None
 refresh_event: asyncio.Event | None = None
@@ -509,20 +511,27 @@ def configuration_filter_parameters(filters: SearchFilters):
 
 
 def resolve_region_ids(conn, region_ids: list[str]):
-    """Accept either legacy UI region IDs or model-catalog region URIs."""
+    """Accept either legacy UI region IDs or model-catalog region URIs.
+
+    A dataset area (a region made from a dataset's own extent, category `dataset_area`) is
+    dropped: no model is linked to one, so filtering on it would hide every model.
+    docs/design/2026-12-08-guided-setup-dataset-area-region.md, section 6.
+    """
     if not region_ids:
         return []
     rows = conn.execute(
         """
-        SELECT id, model_catalog_uri
+        SELECT id, model_catalog_uri, category_id
         FROM region
         WHERE id = ANY(%s::text[]) OR model_catalog_uri = ANY(%s::text[])
         """,
         (region_ids, region_ids),
     ).fetchall()
     resolved = set(region_ids)
-    for legacy_id, model_catalog_uri in rows:
-        if model_catalog_uri:
+    for legacy_id, model_catalog_uri, category_id in rows:
+        if category_id == DATASET_AREA_CATEGORY:
+            resolved.discard(legacy_id)
+        elif model_catalog_uri:
             resolved.add(model_catalog_uri)
         else:
             resolved.add(legacy_id)
@@ -951,6 +960,11 @@ def fetch_selected_context(conn, request: ProblemStatementRequest):
 
 def recommendation_response(conn, request: ProblemStatementRequest):
     selected_context = fetch_selected_context(conn, request)
+    region_ids = resolve_region_ids(conn, [request.region_id]) if request.region_id else []
+    if request.region_id and not region_ids:
+        # The region is a dataset area: its name is coordinates, which would only add noise
+        # to the embedded text. Covers both the draft and the saved-statement path.
+        request = request.model_copy(update={"region_name": None})
     query, context_pieces = normalize_context(request, selected_context)
     if len(query.strip()) < MIN_RECOMMENDATION_CONTEXT_LENGTH:
         return {
@@ -963,7 +977,7 @@ def recommendation_response(conn, request: ProblemStatementRequest):
         }
 
     filters = SearchFilters(
-        region_ids=resolve_region_ids(conn, [request.region_id]) if request.region_id else [],
+        region_ids=region_ids,
         category_ids=request.category_ids,
         variable_ids=[],
         output_variable_ids=[],

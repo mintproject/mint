@@ -100,6 +100,25 @@ describe('region import validation', () => {
     })).toThrowError(new RegionImportError(409, 'Duplicate region id: colorado'))
   })
 
+  it('refuses the dataset_area category, which only the ensemble manager writes', () => {
+    expect(() => validateRegionImport({
+      category_id: 'dataset_area',
+      regions: [{ id: 'brazil', name: 'Brazil', geometries: [polygon] }],
+    })).toThrowError(new RegionImportError(400, "Category 'dataset_area' is reserved for dataset areas"))
+  })
+
+  it('refuses region ids with the dataset-area prefix, for regions and a new parent', () => {
+    const reserved = new RegionImportError(400, "Region ids starting 'dataset-area-' are reserved for dataset areas")
+    expect(() => validateRegionImport({
+      regions: [{ id: 'dataset-area-0123456789abcdef', name: 'X', geometries: [polygon] }],
+    })).toThrowError(reserved)
+    expect(() => validateRegionImport({
+      new_parent: { id: 'dataset-area-0123456789abcdef', name: 'X', geometries: [polygon] },
+      category_id: 'administrative',
+      regions: [{ id: 'child', name: 'Child', geometries: [polygon] }],
+    })).toThrowError(reserved)
+  })
+
   it('uses the configured request body limit', () => {
     const previous = process.env.REGION_IMPORT_BODY_LIMIT
     process.env.REGION_IMPORT_BODY_LIMIT = '1234'
