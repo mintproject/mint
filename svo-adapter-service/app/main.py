@@ -5141,6 +5141,33 @@ async def _resolve_input_staging(
     return f"{root}/dynamo-runs/{execution_id}/inputs"
 
 
+def _log_run_group(event: str, user: str | None, group: str, reason: str,
+                   status: int = 403, run_id: str | None = None) -> None:
+    """One JSON line when a caller is refused the run group. Never the token, a
+    header or Tapis's own text."""
+    record = {"event": event, "user": user, "group": group, "status": status,
+              "reason": reason, "time": datetime.now(tz=timezone.utc).isoformat()}
+    if run_id is not None:
+        record["run_id"] = run_id
+    log.info("%s %s", event, json.dumps(record, sort_keys=True))
+
+
+def _run_group_refusal(exc: tapis.RunGroupAccessError, user: str | None, run_id: str) -> tuple[str, str, HTTPException]:
+    """The provenance code, the message and the 403 for a run refused the run group."""
+    code = "RUN_GROUP_NOT_MEMBER" if exc.reason == tapis.GROUP_NOT_MEMBER else "RUN_GROUP_NO_ACCESS"
+    _log_run_group("run_group_refused", user, exc.group, exc.reason, exc.status, run_id)
+    return code, str(exc), HTTPException(403, detail={
+        "code": code, "message": str(exc), "group": exc.group,
+        "contact": settings.support_contact, "run_id": run_id})
+
+
+@app.get("/run-group", tags=["Core: Workflows"])
+async def run_group():
+    """The Tapis Workflows group runs are submitted under (``tapis_workflow_group``).
+    Read by the Ensemble Manager, which manages membership of it. Needs no token."""
+    return JSONResponse({"group": settings.tapis_workflow_group}, headers=_NO_STORE)
+
+
 @app.get("/run-prerequisites", tags=["Core: Workflows"])
 async def run_prerequisites(authorization: str | None = Header(None)):
     """What the caller needs before a run can execute on the default execution
@@ -5153,6 +5180,10 @@ async def run_prerequisites(authorization: str | None = Header(None)):
     - ``scratch_folder``: the caller's scratch folder there is known, which a run of
       a flow or a graph stages its files in: ``ok`` or ``missing`` (learned from an
       earlier job on the system), ``not_checked`` when access was rejected.
+    - ``run_group``: the caller is in the Tapis Workflows group runs are submitted
+      under (named by the ``run_group`` field, from settings): ``ok``,
+      ``not_member``, ``no_access`` (an account that cannot use Tapis Workflows),
+      or ``unknown`` when the check could not tell. ``unknown`` is not a refusal.
 
     ``ready`` is true only when every check is ``ok``; it is about the account, not
     one run: a run with no flow does not need the scratch folder. ``allocation`` is
@@ -5176,17 +5207,23 @@ async def run_prerequisites(authorization: str | None = Header(None)):
             "message": "a valid Tapis bearer token is required",
         })
     system = settings.tapis_exec_system
-    access, (root, _reason) = await asyncio.gather(
+    group = settings.tapis_workflow_group
+    access, (root, _reason), group_status = await asyncio.gather(
         run_in_threadpool(tapis.check_system_access, token, system),
-        _scratch_root(token, system, username))
+        _scratch_root(token, system, username),
+        run_in_threadpool(tapis.run_group_membership, token, group))
+    if group_status in (tapis.GROUP_NOT_MEMBER, tapis.GROUP_NO_ACCESS):
+        _log_run_group("run_group_check", username, group, group_status)
     scratch = "not_checked" if access == "rejected" else ("ok" if root else "missing")
     checks = [{"id": "system_access", "status": access},
-              {"id": "scratch_folder", "status": scratch}]
+              {"id": "scratch_folder", "status": scratch},
+              {"id": "run_group", "status": group_status}]
     return JSONResponse({
         "system": system,
         "system_label": tapis.system_label(system),
         "allocation": settings.tapis_allocation,
         "contact": settings.support_contact,
+        "run_group": group,
         "ready": all(check["status"] == "ok" for check in checks),
         "checks": checks,
         "scratch_setup": "available" if settings.scratch_setup_enabled else "off",
@@ -6592,7 +6629,12 @@ async def submit_workflow(
             recreate=body.recreate or bool(bound_plan_id) or body.model_task is not None,
         )
     except Exception as exc:  # surface the Tapis error, mark the run failed
-        error_message = safe_error_message(f"{type(exc).__name__}: {exc}")
+        refused = None
+        if isinstance(exc, tapis.RunGroupAccessError):
+            code, error_message, refused = _run_group_refusal(exc, submitted_by, run["id"])
+        else:
+            code = "TAPIS_WORKFLOW_SUBMISSION_FAILED"
+            error_message = safe_error_message(f"{type(exc).__name__}: {exc}")
         # The keeper stored the run token before dispatch; a run that never
         # dispatched must not leave a live token behind.
         from . import poller  # noqa: PLC0415 — deferred, as in lifespan
@@ -6605,10 +6647,12 @@ async def submit_workflow(
             "workflow_run_id": run["id"],
             "event_type": "workflow_submit_failed",
             "payload_json": {
-                "code": "TAPIS_WORKFLOW_SUBMISSION_FAILED",
+                "code": code,
                 "error_message": error_message,
             },
         }})
+        if refused is not None:
+            raise refused
         raise HTTPException(502, detail={
             "code": "TAPIS_WORKFLOW_SUBMISSION_FAILED",
             "message": "Tapis Workflows submission failed",
@@ -7979,11 +8023,18 @@ async def _start_second_segment(
         result = await run_in_threadpool(
             tapis.submit_tapis_workflow, pipeline, args, token=token, run_name=None, recreate=True)
     except Exception as exc:  # noqa: BLE001
-        error_message = safe_error_message(f"{type(exc).__name__}: {exc}")
+        refused = None
+        if isinstance(exc, tapis.RunGroupAccessError):
+            code, error_message, refused = _run_group_refusal(exc, username, child["id"])
+        else:
+            code = "TAPIS_WORKFLOW_SUBMISSION_FAILED"
+            error_message = safe_error_message(f"{type(exc).__name__}: {exc}")
         await h.execute(UPDATE_RUN, {"id": child["id"], "set": {"status": "failed", "error_message": error_message}})
         await h.execute(INSERT_PROVENANCE, {"obj": {
             "workflow_run_id": child["id"], "event_type": "workflow_submit_failed",
-            "payload_json": {"code": "TAPIS_WORKFLOW_SUBMISSION_FAILED", "error_message": error_message}}})
+            "payload_json": {"code": code, "error_message": error_message}}})
+        if refused is not None:
+            raise refused
         raise HTTPException(502, detail={
             "code": "TAPIS_WORKFLOW_SUBMISSION_FAILED", "message": "Tapis Workflows submission failed",
             "error_message": error_message, "run_id": child["id"]})
