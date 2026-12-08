@@ -2,7 +2,7 @@
 
 ## Status
 
-Approved (2026-12-08). The user took the recommended answer to every open question (§Decisions). Nothing is built. Branch `docs/owner-credentials-for-pieces` off `origin/develop`.
+Implemented in this repository (2026-12-08, branch `feat/piece-owner-credentials`): D1-D8 and D10, the API and schema changes, the Ensemble Manager and UI parts. Not built here: D9 (the library loader, a separate repository). Not yet reviewed by security, not applied to any database, nothing deployed. Deviations from the approved design are listed under "Implementation decisions and deviations" in §Decisions. Approved 2026-12-08 (the user took the recommended answer to every open question, §Decisions).
 
 Code references are to this worktree (`develop` as checked on 2026-12-08), except the library, which is the sibling worktree `Semantic-Sensemaking.worktrees/draft-reads-corpus` (not `develop` of the library; its `PINS` may differ from what is deployed). Items marked **UNVERIFIED** were not confirmed in code, docs or live, or could not be checked in this session (no shell was available, so no Python was run). Each inference is marked `**[ASSUMPTION — confirm]:**`.
 
@@ -292,6 +292,23 @@ Answers to the open questions (2026-12-08, the user took every recommendation):
 - **Q12 Approval:** the same admin approval as other pieces.
 - **Q13 Forks:** owner-credentialed revisions cannot use a fork pin.
 - **Q14 Expiry warning:** 14 days ahead and on the day, shown in DYNAMO only.
+
+### Implementation decisions and deviations (2026-12-08)
+
+Decisions the implementation had to make, and where it departs from the text above.
+
+- **Deviation: the credential is keyed by repository, not by spec id (Q1, D2).** A registered revision gets a new process id every time (`new_process_id`), so a credential keyed by one spec id would not be usable by the next revision, and D10's "stored before registration" cannot hold for a piece whose spec does not exist yet. The row's `configuration_id` and `repository` are the lower-case `owner/name`; the identity key is `(owner, name, repository)`. The binding rules are unchanged: the row's owner must equal the piece's owner, the repository must equal the one repository the piece's stored source names, and the approval hash binds the revision. Routes are `/piece-secrets/{github_owner}/{repo}/{name}` and `/piece-secrets`. To confirm with the user, because Q1 said "keyed by the stable spec id".
+- **Repository of a piece.** Derived by the adapter from the piece's stored source: the one repository named by a GitHub API, archive, raw or github.com address. A source naming none or several gets no credential (`PIECE_OWNER_REPOSITORY_MISMATCH`). The library's template must therefore carry the repository as a literal address.
+- **Q3 retention shape:** a new table `adapter.secret_version (secret_id, version, ciphertext, fields, superseded_at)`, not a column, because the live row's unique indexes are per identity. On replace the previous version is copied there first. A version is purged when no active run is bound to it (`bound_secrets` contains its id and version); the purge runs after each replace and in the poller loop (`sweep_superseded_secrets`). Delete removes the versions with the credential. Key-ring rotation (`rotate_all`) does not cover retained versions: a retired key would make a retained version unreadable (the run's fetch then fails closed).
+- **Replace is not blocked by the owner's own active runs** (it is for a runner's own secret): D6 says never blocked. Delete is refused while any run is bound (count only).
+- **Error codes:** `PIECE_OWNER_CREDENTIAL_MISSING` (422), `_EXPIRED` (422 at submit), `PIECE_OWNER_PIECE_NOT_APPROVED` (422), `PIECE_OWNER_REPOSITORY_MISMATCH` (422/409), `PIECE_OWNER_CREDENTIAL_CHANGED` (409), `PIECE_OWNER_APPROVAL_CHANGED` (409 at fetch), `PIECE_OWNER_CREDENTIAL_IN_USE` (409), `PIECE_OWNER_CONFIRMATION_REQUIRED`, `PIECE_OWNER_ACKNOWLEDGEMENT_REQUIRED`, `PIECE_OWNER_TOKEN_INVALID`, `PIECE_OWNER_TOKEN_REJECTED` (422), `SECRET_NAME_BOTH_SOURCES` (422). `PIECE_OWNER_CREDENTIAL_REJECTED` is the name for the library's run-time failure (D9); the UI already has a sentence for it.
+- **A missing owner credential is reported at plan (`owner_credentials`, not ready) and refused at submit**, the same split as a runner's own secret, not refused at plan.
+- **Plan bindings:** owner bindings share `secret_bindings`, keyed `<spec id>:<name>` (a runner's name has no colon), and carry `scope, id, version, owner, spec_id, repository, approval_sha256`. The run's `bound_secrets` items carry the same, and the `bound` audit event uses scope `piece_owner`.
+- **Owner-only declaration check** is by construction (the registering caller owns the piece); the credential is used only when its owner equals the piece's owner.
+- **Ensemble Manager:** `/v1/piece-secrets` (list, get, put, delete) relays the adapter's answer unchanged through `adapterForward`. CORS needed no change: the service uses the default `cors()`, which allows PUT and DELETE. The flow plan carries `owner_credentials` and `owner_credentials_ready`.
+- **UI:** the owner stores and sees the credential on the Saved credentials page (section "Credentials for your pieces"): every PUT needs the Q5 read-only confirmation, first store needs the Q7 acknowledgement, expiry warnings at 14 days, on the day and after (DYNAMO only), and use as counts, times and run ids. The approval page shows each secret's `source` and whether the owner provided it, with a link to the owner's form. Runners are told in the run dialog, the graph run controls and the error text that the owner provides it, or has not provided it yet; no name, no value.
+- **Contract note for the library:** the stored declaration's `env` maps a task input to a secret field (`{"SSM_GITHUB_TOKEN": "token"}`), the existing shape; the credential's token is the field `token`. The example `{"token": "SSM_GITHUB_TOKEN"}` in the hand-over note is the reverse and is refused by the existing parser.
+- **UNVERIFIED:** GitHub's expiry header name and format (parsed from `github-authentication-token-expiration`, `YYYY-MM-DD HH:MM:SS UTC`; absent is recorded as no expiry); that the contents API with the raw media type returns the bytes without a redirect (a redirect is refused); a live migration (the SQL was checked only by its text and the metadata tests); nothing was run against GitHub, Hasura or Tapis.
 
 ## User feedback / decisions
 
