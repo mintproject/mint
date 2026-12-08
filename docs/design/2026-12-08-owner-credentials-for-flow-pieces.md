@@ -314,3 +314,6 @@ Decisions the implementation had to make, and where it departs from the text abo
 
 - 2026-12-08: decisions above recorded from the requesting session.
 - 2026-12-08: the user approved the spec with every recommended answer to Q1-Q14 ("take the recommendations"). Status Approved. Remaining `UNVERIFIED` items are checks for implementation, not open decisions.
+- 2026-12-08: the token `helpfultangent` created is fine-grained and reads this library's repository, and it also reads a second private repository of theirs. The user confirmed that repository holds code only, no governed data, so the accepted risk stays "a leak lets someone read code" (now two repositories' code). DYNAMO still uses the credential only for the one repository a piece's source names (D2).
+- 2026-12-08: the token has no expiry date (GitHub sent no expiry header). The user accepted this: no expiry warning will appear for it, and it is cut off by deleting or regenerating it at its creator's account and replacing it here.
+- 2026-12-08: the library contract was reconciled with this implementation: `github_read` declares `{"SSM_GITHUB_TOKEN": "token"}`, and the opted-in template writes the tarball address in full, so `repository_of_source` finds exactly one repository in every opted-in sensemaking piece (checked by running the adapter's own parser and finder on generated sources).
