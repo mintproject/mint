@@ -7,6 +7,7 @@ import {
   type ThreadGraphPlan,
   type ThreadGraphPlanNode,
 } from '@/lib/ensemble-manager';
+import { flowErrorMessage, type FlowErrorAction, type NodeNames } from '@/lib/flow-errors';
 import { graphCodeMessage } from '@/lib/thread-graph';
 
 /** Whether the node has anything the runner must accept: settings, outside sends, others' edits. */
@@ -28,11 +29,30 @@ export interface Problem {
   runId?: string;
   /** The adapter found every model's result reusable. */
   nothingToRun?: boolean;
+  /** Somewhere to go to put it right. */
+  action?: FlowErrorAction;
 }
 
 export const RUN_AGAIN_LABEL = 'Run every model again, even if nothing changed';
 
-export function problemFor(error: unknown): Problem {
+/** A code is shown to a person only when it looks like one: never free text from a server. */
+const SHOWABLE_CODE = /^[A-Z][A-Z0-9_]{2,63}$/;
+
+/**
+ * What a refusal says. A flow refusal is worded by `flowErrorMessage`, a graph refusal by
+ * the cases below; anything else is a plain line with the code, never the server's own text.
+ * `nodeNames` (flow names by node key) lets a line name the flow a setting belongs to.
+ */
+export function problemFor(error: unknown, nodeNames: NodeNames = {}): Problem {
+  const flow = flowErrorMessage(error, nodeNames);
+  if (flow) {
+    return {
+      title: flow.title,
+      lines: flow.lines,
+      ...(flow.runId ? { runId: flow.runId } : {}),
+      ...(flow.action ? { action: flow.action } : {}),
+    };
+  }
   if (error instanceof EnsembleManagerError) {
     const details =
       error.details && typeof error.details === 'object'
@@ -105,9 +125,17 @@ export function problemFor(error: unknown): Problem {
       }
     }
   }
+  const code =
+    error instanceof EnsembleManagerError && error.code && SHOWABLE_CODE.test(error.code)
+      ? error.code
+      : null;
   return {
     title: 'The graph could not be run',
-    lines: [error instanceof Error ? error.message : String(error)],
+    lines: [
+      code
+        ? `Try again. If it fails again, pass the code ${code} to your project contact.`
+        : 'Try again. If it fails again, tell your project contact.',
+    ],
   };
 }
 

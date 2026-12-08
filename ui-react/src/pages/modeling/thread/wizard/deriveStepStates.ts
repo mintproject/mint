@@ -6,6 +6,11 @@ export interface DeriveOpts {
   datasetsComplete?: boolean;
   /** Parameter values valid for every model (defaults give a valid baseline). */
   parametersComplete?: boolean;
+  /**
+   * Required flow settings the prepared run found empty, as "Flow: setting". While there are
+   * any, Settings is not done and its summary names the first.
+   */
+  missingSettings?: string[];
   /** Every model's runs have been submitted and have finished. */
   runsComplete?: boolean;
   /** >=1 model has a successful run to show; this alone unlocks Results. */
@@ -23,7 +28,16 @@ export function deriveStepStates(thread: Thread, opts: DeriveOpts = {}): StepSta
   const modelCount = thread.thread_models?.length ?? 0;
   const modelsSet = modelCount >= 1;
   const datasetsSet = !!opts.datasetsComplete;
-  const parametersSet = !!opts.parametersComplete;
+  const missingSettings = opts.missingSettings ?? [];
+  const parametersSet = !!opts.parametersComplete && missingSettings.length === 0;
+  const parametersSummary =
+    missingSettings.length > 0
+      ? `Needs a value: ${missingSettings[0]}${
+          missingSettings.length > 1 ? ` +${missingSettings.length - 1} more` : ''
+        }`
+      : parametersSet
+        ? 'Configured'
+        : 'Pending';
   const runsSet = !!opts.runsComplete;
   const resultsAvailable = !!opts.resultsAvailable || runsSet;
   const { finished = 0, total = 0 } = opts.finishedModels ?? {};
@@ -73,7 +87,7 @@ export function deriveStepStates(thread: Thread, opts: DeriveOpts = {}): StepSta
     parameters: state(
       parametersSet,
       needsGoal ?? needsModel ?? (datasetsSet ? null : 'Give every input data first'),
-      parametersSet ? 'Configured' : 'Pending',
+      parametersSummary,
     ),
     // Review & run checks the earlier steps itself, so only a sub-task with no model locks it.
     review: state(

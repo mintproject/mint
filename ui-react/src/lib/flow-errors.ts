@@ -6,7 +6,21 @@
  * input, which step, which settings), so this maps one to the other. Pure: no
  * React, no fetch.
  */
-import { EnsembleManagerError } from './ensemble-manager';
+import { EnsembleManagerError, type ThreadGraphLink } from './ensemble-manager';
+import { settingTitle } from './flow-settings';
+
+/** Where a refusal can send the person to put things right. */
+export interface FlowErrorAction {
+  label: string;
+  /** An in-app route. */
+  to: string;
+}
+
+/** Flow names by graph node key, for naming the flow a refusal is about. */
+export type NodeNames = Record<string, string>;
+
+/** The saved credentials page, where a missing credential is added. */
+export const SAVED_CREDENTIALS_ROUTE = '/account/credentials';
 
 export interface FlowErrorMessage {
   title: string;
@@ -15,6 +29,8 @@ export interface FlowErrorMessage {
   runId?: string;
   /** The server's own words, for someone helping the user; shown folded away. */
   detail?: string;
+  /** Somewhere to go to fix it, for a place that can show a link. */
+  action?: FlowErrorAction;
 }
 
 export const FLOW_ERROR_CODES = [
@@ -36,6 +52,7 @@ export const FLOW_ERROR_CODES = [
   'INPUT_STAGING_UNRESOLVED',
   'FLOW_SECRET_MISSING',
   'FLOW_SECRET_CHANGED',
+  'TAPIS_WORKFLOW_SUBMISSION_FAILED',
   'SECRET_PIECE_UNSUPPORTED',
   'SECRET_PIECE_NOT_TRUSTED',
   'GATHER_RESOURCE_NEEDS_LOGIN',
@@ -175,14 +192,85 @@ export class FlowSettingsMissingError extends Error {
  * from the thread. Settings the service fills in itself are left out.
  */
 export function missingFlowSettings(plan: {
-  parameters?: Array<{ name: string; required?: boolean; default?: unknown; managed?: boolean }>;
+  parameters?: Array<{ name?: string; required?: boolean; default?: unknown; managed?: boolean }>;
   parameter_values?: Record<string, unknown>;
 }): string[] {
   const given = plan.parameter_values ?? {};
-  return (plan.parameters ?? [])
-    .filter((p) => p.required && !p.managed && (p.default === undefined || p.default === null))
-    .filter((p) => given[p.name] === undefined || given[p.name] === null || given[p.name] === '')
-    .map((p) => p.name);
+  return (plan.parameters ?? []).flatMap((p) => {
+    const name = p.name;
+    if (!name || !p.required || p.managed) return [];
+    if (p.default !== undefined && p.default !== null) return [];
+    const value = given[name];
+    return value === undefined || value === null || value === '' ? [name] : [];
+  });
+}
+
+/**
+ * A graph setting's name is `n<key>__<setting>`, where `<key>` names the node that holds it.
+ * Null for a name that is not written that way.
+ */
+export function splitNodeArgument(name: string): { key: string; setting: string } | null {
+  const found = /^n([a-z0-9]{1,16})__(.+)$/.exec(name);
+  return found ? { key: found[1]!, setting: found[2]! } : null;
+}
+
+/**
+ * A setting as a person reads it: "Formulation draft: problem statement" for a node's
+ * setting whose flow is known, otherwise the bare title ("problem statement").
+ */
+export function nodeSettingLabel(name: string, nodeNames: NodeNames = {}): string {
+  const split = splitNodeArgument(name);
+  if (!split) return settingTitle(name);
+  const flow = nodeNames[split.key];
+  const title = settingTitle(split.setting);
+  return flow ? `${flow}: ${title}` : title;
+}
+
+/** A required setting of a graph's flow that has no value to run with. */
+export interface MissingGraphSetting {
+  nodeKey: string;
+  flowName: string;
+  /** The setting's name within its flow. */
+  setting: string;
+  title: string;
+  /** "<Flow name>: <title>", or the title when the flow's name is not known. */
+  label: string;
+}
+
+/**
+ * The required settings of a planned graph's flows that nothing fills: no default, no
+ * value on the thread, and no link from another node. A model node holds only run
+ * options, never a required setting. A plan from an older server without
+ * `parameters` gives none.
+ */
+export function missingGraphSettings(
+  plan: Parameters<typeof missingFlowSettings>[0],
+  graph: { nodes: Array<{ key: string; kind?: string }>; links: ThreadGraphLink[] },
+  nodeNames: NodeNames = {},
+): MissingGraphSetting[] {
+  const linked = new Set(
+    graph.links.flatMap((link) =>
+      'setting' in link.to ? [`${link.to.node}\u0000${link.to.setting}`] : [],
+    ),
+  );
+  return missingFlowSettings(plan).flatMap((name) => {
+    const split = splitNodeArgument(name);
+    if (!split) return [];
+    const node = graph.nodes.find((candidate) => candidate.key === split.key);
+    if (node?.kind === 'model') return [];
+    if (linked.has(`${split.key}\u0000${split.setting}`)) return [];
+    const flowName = nodeNames[split.key] ?? '';
+    const title = settingTitle(split.setting);
+    return [
+      {
+        nodeKey: split.key,
+        flowName,
+        setting: split.setting,
+        title,
+        label: flowName ? `${flowName}: ${title}` : title,
+      },
+    ];
+  });
 }
 
 const GATHER_TITLES: Record<string, string> = {
@@ -303,13 +391,16 @@ export function runGroupRefusal(error: unknown): FlowErrorMessage | null {
 }
 
 /** The message for a flow refusal, or null for an error that is not one. */
-export function flowErrorMessage(error: unknown): FlowErrorMessage | null {
+export function flowErrorMessage(
+  error: unknown,
+  nodeNames: NodeNames = {},
+): FlowErrorMessage | null {
   if (error instanceof FlowSettingsMissingError) {
     return {
       title: 'This flow needs a setting filled in',
       lines: [
-        'Give these a value in the Parameters step, save, then run again.',
-        ...error.settings,
+        'Give these a value in the Settings step, save, then run again.',
+        ...error.settings.map((name) => nodeSettingLabel(name, nodeNames)),
       ],
     };
   }
@@ -460,8 +551,17 @@ export function flowErrorMessage(error: unknown): FlowErrorMessage | null {
       return {
         title: 'This flow needs credentials you have not saved',
         lines: ['Save these under Saved credentials, then run again.', ...secrets],
+        action: { label: 'Open Saved credentials', to: SAVED_CREDENTIALS_ROUTE },
       };
     }
+    case 'TAPIS_WORKFLOW_SUBMISSION_FAILED':
+      // Nothing from the computing service is passed on: only the code, for a project contact.
+      return {
+        title: 'The computing service did not accept the run',
+        lines: [
+          'Try again. If it fails again, pass the code TAPIS_WORKFLOW_SUBMISSION_FAILED to your project contact.',
+        ],
+      };
     case 'FLOW_SECRET_CHANGED': {
       const name = text(field(details, 'name'));
       return {
@@ -539,13 +639,15 @@ export function flowErrorMessage(error: unknown): FlowErrorMessage | null {
       return gatherMessage(code, serverMessage, details);
     case 'INVALID_PARAMETERS': {
       // The adapter's answer when a setting is missing or has the wrong form.
-      const wrong = Object.entries(asDetails(field(details, 'parameters'))).map(
-        ([name, why]) => `${name}: ${text(why)}`,
-      );
+      const wrong = Object.entries(asDetails(field(details, 'parameters'))).map(([name, why]) => {
+        const reason = text(why);
+        const label = nodeSettingLabel(name, nodeNames);
+        return reason ? `${label}: ${reason}` : label;
+      });
       if (wrong.length === 0) return null;
       return {
         title: 'A setting of this flow is missing or not usable',
-        lines: ['Correct these in the Parameters step, save, then run again.', ...wrong],
+        lines: ['Correct these in the Settings step, save, then run again.', ...wrong],
       };
     }
     case 'RUN_GROUP_NOT_MEMBER':

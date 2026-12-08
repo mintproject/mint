@@ -7,9 +7,12 @@ import {
   UploadError,
   boundingBoxToSpatial,
   checkUploadAgainstInput,
+  cleanTag,
+  datasetName,
   listUploadOrganizations,
   regionToSpatial,
   sanitizeUploadNames,
+  tagString,
   uploadBatchProblem,
   uploadFilesToCatalog,
 } from '@/lib/ckan-upload';
@@ -154,6 +157,46 @@ describe('sanitizeUploadNames', () => {
   });
   it('names a file with nothing usable by its position', () => {
     expect(sanitizeUploadNames(['ok.txt', '...'])).toEqual(['ok.txt', 'resource-1']);
+  });
+});
+
+describe('datasetName', () => {
+  const bytes = new Uint8Array([0x3f, 0xa9, 0xc2, 0xff]);
+
+  it('makes a readable slug from the title and adds six hex characters', () => {
+    expect(datasetName('Flood depths, Houston 2024', bytes)).toBe(
+      'flood-depths-houston-2024-3fa9c2',
+    );
+  });
+
+  it('drops symbols and accents, and keeps - and _', () => {
+    expect(datasetName('  #Rain / Snow: São_Paulo -- (v2)! ', bytes)).toBe(
+      'rain-snow-sao_paulo-v2-3fa9c2',
+    );
+  });
+
+  it('falls back to "dataset" for a title with nothing usable', () => {
+    expect(datasetName('!!! ###', bytes)).toBe('dataset-3fa9c2');
+    expect(datasetName('', bytes)).toBe('dataset-3fa9c2');
+  });
+
+  it('keeps the slug to 80 characters, so the name fits CKAN', () => {
+    const name = datasetName(`${'a'.repeat(79)} b ${'c'.repeat(200)}`, bytes);
+    expect(name).toBe(`${'a'.repeat(79)}-3fa9c2`);
+    expect(name.length).toBeLessThanOrEqual(100);
+    expect(name).toMatch(/^[a-z0-9_-]{2,100}$/);
+  });
+});
+
+describe('cleanTag', () => {
+  it('removes a leading # and other symbols, as the saved tag does', () => {
+    expect(cleanTag('#flood')).toBe('flood');
+    expect(cleanTag('  sea-level / rise ')).toBe('sea-level rise');
+    expect(cleanTag('###')).toBe('');
+  });
+
+  it('is the rule tagString applies', () => {
+    expect(tagString(['#flood', 'Flood', 'v1.2_x'])).toBe('dynamo-upload,flood,v1.2_x');
   });
 });
 
@@ -321,7 +364,7 @@ describe('uploadFilesToCatalog', () => {
       temporal_coverage_end: '2004-05-06',
       tag_string: 'dynamo-upload',
     });
-    expect(body.name).toMatch(/^dynamo-upload-2026-11-19-[0-9a-f]{8}$/);
+    expect(body.name).toMatch(/^uploaded-files-2026-11-19-alice-[0-9a-f]{6}$/);
     expect(JSON.parse(body.spatial).type).toBe('Polygon');
 
     expect(sent.map((s) => s.url)).toEqual([

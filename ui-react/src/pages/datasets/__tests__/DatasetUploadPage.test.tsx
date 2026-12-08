@@ -43,10 +43,12 @@ vi.mock('@/components/datasets/DatasetSpatialMap', () => ({
   DatasetSpatialMap: ({
     value,
     outline,
+    initialView,
     onChange,
   }: {
     value: { xmin: number; ymin: number; xmax: number; ymax: number } | null;
     outline?: unknown;
+    initialView?: unknown;
     onChange: (v: { xmin: number; ymin: number; xmax: number; ymax: number } | null) => void;
   }) => (
     <div>
@@ -58,6 +60,7 @@ vi.mock('@/components/datasets/DatasetSpatialMap', () => ({
       </button>
       <output data-testid="map-value">{JSON.stringify(value)}</output>
       <output data-testid="map-outline">{JSON.stringify(outline ?? null)}</output>
+      <output data-testid="map-view">{JSON.stringify(initialView ?? null)}</output>
     </div>
   ),
 }));
@@ -396,14 +399,32 @@ async function fill(files: File[]) {
     'Daily rain, gauge data, gaps in 2020',
   );
   await userEvent.click(screen.getByText('pick variable'));
-  fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2020-01-01' } });
-  fireEvent.change(screen.getByLabelText('End date'), { target: { value: '2020-12-31' } });
+  fireEvent.change(screen.getByLabelText('Data covers from'), { target: { value: '2020-01-01' } });
+  fireEvent.change(screen.getByLabelText('Data covers until'), { target: { value: '2020-12-31' } });
   await userEvent.upload(screen.getByLabelText('Choose files to upload'), files);
 }
 
 const csv = (name: string) => new File(['a,b'], name);
 
 describe('DatasetUploadPage', () => {
+  it('explains the dates, the web address, and opens the map on the whole world', async () => {
+    renderPage();
+    await screen.findByRole('option', { name: 'Org A' });
+    expect(screen.getByLabelText('Data covers from')).toHaveAccessibleDescription(
+      /period the data describes/,
+    );
+    expect(screen.getByLabelText('Data covers until')).toHaveAccessibleDescription(
+      /not the day you upload it/,
+    );
+    expect(screen.getByLabelText('Title')).toHaveAccessibleDescription(
+      /web address is made from the title/,
+    );
+    expect(JSON.parse(screen.getByTestId('map-view').textContent ?? 'null')).toEqual({
+      center: [20, 0],
+      zoom: 2,
+    });
+  });
+
   it('validates the required fields and sends nothing', async () => {
     renderPage();
     await screen.findByRole('option', { name: 'Org A' });

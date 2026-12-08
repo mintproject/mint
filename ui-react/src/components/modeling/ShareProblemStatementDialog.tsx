@@ -43,6 +43,24 @@ export interface ShareProblemStatementDialogProps {
   onChanged: () => unknown;
 }
 
+/**
+ * Why `name` cannot be a TACC username, or null. A TACC username has no spaces and no
+ * `@`, and uses letters, digits, `.`, `_` and `-`; people often type a name or an email
+ * address instead, and a grant to either reaches nobody.
+ */
+function usernameProblem(name: string): string | null {
+  if (name.includes('@')) {
+    return 'That looks like an email address. Enter their TACC username instead.';
+  }
+  if (/\s/.test(name)) {
+    return 'A username has no spaces. Enter their TACC username, not their name.';
+  }
+  if (name.length > 64 || !/^[A-Za-z0-9._-]+$/.test(name)) {
+    return 'A username uses only letters, digits, ".", "_" and "-".';
+  }
+  return null;
+}
+
 function levelOf(grant: Grant): Level {
   return grant.write ? 'edit' : 'view';
 }
@@ -100,6 +118,11 @@ export function ShareProblemStatementDialog({
     }
     if (name === '*') {
       setFormError('"*" is not a username. Use "Anyone signed in can view" instead.');
+      return;
+    }
+    const problem = usernameProblem(name);
+    if (problem) {
+      setFormError(problem);
       return;
     }
     if (name === owner) {
@@ -191,7 +214,9 @@ export function ShareProblemStatementDialog({
               placeholder="Tapis username"
               autoComplete="off"
               aria-invalid={formError ? true : undefined}
-              aria-describedby={formError ? 'share-username-error' : undefined}
+              aria-describedby={
+                formError ? 'share-username-help share-username-error' : 'share-username-help'
+              }
             />
             <Select value={newLevel} onValueChange={(v) => setNewLevel(v as Level)}>
               <SelectTrigger className="w-24" aria-label="Access for the new person">
@@ -207,6 +232,9 @@ export function ShareProblemStatementDialog({
               Add
             </Button>
           </div>
+          <p id="share-username-help" className="text-sm text-muted-foreground">
+            Their TACC username, as they sign in with. A name or an email address will not work.
+          </p>
           {formError && (
             <p id="share-username-error" role="alert" className="text-sm text-destructive">
               {formError}

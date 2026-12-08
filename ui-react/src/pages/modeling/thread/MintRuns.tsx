@@ -1136,6 +1136,15 @@ function SubmitProblems({
               Open the run in progress
             </button>
           )}
+          {refusal.action && (
+            <Link
+              to={refusal.action.to}
+              className="block text-foreground underline"
+              data-testid={`flow-refusal-action-${modelId}`}
+            >
+              {refusal.action.label}
+            </Link>
+          )}
         </div>
       )}
       {error && <p className="text-xs text-red-600">{error}</p>}
@@ -1794,7 +1803,7 @@ export function MintRuns({
               >
                 {!summary.total_runs ? (
                   <Alert variant="warning" title="No runs configured">
-                    Go back to the Datasets and Parameters steps.
+                    Go back to the Datasets and Settings steps.
                   </Alert>
                 ) : !submitted ? (
                   <div className="space-y-2">

@@ -7,7 +7,7 @@
  * (`GraphRunControls`). Without one, each model is sent on its own with the controls the caller
  * passes in (`perModelControls`).
  */
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -116,6 +116,8 @@ export function ReviewRunStep({
   onFollowRun,
   onBack,
   perModelControls,
+  missingSettings = [],
+  onMissingSettingsChange,
 }: {
   threadId: string;
   threadData: ThreadExecutionData;
@@ -137,7 +139,13 @@ export function ReviewRunStep({
   onBack?: () => void;
   /** The per-model send controls, for a sub-task without a Run map. */
   perModelControls: ReactNode;
+  /** Required settings the prepared run found empty, as "Flow: setting" (kept by the caller). */
+  missingSettings?: string[];
+  /** Told when that list changes, so the Settings step can show it too. */
+  onMissingSettingsChange?: (labels: string[]) => void;
 }) {
+  // Whether the run has been prepared: until then a flow's required settings are unchecked.
+  const [prepared, setPrepared] = useState(false);
   const models = threadData.models;
   const hasGraph = Boolean(graph && graph.nodes.length > 0);
   const running = runningModelIds(graph, threadData);
@@ -273,22 +281,39 @@ export function ReviewRunStep({
                 )
                 .map(({ param, values }) => ({ id, param, values }));
             });
-            if (changed.length === 0) {
-              return (
-                <p className="text-sm text-muted-foreground">Every setting is at its default.</p>
-              );
-            }
+            const flowRuns = running.some((id) => models[id]?.isFlow);
             return (
-              <ul className="space-y-0.5 text-sm">
-                {changed.map(({ id, param, values }) => (
-                  <li key={`${id}-${param.id}`}>
-                    <span className="text-muted-foreground">{names[id]} · </span>
-                    <span className="text-foreground">
-                      {param.name} = {values.join(', ')}
-                    </span>
-                  </li>
-                ))}
-              </ul>
+              <div className="space-y-2">
+                {missingSettings.length > 0 && (
+                  <ul className="space-y-0.5 text-sm" data-testid="review-missing-settings">
+                    {missingSettings.map((label) => (
+                      <li key={label} className="flex flex-wrap items-center gap-2">
+                        <span className="text-foreground">{label}</span>
+                        <StatusBadge tone="warning">needs a value</StatusBadge>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {changed.length > 0 && (
+                  <ul className="space-y-0.5 text-sm">
+                    {changed.map(({ id, param, values }) => (
+                      <li key={`${id}-${param.id}`}>
+                        <span className="text-muted-foreground">{names[id]} · </span>
+                        <span className="text-foreground">
+                          {param.name} = {values.join(', ')}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {changed.length === 0 && missingSettings.length === 0 && (
+                  <p className="text-sm text-muted-foreground">
+                    {flowRuns && !prepared
+                      ? 'No setting differs from its default. Required flow settings are checked when you prepare the run.'
+                      : 'Every setting is at its default.'}
+                  </p>
+                )}
+              </div>
             );
           })()}
         </Section>
@@ -332,6 +357,9 @@ export function ReviewRunStep({
               blockedReason={blockedReason}
               onRunStarted={onGraphRunStarted}
               onFollowRun={onFollowRun}
+              onEditSettings={() => onEdit('parameters')}
+              onMissingSettingsChange={onMissingSettingsChange}
+              onPreparedChange={setPrepared}
             />
           ) : (
             perModelControls

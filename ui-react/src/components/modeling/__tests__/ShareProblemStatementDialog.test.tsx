@@ -82,6 +82,13 @@ describe('ShareProblemStatementDialog', () => {
     expect(screen.queryByText('*')).not.toBeInTheDocument();
   });
 
+  it('says the field takes a TACC username', () => {
+    renderDialog();
+    expect(screen.getByLabelText('Add a person')).toHaveAccessibleDescription(
+      /TACC username.*email address will not work/,
+    );
+  });
+
   it('shows the note about credentials and private data', () => {
     renderDialog();
     expect(
@@ -170,6 +177,9 @@ describe('ShareProblemStatementDialog', () => {
     ['a blank name', '   ', /enter a username/i],
     ['"*"', '*', /not a username/i],
     ["the owner's own name", 'testuser', /own this problem statement/i],
+    ['an email address', 'bob@example.org', /looks like an email address/i],
+    ['a full name', 'Bob Smith', /no spaces/i],
+    ['other symbols', 'bob/smith', /only letters, digits/i],
   ])('refuses %s and sends nothing', async (_label, typed, message) => {
     renderDialog();
     if (typed) await userEvent.type(screen.getByLabelText('Add a person'), typed);

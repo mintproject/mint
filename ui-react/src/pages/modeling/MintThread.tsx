@@ -13,11 +13,15 @@
  */
 import { Maximize2, Minimize2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useApolloClient } from '@apollo/client';
+import { useApolloClient, useQuery } from '@apollo/client';
 import { useParams } from 'react-router-dom';
 
 import { Skeleton } from '@/components/ui/skeleton';
 import { useGetThreadQuery } from '@/graphql/generated/modeling';
+import {
+  GET_PROBLEM_STATEMENT_TEXT,
+  type GetProblemStatementTextData,
+} from '@/graphql/queries/problem-statement';
 import { threadAccess } from '@/lib/modeling/thread-access';
 import {
   ExecutionSummaryMap,
@@ -200,6 +204,15 @@ export function MintThread({
   const [adapterPlanError, setAdapterPlanError] = useState<string | null>(null);
   const [adapterPlansLoading, setAdapterPlansLoading] = useState(false);
   const [spatialSelection, setSpatialSelection] = useState<SpatialSelection | null>(null);
+  // Required flow settings the prepared run found empty ("Flow: setting"), from Review & run.
+  const [missingSettings, setMissingSettings] = useState<string[]>([]);
+  const updateMissingSettings = useCallback((labels: string[]) => {
+    setMissingSettings((current) =>
+      current.length === labels.length && current.every((label, i) => label === labels[i])
+        ? current
+        : labels,
+    );
+  }, []);
   // What the user must settle before the flow run starts, while they decide.
   const [flowAcceptance, setFlowAcceptance] = useState<{
     gate: FlowRunGate;
@@ -517,6 +530,21 @@ export function MintThread({
     };
   }, [adapterPlanRows, adapterSpatialContext, baseThreadExecutionData]);
 
+  // The problem statement's text, read only where the Settings step can offer it: a flow is
+  // on the thread and the step is open.
+  const problemStatementId = thread?.task?.problem_statement_id;
+  const hasFlowModel = Object.values(threadExecutionData?.models ?? {}).some(
+    (model) => model.isFlow,
+  );
+  const { data: statementData } = useQuery<GetProblemStatementTextData>(
+    GET_PROBLEM_STATEMENT_TEXT,
+    {
+      variables: { id: problemStatementId },
+      skip: currentSection !== 'parameters' || !problemStatementId || !hasFlowModel,
+    },
+  );
+  const problemStatementText = statementData?.problem_statement_by_pk?.name?.trim() || null;
+
   const loadAdapterPlans = useCallback(async () => {
     if (!threadId || !adapterPlanningEnabled) {
       setAdapterPlansLoaded(false);
@@ -627,6 +655,8 @@ export function MintThread({
         setAdapterPlanRows(savedPlans);
       }
       await handleThreadUpdated();
+      // A saved value may fill what the last prepared run found empty: prepare again to check.
+      setMissingSettings([]);
     },
     [
       adapterPlanningEnabled,
@@ -1305,6 +1335,7 @@ export function MintThread({
   };
 
   const stepStates = deriveStepStates(thread, {
+    missingSettings,
     datasetsComplete: datasetsComplete(threadExecutionData, linked),
     parametersComplete:
       !adapterPlansLoading && !adapterPlanError && parametersComplete(threadExecutionData),
@@ -1381,6 +1412,7 @@ export function MintThread({
               spatialScopeName={thread?.region?.name ?? spatialScopeId}
               spatialScopeId={spatialScopeId}
               spatialSelection={spatialSelection}
+              problemStatementText={problemStatementText}
             />
           </StepShell>
         );
@@ -1399,6 +1431,8 @@ export function MintThread({
             onFollowRun={(runId) => void followGraphRun(runId)}
             onEdit={setCurrentSection}
             onBack={goBack}
+            missingSettings={missingSettings}
+            onMissingSettingsChange={updateMissingSettings}
             onGraphRunStarted={(run) => {
               rememberUnifiedRun(GRAPH_RUN_KEY, run);
               setCurrentSection('runs');

@@ -149,3 +149,90 @@ describe('ReviewRunStep', () => {
     expect(await screen.findByText('Add a model in Build the run first.')).toBeInTheDocument();
   });
 });
+
+describe('ReviewRunStep: required settings', () => {
+  const atDefaults: ThreadExecutionData = {
+    ...threadData,
+    model_ensembles: {
+      ...threadData.model_ensembles,
+      a: { id: 'ea', bindings: { 'a-in': ['slice1'], 'a-p': ['10'] } },
+    },
+  };
+  const flowData: ThreadExecutionData = {
+    ...atDefaults,
+    models: { ...atDefaults.models, a: { ...atDefaults.models.a!, isFlow: true } },
+  };
+  const flowPlan = {
+    plan_id: 'p1',
+    graph_digest: 'd1',
+    nodes: [
+      { key: '1', model_id: 'a', name: 'Ingest' },
+      { key: '2', model_id: 'b', name: 'Summarise' },
+    ],
+    parameters: [{ name: 'n1__problem_statement', required: true }],
+    parameter_values: {},
+  };
+
+  it('keeps "Every setting is at its default." for models with no flow', async () => {
+    renderStep({ threadData: atDefaults });
+    expect(await screen.findByTestId('review-settings')).toHaveTextContent(
+      'Every setting is at its default.',
+    );
+  });
+
+  it('says required flow settings are checked at Prepare run, before the run is prepared', async () => {
+    renderStep({ threadData: flowData });
+    const settings = await screen.findByTestId('review-settings');
+    expect(settings).toHaveTextContent(
+      'No setting differs from its default. Required flow settings are checked when you prepare the run.',
+    );
+    expect(settings).not.toHaveTextContent('Every setting is at its default.');
+  });
+
+  it('goes back to the plain default line once a prepared run finds nothing missing', async () => {
+    server.use(
+      http.post(`${EM}/threads/t1/graph/plan`, () =>
+        HttpResponse.json({ ...flowPlan, parameters: [] }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderStep({ threadData: flowData });
+    await user.click(await screen.findByTestId('prepare-run'));
+    await screen.findByTestId('start-run');
+    expect(screen.getByTestId('review-settings')).toHaveTextContent(
+      'Every setting is at its default.',
+    );
+  });
+
+  it('never says every setting is at its default while a required setting is empty', async () => {
+    renderStep({
+      threadData: flowData,
+      missingSettings: ['Ingest: problem statement'],
+    });
+    const settings = await screen.findByTestId('review-missing-settings');
+    expect(settings).toHaveTextContent('Ingest: problem statement');
+    expect(settings).toHaveTextContent('needs a value');
+    expect(screen.getByTestId('review-settings')).not.toHaveTextContent(
+      'Every setting is at its default.',
+    );
+    expect(screen.getByTestId('review-settings')).not.toHaveTextContent(
+      'No setting differs from its default.',
+    );
+  });
+
+  it('reports what a prepared run finds empty, and links back to the Settings step', async () => {
+    server.use(http.post(`${EM}/threads/t1/graph/plan`, () => HttpResponse.json(flowPlan)));
+    const onMissing = vi.fn();
+    const onEdit = vi.fn();
+    const user = userEvent.setup();
+    renderStep({ threadData: flowData, onMissingSettingsChange: onMissing, onEdit });
+    await user.click(await screen.findByTestId('prepare-run'));
+    expect(await screen.findByTestId('run-missing-settings')).toHaveTextContent(
+      'Ingest: problem statement',
+    );
+    expect(onMissing).toHaveBeenLastCalledWith(['Ingest: problem statement']);
+    expect(screen.getByTestId('start-run')).toBeDisabled();
+    await user.click(screen.getByTestId('run-missing-settings-edit'));
+    expect(onEdit).toHaveBeenCalledWith('parameters');
+  });
+});

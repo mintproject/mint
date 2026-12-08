@@ -32,10 +32,12 @@ import {
 } from '@/lib/adapter-execution';
 import type { UnifiedParameterDefinition } from '@/lib/ensemble-manager';
 import { SettingInput } from '@/components/common/SettingInput';
+import { Button } from '@/components/ui/button';
 import { useFlowSettings } from '@/hooks/useFlowSettings';
 import {
   settingText,
   choiceText,
+  settingInputKind,
   settingTitle,
   type FlowSettings,
   type SettingDetails,
@@ -179,7 +181,15 @@ interface MintParametersProps {
   spatialScopeName?: string | null;
   spatialScopeId?: string | null;
   spatialSelection?: SpatialSelection | null;
+  /**
+   * The thread's problem statement, offered as the value of a flow's `problem_statement`
+   * setting by a button. Without it, no button is shown.
+   */
+  problemStatementText?: string | null;
 }
+
+/** The flow setting that holds the problem statement, which the person may fill from the thread. */
+const PROBLEM_STATEMENT_SETTING = 'problem_statement';
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
@@ -195,6 +205,7 @@ export function MintParameters({
   spatialScopeName,
   spatialScopeId,
   spatialSelection,
+  problemStatementText,
 }: MintParametersProps) {
   const modelIds = Object.keys(threadData.models ?? {});
   const isConfigured = modelIds.length > 0;
@@ -208,6 +219,8 @@ export function MintParameters({
   const [editMode, setEditMode] = useState(!isDone);
   const [waiting, setWaiting] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
+  // Text put in a setting's box by "Use my problem statement"; `n` remounts the box so it shows.
+  const [fills, setFills] = useState<Record<string, { text: string; n: number }>>({});
   const formRefs = useRef<Record<string, HTMLFormElement | null>>({});
   const notesRef = useRef<HTMLTextAreaElement>(null);
 
@@ -454,6 +467,8 @@ export function MintParameters({
     setWaiting(true);
     try {
       await onSave(newEnsembles, newSummary, notesRef.current?.value ?? '', newAdapterPlans);
+      // The saved values are what the boxes start from now, not an earlier fill.
+      setFills({});
       setEditMode(false);
     } finally {
       setWaiting(false);
@@ -644,12 +659,39 @@ export function MintParameters({
                             </div>
                           </>
                         ) : view ? (
-                          <SettingInput
-                            name={p.id ?? ''}
-                            data-testid={`param-input-${p.id}`}
-                            details={view.details}
-                            defaultValue={displayValue || view.defaultText}
-                          />
+                          <>
+                            <SettingInput
+                              key={fills[errKey]?.n ?? 0}
+                              name={p.id ?? ''}
+                              data-testid={`param-input-${p.id}`}
+                              details={view.details}
+                              defaultValue={
+                                fills[errKey]?.text ?? (displayValue || view.defaultText)
+                              }
+                            />
+                            {p.name === PROBLEM_STATEMENT_SETTING &&
+                              problemStatementText &&
+                              settingInputKind(view.details) === 'text' && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  className="mt-1"
+                                  data-testid={`use-problem-statement-${p.id}`}
+                                  onClick={() =>
+                                    setFills((current) => ({
+                                      ...current,
+                                      [errKey]: {
+                                        text: problemStatementText,
+                                        n: (current[errKey]?.n ?? 0) + 1,
+                                      },
+                                    }))
+                                  }
+                                >
+                                  Use my problem statement
+                                </Button>
+                              )}
+                          </>
                         ) : (
                           <input
                             type="text"
@@ -903,7 +945,11 @@ export function MintParameters({
             {editMode && (
               <button
                 type="button"
-                onClick={() => setEditMode(false)}
+                onClick={() => {
+                  // Cancel drops an unsaved fill too.
+                  setFills({});
+                  setEditMode(false);
+                }}
                 disabled={waiting}
                 className="rounded border border-gray-300 px-4 py-2 text-sm hover:bg-gray-50 disabled:opacity-50"
               >

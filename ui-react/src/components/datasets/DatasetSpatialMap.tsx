@@ -5,6 +5,7 @@ import 'leaflet/dist/leaflet.css';
 
 import { Button } from '@/components/ui/button';
 import type { BoundingBox } from '@/lib/geo/bbox';
+import { SEARCH_VIEW, type MapView } from '@/lib/geo/map-views';
 
 interface DatasetSpatialMapProps {
   value: BoundingBox | null;
@@ -19,6 +20,8 @@ interface DatasetSpatialMapProps {
   outline?: BoundingBox | null;
   /** Zoom to the drawn box when it changes (off by default: a search keeps the user's view). */
   fitToBox?: boolean;
+  /** Where the map opens. Defaults to the US-centred view the dataset searches use. */
+  initialView?: MapView;
 }
 
 type LatLngTuple = [number, number];
@@ -122,6 +125,7 @@ export function DatasetSpatialMap({
   emptyHint = 'Use Draw box to filter by location.',
   outline = null,
   fitToBox = false,
+  initialView = SEARCH_VIEW,
 }: DatasetSpatialMapProps) {
   const [drawing, setDrawing] = useState(false);
 
@@ -145,8 +149,8 @@ export function DatasetSpatialMap({
       </div>
       <div className="relative min-h-0 flex-1 overflow-hidden rounded-b-lg">
         <MapContainer
-          center={[25, -95]}
-          zoom={3}
+          center={initialView.center}
+          zoom={initialView.zoom}
           style={{ width: '100%', height: '100%', minHeight: '330px' }}
           scrollWheelZoom
         >

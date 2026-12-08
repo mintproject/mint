@@ -366,3 +366,192 @@ describe('GraphRunControls', () => {
     expect(await screen.findByTestId('graph-run-problem')).toHaveTextContent(text);
   });
 });
+
+describe('GraphRunControls: required settings', () => {
+  const flowGraph = {
+    nodes: [
+      { key: 'n1', model_id: 'flowA', kind: 'flow' },
+      { key: 'n2', model_id: 'flowB', kind: 'flow' },
+    ],
+    links: [],
+    updated_by: 'testuser',
+    updated_at: '2026-12-03T00:00:00Z',
+  } as ThreadGraph;
+  const flowNames = { flowA: 'Formulation draft', flowB: 'Summarise flow' };
+  const flowPlan = {
+    ...barePlan,
+    nodes: [
+      { key: 'n1', model_id: 'flowA', name: 'Formulation draft' },
+      { key: 'n2', model_id: 'flowB', name: 'Summarise flow' },
+    ],
+    parameters: [
+      { name: 'nn1__problem_statement', required: true },
+      { name: 'nn2__tone', required: true, default: 'plain' },
+      { name: 'nn1__max_minutes', required: false },
+    ],
+    parameter_values: {},
+  };
+
+  function renderFlows(overrides: Partial<Parameters<typeof GraphRunControls>[0]> = {}) {
+    return renderControls({ graph: flowGraph, names: flowNames, ...overrides });
+  }
+
+  it('blocks Start run and names the flow and setting while a required setting is empty', async () => {
+    servePlan(flowPlan);
+    const user = userEvent.setup();
+    renderFlows();
+    await user.click(await screen.findByTestId('prepare-run'));
+    const alert = await screen.findByTestId('run-missing-settings');
+    expect(alert).toHaveTextContent('A setting needs a value');
+    expect(alert).toHaveTextContent('Formulation draft: problem statement');
+    expect(alert).not.toHaveTextContent('Summarise flow');
+    expect(screen.getByTestId('start-run')).toBeDisabled();
+    // The tick-the-boxes hint is not the only explanation.
+    expect(
+      screen.getByText('Fill in the settings listed above to start the run.'),
+    ).toBeInTheDocument();
+  });
+
+  it('takes the person to the Settings step', async () => {
+    servePlan(flowPlan);
+    const onEditSettings = vi.fn();
+    const user = userEvent.setup();
+    renderFlows({ onEditSettings });
+    await user.click(await screen.findByTestId('prepare-run'));
+    await user.click(await screen.findByTestId('run-missing-settings-edit'));
+    expect(onEditSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers no Settings button when the caller gives no way there', async () => {
+    servePlan(flowPlan);
+    const user = userEvent.setup();
+    renderFlows();
+    await user.click(await screen.findByTestId('prepare-run'));
+    await screen.findByTestId('run-missing-settings');
+    expect(screen.queryByTestId('run-missing-settings-edit')).not.toBeInTheDocument();
+  });
+
+  it('reports the missing settings, and none once the plan resets', async () => {
+    servePlan(flowPlan);
+    const onMissing = vi.fn();
+    const user = userEvent.setup();
+    const view = renderFlows({ onMissingSettingsChange: onMissing });
+    await waitFor(() => expect(onMissing).toHaveBeenLastCalledWith([]));
+    await user.click(await screen.findByTestId('prepare-run'));
+    await waitFor(() =>
+      expect(onMissing).toHaveBeenLastCalledWith(['Formulation draft: problem statement']),
+    );
+    view.rerender(
+      <GraphRunControls
+        threadId="t1"
+        api={EM}
+        graph={{ ...flowGraph, updated_at: '2026-12-04T00:00:00Z' }}
+        names={flowNames}
+        canRun
+        onRunStarted={vi.fn()}
+        onMissingSettingsChange={onMissing}
+      />,
+    );
+    await waitFor(() => expect(onMissing).toHaveBeenLastCalledWith([]));
+  });
+
+  it('does not block when the plan has a value for the setting', async () => {
+    servePlan({ ...flowPlan, parameter_values: { nn1__problem_statement: 'How much?' } });
+    const user = userEvent.setup();
+    renderFlows();
+    await user.click(await screen.findByTestId('prepare-run'));
+    expect(await screen.findByTestId('start-run')).toBeEnabled();
+    expect(screen.queryByTestId('run-missing-settings')).not.toBeInTheDocument();
+  });
+
+  it('counts a setting another node feeds as filled', async () => {
+    servePlan(flowPlan);
+    const linkedGraph = {
+      ...flowGraph,
+      links: [
+        { from: { node: 'n2', output: 0 }, to: { node: 'n1', setting: 'problem_statement' } },
+      ],
+    } as ThreadGraph;
+    const user = userEvent.setup();
+    renderFlows({ graph: linkedGraph });
+    await user.click(await screen.findByTestId('prepare-run'));
+    expect(await screen.findByTestId('start-run')).toBeEnabled();
+  });
+
+  it('does not block when an older server sends no parameters', async () => {
+    const { parameters: _p, parameter_values: _v, ...older } = flowPlan;
+    servePlan(older);
+    const user = userEvent.setup();
+    renderFlows();
+    await user.click(await screen.findByTestId('prepare-run'));
+    expect(await screen.findByTestId('start-run')).toBeEnabled();
+    expect(screen.queryByTestId('run-missing-settings')).not.toBeInTheDocument();
+  });
+});
+
+describe('GraphRunControls: plain refusals', () => {
+  it('links a missing credential to Saved credentials', async () => {
+    servePlan(barePlan);
+    server.use(
+      http.post(`${GRAPH_URL}/submit`, () =>
+        HttpResponse.json(
+          {
+            code: 'FLOW_SECRET_MISSING',
+            message: 'no credential',
+            details: { secrets: [{ name: 'model_server', fields: ['api_key'] }] },
+          },
+          { status: 422 },
+        ),
+      ),
+    );
+    const user = userEvent.setup();
+    renderControls();
+    await user.click(await screen.findByTestId('prepare-run'));
+    await user.click(await screen.findByTestId('start-run'));
+    const problem = await screen.findByTestId('graph-run-problem');
+    expect(problem).toHaveTextContent('model_server (api_key)');
+    expect(screen.getByRole('link', { name: 'Open Saved credentials' })).toHaveAttribute(
+      'href',
+      '/account/credentials',
+    );
+  });
+
+  it('names the flow for an unusable setting refused at prepare', async () => {
+    server.use(
+      http.post(`${GRAPH_URL}/plan`, () =>
+        HttpResponse.json(
+          {
+            code: 'INVALID_PARAMETERS',
+            message: 'bad',
+            details: { parameters: { n2__tone: 'is required' } },
+          },
+          { status: 422 },
+        ),
+      ),
+    );
+    const user = userEvent.setup();
+    renderControls();
+    await user.click(await screen.findByTestId('prepare-run'));
+    const problem = await screen.findByTestId('graph-run-problem');
+    expect(problem).toHaveTextContent('Summarise flow: tone: is required');
+    expect(problem).toHaveTextContent('Settings step');
+  });
+
+  it('shows a plain line with the code, never the server text, for an unknown refusal', async () => {
+    server.use(
+      http.post(`${GRAPH_URL}/plan`, () =>
+        HttpResponse.json(
+          { code: 'SOMETHING_NEW', message: 'internal /srv/path detail' },
+          { status: 500 },
+        ),
+      ),
+    );
+    const user = userEvent.setup();
+    renderControls();
+    await user.click(await screen.findByTestId('prepare-run'));
+    const problem = await screen.findByTestId('graph-run-problem');
+    expect(problem).toHaveTextContent('The graph could not be run');
+    expect(problem).toHaveTextContent('pass the code SOMETHING_NEW to your project contact');
+    expect(problem).not.toHaveTextContent('/srv/path');
+  });
+});

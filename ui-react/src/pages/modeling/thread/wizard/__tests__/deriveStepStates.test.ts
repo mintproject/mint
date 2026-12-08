@@ -129,4 +129,39 @@ describe('deriveStepStates', () => {
       expect(s.runs.locked).toBe(true);
     });
   });
+
+  describe('Settings with required settings still empty', () => {
+    const thread = makeThread({ name: 'X', thread_models: oneModel });
+    const base = { datasetsComplete: true, parametersComplete: true };
+
+    it('is done when nothing is missing', () => {
+      const s = deriveStepStates(thread, { ...base, missingSettings: [] });
+      expect(s.parameters.status).toBe('done');
+      expect(s.parameters.summary).toBe('Configured');
+    });
+
+    it('is not done, and names the missing setting', () => {
+      const s = deriveStepStates(thread, {
+        ...base,
+        missingSettings: ['Formulation draft: problem statement'],
+      });
+      expect(s.parameters.status).toBe('upcoming');
+      expect(s.parameters.locked).toBe(false);
+      expect(s.parameters.summary).toBe('Needs a value: Formulation draft: problem statement');
+    });
+
+    it('says how many more when several are missing', () => {
+      const s = deriveStepStates(thread, {
+        ...base,
+        missingSettings: ['A: one', 'B: two', 'C: three'],
+      });
+      expect(s.parameters.summary).toBe('Needs a value: A: one +2 more');
+    });
+
+    it('stays locked, with the lock reason, when inputs are not done', () => {
+      const s = deriveStepStates(thread, { missingSettings: ['A: one'] });
+      expect(s.parameters.locked).toBe(true);
+      expect(s.parameters.summary).toBe('Give every input data first');
+    });
+  });
 });

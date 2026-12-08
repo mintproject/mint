@@ -701,7 +701,17 @@ export interface ThreadGraphPlan {
   edits?: ThreadGraphPlanEdit[];
   sends_data?: ThreadGraphSendsData[];
   /** Includes `n<key>__max_minutes` and `n<key>__queue` for a model node's run options. */
-  parameters?: Array<{ name?: string; default?: unknown; [key: string]: unknown }>;
+  parameters?: Array<{
+    name?: string;
+    default?: unknown;
+    /** The run needs a value for it. */
+    required?: boolean;
+    /** The service fills it in (a link or the service itself): the runner gives nothing. */
+    managed?: boolean;
+    [key: string]: unknown;
+  }>;
+  /** The values the thread already holds for those parameters. */
+  parameter_values?: Record<string, unknown>;
 }
 
 export type ThreadGraphNodeStatus =
