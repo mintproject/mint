@@ -7659,14 +7659,15 @@ async def delete_user_secret(name: str, authorization: str | None = Header(None)
 # --- a piece owner's credential for a private repository ----------------------------
 # Design: docs/design/2026-12-08-owner-credentials-for-flow-pieces.md. The owner stores one
 # read-only credential per repository and name; the steps of every approved run of their
-# pieces use it, and no runner stores or sees it. Values are never returned.
+# pieces use it, and no runner stores it. Values are never returned by a route; a runner could
+# still obtain it from the run's own arguments (design R2).
 class PieceOwnerSecretIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     fields: dict[str, StrictStr]
     # The owner's confirmation that the token is fine-grained, read-only on contents and
     # limited to this repository. GitHub's repository "permissions" cannot show it.
     read_only_confirmed: bool = False
-    # Once, on first store: that others' runs hold the token while their steps run.
+    # Once, on first store: that anyone who runs the owner's approved pieces could obtain the token.
     acknowledged: bool = False
 
 

@@ -18,7 +18,7 @@ Note: `svo-adapter-service/app/step_secrets.py:3` cites `docs/design/2026-11-19-
 
 ## Objective
 
-A flow piece whose code lives in a **private** GitHub repository must run for every user who may run that piece. The piece's owner saves one read-only GitHub token, scoped to that one repository and with an expiry date, once. Every runner's step uses that token to load the piece's code. Runners never store a token and never see its value.
+A flow piece whose code lives in a **private** GitHub repository must run for every user who may run that piece. The piece's owner saves one read-only GitHub token, scoped to that one repository and with an expiry date, once. Every runner's step uses that token to load the piece's code. Runners never store a token and are not shown its value. A runner could still obtain it (R2): this design does not hide the token from the people who run the owner's approved pieces, and the owner is told so.
 
 The design is general: any piece whose code is in a private repository, not only the Semantic Sensemaking library. Flows for SUBSIDE and other projects must fit the same rule. Container-image pieces (Tapis apps) are unaffected: their images must stay public regardless.
 
@@ -109,18 +109,18 @@ Today a replace updates the row in place and the old value is gone (`secrets.py:
 
 Rule (Q3):
 
-- **Replace** is allowed at any time. The new value becomes the version used by **new** plans. Runs already planned keep the version they bound. The previous version stays encrypted until no active run is bound to it (a superseded row or a `secret_version` table; **schema decision**, see Q3). Its purge runs after its last active run ends.
-- **Delete** is refused while any active run, by anyone, is bound to any version of that credential. Owner-facing, it returns a count and not the runners' identities.
-- **Expiry:** if GitHub reports a token expiry, store `expires_at` and warn the owner in DYNAMO (the Saved credentials page and the piece page; no e-mail) at 14 days and on the day (Q14). At run time, when the library download is refused with an authentication error, the run fails with a coded error (`PIECE_OWNER_CREDENTIAL_REJECTED`, to be named) and the message says the piece owner must replace the token. There is no silent fallback to unauthenticated code. **UNVERIFIED:** that GitHub sends the expiry in a response header (of the `github-authentication-token-expiration` kind) for fine-grained tokens.
+- **Replace** is allowed while the owner has no run of their own in progress (review fix M2: a step of the owner's own run holds the owner's Tapis token, so it could swap the credential), and never blocked by other people's runs. The new value becomes the version used by **new** plans. Runs already planned keep the version they bound. The previous version stays encrypted until no active run is bound to it (a superseded row or a `secret_version` table; **schema decision**, see Q3). Its purge runs after its last active run ends.
+- **Delete** is refused while the owner has a run of their own in progress, and while any active run, by anyone, is bound to any version of that credential (open runs are reconciled with Tapis first, so a run that has ended does not block). Owner-facing, it returns a count and not the runners' identities. **Revoke** (`DELETE ?revoke=true`, owner only) deletes the credential and every retained version at once, whatever is bound; the steps of runs bound to it then fail closed (`SECRET_REMOVED`). It is the way out when the token may have leaked.
+- **Expiry:** if GitHub reports a token expiry, store `expires_at` and warn the owner in DYNAMO (the Saved credentials page and the piece page; no e-mail) at 14 days and on the day (Q14). At run time, when the library download is refused with an authentication error, the step fails with the library's own code in its error text (`SSM_LIBRARY_AUTH_REJECTED`; `SSM_GITHUB_TOKEN_MISSING` when the step was given no token) and the UI words it as: the piece owner must replace the token. The adapter emits no run-level code for this, because the loader runs inside the step. There is no silent fallback to unauthenticated code. **UNVERIFIED:** that GitHub sends the expiry in a response header (of the `github-authentication-token-expiration` kind) for fine-grained tokens.
 
 ### D7. What the owner and the runner see
 
 - **Owner:** status per credential (stored, version, `repository`, `expires_at`, last used), the count of active runs bound to it, and the list of `issued` events with run id, time and step. Runner identities are **not** shown by default (Q2).
-- **Runner:** the plan and run screens say that the step uses a credential the piece owner provides, with a readiness line (`"provided by the piece owner"`, or `"the piece owner has not provided this yet"`). No value, and no secret name, as with `credentials provided by the model owner` for model owners (2026-11-04 spec, Decisions). Error text from D4 and D5 names no value.
+- **Runner:** the plan and run screens say that the step uses a credential the piece owner provides, with a readiness line (`"provided by the piece owner"`, or `"the piece owner has not provided this yet"`). No value, and no secret name, as with `credentials provided by the model owner` for model owners (2026-11-04 spec, Decisions). Error text from D4 and D5 names no value. This is a display rule, not a guarantee: a runner is not shown the value, but could obtain it (R2, and Decisions, 2026-12-08).
 
 ### D8. Acknowledgement
 
-**[ASSUMPTION — confirm]:** on first store, the owner acknowledges (as `acknowledged_at` for model owners, `secrets.py` and the 2026-11-04 spec) that every approved runner's step process holds the token while it runs, and that the token must be read-only and single-repository. Recorded on the row.
+**[ASSUMPTION — confirm]:** on first store, the owner acknowledges (as `acknowledged_at` for model owners, `secrets.py` and the 2026-11-04 spec) that anyone who runs the owner's approved pieces could obtain the token (it is also held by every such step process while it runs), and that the token must be read-only and single-repository. Recorded on the row.
 
 ### D9. Library side (separate repository; described only)
 
@@ -130,7 +130,7 @@ The stored-source template in the library (`flow_catalog.py`, `_load_library`, `
 - **Redirects are handled explicitly.** The REST tarball endpoint answers with a redirect to a download host. `urllib.request.urlopen` follows redirects by default, and `HTTPRedirectHandler.redirect_request` copies every request header except `Content-Length` and `Content-Type` to the new request, so an `Authorization` header added with `add_header` **would** reach the redirect host (checked in the CPython source, 2026-12-08). A header added with `add_unredirected_header` is not copied. The template therefore installs its own redirect handler that does not carry the credential to any host other than the GitHub API, and refuses any other host.
 - **Hash:** keep today's check, the SHA-256 of the downloaded archive bytes (`:361-362`), now of the tarball endpoint's download, recorded in the source and covered by the approval hash (Q9). Two downloads of the same commit's archive gave the same bytes on 2026-12-08; the tarball endpoint's form is checked the same way when a revision is pinned. If a re-download ever fails the check, the run fails with a coded error, and a manifest of extracted files (sorted paths, SHA-256 of each) is the fallback design.
 - **Extraction:** detect the single top-level directory instead of assuming `Semantic-Sensemaking-<REF>` (`:371`). The `_pinned` name check (`:430`) stays.
-- **Clear the credential** from the environment and the process before the library's code runs, and never write it to disk.
+- **Remove the credential** from the step's `inputs` and environment before the library's code runs, and never write it to disk. The step wrapper keeps the value in its own memory (`_svo_fetched`, `_svo_hidden` in `stored_source.py`) so that it can mask it in output; it is not cleared from the process.
 - **Pins and README:** a revision that uses owner credentials gets a new revision number (the library's rule, `REVISION`, `flow_catalog.py:232-233`). `PINS` comments say which revisions need a credential. The README states the private-access requirement.
 - **Forks:** a fork pin is a different repository and the owner credential is for one repository. Owner-credentialed revisions cannot use a fork pin (Q13).
 
@@ -194,15 +194,15 @@ Runner submits -> run row bound_secrets (ids and versions, no values); per-step 
 Step (wrapper) -> GET /runs/{run}/steps/{n}/secrets (runner token + step credential)
   -> checks: submitter, active run, approval unchanged, owner unchanged, version bound, trust rule
   -> values returned (no-store); issued event recorded before the claim
-  -> library bootstrap: hash-checked download of the pinned commit, token used only there, cleared before the piece runs
+  -> library bootstrap: hash-checked download of the pinned commit, token used only there, removed from inputs and the environment before the piece runs
 
 Rotation: new plans bind the new version; old version kept until its last active run ends
 ```
 
 ## Risks and tradeoffs
 
-- **R1. Approved code holds the token in its step process.** Once a piece is approved, its code (including the library it loads) runs in the same process as the token. The control is the approval, not the platform. The design must hold these properties: the token is used only by the bootstrap; it is cleared before the piece's code runs; it never reaches a log, an error, a provenance record or a plan (the sentinel test in §Test plan); it is not written to disk. An approved piece can still do harm with the token; the limit is that a read-only, single-repository token reaches only that repository's code. This is the accepted tradeoff (see Decisions).
-- **R2. Every runner's step holds the token while it runs** (larger exposure set than the owner alone). Mitigated by a read-only single-repository token with an expiry date (user decision); by revocation at the token's creator (`helpfultangent`) at any time.
+- **R1. Approved code holds the token in its step process.** Once a piece is approved, its code (including the library it loads) runs in the same process as the token. The control is the approval, not the platform. The design must hold these properties: the token is used only by the bootstrap; it is removed from the step's inputs and environment before the piece's code runs (the wrapper keeps it in memory for masking); it never reaches a log, an error, a provenance record or a plan (the sentinel test in §Test plan); it is not written to disk. An approved piece can still do harm with the token; the limit is that a read-only, single-repository token reaches only that repository's code. This is the accepted tradeoff (see Decisions).
+- **R2. Every runner's step holds the token while it runs, and a runner can obtain it** (larger exposure set than the owner alone). A run's pipeline arguments, including the per-step fetch credential, are readable by the run's submitter, who also holds their own Tapis token, so a runner can fetch the value the step is given. This is accepted (Decisions, 2026-12-08): the owner is told in the acknowledgement. Mitigated by a read-only single-repository token (the limit is that a leak lets someone read code); by revocation at the token's creator (`helpfultangent`) at any time; and by the owner's revoke (D6).
 - **R3. Public forks.** When a public repository goes private, its public forks are split off into a new network and stay public, so the code would remain readable there (GitHub docs, "What happens to forks when a repository is deleted or changes visibility", checked 2026-12-08). Pieces pinned to a fork break. Forks must be made private or deleted, and fork-pinned revisions re-pointed, before or with the privatization (Rollout step 5).
 - **R4. Who can create the token.** The owner's personal account cannot be assumed to create a fine-grained token for a repository owned by another personal account. GitHub's docs disagree across versions on whether a collaborator's fine-grained token can reach another user's repository (checked 2026-12-08). Either way the token is tied to its creator and stops working if the creator loses access. The user's decision is that `helpfultangent` creates it.
 - **R5. Expiry breaks every run at once.** Runs fail when the token expires. Mitigations: warning (D6), a coded error with no silent fallback, and the expiry stored (**UNVERIFIED** header).
@@ -252,7 +252,7 @@ Rotation: new plans bind the new version; old version kept until its last active
 
 The order is fixed, and each step depends on the one before it.
 
-1. **Build and deploy the owner-credential support on dev first** (migration with a named applier and a schema dump first, as in the 2026-11-04 rollout; merges only with the user's go-ahead). Existing pieces are unchanged because the default is absent.
+1. **Build and deploy the owner-credential support on dev first.** **Hard gate:** migration `1771300000054` and the Hasura metadata must be applied BEFORE the adapter image is deployed, because `hasura.py` `_SECRET_META` selects the new columns for every secret operation, so an adapter that runs first breaks all secret reads (runner secrets included). Then: (migration with a named applier and a schema dump first, as in the 2026-11-04 rollout; merges only with the user's go-ahead). Existing pieces are unchanged because the default is absent.
 2. **`helpfultangent` creates the token** (fine-grained, Contents read-only, that one repository, with an expiry date). The owner (`wmobley`) saves it in DYNAMO as an owner credential for the piece.
 3. **Release the library change upstream**, register new piece revisions with `source: owner` and the new template, and re-point the flows and thread graphs (2026-12-03 spec: one pipeline per graph) from the old revisions to the new ones. Approve the new revisions.
 4. **Only then make the library repository private.**
@@ -284,7 +284,7 @@ Answers to the open questions (2026-12-08, the user took every recommendation):
 - **Q4 Name collisions:** refused. A piece, flow or graph plan may not use one name as both a runner and an owner credential.
 - **Q5 Read-only evidence:** the owner confirms in the UI that the token is read-only; the repository `permissions` field is not used (it likely reports the account, not the token).
 - **Q6 Handover:** not now; a follow-up.
-- **Q7 Acknowledgement:** yes, one confirmation on first store that other people's runs hold the token while they run.
+- **Q7 Acknowledgement:** yes, one confirmation on first store. Reworded 2026-12-08: that anyone who runs the owner's approved pieces could obtain the token.
 - **Q8 Public pieces:** one template with an optional token; public repositories still download without one.
 - **Q9 Hash:** keep the archive-bytes SHA-256; a manifest only if GitHub's archive bytes ever change.
 - **Q10 Option 2:** rejected, as recorded above.
@@ -293,6 +293,25 @@ Answers to the open questions (2026-12-08, the user took every recommendation):
 - **Q13 Forks:** owner-credentialed revisions cannot use a fork pin.
 - **Q14 Expiry warning:** 14 days ahead and on the day, shown in DYNAMO only.
 
+### Review fixes and follow-ups (2026-12-08)
+
+Applied after review, in this branch:
+
+- **H1:** registering from a private repository no longer rebinds the caller's Tapis token to the repository credential, so the catalog calls carry the caller's token only; an end-to-end test covers the route.
+- **M1:** classic GitHub tokens are refused (`PIECE_OWNER_TOKEN_CLASSIC`), by prefix and by a scopes header on the probe response.
+- **M2, M3:** the owner's own active runs block replace and delete; delete reconciles bound runs first; `?revoke=true` is the owner-only override.
+- **QA-1:** resuming a paused flow binds the current credential version (owner and approval hash must still match; a deleted credential still fails as missing).
+- **QA-6:** the UI words the library's `SSM_LIBRARY_AUTH_REJECTED` and `SSM_GITHUB_TOKEN_MISSING` (and the other `SSM_LIBRARY_*` load failures) from the step's error text. **QA-7:** the graph run controls disable Start run while an owner credential is not provided.
+- **H2, L1:** wording only, see the 2026-12-08 entries below and D9, R1, R2.
+
+Follow-ups NOT done here:
+
+- **M4:** include `owner_username` in the approval hash when an owner declaration exists.
+- **M5:** `rotate_all` to cover `adapter.secret_version` (retained versions) as well as live rows.
+- **L2:** anchor `repository_of_source` with `https://` and a left boundary, so a look-alike address inside other text cannot name a repository.
+- **L3:** warn at registration that the file lands in the catalog at the piece's visibility.
+- **QA-4:** the narrow race in which a purge runs between a version being retained and its replacement being written.
+
 ### Implementation decisions and deviations (2026-12-08)
 
 Decisions the implementation had to make, and where it departs from the text above.
@@ -300,8 +319,8 @@ Decisions the implementation had to make, and where it departs from the text abo
 - **Deviation: the credential is keyed by repository, not by spec id (Q1, D2).** A registered revision gets a new process id every time (`new_process_id`), so a credential keyed by one spec id would not be usable by the next revision, and D10's "stored before registration" cannot hold for a piece whose spec does not exist yet. The row's `configuration_id` and `repository` are the lower-case `owner/name`; the identity key is `(owner, name, repository)`. The binding rules are unchanged: the row's owner must equal the piece's owner, the repository must equal the one repository the piece's stored source names, and the approval hash binds the revision. Routes are `/piece-secrets/{github_owner}/{repo}/{name}` and `/piece-secrets`. Confirmed by the user on 2026-12-08: one saved token serves all the owner's approved pieces whose source names that repository.
 - **Repository of a piece.** Derived by the adapter from the piece's stored source: the one repository named by a GitHub API, archive, raw or github.com address. A source naming none or several gets no credential (`PIECE_OWNER_REPOSITORY_MISMATCH`). The library's template must therefore carry the repository as a literal address.
 - **Q3 retention shape:** a new table `adapter.secret_version (secret_id, version, ciphertext, fields, superseded_at)`, not a column, because the live row's unique indexes are per identity. On replace the previous version is copied there first. A version is purged when no active run is bound to it (`bound_secrets` contains its id and version); the purge runs after each replace and in the poller loop (`sweep_superseded_secrets`). Delete removes the versions with the credential. Key-ring rotation (`rotate_all`) does not cover retained versions: a retired key would make a retained version unreadable (the run's fetch then fails closed).
-- **Replace is not blocked by the owner's own active runs** (it is for a runner's own secret): D6 says never blocked. Delete is refused while any run is bound (count only).
-- **Error codes:** `PIECE_OWNER_CREDENTIAL_MISSING` (422), `_EXPIRED` (422 at submit), `PIECE_OWNER_PIECE_NOT_APPROVED` (422), `PIECE_OWNER_REPOSITORY_MISMATCH` (422/409), `PIECE_OWNER_CREDENTIAL_CHANGED` (409), `PIECE_OWNER_APPROVAL_CHANGED` (409 at fetch), `PIECE_OWNER_CREDENTIAL_IN_USE` (409), `PIECE_OWNER_CONFIRMATION_REQUIRED`, `PIECE_OWNER_ACKNOWLEDGEMENT_REQUIRED`, `PIECE_OWNER_TOKEN_INVALID`, `PIECE_OWNER_TOKEN_REJECTED` (422), `SECRET_NAME_BOTH_SOURCES` (422). `PIECE_OWNER_CREDENTIAL_REJECTED` is the name for the library's run-time failure (D9); the UI already has a sentence for it.
+- **Replace is never blocked by other people's runs.** Review fix M2: it and delete are refused while the owner has a run of their own in progress (reconciled with Tapis first, the same guard as a runner's own secret), because a step of that run holds the owner's Tapis token. Delete is refused while any run is bound (count only, reconciled first); `?revoke=true` overrides that, owner only.
+- **Error codes:** `PIECE_OWNER_CREDENTIAL_MISSING` (422), `_EXPIRED` (422 at submit), `PIECE_OWNER_PIECE_NOT_APPROVED` (422), `PIECE_OWNER_REPOSITORY_MISMATCH` (422/409), `PIECE_OWNER_CREDENTIAL_CHANGED` (409), `PIECE_OWNER_APPROVAL_CHANGED` (409 at fetch), `PIECE_OWNER_CREDENTIAL_IN_USE` (409), `PIECE_OWNER_CONFIRMATION_REQUIRED`, `PIECE_OWNER_ACKNOWLEDGEMENT_REQUIRED`, `PIECE_OWNER_TOKEN_INVALID`, `PIECE_OWNER_TOKEN_REJECTED` (422), `SECRET_NAME_BOTH_SOURCES` (422). Added by review: `PIECE_OWNER_TOKEN_CLASSIC` (422; classic tokens are refused by prefix and by a scopes header on the probe response) and `SECRET_LOCKED_BY_RUN` (409, the existing code, now also on owner credentials). The library's run-time failure is the library's `SSM_LIBRARY_AUTH_REJECTED` in the step's error text (D9); there is no `PIECE_OWNER_CREDENTIAL_REJECTED`, and the UI sentence that waited for it was removed.
 - **A missing owner credential is reported at plan (`owner_credentials`, not ready) and refused at submit**, the same split as a runner's own secret, not refused at plan.
 - **Plan bindings:** owner bindings share `secret_bindings`, keyed `<spec id>:<name>` (a runner's name has no colon), and carry `scope, id, version, owner, spec_id, repository, approval_sha256`. The run's `bound_secrets` items carry the same, and the `bound` audit event uses scope `piece_owner`.
 - **Owner-only declaration check** is by construction (the registering caller owns the piece); the credential is used only when its owner equals the piece's owner.
@@ -318,3 +337,4 @@ Decisions the implementation had to make, and where it departs from the text abo
 - 2026-12-08: the token has no expiry date (GitHub sent no expiry header). The user accepted this: no expiry warning will appear for it, and it is cut off by deleting or regenerating it at its creator's account and replacing it here.
 - 2026-12-08: the library contract was reconciled with this implementation: `github_read` declares `{"SSM_GITHUB_TOKEN": "token"}`, and the opted-in template writes the tarball address in full, so `repository_of_source` finds exactly one repository in every opted-in sensemaking piece (checked by running the adapter's own parser and finder on generated sources).
 - 2026-12-08: the user confirmed the Q1 deviation (credential keyed by owner, name and repository, not by spec id).
+- 2026-12-08: the user reviewed the exposure (H2) and chose "Accept and reword" over the adapter-download option and the active-task window: a runner can obtain the owner's token, because a run's pipeline arguments, including the per-step fetch credential, are readable by the run's submitter, who also holds their own Tapis token. The user's reasoning: "a leak lets someone read code"; now, any runner of the owner's approved pieces could obtain the token. Every claim that runners never see or obtain the value was removed from this spec, the adapter docs and the UI, and the owner's acknowledgement now says that people who run their pieces could obtain the token.
