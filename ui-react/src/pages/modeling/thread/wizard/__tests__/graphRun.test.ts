@@ -59,7 +59,10 @@ describe('problemFor: flow refusals first', () => {
       refuse('FLOW_SECRET_MISSING', { secrets: [{ name: 'model_server', fields: ['api_key'] }] }),
     );
     expect(problem.lines.join('\n')).toContain('model_server (api_key)');
-    expect(problem.action).toEqual({ label: 'Open Saved credentials', to: '/account/credentials' });
+    expect(problem.action).toEqual({
+      label: 'Add this credential',
+      to: '/account/credentials?add=model_server&fields=api_key',
+    });
   });
 
   it('carries the run in progress for a flow that is already running', () => {

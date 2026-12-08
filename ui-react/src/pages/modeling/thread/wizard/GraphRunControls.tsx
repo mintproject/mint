@@ -25,6 +25,7 @@ import {
 } from '@/lib/ensemble-manager';
 import {
   describeFlowDefault,
+  credentialsLink,
   describeFlowLink,
   missingGraphSettings,
   type NodeNames,
@@ -132,6 +133,11 @@ export function GraphRunControls({
   const missing = useMemo(
     () => (plan ? missingGraphSettings(plan, graph, namesByKey) : []),
     [plan, graph, namesByKey],
+  );
+  // Only a credential the server says is not stored; an older server sends none, so nothing blocks.
+  const missingSecrets = useMemo(
+    () => (plan?.required_secrets ?? []).filter((secret) => secret.stored === false),
+    [plan],
   );
   const missingKey = missing.map((item) => item.label).join('\n');
   const reportMissing = useRef(onMissingSettingsChange);
@@ -393,6 +399,43 @@ export function GraphRunControls({
                   Go to Settings
                 </Button>
               )}
+            </Alert>
+          )}
+
+          {missingSecrets.length > 0 && (
+            <Alert
+              variant="warning"
+              title="A saved credential is missing"
+              data-testid="run-missing-secrets"
+            >
+              <p>The server refuses the run until you save it.</p>
+              <ul className="mt-1 space-y-2">
+                {missingSecrets.map((secret) => {
+                  // The plan lists the fields a step only uses when present apart from `fields`.
+                  const fields = secret.fields ?? [];
+                  const shown = [
+                    ...fields,
+                    ...(secret.optional ?? [])
+                      .filter((name) => !fields.includes(name))
+                      .map((name) => `${name} (optional)`),
+                  ];
+                  return (
+                    <li key={secret.name} data-testid={`run-missing-secret-${secret.name}`}>
+                      <span className="font-medium">{secret.label || secret.name}</span>
+                      {shown.length > 0 && <> with the fields {shown.join(', ')}</>}
+                      <Button
+                        asChild
+                        size="sm"
+                        variant="secondary"
+                        className="ml-2"
+                        data-testid={`run-missing-secret-add-${secret.name}`}
+                      >
+                        <Link to={credentialsLink(secret.name, fields)}>Add this credential</Link>
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
             </Alert>
           )}
 

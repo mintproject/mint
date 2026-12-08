@@ -700,6 +700,9 @@ export interface ThreadGraphPlan {
   nodes: ThreadGraphPlanNode[];
   edits?: ThreadGraphPlanEdit[];
   sends_data?: ThreadGraphSendsData[];
+  /** Saved credentials the whole run needs; absent from an older server. */
+  required_secrets?: RequiredSecret[];
+  secrets_ready?: boolean;
   /** Includes `n<key>__max_minutes` and `n<key>__queue` for a model node's run options. */
   parameters?: Array<{
     name?: string;

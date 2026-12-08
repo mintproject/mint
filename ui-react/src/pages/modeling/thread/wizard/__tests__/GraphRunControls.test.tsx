@@ -367,6 +367,56 @@ describe('GraphRunControls', () => {
   });
 });
 
+describe('GraphRunControls: saved credentials', () => {
+  const secret = {
+    name: 'model_server',
+    label: 'Model server',
+    // As the adapter plans it: optional fields are listed apart from the required ones.
+    fields: ['api_key'],
+    optional: ['chat_base_url'],
+    steps: [1],
+  };
+
+  async function prepared(body: unknown) {
+    servePlan(body);
+    const user = userEvent.setup();
+    renderControls();
+    await user.click(await screen.findByTestId('prepare-run'));
+    await screen.findByTestId('start-run');
+  }
+
+  it('names a missing credential with its fields and links to the prefilled add form', async () => {
+    await prepared({
+      ...barePlan,
+      required_secrets: [
+        { ...secret, stored: false },
+        { name: 'saved_one', fields: ['token'], steps: [2], stored: true },
+      ],
+    });
+    const alert = screen.getByTestId('run-missing-secrets');
+    expect(alert).toHaveTextContent('A saved credential is missing');
+    expect(alert).toHaveTextContent('Model server');
+    expect(alert).toHaveTextContent('api_key, chat_base_url (optional)');
+    expect(alert).not.toHaveTextContent('saved_one');
+    expect(screen.getByRole('link', { name: 'Add this credential' })).toHaveAttribute(
+      'href',
+      '/account/credentials?add=model_server&fields=api_key',
+    );
+    expect(screen.getByTestId('start-run')).toBeEnabled();
+  });
+
+  it('shows nothing when every credential is stored', async () => {
+    await prepared({ ...barePlan, required_secrets: [{ ...secret, stored: true }] });
+    expect(screen.queryByTestId('run-missing-secrets')).not.toBeInTheDocument();
+  });
+
+  it('shows nothing for a plan from a server that does not report credentials', async () => {
+    await prepared(barePlan);
+    expect(screen.queryByTestId('run-missing-secrets')).not.toBeInTheDocument();
+    expect(screen.getByTestId('start-run')).toBeEnabled();
+  });
+});
+
 describe('GraphRunControls: required settings', () => {
   const flowGraph = {
     nodes: [
@@ -510,9 +560,9 @@ describe('GraphRunControls: plain refusals', () => {
     await user.click(await screen.findByTestId('start-run'));
     const problem = await screen.findByTestId('graph-run-problem');
     expect(problem).toHaveTextContent('model_server (api_key)');
-    expect(screen.getByRole('link', { name: 'Open Saved credentials' })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: 'Add this credential' })).toHaveAttribute(
       'href',
-      '/account/credentials',
+      '/account/credentials?add=model_server&fields=api_key',
     );
   });
 

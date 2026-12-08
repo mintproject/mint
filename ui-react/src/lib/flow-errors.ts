@@ -22,6 +22,17 @@ export type NodeNames = Record<string, string>;
 /** The saved credentials page, where a missing credential is added. */
 export const SAVED_CREDENTIALS_ROUTE = '/account/credentials';
 
+/**
+ * The Saved credentials page with the add form prefilled: the credential's name and the names of
+ * its fields. Only names travel in the address, never a value.
+ */
+export function credentialsLink(name: string, fields: readonly string[] = []): string {
+  const names = fields.filter(Boolean);
+  const query = new URLSearchParams({ add: name });
+  if (names.length > 0) query.set('fields', names.join(','));
+  return `${SAVED_CREDENTIALS_ROUTE}?${query.toString()}`;
+}
+
 export interface FlowErrorMessage {
   title: string;
   lines: string[];
@@ -543,15 +554,21 @@ export function flowErrorMessage(
     case 'INPUT_STAGING_UNRESOLVED':
       return stagingMessage(code, serverMessage, details);
     case 'FLOW_SECRET_MISSING': {
-      const secrets = list(field(details, 'secrets')).map((s) => {
+      const named = list(field(details, 'secrets')).map((s) => {
         const d = asDetails(s);
-        const fields = list(d.fields).map(text);
-        return fields.length > 0 ? `${text(d.name)} (${fields.join(', ')})` : text(d.name);
+        return { name: text(d.name), fields: list(d.fields).map(text) };
       });
+      const secrets = named.map((s) =>
+        s.fields.length > 0 ? `${s.name} (${s.fields.join(', ')})` : s.name,
+      );
+      // One missing credential can be added with its form prefilled.
+      const only = named.length === 1 && named[0]?.name ? named[0] : null;
       return {
         title: 'This flow needs credentials you have not saved',
         lines: ['Save these under Saved credentials, then run again.', ...secrets],
-        action: { label: 'Open Saved credentials', to: SAVED_CREDENTIALS_ROUTE },
+        action: only
+          ? { label: 'Add this credential', to: credentialsLink(only.name, only.fields) }
+          : { label: 'Open Saved credentials', to: SAVED_CREDENTIALS_ROUTE },
       };
     }
     case 'TAPIS_WORKFLOW_SUBMISSION_FAILED':

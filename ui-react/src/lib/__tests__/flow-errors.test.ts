@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { EnsembleManagerError } from '@/lib/ensemble-manager';
 import {
+  credentialsLink,
   flowErrorMessage,
   FLOW_ERROR_CODES,
   FlowSettingsMissingError,
@@ -251,9 +252,29 @@ describe('the computing service and credential refusals', () => {
     expect(JSON.stringify(m)).not.toContain('secret detail');
   });
 
-  it('links a missing credential to Saved credentials', () => {
-    const m = refuse('FLOW_SECRET_MISSING', { secrets: [{ name: 'model_server' }] });
+  it('links one missing credential to the add form, prefilled with its name and fields', () => {
+    const m = refuse('FLOW_SECRET_MISSING', {
+      secrets: [{ name: 'model_server', fields: ['api_key', 'chat_base_url'] }],
+    });
+    expect(m?.action).toEqual({
+      label: 'Add this credential',
+      to: '/account/credentials?add=model_server&fields=api_key%2Cchat_base_url',
+    });
+  });
+  it('keeps the plain Saved credentials link when two are missing', () => {
+    const m = refuse('FLOW_SECRET_MISSING', {
+      secrets: [
+        { name: 'model_server', fields: ['api_key'] },
+        { name: 'other', fields: ['token'] },
+      ],
+    });
     expect(m?.action).toEqual({ label: 'Open Saved credentials', to: '/account/credentials' });
+  });
+  it('encodes a credential link and carries only names', () => {
+    expect(credentialsLink('a b&c', ['x', 'y'])).toBe(
+      '/account/credentials?add=a+b%26c&fields=x%2Cy',
+    );
+    expect(credentialsLink('model_server')).toBe('/account/credentials?add=model_server');
   });
 });
 
