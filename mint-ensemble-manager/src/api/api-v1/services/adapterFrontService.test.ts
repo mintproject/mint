@@ -303,7 +303,13 @@ describe("the allowlisted adapter forward", () => {
         ["post", "/v1/adapter/runs/r1/poll", "POST", "/runs/r1/poll"],
         ["get", "/v1/adapter/runs/r1/provenance", "GET", "/runs/r1/provenance"],
         ["post", "/v1/adapter/workflows/generate", "POST", "/workflows/generate"],
-        ["get", "/v1/adapter/run-prerequisites", "GET", "/run-prerequisites"]
+        ["get", "/v1/adapter/run-prerequisites", "GET", "/run-prerequisites"],
+        [
+            "post",
+            "/v1/adapter/run-prerequisites/scratch-folder",
+            "POST",
+            "/run-prerequisites/scratch-folder"
+        ]
     ] as const)(
         "forwards %s %s with the caller's token",
         async (verb, url, method, adapterPath) => {
@@ -316,8 +322,8 @@ describe("the allowlisted adapter forward", () => {
         }
     );
 
-    it("lists exactly the 19 routes the MCP and the UI need", () => {
-        expect(ALLOWED_ADAPTER_ROUTES).toHaveLength(19);
+    it("lists exactly the 20 routes the MCP and the UI need", () => {
+        expect(ALLOWED_ADAPTER_ROUTES).toHaveLength(20);
     });
 
     it.each([
@@ -340,7 +346,8 @@ describe("the allowlisted adapter forward", () => {
         ["GET", "/reachable/%2e%2e"],
         ["GET", "/runs//poll"],
         ["GET", "/health"],
-        ["POST", "/run-prerequisites"]
+        ["POST", "/run-prerequisites"],
+        ["GET", "/run-prerequisites/scratch-folder"]
     ])("refuses %s %s with 404 and never calls the adapter", async (method, path) => {
         expect(isForwardable(method, path)).toBe(false);
         const forward = answer();

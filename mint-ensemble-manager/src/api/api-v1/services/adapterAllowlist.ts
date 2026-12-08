@@ -46,7 +46,9 @@ export const ALLOWED_ADAPTER_ROUTES: AllowedRoute[] = [
     route("GET", `/runs/${ID}/provenance`),
     route("POST", "/workflows/generate"),
     // what the caller needs before a run can execute (read-only, as the caller)
-    route("GET", "/run-prerequisites")
+    route("GET", "/run-prerequisites"),
+    // set up the caller's scratch folder: the adapter runs a tiny job as the caller
+    route("POST", "/run-prerequisites/scratch-folder")
 ];
 
 /** Body fields only the Ensemble Manager's own server-owned calls may set. */
