@@ -18,7 +18,7 @@ import {
   type PlanPublisher,
   type UnifiedRunSnapshot,
 } from '@/lib/ensemble-manager';
-import { flowErrorMessage } from '@/lib/flow-errors';
+import { flowErrorMessage, runGroupRefusal } from '@/lib/flow-errors';
 import { DEFAULT_MAX_MINUTES } from '@/lib/modeling/run-settings';
 import {
   priorPublish,
@@ -122,7 +122,7 @@ export function RestartRun({
       });
       onRestarted?.();
     } catch (error) {
-      const refusal = isFlow ? flowErrorMessage(error) : null;
+      const refusal = isFlow ? flowErrorMessage(error) : runGroupRefusal(error);
       setProblem(
         refusal
           ? { lines: [refusal.title, ...refusal.lines], runId: refusal.runId }

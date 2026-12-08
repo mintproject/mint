@@ -31,9 +31,12 @@ export interface RunPrerequisites {
    * predates the setup, or sends anything else, counts as `off`.
    */
   scratch_setup: 'available' | 'off';
+  /** The Tapis Workflows group runs submit under; empty from an adapter that predates it. */
+  run_group: string;
   /**
    * Looked up by `id`, never by position. Known ids are `system_access` (ok, rejected,
-   * unknown) and `scratch_folder` (ok, missing, not_checked); any other id or status
+   * unknown), `scratch_folder` (ok, missing, not_checked) and `run_group` (ok,
+   * not_member, no_access, unknown); any other id or status
    * is ignored, so the adapter can add one without breaking this page.
    */
   checks: { id: string; status: string }[];
@@ -81,6 +84,7 @@ async function requestRunPrerequisites(
       allocation: typeof json.allocation === 'string' ? json.allocation : '',
       contact: typeof json.contact === 'string' ? json.contact : '',
       scratch_setup: json.scratch_setup === 'available' ? 'available' : 'off',
+      run_group: typeof json.run_group === 'string' ? json.run_group : '',
     };
   } catch {
     return null;
@@ -141,6 +145,29 @@ export function runPrerequisiteProblem(
 ): RunPrerequisiteProblem | null {
   if (!prerequisites || prerequisites.ready) return null;
   const label = prerequisites.system_label || prerequisites.system;
+  // Every run submits under the run group, so this is not gated on `needsRunFolder`.
+  const group = status(prerequisites, 'run_group');
+  if (group === 'not_member' || group === 'no_access') {
+    const title = 'You cannot run workflows yet';
+    const contact = prerequisites.contact || 'your project contact';
+    if (group === 'not_member') {
+      return {
+        title,
+        lines: [
+          `You are not in ${prerequisites.run_group ? `the run group ${prerequisites.run_group}` : 'the run group'}. Ask a DYNAMO admin to add you.`,
+          `Or write to ${contact}.`,
+        ],
+      };
+    }
+    // Only Tapis's wording separates this from not_member, so the copy covers both.
+    return {
+      title,
+      lines: [
+        `You are not in ${prerequisites.run_group ? `the run group ${prerequisites.run_group}` : 'the run group'}, or your account cannot use Tapis Workflows.`,
+        `Ask a DYNAMO admin, or write to ${contact}.`,
+      ],
+    };
+  }
   if (status(prerequisites, 'system_access') === 'rejected') {
     const allocation = prerequisites.allocation;
     const ask = askContact(prerequisites.contact);

@@ -270,6 +270,38 @@ function stagingMessage(code: string, serverMessage: string, details: unknown): 
   };
 }
 
+/**
+ * The message for a run the adapter refused because the user is not in its Tapis
+ * Workflows run group (`RUN_GROUP_NOT_MEMBER`), or because Tapis refused the group
+ * read for another reason (`RUN_GROUP_NO_ACCESS`). Any model can be refused this
+ * way, not only flows. Null for any other error.
+ */
+export function runGroupRefusal(error: unknown): FlowErrorMessage | null {
+  if (!(error instanceof EnsembleManagerError)) return null;
+  const { code, details } = error;
+  if (code !== 'RUN_GROUP_NOT_MEMBER' && code !== 'RUN_GROUP_NO_ACCESS') return null;
+  const groupName = text(field(details, 'group'));
+  const group = groupName ? `the run group ${groupName}` : 'the run group';
+  const contact = text(field(details, 'contact'));
+  const title = 'You cannot run workflows yet';
+  if (code === 'RUN_GROUP_NOT_MEMBER') {
+    return {
+      title,
+      lines: [
+        `You are not in ${group}. Ask a DYNAMO admin to add you.`,
+        ...(contact ? [`Or write to ${contact}.`] : []),
+      ],
+    };
+  }
+  return {
+    title,
+    lines: [
+      `You are not in ${group}, or your account cannot use Tapis Workflows.`,
+      contact ? `Ask a DYNAMO admin, or write to ${contact}.` : 'Ask a DYNAMO admin.',
+    ],
+  };
+}
+
 /** The message for a flow refusal, or null for an error that is not one. */
 export function flowErrorMessage(error: unknown): FlowErrorMessage | null {
   if (error instanceof FlowSettingsMissingError) {
@@ -516,6 +548,9 @@ export function flowErrorMessage(error: unknown): FlowErrorMessage | null {
         lines: ['Correct these in the Parameters step, save, then run again.', ...wrong],
       };
     }
+    case 'RUN_GROUP_NOT_MEMBER':
+    case 'RUN_GROUP_NO_ACCESS':
+      return runGroupRefusal(error);
     default:
       return null;
   }

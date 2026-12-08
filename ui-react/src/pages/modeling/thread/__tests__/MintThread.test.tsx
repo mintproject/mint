@@ -840,6 +840,40 @@ describe('MintThread with a flow', () => {
     );
   });
 
+  it('tells a user outside the run group whom to ask, for a model that is not a flow', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const json = (status: number, body: unknown) => ({
+        ok: status < 400,
+        status,
+        json: async () => body,
+      });
+      if (url.includes('/plans/publishers')) return json(200, { publishers: [] });
+      if (init?.method === 'POST') {
+        return json(403, {
+          message: 'server text',
+          code: 'RUN_GROUP_NOT_MEMBER',
+          details: { group: 'adapter-ops', contact: 'help@example.org', run_id: 'ue_3' },
+        });
+      }
+      return json(200, {});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    window.__MINT_CONFIG__ = { ENSEMBLE_MANAGER_API: 'http://ensemble/v1' } as never;
+    renderMintThread([
+      writable,
+      ...executionMocks(executionReadyToSendMock, { count: 0 }),
+      regionsMock,
+      modelTreeMock,
+    ]);
+    await openReview();
+    fireEvent.click(await screen.findByTestId('submit-runs-cfgA'));
+
+    const refusal = await screen.findByTestId('flow-refusal-cfgA');
+    expect(refusal).toHaveTextContent(/not in the run group adapter-ops/i);
+    expect(refusal).toHaveTextContent(/help@example\.org/);
+    expect(refusal).not.toHaveTextContent(/server text/);
+  });
+
   it('reads the thread record once when a followed run turns terminal', async () => {
     const calls = { count: 0 };
     const intervals: Array<() => void> = [];

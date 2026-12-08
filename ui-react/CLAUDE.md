@@ -87,8 +87,11 @@ ui-react/
         DatasetsBrowse.tsx        # /datasets/browse
         DatasetsSearch.tsx        # /datasets/search
         DatasetUploadPage.tsx     # /datasets/upload
-        CatalogAccessPage.tsx     # /datasets/access
         DatasetDetail.tsx         # /datasets/detail/:id
+      admin/
+        AccessAdminPage.tsx       # /admin/access — Catalog access + Run access
+        CatalogAccessPage.tsx     # Catalog access section (CKAN organisations)
+        RunAccessSection.tsx      # Run access section (Tapis Workflows run group)
       regions/
         RegionsHome.tsx           # /regions
         RegionsEditor.tsx         # /regions/editor
@@ -325,7 +328,7 @@ All routes are declared in `src/App.tsx`. Current routes:
 | `/datasets/browse` | DatasetsBrowse |
 | `/datasets/search` | DatasetsSearch |
 | `/datasets/upload` | DatasetUploadPage (protected) |
-| `/datasets/access` | CatalogAccessPage (protected) |
+| `/datasets/access` | Redirects to `/admin/access` |
 | `/datasets/detail/:id` | DatasetDetail |
 | `/regions` | RegionsHome |
 | `/regions/editor` | RegionsEditor |
@@ -333,6 +336,7 @@ All routes are declared in `src/App.tsx`. Current routes:
 | `/regions/:id/models` | RegionModels |
 | `/regions/:id` | Redirects to `/regions/:id/models` |
 | `/variables` | VariablesHome |
+| `/admin/access` | AccessAdminPage (protected); sidebar link shown by `useAccessAdminVisibility` |
 | `*` | NotFoundPage |
 
 Provider tree in `main.tsx` (outermost first): `StrictMode > BrowserRouter > ApolloProvider > AuthProvider > App`.

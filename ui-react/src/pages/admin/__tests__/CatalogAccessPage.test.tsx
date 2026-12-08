@@ -6,7 +6,14 @@ import { mockAuthState } from '@/test/utils/auth-mocks';
 import { setMintConfig } from '@/test/utils/mint-config';
 import { renderWithProviders } from '@/test/utils/render';
 
+import { useCatalogAccess } from '@/hooks/useCatalogAccess';
+
 import { CatalogAccessPage } from '../CatalogAccessPage';
+
+/** The page owns the hook; this stands in for it. */
+function Harness() {
+  return <CatalogAccessPage access={useCatalogAccess()} />;
+}
 
 const CKAN = 'https://ckan.example.org';
 
@@ -114,8 +121,7 @@ afterEach(() => {
   localStorage.clear();
 });
 
-const renderPage = (authState = mockAuthState) =>
-  renderWithProviders(<CatalogAccessPage />, { authState });
+const renderPage = (authState = mockAuthState) => renderWithProviders(<Harness />, { authState });
 
 async function choose(title: string) {
   await userEvent.click(await screen.findByRole('button', { name: title }));

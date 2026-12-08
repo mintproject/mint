@@ -6,12 +6,14 @@ import {
   Database,
   FlaskConical,
   Home,
+  KeyRound,
   Map,
   Variable,
   Workflow,
 } from 'lucide-react';
 
 import { Separator } from '@/components/ui/separator';
+import { useAccessAdminVisibility } from '@/hooks/useAccessAdminVisibility';
 import { cn } from '@/lib/utils';
 
 interface SidebarProps {
@@ -59,7 +61,6 @@ const NAV_GROUPS: NavGroup[] = [
         items: [
           { href: '/datasets/browse', label: 'Browse' },
           { href: '/datasets/upload', label: 'Upload a dataset' },
-          { href: '/datasets/access', label: 'Catalog access' },
         ],
       },
       {
@@ -95,8 +96,12 @@ const NAV_GROUPS: NavGroup[] = [
   },
 ];
 
+/** Shown only to people who manage catalog or run access (see `useAccessAdminVisibility`). */
+const ACCESS_SECTION: NavSection = { label: 'Access', icon: KeyRound, href: '/admin/access' };
+
 export function Sidebar({ collapsed }: SidebarProps) {
   const location = useLocation();
+  const showAccess = useAccessAdminVisibility();
 
   return (
     <aside
@@ -134,6 +139,16 @@ export function Sidebar({ collapsed }: SidebarProps) {
             )}
           </div>
         ))}
+        {showAccess && (
+          <>
+            <Separator className="my-2" />
+            <DirectLink
+              section={ACCESS_SECTION}
+              collapsed={collapsed}
+              active={location.pathname === ACCESS_SECTION.href}
+            />
+          </>
+        )}
         <Separator className="my-2" />
         <GuideLink collapsed={collapsed} />
       </nav>

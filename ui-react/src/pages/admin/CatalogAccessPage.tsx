@@ -13,7 +13,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { StatusBadge } from '@/components/ui/status-badge';
-import { useCatalogAccess, type CatalogAccess } from '@/hooks/useCatalogAccess';
+import { type CatalogAccess } from '@/hooks/useCatalogAccess';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useAuth } from '@/lib/auth/useAuth';
 import {
@@ -343,10 +343,13 @@ function AddPeople({
   );
 }
 
-/** The "Catalog access" page: who is in each catalog organisation the person administers. */
-export function CatalogAccessPage() {
+/**
+ * The "Catalog access" section of the Access page: who is in each catalog
+ * organisation the person administers. The page owns the state (`useCatalogAccess`)
+ * so it can tell whether the person manages any organisation at all.
+ */
+export function CatalogAccessPage({ access }: { access: CatalogAccess }) {
   const { user } = useAuth();
-  const access = useCatalogAccess();
   const {
     orgs,
     orgsError,
@@ -368,9 +371,11 @@ export function CatalogAccessPage() {
   );
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6 p-6">
+    <section className="space-y-6" aria-labelledby="catalog-access-heading">
       <header className="space-y-1">
-        <h1 className="text-2xl font-semibold">Catalog access</h1>
+        <h2 id="catalog-access-heading" className="text-xl font-semibold">
+          Catalog access
+        </h2>
         <p className="text-sm text-muted-foreground">
           Choose who can read and upload to your catalog organisations. The catalog checks every
           change.
@@ -523,6 +528,6 @@ export function CatalogAccessPage() {
           }
         }}
       />
-    </div>
+    </section>
   );
 }

@@ -1,7 +1,12 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+let showAccess = false;
+vi.mock('@/hooks/useAccessAdminVisibility', () => ({
+  useAccessAdminVisibility: () => showAccess,
+}));
 
 import { Sidebar, activeItemHref } from '../Sidebar';
 
@@ -15,6 +20,10 @@ function renderSidebar(collapsed = false, initialRoute = '/') {
     </MemoryRouter>,
   );
 }
+
+beforeEach(() => {
+  showAccess = false;
+});
 
 describe('Sidebar', () => {
   describe('expanded mode', () => {
@@ -56,12 +65,23 @@ describe('Sidebar', () => {
         'href',
         '/datasets/upload',
       );
-      expect(screen.getByRole('link', { name: 'Catalog access' })).toHaveAttribute(
-        'href',
-        '/datasets/access',
-      );
+      // Catalog access moved to the Access page.
+      expect(screen.queryByRole('link', { name: 'Catalog access' })).not.toBeInTheDocument();
       expect(screen.queryByRole('link', { name: 'Overview' })).not.toBeInTheDocument();
       expect(screen.queryByRole('link', { name: 'Search' })).not.toBeInTheDocument();
+    });
+
+    it('hides the Access link from people who manage nothing', () => {
+      renderSidebar(false);
+      expect(screen.queryByRole('link', { name: 'Access' })).not.toBeInTheDocument();
+    });
+
+    it('shows the Access link to people who manage catalog or run access', () => {
+      showAccess = true;
+      renderSidebar(false, '/admin/access');
+      const link = screen.getByRole('link', { name: 'Access' });
+      expect(link).toHaveAttribute('href', '/admin/access');
+      expect(link.className).toMatch(/bg-accent/);
     });
 
     it('renders the goal-based group captions', () => {

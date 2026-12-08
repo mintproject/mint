@@ -110,6 +110,22 @@ export async function searchCatalogUsers(search: string): Promise<CatalogUser[]>
     .filter((user) => user.username);
 }
 
+/**
+ * Usernames of the catalog's sysadmins, read as the caller, or null when the catalog
+ * does not say (a caller who cannot see the flag gets none). Only names leave this
+ * function; the rest of each answer is dropped. A guard rail for the run-access
+ * candidate list, never an access control.
+ */
+export async function listCatalogSysadmins(): Promise<string[] | null> {
+  const result = await catalogRequest('user_list', { query: { limit: '1000' } });
+  const users = rows(result);
+  if (!users.some((user) => typeof user['sysadmin'] === 'boolean')) return null;
+  return users
+    .filter((user) => user['sysadmin'] === true)
+    .map((user) => text(user['name']))
+    .filter(Boolean);
+}
+
 const USERNAME = /^[a-z0-9_-]{2,100}$/;
 
 /** A typed username as CKAN wants it (trimmed, lower case), or null if it cannot be one. */
