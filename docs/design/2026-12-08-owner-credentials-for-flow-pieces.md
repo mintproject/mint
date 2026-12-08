@@ -32,7 +32,7 @@ Non-goals: making the library repository private (the repository owner's call); 
 - **Secondary user:** the **token creator** (the `helpfultangent` account holder), who creates the token once and hands it over.
 - **Job-to-be-done:** keep a piece whose code is in a private repository runnable by the people it is shared with, without each of them needing GitHub access.
 - **Current pain:** the library loader downloads the code with no authentication (`flow_catalog.py:359`, library worktree). Once the repository is private, every revision that downloads that way fails, and registration from GitHub also refuses a private repository (`piece_authoring.py:177-180` answers 404 and sends no credential).
-- **Definition of success:** after the repository is private, a runner who has never touched GitHub runs a shared flow and it completes. The owner can see when the credential was used, is warned before it expires, and the runner can see that the piece owner provides the credential without seeing its value.
+- **Definition of success:** after the repository is private, a runner who has never touched GitHub runs a shared flow and it completes. The owner can see when the credential was used, is warned before it expires, and the runner can see that the piece owner provides the credential; its value is not shown to them (though a runner could obtain it, R2).
 
 **[ASSUMPTION — confirm]:** the roles above. No `requirements-interviewer` profile exists for this task; the user's 2026-12-08 decisions are the only source for the design choices.
 
@@ -99,9 +99,9 @@ The checks at `main.py:7282-7285` become scope-aware. For `piece_owner` rows the
 - the version is still the bound version (D6 says which version stays readable);
 - the run's submitter may still run the piece (the existing trust rule, `main.py:7258-7260`).
 
-The runner's own identity check (`main.py:7227`) is unchanged. The owner's credential goes only to a step that the submitter is allowed to run. The fetch returns the owner's values to the step in the same response as runner values, the same way (`main.py:7329`), and registers them with the log scrubber (`secrets.py:440`).
+The runner's own identity check (`main.py:7227`) is unchanged. Delivery is authorised only for a run whose submitter may run an approved piece of the credential's owner; a runner could still obtain the value (R2). The fetch returns the owner's values to the step in the same response as runner values, the same way (`main.py:7329`), and registers them with the log scrubber (`secrets.py:440`).
 
-The owner's credential is **never** sent to the library's download host by the adapter. It reaches the step only, and the library bootstrap (D9) is the one place that uses it.
+The owner's credential is **never** sent to the library's download host by the adapter. The adapter hands it only to the step's fetch (which the runner could also make, R2), and the library bootstrap (D9) is the one place that uses it.
 
 ### D6. Rotation, deletion and expiry
 

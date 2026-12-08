@@ -7,6 +7,11 @@ DROP TABLE IF EXISTS adapter.secret_version;
 DROP INDEX IF EXISTS adapter.secret_piece_owner_key;
 DELETE FROM adapter.secret_event WHERE scope = 'piece_owner';
 DELETE FROM adapter.secret WHERE scope = 'piece_owner';
+DELETE FROM adapter.secret_event WHERE event = 'revoked';
+ALTER TABLE adapter.secret_event DROP CONSTRAINT secret_event_event_check;
+ALTER TABLE adapter.secret_event
+    ADD CONSTRAINT secret_event_event_check
+    CHECK (event IN ('created', 'replaced', 'deleted', 'bound', 'issued', 'mismatch'));
 
 ALTER TABLE adapter.secret DROP CONSTRAINT IF EXISTS secret_piece_owner_repository_check;
 ALTER TABLE adapter.secret

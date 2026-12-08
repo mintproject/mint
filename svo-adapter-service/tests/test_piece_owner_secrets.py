@@ -403,6 +403,7 @@ def test_revoke_deletes_the_credential_and_its_versions_even_while_runs_are_boun
     assert revoked.status_code == 200, revoked.text
     assert revoked.json()["revoked"] is True and revoked.json()["runs_cut_off"] == 1
     assert not STORE.secret and not STORE.secret_version
+    assert [e["event"] for e in STORE.secret_event if e.get("scope") == "piece_owner"][-1] == "revoked"
     gone = fetch(running["run"], running["credential"])
     assert gone.status_code != 200 and "SECRET_REMOVED" in gone.text
     no_token(revoked.text, gone.text)

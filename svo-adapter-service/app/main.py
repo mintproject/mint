@@ -7814,7 +7814,7 @@ async def delete_piece_owner_secret(
                 "message": f"{len(bound)} run(s) are using this credential; delete it when they have "
                            "finished, or revoke it to stop them using it now"},
                 headers=_NO_STORE)
-    await store.delete(row, actor=username)
+    await store.delete(row, actor=username, event="revoked" if revoke else "deleted")
     return JSONResponse(jsonable_encoder({
         **piece_secrets.summary(row), **({"revoked": True, "runs_cut_off": stopped} if revoke else {})}),
         headers=_NO_STORE)

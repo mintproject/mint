@@ -208,7 +208,7 @@ def check_at_fetch(item: dict[str, Any], row: dict[str, Any], spec: dict[str, An
                    caller: str) -> str | None:
     """Why a bound owner credential may not be handed to the step now, as a code; None when it may.
 
-    The spec is read as the runner sees it. The credential goes only to a piece that is
+    The spec is read as the runner sees it. Delivery is authorised only for a piece that is
     still approved as it was when planned, still owned by the credential's owner, still
     in the repository the credential is for, and still runnable by the submitter."""
     if (row.get("scope") != SCOPE_PIECE_OWNER or row.get("name") != item.get("name")

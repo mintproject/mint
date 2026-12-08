@@ -212,7 +212,7 @@ class SecretStore(Protocol):
 
     async def get(self, secret_id: str, version: int | None = None) -> tuple[dict[str, Any], dict[str, str]] | None: ...
 
-    async def delete(self, row: dict[str, Any], *, actor: str) -> None: ...
+    async def delete(self, row: dict[str, Any], *, actor: str, event: str = "deleted") -> None: ...
 
 
 class FernetSecretStore:
@@ -296,11 +296,12 @@ class FernetSecretStore:
         register_values(fields.values())
         return _metadata(row), fields
 
-    async def delete(self, row: dict[str, Any], *, actor: str) -> None:
+    async def delete(self, row: dict[str, Any], *, actor: str, event: str = "deleted") -> None:
+        """``event`` is ``deleted``, or ``revoked`` for an owner's emergency stop."""
         await self._h.execute(DELETE_SECRET, {"id": row["id"]})
         if row.get("scope") == SCOPE_PIECE_OWNER:
             await self._h.execute(DELETE_SECRET_VERSIONS, {"id": row["id"]})
-        await record_event(self._h, "deleted", row, actor=actor)
+        await record_event(self._h, event, row, actor=actor)
 
     async def touch(self, secret_id: str) -> None:
         await self._h.execute(TOUCH_SECRET, {

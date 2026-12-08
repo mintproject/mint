@@ -23,6 +23,12 @@ ALTER TABLE adapter.secret
         OR (scope <> 'piece_owner' AND repository IS NULL)
     );
 
+-- An owner's emergency stop (delete while runs are bound) is audited apart from a delete.
+ALTER TABLE adapter.secret_event DROP CONSTRAINT secret_event_event_check;
+ALTER TABLE adapter.secret_event
+    ADD CONSTRAINT secret_event_event_check
+    CHECK (event IN ('created', 'replaced', 'deleted', 'bound', 'issued', 'mismatch', 'revoked'));
+
 CREATE UNIQUE INDEX secret_piece_owner_key
     ON adapter.secret (owner_username, name, configuration_id)
     WHERE scope = 'piece_owner';
