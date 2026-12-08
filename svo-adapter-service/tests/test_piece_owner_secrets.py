@@ -567,6 +567,47 @@ def test_registration_credential_for_another_repository_is_not_used(github):
     assert asyncio.run(main_module._owner_registration_token(Body, "bob")) is None
 
 
+def test_a_credentialed_registration_sends_the_catalog_the_callers_tapis_token_and_github_only_the_github_token(
+        monkeypatch, github):
+    """The route end to end, GitHub's transport and the catalog stubbed at their outermost points.
+    The repository credential reaches the GitHub API host and nothing else; the catalog is
+    asked as the caller."""
+    from test_piece_routes import Catalog, V
+    put_owner()
+    github["probes"].clear()
+    catalog = Catalog()
+    catalog.variables = {V + "in", V + "out"}
+    monkeypatch.setattr(main_module, "_caller_catalog", catalog.client)
+    monkeypatch.setattr(piece_authoring, "registration_limiter", piece_authoring.RateLimiter(30, 3600.0))
+    outbound = []
+
+    def github_transport(host, target, *, limit, headers=None, too_large=""):
+        outbound.append((host, target, dict(headers or {})))
+        authorised = "Authorization" in (headers or {})
+        if host == piece_authoring.GITHUB_RAW_HOST:
+            return 404, _Response({}), b""          # a private repository reads as not found
+        if "/contents/" in target:
+            return (200, _Response({}), CODE.encode()) if authorised else (404, _Response({}), b"")
+        if "/compare/" in target:
+            return 200, _Response({}), json.dumps({"status": "identical"}).encode()
+        return 200, _Response({}), json.dumps({"default_branch": "main"}).encode()
+    monkeypatch.setattr(piece_authoring, "_get", github_transport)
+
+    response = client.post("/pieces/from-repository", headers=BOB, json={
+        "label": "lib", "repository": "Acme/Private-Lib", "commit": "a" * 40, "path": "lib.py",
+        "entrypoint": "run", "secrets": OWNER_DECL, "dry_run": False,
+        "inputs": [{"standard_variable_uri": V + "in"}], "outputs": [{"standard_variable_uri": V + "out"}]})
+    assert response.status_code == 200, response.text
+    assert catalog.processes, "the piece was written to the catalog"
+    assert catalog.calls and {token for token, _ in catalog.calls} == {"tok-bob"}
+    carried = [(host, headers) for host, _target, headers in outbound if TOKEN in json.dumps(headers)]
+    assert carried and {host for host, _ in carried} == {piece_authoring.GITHUB_API_HOST}
+    assert all(TOKEN not in json.dumps(headers) for host, _t, headers in outbound
+               if host != piece_authoring.GITHUB_API_HOST)
+    assert "tok-bob" not in json.dumps([headers for _h, _t, headers in outbound])
+    assert TOKEN not in json.dumps([catalog.sent, catalog.calls]) and TOKEN not in response.text
+
+
 # --- approval page -----------------------------------------------------------------------
 def test_the_approval_page_shows_the_source_and_whether_the_owner_provided_it(monkeypatch, github):
     spec_id = owner_flow(monkeypatch)

@@ -1774,12 +1774,14 @@ async def register_piece_from_repository(
             # A public repository is read with no credential. Only when it cannot be read
             # that way, and the caller declares a credential they provide as the owner and
             # have stored for this repository, is it read with that credential.
-            token = (await _owner_registration_token(body, username)
-                     if error.detail.get("code") == "PIECE_SOURCE_NOT_FOUND" else None)
-            if not token:
+            # ``token`` stays the caller's Tapis token: it is what the catalog calls below
+            # carry. The repository credential is a separate value that goes to GitHub only.
+            github_token = (await _owner_registration_token(body, username)
+                            if error.detail.get("code") == "PIECE_SOURCE_NOT_FOUND" else None)
+            if not github_token:
                 raise
             fetched = await run_in_threadpool(
-                piece_authoring.fetch_verified_source, body.repository, body.commit, body.path, token)
+                piece_authoring.fetch_verified_source, body.repository, body.commit, body.path, github_token)
         # The id is always the adapter's own: it becomes a key of the adapter's
         # registry, so a caller must not choose it.
         process_id = piece_authoring.new_process_id(body.label)
