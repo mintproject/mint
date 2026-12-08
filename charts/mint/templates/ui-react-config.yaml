@@ -85,6 +85,13 @@ data:
   BRANDING: {{ . | quote }}
   {{- end }}
 
+  {{- with $cfg.support_contact }}
+  # Who a user asks for catalog upload access: shown in the upload notice and
+  # used as its mailto: link. Left empty the key is omitted and the image's own
+  # default applies (dso@tacc.utexas.edu).
+  SUPPORT_CONTACT: {{ . | quote }}
+  {{- end }}
+
   {{- with .Values.welcome_message }}
   WELCOME_MESSAGE: {{ . | quote }}
   {{- end }}
