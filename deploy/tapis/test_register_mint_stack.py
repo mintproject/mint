@@ -46,6 +46,10 @@ class StorageTests(unittest.TestCase):
             "https://mintdevui.pods.portals.tapis.io",
         )
         self.assertEqual(
+            semantic["environment_variables"]["HASURA_GRAPHQL_URL"],
+            "https://mintdevgraphql.pods.portals.tapis.io/v1/graphql",
+        )
+        self.assertEqual(
             ui["environment_variables"]["SEMANTIC_SEARCH_API"],
             "https://mintdevsemanticsearch.pods.portals.tapis.io",
         )

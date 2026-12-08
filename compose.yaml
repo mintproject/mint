@@ -480,6 +480,8 @@ services:
         condition: service_completed_successfully
     environment:
       DATABASE_URL: postgresql://mint:mint@postgres:5432/mint
+      # Asked, with the caller's token, whether they may see a saved problem statement.
+      HASURA_GRAPHQL_URL: http://hasura:8080/v1/graphql
       SVO_EMBEDDING_REFRESH_SECONDS: ${SVO_EMBEDDING_REFRESH_SECONDS:-60}
       SVO_CORS_ORIGINS: ${SVO_CORS_ORIGINS:-http://localhost:3000}
     ports:

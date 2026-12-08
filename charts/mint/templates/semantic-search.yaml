@@ -80,6 +80,9 @@ spec:
             - name: SVO_EMBEDDING_REFRESH_SECONDS
               value: "{{ .environment.embedding_refresh_seconds }}"
           {{- end }}
+            # Asked, with the caller's token, whether they may see a saved problem statement.
+            - name: HASURA_GRAPHQL_URL
+              value: "http://{{ include "mint.prefix" . }}-hasura/v1/graphql"
             # libpq accepts the `postgres://` scheme that this secret carries.
             - name: DATABASE_URL
               valueFrom:

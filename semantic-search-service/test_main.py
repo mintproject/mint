@@ -5,6 +5,7 @@ provided by the container image; when running on a host without those
 dependencies, the suite is skipped rather than contacting a live database.
 """
 
+import json
 import unittest
 from unittest.mock import patch
 
@@ -227,6 +228,87 @@ class SemanticSearchContractTests(unittest.TestCase):
                 ("c", "C", "d", "c", None, False)]
         pending = main.pending_rows(rows, main.embedding_text, force=False)
         self.assertEqual([row[0] for row, _ in pending], ["b", "c"])
+
+
+
+class FakeHasuraResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def read(self):
+        return json.dumps(self.payload).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class SavedProblemStatementAccessTests(unittest.TestCase):
+    """GET /problem-statements/{id}/recommendations answers only a caller Hasura shows the
+    problem statement to. docs/design/2026-12-07-problem-statement-sharing.md, section 7."""
+
+    def status_for(self, authorization, hasura=None, error=None):
+        def urlopen(request, timeout=None):
+            self.sent = request
+            if error is not None:
+                raise error
+            return FakeHasuraResponse(hasura)
+
+        with patch.object(main.urllib.request, "urlopen", side_effect=urlopen) as opened:
+            try:
+                main.require_visible_problem_statement("ps-1", authorization)
+            except main.HTTPException as caught:
+                return caught.status_code, opened.call_count
+            return 200, opened.call_count
+
+    def test_no_token_is_401_without_asking_hasura(self):
+        for authorization in (None, "", "Bearer ", "Basic abc"):
+            self.assertEqual(self.status_for(authorization), (401, 0))
+
+    def test_a_token_hasura_refuses_is_401(self):
+        refused = {"errors": [{"message": "Could not verify JWT", "extensions": {"code": "invalid-jwt"}}]}
+        self.assertEqual(self.status_for("Bearer expired", refused)[0], 401)
+        denied = {"errors": [{"message": "Authentication hook unauthorized this request",
+                              "extensions": {"code": "access-denied"}}]}
+        self.assertEqual(self.status_for("Bearer expired", denied)[0], 401)
+        http_401 = main.urllib.error.HTTPError(main.HASURA_GRAPHQL_URL, 401, "unauthorized", {}, None)
+        self.assertEqual(self.status_for("Bearer expired", error=http_401)[0], 401)
+
+    def test_a_statement_hasura_does_not_show_is_404_like_a_missing_one(self):
+        self.assertEqual(self.status_for("Bearer t", {"data": {"problem_statement_by_pk": None}})[0], 404)
+        other = {"errors": [{"message": "field not found", "extensions": {"code": "validation-failed"}}]}
+        self.assertEqual(self.status_for("Bearer t", other)[0], 404)
+        http_500 = main.urllib.error.HTTPError(main.HASURA_GRAPHQL_URL, 500, "boom", {}, None)
+        self.assertEqual(self.status_for("Bearer t", error=http_500)[0], 404)
+
+    def test_an_unexpected_hasura_answer_is_logged_though_the_caller_sees_404(self):
+        other = {"errors": [{"message": "field not found", "extensions": {"code": "validation-failed"}}]}
+        http_500 = main.urllib.error.HTTPError(main.HASURA_GRAPHQL_URL, 500, "boom", {}, None)
+        for hasura, error, expected in ((other, None, "validation-failed"), (None, http_500, "500")):
+            with self.assertLogs(main.log, level="WARNING") as logged:
+                self.assertEqual(self.status_for("Bearer t", hasura, error)[0], 404)
+            self.assertIn(expected, logged.output[0])
+            self.assertNotIn("Bearer t", logged.output[0])
+
+    def test_hasura_unreachable_is_503_not_500(self):
+        down = main.urllib.error.URLError("connection refused")
+        self.assertEqual(self.status_for("Bearer t", error=down)[0], 503)
+
+    def test_a_visible_statement_passes_and_the_callers_token_is_forwarded(self):
+        visible = {"data": {"problem_statement_by_pk": {"id": "ps-1"}}}
+        self.assertEqual(self.status_for("Bearer caller-token", visible), (200, 1))
+        self.assertEqual(self.sent.get_header("Authorization"), "Bearer caller-token")
+        self.assertEqual(json.loads(self.sent.data)["variables"], {"id": "ps-1"})
+
+    def test_the_endpoint_checks_before_it_reads_the_database(self):
+        with patch.object(main, "require_visible_problem_statement",
+                          side_effect=main.HTTPException(status_code=404)), \
+                patch.object(main.psycopg, "connect") as connect:
+            with self.assertRaises(main.HTTPException):
+                main.saved_problem_statement_recommendations("ps-1", 10, None)
+        connect.assert_not_called()
 
 
 if __name__ == "__main__":
