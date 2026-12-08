@@ -328,3 +328,15 @@ admin-secret import endpoint exposed without its curator check.
 - The user selected synchronous imports with explicit limits.
 - The user selected an operator-managed users table rather than groups for
   curator authorization because groups represent workflow membership.
+
+## Addendum (2026-12-08): dataset areas
+
+Curator imports remain the only way to add named shared regions. Two other kinds of
+region are now written by the ensemble manager, not by users directly:
+
+- user-drawn SUBSIDE AOIs (2026-11-05-subside-runs-through-dynamo.md);
+- dataset areas: the extent of a CKAN dataset the caller can see, in the hidden
+  category `dataset_area`.
+
+Curator imports refuse that category and the `dataset-area-` id prefix. See
+[2026-12-08-guided-setup-dataset-area-region.md](2026-12-08-guided-setup-dataset-area-region.md).

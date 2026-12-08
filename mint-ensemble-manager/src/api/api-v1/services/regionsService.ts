@@ -1,7 +1,13 @@
 import { createHash } from "crypto";
-import { UnprocessableEntityError } from "@/classes/common/errors";
+import {
+    ConflictError,
+    NotFoundError,
+    UnauthorizedError,
+    UnprocessableEntityError
+} from "@/classes/common/errors";
 import { insertRegionIfAbsent } from "@/classes/graphql/graphql_functions";
-import { checkRegionExistsById } from "@/classes/graphql/graphql_functions_v2";
+import { checkRegionExistsById, getRegionCategoryId } from "@/classes/graphql/graphql_functions_v2";
+import { getConfiguration } from "@/classes/mint/mint-functions";
 import { getTokenFromAuthorizationHeader, usernameFromToken } from "@/utils/authUtils";
 
 /**
@@ -16,6 +22,10 @@ import { getTokenFromAuthorizationHeader, usernameFromToken } from "@/utils/auth
  */
 
 export const DEFAULT_CATEGORY_ID = "subsidence_aoi";
+export const DATASET_AREA_CATEGORY_ID = "dataset_area";
+const MAX_DATASET_ID_LENGTH = 200;
+const CKAN_TIMEOUT_MS = 10000;
+const AREA_STEP = 0.01;
 const DEFAULT_MAX_VERTICES = 10000;
 const DEFAULT_MAX_BYTES = 1024 * 1024;
 const MAX_NAME_LENGTH = 200;
@@ -27,9 +37,19 @@ type Ring = Position[];
 type Polygon = Ring[];
 
 export interface CreateRegionRequest {
-    name: string;
-    /** A Polygon or MultiPolygon, or a Feature/FeatureCollection holding them. */
-    geojson: unknown;
+    /** Absent for a user-drawn AOI; "dataset_area" makes the area of a CKAN dataset. */
+    kind?: string;
+    /** AOI only. */
+    name?: string;
+    /** AOI only: a Polygon or MultiPolygon, or a Feature/FeatureCollection holding them. */
+    geojson?: unknown;
+    /** dataset_area only: a CKAN package id or name. */
+    dataset_id?: string;
+}
+
+export interface CanonicalizeOptions {
+    /** Apply the span cap (default true). Only dataset areas turn it off. */
+    enforceSpanCap?: boolean;
 }
 
 export interface CreateRegionResult {
@@ -191,7 +211,10 @@ const polygonGeometryOf = (geojson: unknown): unknown => {
  * holes clockwise, each ring starting at its smallest vertex, no closing
  * vertex, MultiPolygon parts sorted. The id hashes that form.
  */
-export const canonicalizeGeometry = (geojson: unknown): CanonicalRegion => {
+export const canonicalizeGeometry = (
+    geojson: unknown,
+    options: CanonicalizeOptions = {}
+): CanonicalRegion => {
     if (!geojson || typeof geojson !== "object" || Array.isArray(geojson)) {
         throw invalid("geojson must be a GeoJSON geometry object");
     }
@@ -226,8 +249,9 @@ export const canonicalizeGeometry = (geojson: unknown): CanonicalRegion => {
     const lons = positions.map(([lon]) => lon);
     const lats = positions.map(([, lat]) => lat);
     if (
-        Math.max(...lons) - Math.min(...lons) > maxSpan ||
-        Math.max(...lats) - Math.min(...lats) > maxSpan
+        options.enforceSpanCap !== false &&
+        (Math.max(...lons) - Math.min(...lons) > maxSpan ||
+            Math.max(...lats) - Math.min(...lats) > maxSpan)
     ) {
         throw invalid(`region too large (more than ${maxSpan} degrees across)`);
     }
@@ -256,6 +280,186 @@ const validateName = (body: unknown): string => {
     return name;
 };
 
+// ─── Dataset areas ───────────────────────────────────────────────────────────
+
+type Box = [number, number, number, number];
+
+const NO_COVERAGE = "dataset has no spatial coverage";
+
+/** Every [lon, lat] position under a GeoJSON value, however it is nested. */
+const collectPositions = (value: unknown, out: Position[], depth = 0): void => {
+    if (!value || typeof value !== "object" || depth > 12) return;
+    if (Array.isArray(value)) {
+        if (value.length >= 2 && isFiniteNumber(value[0]) && isFiniteNumber(value[1])) {
+            out.push([value[0], value[1]]);
+        } else {
+            value.forEach((item) => collectPositions(item, out, depth + 1));
+        }
+        return;
+    }
+    const node = value as Record<string, unknown>;
+    collectPositions(node.coordinates, out, depth + 1);
+    collectPositions(node.geometries, out, depth + 1);
+    collectPositions(node.geometry, out, depth + 1);
+    collectPositions(node.features, out, depth + 1);
+};
+
+/** The dataset's extent as GeoJSON: the `spatial` field, else the `spatial` extra. */
+const spatialOf = (pkg: Record<string, unknown>): unknown => {
+    let spatial = pkg.spatial;
+    if (spatial === undefined || spatial === null || spatial === "") {
+        const extras = Array.isArray(pkg.extras) ? pkg.extras : [];
+        const extra = extras.find(
+            (entry) => (entry as { key?: unknown } | null)?.key === "spatial"
+        ) as { value?: unknown } | undefined;
+        spatial = extra?.value;
+    }
+    if (typeof spatial !== "string") return spatial;
+    try {
+        return JSON.parse(spatial);
+    } catch {
+        return undefined;
+    }
+};
+
+const boundingBoxOf = (spatial: unknown): Box => {
+    const positions: Position[] = [];
+    collectPositions(spatial, positions);
+    if (positions.length === 0) throw invalid(NO_COVERAGE);
+    if (positions.some(([lon, lat]) => lon < -180 || lon > 180 || lat < -90 || lat > 90)) {
+        throw invalid(NO_COVERAGE);
+    }
+    const lons = positions.map(([lon]) => lon);
+    const lats = positions.map(([, lat]) => lat);
+    return [Math.min(...lons), Math.min(...lats), Math.max(...lons), Math.max(...lats)];
+};
+
+/** Round to the nearest hundredth when within float error of it, else outward. */
+const toHundredths = (value: number, outward: "floor" | "ceil"): number => {
+    const scaled = value * 100;
+    const nearest = Math.round(scaled);
+    const steps = Math.abs(scaled - nearest) < 1e-6 ? nearest : Math[outward](scaled);
+    return steps / 100 + 0;
+};
+
+const clampTo = (value: number, low: number, high: number): number =>
+    Math.min(high, Math.max(low, value));
+
+/** Round outward to 0.01 degrees, widen a flat side to 0.01, and keep inside WGS84. */
+const normaliseBox = ([xmin, ymin, xmax, ymax]: Box): Box => {
+    let box: Box = [
+        toHundredths(xmin, "floor"),
+        toHundredths(ymin, "floor"),
+        toHundredths(xmax, "ceil"),
+        toHundredths(ymax, "ceil")
+    ];
+    const widen = (low: number, high: number, min: number, max: number): [number, number] => {
+        if (high > low) return [low, high];
+        const start = clampTo(low, min, max - AREA_STEP);
+        return [start, start + AREA_STEP];
+    };
+    const [x0, x1] = widen(box[0], box[2], -180, 180);
+    const [y0, y1] = widen(box[1], box[3], -90, 90);
+    box = [x0, y0, x1, y1];
+    return box.map((v) => Number(v.toFixed(2)) + 0) as Box;
+};
+
+const formatCoordinate = (value: number): string => {
+    const text = value.toFixed(2);
+    return text.startsWith("-") ? `\u2212${text.slice(1)}` : text;
+};
+
+const datasetAreaName = ([xmin, ymin, xmax, ymax]: Box): string =>
+    `Dataset area (W ${formatCoordinate(xmin)}, S ${formatCoordinate(ymin)}, ` +
+    `E ${formatCoordinate(xmax)}, N ${formatCoordinate(ymax)})`;
+
+const validateDatasetId = (body: unknown): string => {
+    const id = (body as { dataset_id?: unknown } | null | undefined)?.dataset_id;
+    if (typeof id !== "string" || id.length === 0 || id.length > MAX_DATASET_ID_LENGTH) {
+        throw invalid(`dataset_id is required (at most ${MAX_DATASET_ID_LENGTH} characters)`);
+    }
+    return id;
+};
+
+/**
+ * package_show read as the caller, so CKAN decides what they can see. The
+ * service key is deliberately not used: it can read every private dataset.
+ */
+const fetchPackageAsCaller = async (
+    datasetId: string,
+    token: string
+): Promise<Record<string, unknown>> => {
+    const base = getConfiguration().data_catalog_api.replace(/\/+$/, "");
+    const url = `${base}/api/3/action/package_show?${new URLSearchParams({ id: datasetId })}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), CKAN_TIMEOUT_MS);
+    let response: Response;
+    try {
+        response = await fetch(url, {
+            method: "GET",
+            headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
+            signal: controller.signal
+        });
+    } finally {
+        clearTimeout(timer);
+    }
+    const notVisible = () => new NotFoundError("dataset not found or not visible to you");
+    if (response.status === 401) {
+        throw new UnauthorizedError("The data catalog did not accept your sign-in");
+    }
+    if (response.status === 403 || response.status === 404) throw notVisible();
+    if (!response.ok) throw new Error(`CKAN package_show failed: ${response.status}`);
+    const envelope = (await response.json()) as {
+        success?: boolean;
+        result?: Record<string, unknown>;
+    };
+    if (envelope?.success === false || !envelope?.result) throw notVisible();
+    return envelope.result;
+};
+
+const createDatasetAreaRegion = async (
+    body: CreateRegionRequest,
+    token: string,
+    username: string
+): Promise<CreateRegionResult> => {
+    const datasetId = validateDatasetId(body);
+    const pkg = await fetchPackageAsCaller(datasetId, token);
+    const box = normaliseBox(boundingBoxOf(spatialOf(pkg)));
+    const [xmin, ymin, xmax, ymax] = box;
+    const packageUuid = String(pkg.id ?? datasetId);
+    const { geometry } = canonicalizeGeometry(
+        {
+            type: "Polygon",
+            coordinates: [
+                [
+                    [xmin, ymin],
+                    [xmax, ymin],
+                    [xmax, ymax],
+                    [xmin, ymax],
+                    [xmin, ymin]
+                ]
+            ]
+        },
+        { enforceSpanCap: false }
+    );
+    const digest = createHash("sha256")
+        .update(`${packageUuid}|${box.map((v) => v.toFixed(2)).join(",")}`)
+        .digest("hex");
+    const id = `dataset-area-${digest.slice(0, 16)}`;
+    const created = await insertRegionIfAbsent({
+        id,
+        name: datasetAreaName(box),
+        category_id: DATASET_AREA_CATEGORY_ID,
+        parent_region_id: null,
+        source_dataset_id: packageUuid,
+        geometries: { data: [{ geometry: JSON.stringify(geometry) }] }
+    });
+    const category = await getRegionCategoryId(id);
+    if (category !== DATASET_AREA_CATEGORY_ID) throw new ConflictError("region id conflict");
+    console.log(`Dataset area ${id} ${created ? "created" : "reused"} for ${username}`);
+    return { region_id: id, created };
+};
+
 export interface RegionsService {
     createRegion(
         body: CreateRegionRequest,
@@ -266,7 +470,12 @@ export interface RegionsService {
 
 const regionsService: RegionsService = {
     async createRegion(body, authorizationHeader) {
-        await usernameFromToken(getTokenFromAuthorizationHeader(authorizationHeader));
+        const token = getTokenFromAuthorizationHeader(authorizationHeader);
+        const username = await usernameFromToken(token);
+        if (body?.kind !== undefined) {
+            if (body.kind !== "dataset_area") throw invalid("kind must be dataset_area");
+            return createDatasetAreaRegion(body, token, username);
+        }
         const name = validateName(body);
         const { id, geometry } = canonicalizeGeometry(body?.geojson);
         // The row is written with service credentials, so the caller does not

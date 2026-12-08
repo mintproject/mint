@@ -11,6 +11,7 @@ import listExecutionHistoryGQL from "./queries/execution/list-history.graphql";
 import getExecutionThreadIdsGQL from "./queries/execution/get-thread-ids.graphql";
 import checkVariableByIdGQL from "./queries/variable/check-by-id.graphql";
 import getRegionGQL from "./queries/region/get.graphql";
+import getRegionCategoryGQL from "./queries/region/get-category.graphql";
 import checkRegionByIdGQL from "./queries/region/check-by-id.graphql";
 
 export const getProblemStatements = async (access_token: string): Promise<Problem_Statement[]> => {
@@ -205,4 +206,19 @@ export const getRegionWithGeometries = async (
         throw new InternalServerError("Error reading region " + result?.errors?.[0]?.message);
     }
     return result.data.region_by_pk ?? null;
+};
+
+/** The category of a region, read with the service credentials; null when the region is absent. */
+export const getRegionCategoryId = async (regionId: string): Promise<string | null | undefined> => {
+    const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
+    const result = await APOLLO_CLIENT.query({
+        query: getRegionCategoryGQL,
+        variables: { id: regionId },
+        fetchPolicy: "no-cache"
+    });
+    if (!result || (result.errors && result.errors.length > 0)) {
+        throw new InternalServerError("Error reading region " + result?.errors?.[0]?.message);
+    }
+    const row = result.data.region_by_pk;
+    return row ? (row.category_id ?? null) : undefined;
 };

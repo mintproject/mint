@@ -41,6 +41,13 @@ export class ForbiddenError extends HttpError {
     }
 }
 
+export class ConflictError extends HttpError {
+    constructor(message: string = "Conflict", code?: string) {
+        super(409, message, code);
+        this.name = "ConflictError";
+    }
+}
+
 export class UnprocessableEntityError extends HttpError {
     constructor(message: string = "Unprocessable entity", code?: string) {
         super(422, message, code);

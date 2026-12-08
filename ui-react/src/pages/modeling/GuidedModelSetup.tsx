@@ -35,6 +35,7 @@ import {
   useUpdateThreadMutation,
   type ProblemStatement,
 } from '@/graphql/generated/modeling';
+import { ensureDatasetAreaRegion } from '@/lib/ensemble-manager';
 import { provisionTask } from '@/lib/modeling/provisionTask';
 import {
   recommendProblemStatement,
@@ -124,6 +125,49 @@ function formatBoundingBox(box: BoundingBox): string {
   return `W ${formatCoordinate(box.xmin)}, S ${formatCoordinate(box.ymin)}, E ${formatCoordinate(
     box.xmax,
   )}, N ${formatCoordinate(box.ymax)}`;
+}
+
+/** Region select value for a dataset's own area. It cannot collide with a region id. */
+const DATASET_AREA_PREFIX = 'dataset-area:';
+
+interface DatasetArea {
+  datasetId: string;
+  title: string;
+  box: BoundingBox;
+  /** The select value. */
+  value: string;
+}
+
+function datasetAreas(datasets: Dataset[]): DatasetArea[] {
+  return datasets.flatMap((dataset) => {
+    const box = spatialCoverageBoundingBox(dataset.spatial_coverage);
+    return box
+      ? [
+          {
+            datasetId: dataset.id,
+            title: dataset.name,
+            box,
+            value: DATASET_AREA_PREFIX + dataset.id,
+          },
+        ]
+      : [];
+  });
+}
+
+/** The box as a closed GeoJSON Polygon, for the dataset search. */
+function boxPolygon(box: BoundingBox) {
+  return {
+    type: 'Polygon',
+    coordinates: [
+      [
+        [box.xmin, box.ymin],
+        [box.xmax, box.ymin],
+        [box.xmax, box.ymax],
+        [box.xmin, box.ymax],
+        [box.xmin, box.ymin],
+      ],
+    ],
+  };
 }
 
 function regionForDatasetCoverage(datasets: Dataset[], regions: Region[]): string | null {
@@ -218,7 +262,7 @@ export function GuidedModelSetup({
   const [error, setError] = useState<string | null>(null);
   const framingEdits = useRef({ region: false, startDate: false, endDate: false });
   // What the dataset metadata actually filled in, so the note under the form claims no more.
-  const [prefilled, setPrefilled] = useState({ region: false, dates: false });
+  const [prefilled, setPrefilled] = useState({ region: false, dates: false, area: false });
 
   useEffect(() => {
     if (!startingDatasetIds.length) {
@@ -287,15 +331,27 @@ export function GuidedModelSetup({
       if (derivedRegionId) {
         setRegionId(derivedRegionId);
         setPrefilled((previous) => ({ ...previous, region: true }));
+      } else if (regionData) {
+        // Only once the list has loaded: a listed region that overlaps must still win.
+        const areas = datasetAreas(selectedDatasetMetadata);
+        const only = areas.length === 1 ? areas[0] : undefined;
+        if (only) {
+          setRegionId(only.value);
+          setPrefilled((previous) => ({ ...previous, region: true, area: true }));
+        }
       }
     }
-  }, [endDate, regionId, regions, selectedDatasetMetadata, startDate]);
+  }, [endDate, regionData, regionId, regions, selectedDatasetMetadata, startDate]);
 
   useEffect(() => {
     if (!problemStatementName && goal.trim()) setProblemStatementName(goal.trim());
   }, [goal, problemStatementName]);
 
-  const selectedRegion = regions.find((region) => region.id === regionId);
+  const areas = useMemo(() => datasetAreas(selectedDatasetMetadata), [selectedDatasetMetadata]);
+  const selectedArea = areas.find((area) => area.value === regionId);
+  const selectedRegion = selectedArea
+    ? undefined
+    : regions.find((region) => region.id === regionId);
   const datasetCoverage = useMemo(
     () => combinedDatasetCoverage(selectedDatasetMetadata),
     [selectedDatasetMetadata],
@@ -307,18 +363,24 @@ export function GuidedModelSetup({
   );
   const datasetNoun =
     selectedDatasetMetadata.length > 1 ? 'the selected datasets' : 'the selected dataset';
+  // A prefilled dataset area has its own note; it names no listed region.
+  const regionPrefilled = prefilled.region && !prefilled.area;
   const prefillNote =
-    prefilled.region && prefilled.dates
+    regionPrefilled && prefilled.dates
       ? `Region and dates were prefilled from ${datasetNoun}. Review them before continuing.`
-      : prefilled.region
+      : regionPrefilled
         ? `Region was prefilled from ${datasetNoun}. Review it before continuing.`
         : prefilled.dates
           ? `Dates were prefilled from ${datasetNoun}. Review them before continuing.`
           : null;
   let regionNote: string | null = null;
-  if (selectedDatasetMetadata.length > 0 && !prefilled.region) {
+  if (prefilled.area && selectedArea) {
+    regionNote = `No listed region overlaps the area of ${selectedArea.title}, so its own area was selected.`;
+  } else if (selectedDatasetMetadata.length > 0 && !prefilled.region) {
     if (!datasetCoverage) {
       regionNote = `The metadata of ${datasetNoun} has no spatial coverage, so no region was prefilled.`;
+    } else if (regionData && !overlappingRegionId && areas.length > 1 && !regionId) {
+      regionNote = `No listed region overlaps the areas of ${datasetNoun}. Choose one of their areas or a listed region.`;
     } else if (regionData && !overlappingRegionId) {
       regionNote = `No listed region overlaps the area of ${datasetNoun} (${formatBoundingBox(
         datasetCoverage,
@@ -346,6 +408,9 @@ export function GuidedModelSetup({
   }, [recommendations, selectedSvoId]);
   const datesValid = Boolean(startDate && endDate && startDate < endDate);
   const framingValid = Boolean(goal.trim() && regionId && datesValid);
+  const areaVisibilityNote = selectedArea
+    ? "The area's coordinates are visible to other signed-in users."
+    : null;
   const canConfirm = Boolean(
     recommendations && framingValid && selectedModelIds.size > 0 && !saving,
   );
@@ -371,17 +436,28 @@ export function GuidedModelSetup({
         title: goal.trim(),
         description: outcome.trim() || goal.trim(),
         goals: outcome.trim() ? [outcome.trim()] : [],
-        region_id: regionId,
-        region_name: selectedRegion?.name ?? null,
+        region_id: selectedArea ? null : regionId,
+        region_name: selectedArea ? null : (selectedRegion?.name ?? null),
         selected_model_configuration_ids: startingModelIds,
         start_date: startDate,
         end_date: endDate,
-        spatial_conditions: {
-          spatial_scope_type: 'custom',
-          spatial_scope_id: regionId,
-          ...(selectedRegion?.name ? { spatial_scope_name: selectedRegion.name } : {}),
-          spatial_resolution: 'region',
-        },
+        spatial_conditions: selectedArea
+          ? {
+              spatial_scope_type: 'dataset',
+              dataset_id: selectedArea.datasetId,
+              bbox: [
+                selectedArea.box.xmin,
+                selectedArea.box.ymin,
+                selectedArea.box.xmax,
+                selectedArea.box.ymax,
+              ],
+            }
+          : {
+              spatial_scope_type: 'custom',
+              spatial_scope_id: regionId,
+              ...(selectedRegion?.name ? { spatial_scope_name: selectedRegion.name } : {}),
+              spatial_resolution: 'region',
+            },
         limit: 10,
       });
       setRecommendations({
@@ -406,7 +482,9 @@ export function GuidedModelSetup({
         try {
           const datasets = await findDatasetsByVariables({
             variableNames: [...new Set(variableLabels)],
-            regionGeometry: selectedRegion?.geometries.map((geometry) => geometry.geometry),
+            regionGeometry: selectedArea
+              ? boxPolygon(selectedArea.box)
+              : selectedRegion?.geometries.map((geometry) => geometry.geometry),
             startDate: new Date(startDate),
             endDate: new Date(endDate),
           });
@@ -438,6 +516,11 @@ export function GuidedModelSetup({
     setSaving(true);
     setError(null);
     try {
+      // The area row is made only now, so an abandoned form leaves nothing behind. If this
+      // throws, nothing below runs and nothing is written.
+      const savedRegionId = selectedArea
+        ? (await ensureDatasetAreaRegion(selectedArea.datasetId)).region_id
+        : regionId;
       let problemStatementId = existingProblemStatementId;
       if (destination === 'new') {
         problemStatementId = generateModelingId('problem_statement');
@@ -445,7 +528,7 @@ export function GuidedModelSetup({
           variables: {
             id: problemStatementId,
             name: problemStatementName.trim() || goal.trim(),
-            regionId,
+            regionId: savedRegionId,
             startDate,
             endDate,
           },
@@ -468,7 +551,7 @@ export function GuidedModelSetup({
           taskName: goal.trim(),
           startDate,
           endDate,
-          regionId,
+          regionId: savedRegionId,
           userId: user.username,
         },
       );
@@ -479,7 +562,7 @@ export function GuidedModelSetup({
           name: goal.trim(),
           startDate,
           endDate,
-          regionId,
+          regionId: savedRegionId,
           responseVariableId: selectedSvoId,
           drivingVariableId: null,
         },
@@ -630,6 +713,11 @@ export function GuidedModelSetup({
                 <SelectValue placeholder="Choose a region" />
               </SelectTrigger>
               <SelectContent>
+                {areas.map((area) => (
+                  <SelectItem key={area.value} value={area.value}>
+                    {`Area of ${area.title} (${formatBoundingBox(area.box)})`}
+                  </SelectItem>
+                ))}
                 {regions.map((region) => (
                   <SelectItem key={region.id} value={region.id}>
                     {region.name}
@@ -665,10 +753,11 @@ export function GuidedModelSetup({
             </div>
           </div>
         </div>
-        {(prefillNote || regionNote) && (
+        {(prefillNote || regionNote || areaVisibilityNote) && (
           <div className="mt-3 space-y-1 text-xs text-muted-foreground" data-testid="prefill-note">
             {prefillNote && <p>{prefillNote}</p>}
             {regionNote && <p>{regionNote}</p>}
+            {areaVisibilityNote && <p>{areaVisibilityNote}</p>}
           </div>
         )}
         {!datesValid && (

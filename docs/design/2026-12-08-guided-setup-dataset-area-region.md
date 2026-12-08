@@ -1,6 +1,6 @@
 # Guided setup: use the dataset's own area as the region
 
-Status: In Review (revision 3: dataset areas come from CKAN datasets)
+Status: Implemented (revision 3, approved 2026-12-08). Not yet deployed; see Implementation notes.
 
 Issue: [#523](https://github.com/mintproject/monorepo/issues/523) (walkthrough finding UX-10, 2026-12-07)
 
@@ -406,4 +406,48 @@ whose dataset is gone.
 
 ## User feedback / decisions
 
-See Decisions (2026-12-08, user). Spec approval pending.
+See Decisions (2026-12-08, user). Revision 3 approved by the user on 2026-12-08.
+
+## Implementation notes
+
+Built on `fix/guided-setup-dataset-area`. Migration `1771300000052_dataset_area_regions`.
+
+**Deviations from the design:**
+
+- `canonicalizeGeometry` takes `{ enforceSpanCap }` instead of an `idPrefix`. The dataset-area id
+  is computed in the service from the package UUID and the box, as section 2 says, so the
+  geometry function never builds it.
+- A CKAN 401 (the catalog refused the caller's sign-in) answers 401 "The data catalog did not
+  accept your sign-in". The design mapped only 403 and 404 (to 404).
+- A `kind` other than `dataset_area`, including `null`, answers 422.
+- The `.graphql` documents are unchanged, because changing them needs codegen against a live
+  Hasura:
+  - `ListTopRegions` has no callers, so it was left alone;
+  - `ListRegionCategories` is filtered where it is used, through `withoutDatasetAreaCategory()`,
+    in the region picker dialog, the dataset upload page and the Regions pages;
+  - `ListSubRegions` and `ListRegionsByCategory` cannot reach a dataset area: dataset areas have
+    no parent, and their category is filtered out.
+- The dataset search receives the dataset area as a single Polygon. `toBoundingBox` in
+  `src/lib/data-catalog.ts` reads it as GeoJSON.
+- The dataset-area prefill waits for the region list to load, so an overlapping listed region
+  still wins.
+- The UI shows the ensemble manager's message with its existing prefix, for example
+  "Ensemble manager returned 404: dataset not found or not visible to you".
+
+**Checks run:**
+
+| Area | Result |
+|---|---|
+| Ensemble manager | Full suite, 881 tests, passes (with `ENSEMBLE_MANAGER_CONFIG_FILE=src/config/config.json`); 55 of them are region tests. `tsc`, eslint and prettier are clean. |
+| ui-react | Full suite, 2039 tests, passes on a clean `npm ci`. `tsc -b` is clean, eslint has 0 errors, prettier is clean. |
+| model-catalog-api | Region import tests, 17, pass. `tsc` is clean. |
+| semantic-search | Contract tests: every new and changed test passes. `test_model_configuration_search_returns_inverse_context` fails the same way on `develop`. |
+| Migration | Up and down checked on a throwaway PostGIS 14. Down keeps the category while a dataset area exists. |
+
+**Not yet checked:**
+
+- applying the Hasura metadata (`hasura metadata apply`) to a live server, and the anonymous and
+  user queries in the test plan;
+- the dev walkthrough.
+
+Both come after the merge, which needs your go-ahead.

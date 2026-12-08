@@ -9,11 +9,13 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
+import { setMintConfig } from '@/test/utils/mint-config';
 import { storeTokens } from '@/lib/auth/token-store';
 import {
   EnsembleManagerError,
   NO_OUTPUTS_DECLARED,
   ensembleManagerHeaders,
+  ensureDatasetAreaRegion,
   createExecutionPlan,
   executionEnginePath,
   fetchExecutionFiles,
@@ -535,5 +537,61 @@ describe('readExecutionFilePrefix', () => {
     await expect(readExecutionFilePrefix('http://em', 'exec-1', file, 100)).rejects.toThrow(
       'Your account cannot read this file in Tapis storage.',
     );
+  });
+});
+
+describe('ensureDatasetAreaRegion', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    setMintConfig({ ENSEMBLE_MANAGER_API: 'http://em/v1/' });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  it('posts the dataset id with the caller token and returns the region', async () => {
+    storeTokens({ accessToken: 'stored-jwt' });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ region_id: 'dataset-area-abc', created: true }),
+      }),
+    );
+
+    await expect(ensureDatasetAreaRegion('ds-1')).resolves.toEqual({
+      region_id: 'dataset-area-abc',
+      created: true,
+    });
+
+    const [url, init] = lastRequest();
+    expect(url).toBe('http://em/v1/regions');
+    expect(init.method).toBe('POST');
+    expect(init.headers).toEqual({
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer stored-jwt',
+    });
+    expect(JSON.parse(init.body as string)).toEqual({ kind: 'dataset_area', dataset_id: 'ds-1' });
+  });
+
+  it('throws an error that carries the server message', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 404,
+        json: async () => ({ message: 'dataset not found or not visible to you', code: 'X' }),
+      }),
+    );
+
+    const failure = await ensureDatasetAreaRegion('ds-1').catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(EnsembleManagerError);
+    expect((failure as EnsembleManagerError).message).toContain(
+      'dataset not found or not visible to you',
+    );
+    expect((failure as EnsembleManagerError).status).toBe(404);
   });
 });

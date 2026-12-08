@@ -14,6 +14,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { useGetModelTreeWithRegionsQuery } from '@/graphql/generated/modeling';
+import { withoutDatasetAreaCategory } from '@/graphql/queries/regions';
 import {
   useListRegionCategoriesQuery,
   useListRegionsByCategoryQuery,
@@ -662,7 +663,7 @@ export function DatasetUploadPage() {
               }}
             >
               <option value="">Choose a category</option>
-              {(categories?.region_category ?? []).map((c) => (
+              {withoutDatasetAreaCategory(categories?.region_category).map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
                 </option>
