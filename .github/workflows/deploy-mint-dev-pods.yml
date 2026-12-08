@@ -290,6 +290,23 @@ jobs:
             --defer-ensemble-restart \
             --pods ensemble
 
+      - name: Apply Semantic Search runtime configuration
+        # The image step never changes a pod's environment. This sends the
+        # semantic-search spec's plain settings (never secrets such as
+        # DATABASE_URL, never empty values) when they differ from the pod's;
+        # the restart step below restarts it.
+        if: contains(needs.plan.outputs.restart_services, 'semantic_search')
+        env:
+          TAPIS_USERNAME: ${{ secrets.TAPIS_USERNAME }}
+          TAPIS_ID: ${{ secrets.TAPIS_ID }}
+          TAPIS_PASSWORD: ${{ secrets.TAPIS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python deploy/tapis/register_mint_stack.py \
+            --sync-semantic-search-runtime \
+            --defer-semantic-search-restart \
+            --pods semantic_search
+
       - name: Restart affected application pods
         env:
           TAPIS_USERNAME: ${{ secrets.TAPIS_USERNAME }}

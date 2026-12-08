@@ -53,8 +53,9 @@ validation.
 
 Changes only to `.github/**` or most `deploy/**` paths produce a no-op manifest.
 The Tapis pod-spec registration script is the exception: changes to
-`deploy/tapis/register_mint_stack.py` build and restart the affected UI pod so
-environment-variable and runtime-definition changes reach the running stack.
+`deploy/tapis/register_mint_stack.py` build and restart the Ensemble Manager and
+semantic-search pods, so their settings-sync steps (below) carry environment
+changes to the running stack.
 Use manual dispatch for other deployment-code changes that need to be applied
 to the running stack.
 
@@ -89,6 +90,22 @@ environment variables, resources, networking, CORS, or auth settings. The
 schema-changing migration stage owns the GraphQL restart and waits for a new
 container start time before executing Hasura CLI commands. Other restart-only
 deploys remain dispatch-only.
+
+Because the image step never changes a pod's environment, a setting added to a
+pod spec reaches a running pod only through a settings-sync step, which runs
+before the restart step when that service is restarted:
+
+- Ensemble Manager (`--sync-ensemble-config`): the generated
+  `ENSEMBLE_MANAGER_CONFIG_JSON`, including the plan-signing secret.
+- SVO adapter (`--sync-svo-runtime`): the actor ID and the listed runtime
+  variables and secrets.
+- Semantic search (`--sync-semantic-search-runtime`): every plain setting in its
+  pod spec, such as `HASURA_GRAPHQL_URL`. Secret-named keys (`DATABASE_URL`) and
+  empty values are never sent, the rest of the live environment is kept, and
+  nothing is sent when the pod already matches.
+
+Other pods need a hand-set or a full `register_mint_stack.py --pods <service>`
+run for an environment change.
 
 PostgreSQL image changes use the protected volume-preserving replacement path;
 the pod is replaced only with `--migrate-postgres-image`, and the existing

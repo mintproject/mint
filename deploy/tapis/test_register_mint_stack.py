@@ -1304,5 +1304,139 @@ class EnsembleConfigSyncTests(unittest.TestCase):
         t.pods.get_pod.assert_not_called()
 
 
+class SemanticSearchRuntimeSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, {}, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.spec = deploy.build_specs("mintproject", "sha-new", "https://portals.tapis.io")["semantic_search"]
+        self.managed = {
+            key: value
+            for key, value in self.spec["environment_variables"].items()
+            if key != "DATABASE_URL"
+        }
+        self.image = "ghcr.io/mintproject/semantic-search:develop"
+
+    def _running(self, environment):
+        return {
+            "image": self.image,
+            "status_container": {"start_time": "old-start"},
+            "environment_variables": environment,
+        }
+
+    def test_the_spec_settings_are_plain_apart_from_the_database_url(self):
+        self.assertIn("HASURA_GRAPHQL_URL", self.managed)
+        self.assertNotIn("DATABASE_URL", self.managed)
+        self.assertIn("DATABASE_URL", self.spec["environment_variables"])
+
+    def test_sync_adds_a_new_spec_variable_and_keeps_the_live_database_url(self):
+        live = {key: value for key, value in self.managed.items() if key != "HASURA_GRAPHQL_URL"}
+        live.update({"DATABASE_URL": "postgres://live", "KEEP_ME": "yes"})
+        wanted = {**live, "HASURA_GRAPHQL_URL": self.managed["HASURA_GRAPHQL_URL"]}
+        ready = {"image": self.image, "status": "AVAILABLE", "status_container": {"start_time": "new-start"}}
+        t = Mock()
+        t.pods.get_pod.side_effect = [self._running(dict(live)), {"environment_variables": wanted}, ready]
+        with patch.object(deploy.time, "sleep"):
+            rc = deploy.sync_semantic_search_runtime(t, self.spec)
+        self.assertEqual(rc, 0)
+        t.pods.update_pod.assert_called_once_with(
+            pod_id=deploy.PODS["semantic_search"],
+            image=self.image,
+            environment_variables=wanted,
+        )
+        self.assertEqual(
+            t.pods.update_pod.call_args.kwargs["environment_variables"]["DATABASE_URL"], "postgres://live"
+        )
+        t.pods.restart_pod.assert_called_once_with(pod_id=deploy.PODS["semantic_search"])
+
+    def test_sync_never_sends_a_secret_named_or_empty_setting(self):
+        spec = dict(self.spec)
+        spec["environment_variables"] = {
+            **self.spec["environment_variables"],
+            "SVO_SEARCH_API_KEY": "from-ci",
+            "SVO_OPTIONAL_SETTING": "",
+        }
+        live = {"DATABASE_URL": "postgres://live", "SVO_SEARCH_API_KEY": "live-key", "SVO_OPTIONAL_SETTING": "live"}
+        t = Mock()
+        t.pods.get_pod.side_effect = [self._running(dict(live)), {"environment_variables": {**live, **self.managed}}]
+        rc = deploy.sync_semantic_search_runtime(t, spec, restart=False)
+        self.assertEqual(rc, 0)
+        sent = t.pods.update_pod.call_args.kwargs["environment_variables"]
+        self.assertEqual(sent["DATABASE_URL"], "postgres://live")
+        self.assertEqual(sent["SVO_SEARCH_API_KEY"], "live-key")
+        self.assertEqual(sent["SVO_OPTIONAL_SETTING"], "live")
+        self.assertEqual(sent["HASURA_GRAPHQL_URL"], self.managed["HASURA_GRAPHQL_URL"])
+
+    def test_sync_sends_nothing_when_the_pod_already_matches(self):
+        t = Mock()
+        t.pods.get_pod.return_value = self._running({**self.managed, "DATABASE_URL": "postgres://live"})
+        rc = deploy.sync_semantic_search_runtime(t, self.spec)
+        self.assertEqual(rc, 0)
+        t.pods.update_pod.assert_not_called()
+        t.pods.restart_pod.assert_not_called()
+
+    def test_sync_can_defer_restart(self):
+        t = Mock()
+        t.pods.get_pod.side_effect = [self._running({}), {"environment_variables": dict(self.managed)}]
+        rc = deploy.sync_semantic_search_runtime(t, self.spec, restart=False)
+        self.assertEqual(rc, 0)
+        t.pods.update_pod.assert_called_once()
+        t.pods.restart_pod.assert_not_called()
+
+    def test_sync_fails_when_a_value_does_not_converge(self):
+        t = Mock()
+        t.pods.get_pod.side_effect = [self._running({}), {"environment_variables": {}}]
+        with self.assertRaisesRegex(RuntimeError, "did not converge"):
+            deploy.sync_semantic_search_runtime(t, self.spec, restart=False)
+        t.pods.restart_pod.assert_not_called()
+
+    def test_sync_refuses_a_missing_pod(self):
+        t = Mock()
+        with patch.object(deploy, "_get_or_missing", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "not found"):
+                deploy.sync_semantic_search_runtime(t, self.spec)
+        t.pods.update_pod.assert_not_called()
+
+    def test_cli_requires_the_semantic_search_pod_and_rejects_other_modes(self):
+        for argv in (
+            ["--sync-semantic-search-runtime", "--pods", "svo"],
+            ["--sync-semantic-search-runtime"],
+            ["--defer-semantic-search-restart", "--pods", "semantic_search"],
+            ["--sync-semantic-search-runtime", "--sync-svo-runtime", "--pods", "semantic_search"],
+            ["--sync-semantic-search-runtime", "--update-images-only", "--pods", "semantic_search"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit):
+                    deploy.main(argv)
+
+    def test_cli_dispatches_without_deploy_secrets(self):
+        with patch.object(deploy, "validate_live_requirements") as gate, patch.object(
+            deploy, "sync_semantic_search_runtime", return_value=0
+        ) as sync, patch.dict(
+            os.environ, {"TAPIS_USERNAME": "mosorio", "TAPIS_PASSWORD": "x"}, clear=True
+        ), patch.dict(
+            "sys.modules", {"tapipy": Mock(), "tapipy.tapis": Mock()}
+        ):
+            rc = deploy.main([
+                "--sync-semantic-search-runtime", "--defer-semantic-search-restart", "--pods", "semantic_search",
+            ])
+        self.assertEqual(rc, 0)
+        gate.assert_not_called()
+        self.assertEqual(sync.call_args.args[1]["pod_id"], deploy.PODS["semantic_search"])
+        self.assertEqual(sync.call_args.kwargs, {"restart": False})
+
+    def test_dev_deploy_syncs_semantic_search_before_the_restart_step(self):
+        workflow = (
+            deploy.REPO_ROOT / ".github" / "workflows" / "deploy-mint-dev-pods.yml"
+        ).read_text(encoding="utf-8")
+        sync = workflow.index("- name: Apply Semantic Search runtime configuration")
+        restart = workflow.index("- name: Restart affected application pods")
+        self.assertLess(sync, restart)
+        step = workflow[sync:restart]
+        self.assertIn("--sync-semantic-search-runtime", step)
+        self.assertIn("--defer-semantic-search-restart", step)
+        self.assertIn("contains(needs.plan.outputs.restart_services, 'semantic_search')", step)
+
+
 if __name__ == "__main__":
     unittest.main()
