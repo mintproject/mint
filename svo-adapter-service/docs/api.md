@@ -366,7 +366,7 @@ found: 422 `FLOW_STAGING_UNRESOLVED` ("could not find your scratch folder on <sy
 any job there once"), and no run is recorded. The refusal carries `reason`
 (`no_job_history`, or `not_signed_in` when no token Tapis accepts was sent; a client should
 treat any other value as unexplained), `system` and `system_label`; `INPUT_STAGING_UNRESOLVED` carries the same fields. A dry run does not look
-for it and says it would (`flow_staging`); `GET /run-prerequisites` checks it now. `flow_staging_uri` is never the caller's to send
+for it and says it would (`flow_staging`); `GET /run-prerequisites` checks it now, and `POST /run-prerequisites/scratch-folder` can find it for a user with no job history ("Workspace setup" below). `flow_staging_uri` is never the caller's to send
 (`FLOW_ARGUMENT_FIXED`). A required setting named exactly `output_uri` that has no flow
 default is, in a plan with a collection, marked `required: false`,
 `default_source: "run_folder"`, and defaults at submit to `<flow_staging_uri>/outputs`
@@ -1156,7 +1156,8 @@ A contract's `format` is stored as a canonical name, whichever way the author sp
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/run-prerequisites` | What the caller needs before a run can execute on the default execution system (`tapis_exec_system`), checked as the caller. `system_access`: Tapis can sign in to the system as them (`ok`; `rejected` when the system refuses their own login, as for a new TACC account not yet set up there; `unknown` when the check could not tell, such as a 401 on the token itself; read from Tapis's message, since Files answers a missing login with a 401 too). `ok` proves the login only, not a usable allocation or queue. `scratch_folder`: their scratch folder there is known, learned from an earlier job (`ok`, `missing`, or `not_checked` after a rejected login). Also returns `system`, `system_label` (such as Lonestar6), `allocation` (the deployment setting runs are charged to, stated and not checked; per-user allocations are #177), `contact` (who to ask for access, `support_contact`) and `ready` (every check `ok`; about the account, not one run, since a run with no flow needs no scratch folder). A model that executes on another system is not covered. Records nothing, but on a TMS_KEYS system the login check may be what makes Tapis create the user's keys, as a first job would. `no-store`; 401 without a token Tapis accepts. Reached through the Ensemble Manager forward. |
+| GET | `/run-prerequisites` | What the caller needs before a run can execute on the default execution system (`tapis_exec_system`), checked as the caller. `system_access`: Tapis can sign in to the system as them (`ok`; `rejected` when the system refuses their own login, as for a new TACC account not yet set up there; `unknown` when the check could not tell, such as a 401 on the token itself; read from Tapis's message, since Files answers a missing login with a 401 too). `ok` proves the login only, not a usable allocation or queue. `scratch_folder`: their scratch folder there is known, learned from an earlier job (`ok`, `missing`, or `not_checked` after a rejected login). Also returns `system`, `system_label` (such as Lonestar6), `allocation` (the deployment setting runs are charged to, stated and not checked; per-user allocations are #177), `contact` (who to ask for access, `support_contact`) and `ready` (every check `ok`; about the account, not one run, since a run with no flow needs no scratch folder). A model that executes on another system is not covered. `scratch_setup`: `available` when `POST /run-prerequisites/scratch-folder` is turned on, else `off` (not a check; not part of `ready`). Records nothing, but on a TMS_KEYS system the login check may be what makes Tapis create the user's keys, as a first job would. `no-store`; 401 without a token Tapis accepts. Reached through the Ensemble Manager forward. |
+| POST | `/run-prerequisites/scratch-folder` | Workspace setup: find the caller's scratch folder on `tapis_exec_system` by submitting a do-nothing setup job as them, then cancelling it. Off by default. See "Workspace setup" below. Reached through the Ensemble Manager forward. |
 | POST | `/workflows/generate` | Generate and persist a Tapis Workflows definition for a plan. |
 | POST | `/workflows/submit` | Register/run a generated adapter workflow, or return a dry-run. Deferred plans require a coordinator-owned `execution_id` and a concrete, already-resolved `source_uri`; mismatches return `DEFERRED_EXECUTION_ID_MISMATCH`. Internal Ensemble Manager composite submissions may include a server-generated `model_task`; the adapter then submits/polls that model job, discovers the declared output, and hands its URI to the first transform task. Composite descriptors require Ensemble Manager authentication, an `execution_id`, and contain no bearer credentials. Tapis submission failures are persisted and returned with `TAPIS_WORKFLOW_SUBMISSION_FAILED` plus a run ID. Accepts `Idempotency-Key` (or the equivalent `idempotency_key` body field) for replay-safe submissions. |
 | GET | `/runs` | List recent adapter workflow runs. |
@@ -1167,6 +1168,81 @@ A contract's `format` is stored as a canonical name, whichever way the author sp
 | POST | `/runs/{run_id}/cancel` | Terminate the Workflows run and, when the job uuid has been verified, cancel the Tapis job. Bearer token required; the caller (resolved through Tapis `userinfo`) must be the submitter or in `SVO_ADAPTER_CANCEL_ADMINS`. Moves `cancelling` → `cancelled`; a partial failure stays `cancelling` with the error recorded and returns 502. No-op on terminal runs. A run stopped at its pause (see below) has no Tapis run to terminate: it is set `cancelled` with no Tapis call. |
 | POST | `/runs/{run_id}/resume` | Continue a flow run stopped at its pause, on the user's edited file. See "A flow that pauses for an edit". Submitter only. |
 | GET | `/runs/{run_id}/provenance` | Retrieve provenance events for a run. |
+
+#### Workspace setup
+
+A run of a flow stages its files in the caller's scratch folder on `tapis_exec_system`
+(ls6), and the adapter learns where that is from the caller's earlier jobs there
+(`resolve_scratch_root`). A user who has never run a job there gets `no_job_history`.
+`POST /run-prerequisites/scratch-folder` (the UI's "Set up my Lonestar6 workspace"
+button) removes that dead end. Design: `docs/design/2026-12-08-scratch-folder-setup-job.md`
+at the repository root.
+
+What it does, as the caller and with their own token:
+
+1. Returns the folder with `outcome: known`, and submits nothing, when the cache or the
+   job search already knows it.
+2. Reads the setup app (`scratch_setup_app_id` at `scratch_setup_app_version`) and checks
+   it against the code's expectations: the owner, the digest-pinned image, the runtime and
+   its options, the system and queue, every job folder and the archive, the limits and
+   memory, and no arguments, environment variables, file inputs, extra scheduler options
+   or notification subscriptions. Any difference, or a shape it cannot read: 503, nothing
+   submitted.
+3. Submits the app with a fixed body charged to `tapis_allocation`. No field of the request
+   reaches Tapis.
+4. Reads `execSystemExecDir` (`<scratch root>/tapis/<uuid>`) from the submit response,
+   where Tapis puts it, or from the job within `scratch_setup_deadline_seconds`.
+5. Checks the root: a plain absolute path, each segment letters, digits, `.`, `_` and `-`,
+   ending in the caller's username, under the job just submitted. The same check applies
+   to roots learned from earlier jobs; a root that fails is never used or cached.
+6. Cancels the job (once, best effort), and caches the root for
+   `scratch_root_ttl_seconds`.
+
+The caller's Tapis job history keeps one cancelled `dynamo-scratch-setup` job; the UI
+says so before the button is pressed. If the cancel misses, the container exits at once
+and the app's limit is one minute on one node.
+
+| Status | `code` (`reason`) | When |
+|---|---|---|
+| 200 | `outcome: ok` or `known` | The folder was found, or already known: `{system, system_label, root, outcome}`. |
+| 401 | `TAPIS_AUTH_REQUIRED` | No token Tapis accepts. |
+| 403 | `SYSTEM_ACCESS_REJECTED` (`system_access_rejected`) | The system refused the caller's login. |
+| 404 | `SCRATCH_SETUP_OFF` | `scratch_setup_enabled` is false. |
+| 429 | `SCRATCH_SETUP_COOLING_DOWN` | A setup by this caller did not succeed within `scratch_setup_cooldown_seconds`; `retry_after_seconds` and `Retry-After` say how long to wait. |
+| 502 | `SCRATCH_SETUP_FAILED` (`scratch_setup_failed`) | Anything else, such as no folder by the deadline. |
+| 503 | `SCRATCH_SETUP_UNAVAILABLE` (`scratch_setup_unavailable`) | The app is missing, not shared with the caller, or not the one expected: a deployment problem. |
+
+Refusals carry `system`, `system_label`, `job` (the setup job's uuid, when one was
+created) and a fixed `message`; Tapis's own text is never passed on. One request per user
+and system runs at a time in a process, and at most four in all. The lock and the
+cool-down are per process: N adapter processes allow up to N setup jobs at once for one
+user (Tapis caps the app at two per user). The app is read and then submitted in two
+calls, so an edit to the app between them is not seen; the owner never edits a
+published version. A request normally ends within `scratch_setup_deadline_seconds`, but
+the submit and the cancel each get a few seconds more, so allow about 40 s in any proxy
+in front of the adapter. Each attempt writes one `scratch_setup` log record (user,
+system, app and version, allocation, job, outcome, whether the cancel was accepted, and
+the time taken), never the token.
+
+Settings (`SVO_ADAPTER_` + the upper-cased name): `scratch_setup_enabled` (default
+false), `scratch_setup_app_id`, `scratch_setup_app_version`, `scratch_setup_app_owner`
+(`tasclient_dsso`), `scratch_setup_image`, `scratch_setup_queue` (`development`),
+`scratch_setup_deadline_seconds` (20), `scratch_setup_cooldown_seconds` (600) and
+`scratch_root_ttl_seconds` (86400).
+
+Turning it on:
+
+1. Register the app as its owner and share it publicly:
+   `deploy/tapis/register_scratch_setup_app.py --apply --share-public`, with
+   `TAPIS_USERNAME`/`TAPIS_PASSWORD` set for `tasclient_dsso`. Without `--apply` it only
+   reads. It refuses to touch a registered version that differs from the file: a change
+   means a new version, and `scratch_setup_app_version` with it.
+2. Set `SVO_ADAPTER_SCRATCH_SETUP_ENABLED=true` on the adapter pod. A dev deploy applies
+   images only, so set it by hand on a running pod, or export it before a full
+   `register_mint_stack.py --pods` run, which carries it only when it is set.
+
+Rollback: set the switch to false (the button goes, and the "run any job" advice comes
+back), and `register_scratch_setup_app.py --apply --unshare-public`.
 
 #### Run health and staleness
 
