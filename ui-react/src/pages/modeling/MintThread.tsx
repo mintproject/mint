@@ -17,7 +17,8 @@ import { useApolloClient } from '@apollo/client';
 import { useParams } from 'react-router-dom';
 
 import { Skeleton } from '@/components/ui/skeleton';
-import { getUserPermission, useGetThreadQuery } from '@/graphql/generated/modeling';
+import { useGetThreadQuery } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import {
   ExecutionSummaryMap,
   ModelEnsembleMap,
@@ -606,12 +607,14 @@ export function MintThread({
         });
       }
 
+      // Provenance is written in the signed-in user's own name only.
+      if (!user?.username) throw new Error('Sign in to save your changes.');
       await updateThreadParameters({
         variables: {
           event: {
             thread_id: threadId,
             event: 'SELECT_PARAMETERS',
-            userid: user?.username ?? 'anonymous',
+            userid: user.username,
             notes: notes || null,
           },
           changedThreadModelIds: [...changedIds],
@@ -1287,7 +1290,7 @@ export function MintThread({
     );
   }
 
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   // Until the execution query resolves, the pipeline is empty rather than
   // wrong: the steps that read it show their "nothing selected yet" state.

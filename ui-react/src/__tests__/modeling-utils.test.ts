@@ -3,53 +3,11 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
-  getUserPermission,
   getLatestEvent,
   getLatestEventOfType,
   generateModelingId,
   type ProblemStatementProvenance,
 } from '@/graphql/generated/modeling';
-
-// ─── getUserPermission ────────────────────────────────────────────────────────
-
-describe('getUserPermission', () => {
-  it('returns no access when currentUserId is null', () => {
-    const result = getUserPermission([], [], null);
-    expect(result).toEqual({ owner: false, write: false, read: false });
-  });
-
-  it('returns owner=true when user created the resource', () => {
-    const events = [{ event: 'CREATE', userid: 'alice', timestamp: '2024-01-01' }];
-    const result = getUserPermission([], events, 'alice');
-    expect(result).toEqual({ owner: true, write: true, read: true });
-  });
-
-  it('returns write=true for wildcard write permission', () => {
-    const permissions = [{ user_id: '*', read: true, write: true }];
-    const events = [{ event: 'CREATE', userid: 'bob', timestamp: '2024-01-01' }];
-    const result = getUserPermission(permissions, events, 'alice');
-    expect(result).toEqual({ owner: false, write: true, read: true });
-  });
-
-  it('returns user-specific permission', () => {
-    const permissions = [{ user_id: 'alice', read: true, write: false }];
-    const events = [{ event: 'CREATE', userid: 'bob', timestamp: '2024-01-01' }];
-    const result = getUserPermission(permissions, events, 'alice');
-    expect(result).toEqual({ owner: false, write: false, read: true });
-  });
-
-  it('returns no access when user has no permissions', () => {
-    const permissions = [{ user_id: 'carol', read: true, write: true }];
-    const events = [{ event: 'CREATE', userid: 'bob', timestamp: '2024-01-01' }];
-    const result = getUserPermission(permissions, events, 'alice');
-    expect(result).toEqual({ owner: false, write: false, read: false });
-  });
-
-  it('handles undefined permissions gracefully', () => {
-    const result = getUserPermission(undefined, undefined, 'alice');
-    expect(result).toEqual({ owner: false, write: false, read: false });
-  });
-});
 
 // ─── getLatestEvent ───────────────────────────────────────────────────────────
 

@@ -5,7 +5,8 @@
  * Shows three collapsible panels (Configure, Models, Datasets) and a
  * "Select & Continue" button to advance to the Parameters step.
  */
-import { Thread, getUserPermission } from '@/graphql/generated/modeling';
+import { Thread } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import { useAuth } from '@/lib/auth/useAuth';
 
 import { ThreadExpansionConfigure } from './ThreadExpansionConfigure';
@@ -20,7 +21,7 @@ interface MintConfigureProps {
 
 export function MintConfigure({ thread, onContinue, onThreadUpdated }: MintConfigureProps) {
   const { user } = useAuth();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   return (
     <div data-testid="mint-configure">

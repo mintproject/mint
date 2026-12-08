@@ -11,10 +11,10 @@ import {
   Thread,
   ThreadModel,
   extractModelIO,
-  getUserPermission,
   useGetModelTreeWithRegionsQuery,
   useSetThreadModelsMutation,
 } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import { useAuth } from '@/lib/auth/useAuth';
 import { collectionInputsFromFlow } from '@/lib/thread-execution';
 import { diffThreadModels } from '@/lib/thread-models';
@@ -265,7 +265,7 @@ export function ModelsStep({
 }: ModelsStepProps) {
   const { user } = useAuth();
   const { toast } = useToast();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   const [searchText, setSearchText] = useState('');
   const [showAllRegions, setShowAllRegions] = useState(false);

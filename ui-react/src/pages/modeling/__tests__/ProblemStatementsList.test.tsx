@@ -189,6 +189,7 @@ describe('ProblemStatementsList region selection', () => {
       __typename: 'problem_statement',
       id: 'ps-counts',
       name: 'Counted study',
+      owner_username: 'testuser',
       start_date: '2000-01-01',
       end_date: '2020-01-01',
       region_id: 'south_sudan',
@@ -229,5 +230,98 @@ describe('ProblemStatementsList region selection', () => {
     expect(within(card).getByText('tasks', { exact: false })).toBeInTheDocument();
     expect(within(card).getByText('sub-tasks', { exact: false })).toBeInTheDocument();
     expect(within(card).getByText('with a model', { exact: false })).toBeInTheDocument();
+  });
+});
+
+describe('ProblemStatementsList sharing', () => {
+  const baseStatement = {
+    __typename: 'problem_statement',
+    start_date: '2000-01-01',
+    end_date: '2020-01-01',
+    region_id: 'south_sudan',
+    events: [],
+    tasks: [],
+  };
+  const statements = [
+    {
+      ...baseStatement,
+      id: 'ps-mine',
+      name: 'My study',
+      owner_username: 'testuser',
+      permissions: [],
+    },
+    {
+      ...baseStatement,
+      id: 'ps-theirs',
+      name: 'Their study',
+      owner_username: 'olive',
+      permissions: [
+        {
+          __typename: 'problem_statement_permission',
+          user_id: 'testuser',
+          read: true,
+          write: true,
+        },
+      ],
+    },
+    {
+      ...baseStatement,
+      id: 'ps-view',
+      name: 'Viewed study',
+      owner_username: 'olive',
+      permissions: [
+        { __typename: 'problem_statement_permission', user_id: '*', read: true, write: false },
+      ],
+    },
+  ];
+  const listMockWith: MockedResponse = {
+    request: { query: ListProblemStatementsDocument, variables: { where: {} } },
+    result: { data: { problem_statement: statements } },
+    maxUsageCount: Number.POSITIVE_INFINITY,
+  };
+
+  function renderList() {
+    return renderWithProviders(<ProblemStatementsList />, {
+      apolloMocks: [regionsMock, listMockWith],
+      initialEntries: ['/modeling/problem-statements'],
+    });
+  }
+
+  it('offers Share only on statements the user owns', async () => {
+    renderList();
+    const mine = await screen.findByRole('listitem', { name: 'My study' });
+    expect(within(mine).getByRole('button', { name: 'Share My study' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Share Their study' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Share Viewed study' })).not.toBeInTheDocument();
+  });
+
+  it('shows the owner, and Shared with you (Edit or View) on others', async () => {
+    renderList();
+    const mine = await screen.findByRole('listitem', { name: 'My study' });
+    expect(within(mine).getByText(/testuser/)).toBeInTheDocument();
+    expect(within(mine).queryByText(/shared with you/i)).not.toBeInTheDocument();
+
+    const theirs = screen.getByRole('listitem', { name: 'Their study' });
+    expect(within(theirs).getByText('Shared with you (Edit)')).toBeInTheDocument();
+    expect(within(theirs).getByText(/olive/)).toBeInTheDocument();
+    // An editor may edit but never delete or share.
+    expect(within(theirs).getByRole('button', { name: 'Edit Their study' })).toBeInTheDocument();
+    expect(
+      within(theirs).queryByRole('button', { name: 'Delete Their study' }),
+    ).not.toBeInTheDocument();
+
+    const viewed = screen.getByRole('listitem', { name: 'Viewed study' });
+    expect(within(viewed).getByText('Shared with you (View)')).toBeInTheDocument();
+    expect(
+      within(viewed).queryByRole('button', { name: 'Edit Viewed study' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('opens the Share dialog from the row', async () => {
+    renderList();
+    await userEvent.click(await screen.findByRole('button', { name: 'Share My study' }));
+    expect(
+      await screen.findByRole('dialog', { name: /share problem statement/i }),
+    ).toBeInTheDocument();
   });
 });

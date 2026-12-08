@@ -16,11 +16,11 @@ import {
   ModelSetupInfo,
   Thread,
   ThreadModel,
-  getUserPermission,
   getLatestEventOfType,
   useGetModelTreeWithRegionsQuery,
   useSetThreadModelsMutation,
 } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import { useAuth } from '@/lib/auth/useAuth';
 import { diffThreadModels } from '@/lib/thread-models';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
@@ -217,7 +217,7 @@ interface MintModelsProps {
 export function MintModels({ thread, onContinue, onThreadUpdated }: MintModelsProps) {
   const { user } = useAuth();
   const { toast } = useToast();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   const [editMode, setEditMode] = useState(() => {
     // Start in edit mode when no models are selected yet

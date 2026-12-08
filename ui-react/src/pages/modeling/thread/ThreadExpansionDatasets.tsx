@@ -7,7 +7,8 @@
  * Thread model data (models, ensembles, threadData) is passed down
  * from the parent MintConfigure / MintThread component.
  */
-import { Thread, getUserPermission } from '@/graphql/generated/modeling';
+import { Thread } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import { useAuth } from '@/lib/auth/useAuth';
 
 import {
@@ -42,7 +43,7 @@ export function ThreadExpansionDatasets({
   onContinue,
 }: ThreadExpansionDatasetsProps) {
   const { user } = useAuth();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   function getStatus(): ExpansionStatus {
     const hasBinding = Object.values(modelEnsembles).some((ens) =>

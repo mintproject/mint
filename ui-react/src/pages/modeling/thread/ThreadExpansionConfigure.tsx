@@ -12,10 +12,10 @@ import { cn } from '@/lib/utils';
 
 import {
   Thread,
-  getUserPermission,
   useUpdateThreadMutation,
   useInsertThreadProvenanceMutation,
 } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 
 import { ThreadExpansion, type ExpansionStatus } from './ThreadExpansion';
 
@@ -31,7 +31,7 @@ function fmtDate(iso?: string | null): string {
 
 export function ThreadExpansionConfigure({ thread, onUpdated }: ThreadExpansionConfigureProps) {
   const { user } = useAuth();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   const [name, setName] = useState(thread.name ?? '');
   const [startDate, setStartDate] = useState(fmtDate(thread.start_date));

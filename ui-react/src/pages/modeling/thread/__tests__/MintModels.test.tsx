@@ -28,6 +28,19 @@ const baseThread: Thread = {
     },
   ],
   permissions: [],
+  // Access comes from the statement's owner, not from the CREATE event.
+  owner_username: 'testuser',
+  task: {
+    id: 'task1',
+    problem_statement_id: 'ps1',
+    owner_username: 'testuser',
+    permissions: [],
+    problem_statement: {
+      id: 'ps1',
+      owner_username: 'testuser',
+      permissions: [],
+    },
+  },
   thread_models: [],
 };
 

@@ -102,6 +102,7 @@ const threadOther = {
 const problemStatement = {
   __typename: 'problem_statement',
   id: 'ps-1',
+  owner_username: 'testuser',
   name: 'Flood study',
   start_date: '2000-01-01',
   end_date: '2020-01-01',
@@ -378,5 +379,40 @@ describe('MintProblemStatement steps in the tree', () => {
     await userEvent.click(toggle);
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(tree.queryByRole('navigation', { name: 'Sub-task steps' })).not.toBeInTheDocument();
+  });
+});
+
+describe('MintProblemStatement sharing', () => {
+  const shared = (owner: string, write: boolean) => ({
+    ...problemStatement,
+    owner_username: owner,
+    permissions: [
+      { __typename: 'problem_statement_permission', user_id: 'testuser', read: true, write },
+    ],
+  });
+
+  it('shows the owner and a Share button to the owner only', async () => {
+    renderPage();
+    expect(await screen.findByRole('button', { name: /share/i })).toBeInTheDocument();
+    expect(screen.getByText('Owner: testuser')).toBeInTheDocument();
+    expect(screen.queryByText(/shared with you/i)).not.toBeInTheDocument();
+  });
+
+  it('hides Share from a colleague with Edit, and labels the statement', async () => {
+    renderPage(shared('olive', true));
+    expect(await screen.findByText('Owner: olive')).toBeInTheDocument();
+    expect(screen.getByText('Shared with you (Edit)')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /share/i })).not.toBeInTheDocument();
+    // Edit grant: may add a sub-task, may not delete the task.
+    expect(screen.getAllByRole('button', { name: 'Create new sub-task' }).length).toBeGreaterThan(
+      0,
+    );
+    expect(screen.queryByRole('button', { name: /delete task/i })).not.toBeInTheDocument();
+  });
+
+  it('gives a View colleague no create controls', async () => {
+    renderPage(shared('olive', false));
+    expect(await screen.findByText('Shared with you (View)')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Create new sub-task' })).not.toBeInTheDocument();
   });
 });

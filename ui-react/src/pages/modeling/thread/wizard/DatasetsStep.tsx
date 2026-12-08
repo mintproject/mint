@@ -5,11 +5,11 @@ import { Search } from 'lucide-react';
 
 import {
   Thread,
-  getUserPermission,
   useInsertThreadProvenanceMutation,
   useUpdateThreadMutation,
   useUpdateThreadDataMutation,
 } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import type {
   ModelEnsembleMap,
   ThreadExecutionData,
@@ -808,7 +808,7 @@ export function DatasetsStep({
 }: DatasetsStepProps) {
   const { user } = useAuth();
   const { toast } = useToast();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
   const [saving, setSaving] = useState(false);
   const [spatialBox, setSpatialBox] = useState<BoundingBox | null>(null);
   const [collapsedInputs, setCollapsedInputs] = useState<Record<string, boolean>>({});
@@ -1096,13 +1096,15 @@ export function DatasetsStep({
         }
       }
 
+      // Provenance is written in the signed-in user's own name only.
+      if (!user?.username) throw new Error('Sign in to save your changes.');
       await updateThreadData({
         variables: {
           threadId: thread.id,
           event: {
             thread_id: thread.id,
             event: 'SELECT_DATA',
-            userid: user?.username ?? 'anonymous',
+            userid: user.username,
             notes: null,
           },
           data,

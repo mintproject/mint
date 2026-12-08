@@ -12,6 +12,7 @@ import {
   Trash2,
   ChevronLeft,
   ChevronRight,
+  Share2,
 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
@@ -44,6 +45,9 @@ import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth/useAuth';
 import { provisionTask } from '@/lib/modeling/provisionTask';
 import { assertDeleted } from '@/lib/modeling/assertDeleted';
+import { modelingAccess } from '@/lib/modeling/access';
+import { ShareProblemStatementDialog } from '@/components/modeling/ShareProblemStatementDialog';
+import { SharedWithYouBadge } from '@/components/modeling/SharedWithYouBadge';
 import { EmptyState } from '@/components/common/EmptyState';
 
 import {
@@ -55,7 +59,6 @@ import {
   useInsertThreadMutation,
   useInsertThreadProvenanceMutation,
   useDeleteThreadMutation,
-  getUserPermission,
   getLatestEvent,
   generateModelingId,
   type Task,
@@ -197,6 +200,7 @@ export function MintProblemStatement() {
   const [threadForm, setThreadForm] = useState<ThreadForm>(EMPTY_THREAD_FORM);
   const [savingThread, setSavingThread] = useState(false);
   const [deleteThreadTarget, setDeleteThreadTarget] = useState<Thread | null>(null);
+  const [shareOpen, setShareOpen] = useState(false);
   // The task a new sub-task is being added to (any task, not just the selected one).
   const [threadDialogTask, setThreadDialogTask] = useState<TaskWithThreads | null>(null);
 
@@ -210,7 +214,19 @@ export function MintProblemStatement() {
   const [deleteThread] = useDeleteThreadMutation();
 
   // ── derived ───────────────────────────────────────────────────────────────
-  const psPerm = getUserPermission(ps?.permissions, ps?.events, user?.username);
+  // The statement's owner and the caller's visible grants are read once here;
+  // each task and thread control adds its own level to the same chain.
+  function accessFor(task?: Task, thread?: Thread) {
+    return modelingAccess(
+      {
+        problem_statement: { owner: ps?.owner_username, grants: ps?.permissions },
+        task: task && { owner: task.owner_username, grants: task.permissions },
+        thread: thread && { owner: thread.owner_username, grants: thread.permissions },
+      },
+      user?.username,
+    );
+  }
+  const psAccess = accessFor().problem_statement;
 
   const tasks: TaskWithThreads[] = (ps?.tasks ?? []).slice().sort((a, b) => {
     const ta = getLatestEvent(a.events)?.timestamp ?? '';
@@ -400,8 +416,8 @@ export function MintProblemStatement() {
           regionId: task.region_id ?? null,
         },
       });
-      // New threads need a CREATE provenance row to be visible to their
-      // creator (thread SELECT permission filters on events/permissions).
+      // The CREATE row is history, and the one Hasura allows only for a
+      // thread's creator; access comes from the owner column and grants.
       if (isNewThread && user?.username) {
         await insertThreadProvenance({
           variables: {
@@ -491,7 +507,32 @@ export function MintProblemStatement() {
         <span className="max-w-xs truncate font-medium text-foreground">
           {ps.name ?? 'Unnamed'}
         </span>
+        <span className="ml-2 text-xs">Owner: {ps.owner_username ?? 'No owner'}</span>
+        {!psAccess.share && psAccess.read && <SharedWithYouBadge canWrite={psAccess.write} />}
+        {psAccess.share && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="ml-auto"
+            onClick={() => setShareOpen(true)}
+          >
+            <Share2 className="mr-1 h-3.5 w-3.5" aria-hidden />
+            Share
+          </Button>
+        )}
       </div>
+      {psAccess.share && (
+        <ShareProblemStatementDialog
+          open={shareOpen}
+          onOpenChange={setShareOpen}
+          problemStatementId={ps.id}
+          problemStatementName={ps.name}
+          owner={ps.owner_username}
+          grants={ps.permissions}
+          onChanged={refetch}
+        />
+      )}
 
       {/* ── Two-column layout ──────────────────────────────────────────────── */}
       <div className="mt-4 flex flex-1 overflow-hidden rounded-lg border">
@@ -515,7 +556,7 @@ export function MintProblemStatement() {
                 {tasks.map((task) => {
                   const taskThreads = sortThreads(task.threads ?? []);
                   const isSelected = task.id === selectedTaskId;
-                  const taskPerm = getUserPermission(task.permissions, task.events, user?.username);
+                  const taskAccess = accessFor(task).task;
                   const lastEvent = getLatestEvent(task.events);
 
                   return (
@@ -576,7 +617,7 @@ export function MintProblemStatement() {
 
                           {/* Action icons */}
                           <div className="flex shrink-0 gap-0.5 opacity-0 group-hover:opacity-100">
-                            {taskPerm.write ? (
+                            {taskAccess.write ? (
                               <button
                                 type="button"
                                 aria-label={`Edit task ${task.name}`}
@@ -591,7 +632,7 @@ export function MintProblemStatement() {
                             ) : (
                               <Lock className="h-3.5 w-3.5 text-muted-foreground" />
                             )}
-                            {taskPerm.owner && (
+                            {taskAccess.delete && (
                               <button
                                 type="button"
                                 aria-label={`Delete task ${task.name}`}
@@ -620,11 +661,7 @@ export function MintProblemStatement() {
                             )}
                             {taskThreads.map((thread, i) => {
                               const isThreadSelected = thread.id === selectedThreadId;
-                              const threadPerm = getUserPermission(
-                                thread.permissions,
-                                thread.events,
-                                user?.username,
-                              );
+                              const threadAccess = accessFor(task, thread).thread;
                               const pname =
                                 thread.name ?? `Default sub-task ${i === 0 ? '' : i + 1}`.trim();
                               const threadLastEvent = getLatestEvent(thread.events);
@@ -678,7 +715,7 @@ export function MintProblemStatement() {
                                       )}
                                     </div>
                                     <div className="flex shrink-0 gap-0.5 opacity-0 group-hover:opacity-100">
-                                      {threadPerm.write ? (
+                                      {threadAccess.write ? (
                                         <button
                                           type="button"
                                           aria-label={`Edit sub-task ${pname}`}
@@ -693,7 +730,7 @@ export function MintProblemStatement() {
                                       ) : (
                                         <Lock className="h-3.5 w-3.5 text-muted-foreground" />
                                       )}
-                                      {threadPerm.owner && (
+                                      {threadAccess.delete && (
                                         <button
                                           type="button"
                                           aria-label={`Delete sub-task ${pname}`}
@@ -718,8 +755,7 @@ export function MintProblemStatement() {
                             })}
 
                             {/* Create new sub-task */}
-                            {getUserPermission(task.permissions, task.events, user?.username)
-                              .write && (
+                            {taskAccess.write && (
                               <li>
                                 <button
                                   type="button"
@@ -751,9 +787,9 @@ export function MintProblemStatement() {
               size="sm"
               className="w-full gap-2"
               onClick={openAddTaskDialog}
-              disabled={!psPerm.write}
+              disabled={!psAccess.write}
             >
-              {psPerm.write ? <FolderPlus className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
+              {psAccess.write ? <FolderPlus className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
               Add new task
             </Button>
           </div>

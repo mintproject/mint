@@ -60,6 +60,8 @@ export type ProblemStatement = {
   __typename?: 'problem_statement';
   id: string;
   name?: Maybe<string>;
+  /** The owner: the only person who can share, change access or delete it. */
+  owner_username?: Maybe<string>;
   start_date: string;
   end_date: string;
   region_id: string;
@@ -128,6 +130,8 @@ export type Thread = {
   __typename?: 'thread';
   id: string;
   name?: Maybe<string>;
+  /** Who created it. Gives no access of its own, see `modelingAccess`. */
+  owner_username?: Maybe<string>;
   task_id: string;
   /**
    * The owning task, carried only for `problem_statement_id`: publishing a
@@ -143,7 +147,20 @@ export type Thread = {
      * region, so a thread with none of its own binds data under the nearest.
      */
     region_id?: Maybe<string>;
-    problem_statement?: Maybe<{ __typename?: 'problem_statement'; id: string; region_id?: Maybe<string> }>;
+    /** The task's creator and the grants the caller can see on it. */
+    owner_username?: Maybe<string>;
+    permissions?: TaskPermission[];
+    /**
+     * The statement's owner and the caller's visible grants: the top of the
+     * access chain every thread control is decided from.
+     */
+    problem_statement?: Maybe<{
+      __typename?: 'problem_statement';
+      id: string;
+      region_id?: Maybe<string>;
+      owner_username?: Maybe<string>;
+      permissions?: ProblemStatementPermission[];
+    }>;
   }>;
   start_date: string;
   end_date: string;
@@ -175,6 +192,7 @@ export type Task = {
   __typename?: 'task';
   id: string;
   name: string;
+  owner_username?: Maybe<string>;
   problem_statement_id: string;
   start_date: string;
   end_date: string;
@@ -186,51 +204,7 @@ export type Task = {
   threads: Thread[];
 };
 
-// ─── Permission utils ─────────────────────────────────────────────────────────
-
-export interface UserPermissions {
-  owner: boolean;
-  write: boolean;
-  read: boolean;
-}
-
-/**
- * Derive effective permissions for the current user from the permissions array
- * and provenance events.  Mirrors the legacy getUserPermission() logic.
- */
-export function getUserPermission(
-  permissions: Array<{ user_id: string; read: boolean; write: boolean }> | undefined | null,
-  events: Array<{ event: string; userid: string }> | undefined | null,
-  currentUserId?: string | null,
-): UserPermissions {
-  if (!currentUserId) {
-    return { owner: false, write: false, read: false };
-  }
-
-  // Owner = created the resource
-  const isOwner = (events ?? []).some(
-    (e) => e.event === 'CREATE' && e.userid === currentUserId,
-  );
-  if (isOwner) {
-    return { owner: true, write: true, read: true };
-  }
-
-  // Wildcard write permission
-  const wildcardWrite = (permissions ?? []).some(
-    (p) => p.user_id === '*' && p.write,
-  );
-  if (wildcardWrite) {
-    return { owner: false, write: true, read: true };
-  }
-
-  // User-specific permission
-  const userPerm = (permissions ?? []).find((p) => p.user_id === currentUserId);
-  if (userPerm) {
-    return { owner: false, write: userPerm.write, read: userPerm.read };
-  }
-
-  return { owner: false, write: false, read: false };
-}
+// ─── Event utils ──────────────────────────────────────────────────────────────
 
 /**
  * Return the most-recent event from a provenance array.
@@ -259,6 +233,7 @@ const PROBLEM_STATEMENT_INFO = gql`
   fragment problem_statement_info on problem_statement {
     id
     name
+    owner_username
     start_date
     end_date
     region_id
@@ -274,6 +249,7 @@ const TASK_INFO = gql`
   fragment task_info on task {
     id
     name
+    owner_username
     problem_statement_id
     start_date
     end_date
@@ -298,14 +274,27 @@ const THREAD_INFO = gql`
   fragment thread_info on thread {
     id
     name
+    owner_username
     task_id
     task {
       id
       problem_statement_id
       region_id
+      owner_username
+      permissions {
+        user_id
+        read
+        write
+      }
       problem_statement {
         id
         region_id
+        owner_username
+        permissions {
+          user_id
+          read
+          write
+        }
       }
     }
     start_date
@@ -611,8 +600,8 @@ export type DeleteProblemStatementMutation = {
 /**
  * Deletes bottom-up, and never deletes a provenance or permission row.
  *
- * Every `user`-role delete on this tree is authorised by the subject's own
- * CREATE provenance event (or a permission row). Removing those first — which
+ * Every `user`-role delete on this tree is authorised by the owner
+ * columns and permission rows (a provenance row no longer authorises anything). Removing those first — which
  * this document used to do, copied from the Lit app — revoked the permission
  * for everything that came after, so the whole cascade silently matched 0 rows
  * (#99). Provenance and permission rows now go by ON DELETE CASCADE, once the
@@ -672,6 +661,100 @@ export function useDeleteProblemStatementMutation(
     DeleteProblemStatementMutation,
     DeleteProblemStatementMutationVariables
   >(DeleteProblemStatementDocument, options);
+}
+
+// ─── Mutations: problem statement sharing ─────────────────────────────────────
+
+export type UpsertProblemStatementPermissionMutationVariables = {
+  problemStatementId: string;
+  userId: string;
+  read: boolean;
+  write: boolean;
+};
+
+export type UpsertProblemStatementPermissionMutation = {
+  __typename?: 'mutation_root';
+  insert_problem_statement_permission_one?: {
+    problem_statement_id: string;
+    user_id: string;
+  } | null;
+};
+
+/** Only the statement's owner may write a grant; Hasura refuses anyone else. */
+export const UpsertProblemStatementPermissionDocument = gql`
+  mutation UpsertProblemStatementPermission(
+    $problemStatementId: String!
+    $userId: String!
+    $read: Boolean!
+    $write: Boolean!
+  ) {
+    insert_problem_statement_permission_one(
+      object: {
+        problem_statement_id: $problemStatementId
+        user_id: $userId
+        read: $read
+        write: $write
+      }
+      on_conflict: {
+        constraint: problem_statement_permission_pkey
+        update_columns: [read, write]
+      }
+    ) {
+      problem_statement_id
+      user_id
+    }
+  }
+`;
+
+export function useUpsertProblemStatementPermissionMutation(
+  baseOptions?: Apollo.MutationHookOptions<
+    UpsertProblemStatementPermissionMutation,
+    UpsertProblemStatementPermissionMutationVariables
+  >,
+) {
+  const options = { ...defaultOptions, ...baseOptions };
+  return Apollo.useMutation<
+    UpsertProblemStatementPermissionMutation,
+    UpsertProblemStatementPermissionMutationVariables
+  >(UpsertProblemStatementPermissionDocument, options);
+}
+
+export type DeleteProblemStatementPermissionMutationVariables = {
+  problemStatementId: string;
+  userId: string;
+};
+
+export type DeleteProblemStatementPermissionMutation = {
+  __typename?: 'mutation_root';
+  delete_problem_statement_permission_by_pk?: {
+    problem_statement_id: string;
+    user_id: string;
+  } | null;
+};
+
+export const DeleteProblemStatementPermissionDocument = gql`
+  mutation DeleteProblemStatementPermission($problemStatementId: String!, $userId: String!) {
+    delete_problem_statement_permission_by_pk(
+      problem_statement_id: $problemStatementId
+      user_id: $userId
+    ) {
+      problem_statement_id
+      user_id
+    }
+  }
+`;
+
+export function useDeleteProblemStatementPermissionMutation(
+  baseOptions?: Apollo.MutationHookOptions<
+    DeleteProblemStatementPermissionMutation,
+    DeleteProblemStatementPermissionMutationVariables
+  >,
+) {
+  const options = { ...defaultOptions, ...baseOptions };
+  return Apollo.useMutation<
+    DeleteProblemStatementPermissionMutation,
+    DeleteProblemStatementPermissionMutationVariables
+  >(DeleteProblemStatementPermissionDocument, options);
 }
 
 // ─── Mutation: InsertTask ─────────────────────────────────────────────────────

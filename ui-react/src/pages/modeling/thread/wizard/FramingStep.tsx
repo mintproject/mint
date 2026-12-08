@@ -3,10 +3,10 @@ import { CalendarRange, MapPin } from 'lucide-react';
 
 import {
   Thread,
-  getUserPermission,
   useUpdateThreadMutation,
   useInsertThreadProvenanceMutation,
 } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import {
   StandardVariableCombobox,
   type StandardVariableOption,
@@ -63,7 +63,7 @@ export function FramingStep({
 }: FramingStepProps) {
   const { user } = useAuth();
   const { toast } = useToast();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   const [name, setName] = useState(thread.name ?? '');
   const [regionOn, setRegionOn] = useState(!!thread.region_id);
