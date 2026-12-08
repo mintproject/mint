@@ -3,6 +3,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { screen, fireEvent, waitFor } from '@testing-library/react';
+import { makeRetiredConfigurationsMock } from '@/test/utils/apollo-mocks';
 import { renderWithProviders } from '@/test/utils/render';
 import { MintModels } from '../MintModels';
 import type { Thread, ThreadModel } from '@/graphql/generated/modeling';
@@ -236,5 +237,65 @@ describe('MintModels', () => {
     expect(screen.getByTestId('models-edit-mode')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('cancel-btn'));
     expect(screen.getByTestId('models-view-mode')).toBeInTheDocument();
+  });
+
+  it('marks a retired model the thread uses and does not offer other retired ones', async () => {
+    const leaf = (id: string, label: string) => ({
+      id,
+      label,
+      regions: [],
+      child_configurations: [],
+    });
+    const tree = {
+      modelcatalog_software: [
+        {
+          id: 'sw',
+          label: 'Suite',
+          versions: [
+            {
+              id: 'sw-v1',
+              label: 'v1',
+              configurations: [
+                leaf('cfg-current', 'Current model'),
+                leaf('cfg-used-retired', 'Used but retired'),
+                leaf('cfg-other-retired', 'Retired elsewhere'),
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const thread: Thread = {
+      ...baseThread,
+      thread_models: [
+        {
+          __typename: 'thread_model',
+          id: 'tm-1',
+          thread_id: 'mint://thread/t1',
+          model_id: null,
+          modelcatalog_configuration_id: 'cfg-used-retired',
+        } as ThreadModel,
+      ],
+    };
+    renderWithProviders(<MintModels thread={thread} />, {
+      apolloMocks: [
+        {
+          request: { query: GetModelTreeWithRegionsDocument, variables: {} },
+          result: { data: tree },
+        },
+        makeRetiredConfigurationsMock([
+          { id: 'cfg-used-retired', valid_until: '2020-01-01' },
+          { id: 'cfg-other-retired', valid_until: '2020-01-01' },
+        ]),
+      ],
+    });
+
+    expect(await screen.findByText('Retired')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('edit-models-btn'));
+
+    expect(await screen.findByText('Current model')).toBeInTheDocument();
+    expect(screen.getByText('Used but retired')).toBeInTheDocument();
+    expect(screen.getByText('Retired')).toBeInTheDocument();
+    expect(screen.queryByText('Retired elsewhere')).not.toBeInTheDocument();
   });
 });

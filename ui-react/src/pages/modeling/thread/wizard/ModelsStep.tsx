@@ -20,6 +20,9 @@ import { collectionInputsFromFlow } from '@/lib/thread-execution';
 import { diffThreadModels } from '@/lib/thread-models';
 import { slugFromUri } from '@/lib/uri';
 import type { ModelRow } from '@/lib/model-map';
+import { useRetiredConfigurationIds } from '@/hooks/useRetiredConfigurationIds';
+import { withoutRetired } from '@/lib/retired-configurations';
+import { StatusBadge } from '@/components/ui/status-badge';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useDataCatalogVariableAvailability } from '@/hooks/useDataCatalog';
 import { useSemanticSearch } from '@/hooks/useSemanticSearch';
@@ -142,16 +145,20 @@ function rowProducesOutcome(
 
 function flattenToRows(
   data: ReturnType<typeof useGetModelTreeWithRegionsQuery>['data'],
+  retiredIds: ReadonlySet<string>,
+  keepIds: ReadonlySet<string>,
 ): ModelRow[] {
   if (!data) return [];
   const rows: ModelRow[] = [];
-  for (const sw of data.modelcatalog_software) {
+  for (const sw of withoutRetired(data, retiredIds, keepIds).modelcatalog_software) {
     for (const ver of sw.versions) {
       for (const cfg of ver.configurations) {
         if (cfg.child_configurations.length > 0) {
-          for (const setup of cfg.child_configurations) rows.push(rowFromConfig(setup, cfg));
+          for (const setup of cfg.child_configurations) {
+            rows.push({ ...rowFromConfig(setup, cfg), retired: retiredIds.has(setup.id) });
+          }
         } else {
-          rows.push(rowFromConfig(cfg));
+          rows.push({ ...rowFromConfig(cfg), retired: retiredIds.has(cfg.id) });
         }
       }
     }
@@ -199,6 +206,7 @@ function ModelCard({
         <div className="flex items-center gap-2 font-medium">
           {row.name}
           {row.isFlow && <FlowBadge />}
+          {row.retired && <StatusBadge tone="warning">Retired</StatusBadge>}
         </div>
         {outcomeMatch && outcomeLabel && (
           <div
@@ -288,16 +296,26 @@ export function ModelsStep({
   );
   const [setThreadModels] = useSetThreadModelsMutation();
 
-  const allRows = useMemo(() => flattenToRows(data), [data]);
-  // The models saved on the thread: what a graph's nodes must refer to.
-  const threadRows = useMemo(() => {
-    const saved = new Set(
-      (thread.thread_models ?? []).flatMap((tm: ThreadModel) =>
-        tm.modelcatalog_configuration_id ? [tm.modelcatalog_configuration_id] : [],
+  const { retiredIds } = useRetiredConfigurationIds();
+  // Models already on the thread stay listed, marked Retired when they are.
+  const threadConfigurationIds = useMemo(
+    () =>
+      new Set(
+        (thread.thread_models ?? []).flatMap((tm: ThreadModel) =>
+          tm.modelcatalog_configuration_id ? [tm.modelcatalog_configuration_id] : [],
+        ),
       ),
-    );
-    return allRows.filter((row) => saved.has(row.id));
-  }, [allRows, thread.thread_models]);
+    [thread.thread_models],
+  );
+  const allRows = useMemo(
+    () => flattenToRows(data, retiredIds, threadConfigurationIds),
+    [data, retiredIds, threadConfigurationIds],
+  );
+  // The models saved on the thread: what a graph's nodes must refer to.
+  const threadRows = useMemo(
+    () => allRows.filter((row) => threadConfigurationIds.has(row.id)),
+    [allRows, threadConfigurationIds],
+  );
   const totalCount = allRows.length;
   const candidateVariableNames = useMemo(
     () => [

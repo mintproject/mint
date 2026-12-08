@@ -35,6 +35,7 @@ import {
   useUpdateThreadMutation,
   type ProblemStatement,
 } from '@/graphql/generated/modeling';
+import { useRetiredConfigurationIds } from '@/hooks/useRetiredConfigurationIds';
 import { ensureDatasetAreaRegion } from '@/lib/ensemble-manager';
 import { provisionTask } from '@/lib/modeling/provisionTask';
 import {
@@ -188,6 +189,7 @@ export function GuidedModelSetup({
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { user, isAuthenticated, isLoading: authLoading } = useAuth();
+  const { retiredIds } = useRetiredConfigurationIds();
   const modelId = initialModelId ?? searchParams.get('modelId');
   const datasetId = initialDatasetId ?? searchParams.get('datasetId');
   const startingModelIds = useMemo(
@@ -453,35 +455,38 @@ export function GuidedModelSetup({
     setLoadingRecommendations(true);
     setError(null);
     try {
-      const response = await recommendProblemStatement({
-        title: goal.trim(),
-        description: outcome.trim() || goal.trim(),
-        goals: outcome.trim() ? [outcome.trim()] : [],
-        region_id: selectedArea ? null : regionId,
-        region_name: selectedArea ? null : (selectedRegion?.name ?? null),
-        selected_variable_ids: uploadedVariableId ? [uploadedVariableId] : [],
-        selected_model_configuration_ids: startingModelIds,
-        start_date: startDate,
-        end_date: endDate,
-        spatial_conditions: selectedArea
-          ? {
-              spatial_scope_type: 'dataset',
-              dataset_id: selectedArea.datasetId,
-              bbox: [
-                selectedArea.box.xmin,
-                selectedArea.box.ymin,
-                selectedArea.box.xmax,
-                selectedArea.box.ymax,
-              ],
-            }
-          : {
-              spatial_scope_type: 'custom',
-              spatial_scope_id: regionId,
-              ...(selectedRegion?.name ? { spatial_scope_name: selectedRegion.name } : {}),
-              spatial_resolution: 'region',
-            },
-        limit: 10,
-      });
+      const response = await recommendProblemStatement(
+        {
+          title: goal.trim(),
+          description: outcome.trim() || goal.trim(),
+          goals: outcome.trim() ? [outcome.trim()] : [],
+          region_id: selectedArea ? null : regionId,
+          region_name: selectedArea ? null : (selectedRegion?.name ?? null),
+          selected_variable_ids: uploadedVariableId ? [uploadedVariableId] : [],
+          selected_model_configuration_ids: startingModelIds,
+          start_date: startDate,
+          end_date: endDate,
+          spatial_conditions: selectedArea
+            ? {
+                spatial_scope_type: 'dataset',
+                dataset_id: selectedArea.datasetId,
+                bbox: [
+                  selectedArea.box.xmin,
+                  selectedArea.box.ymin,
+                  selectedArea.box.xmax,
+                  selectedArea.box.ymax,
+                ],
+              }
+            : {
+                spatial_scope_type: 'custom',
+                spatial_scope_id: regionId,
+                ...(selectedRegion?.name ? { spatial_scope_name: selectedRegion.name } : {}),
+                spatial_resolution: 'region',
+              },
+          limit: 10,
+        },
+        { excludeConfigurationIds: retiredIds },
+      );
       setRecommendations({
         svo: response.results.svo,
         models: response.results.model_configuration,
