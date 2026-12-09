@@ -16,6 +16,7 @@ import type { ThreadExecutionData } from '@/graphql/generated/execution';
 import { useFlowSettings } from '@/hooks/useFlowSettings';
 import { emptyUnlinkedSettings } from '@/lib/empty-settings';
 import type { ThreadGraph, UnifiedRunSnapshot } from '@/lib/ensemble-manager';
+import type { MissingRunSetting } from '@/lib/flow-errors';
 import { settingTitle } from '@/lib/flow-settings';
 import { effectiveNodes, runMapModelFromThreadModel, threadGraphDiff } from '@/lib/run-map';
 import { userParameters } from '@/lib/secret-parameters';
@@ -154,7 +155,7 @@ export function ReviewRunStep({
   /** Required settings the prepared run found empty, as "Flow: setting" (kept by the caller). */
   missingSettings?: string[];
   /** Told when that list changes, so the Settings step can show it too. */
-  onMissingSettingsChange?: (labels: string[]) => void;
+  onMissingSettingsChange?: (missing: MissingRunSetting[]) => void;
 }) {
   // Whether the run has been prepared: until then a flow's required settings are unchecked.
   const [prepared, setPrepared] = useState(false);

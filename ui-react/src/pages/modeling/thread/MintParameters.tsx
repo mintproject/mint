@@ -8,7 +8,7 @@
  * Legacy: ui/src/screens/modeling/thread/mint-parameters.ts
  */
 import { ChevronDown, Edit2 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import {
   ExecutionSummaryMap,
@@ -31,8 +31,11 @@ import {
   type ThreadAdapterPlan,
 } from '@/lib/adapter-execution';
 import type { UnifiedParameterDefinition } from '@/lib/ensemble-manager';
+import type { MissingRunSetting } from '@/lib/flow-errors';
 import { SettingInput } from '@/components/common/SettingInput';
+import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
+import { StatusBadge } from '@/components/ui/status-badge';
 import { useFlowSettings } from '@/hooks/useFlowSettings';
 import {
   settingText,
@@ -186,7 +189,14 @@ interface MintParametersProps {
    * setting by a button. Without it, no button is shown.
    */
   problemStatementText?: string | null;
+  /**
+   * Required flow settings the last prepared run found empty. Each is listed at the top
+   * and marked on its own field, so the person sees what to fill, not only that something is missing.
+   */
+  missingSettings?: MissingRunSetting[];
 }
+
+const missingKey = (modelId: string, setting: string) => `${modelId}\u0000${setting}`;
 
 /** The flow setting that holds the problem statement, which the person may fill from the thread. */
 const PROBLEM_STATEMENT_SETTING = 'problem_statement';
@@ -206,6 +216,7 @@ export function MintParameters({
   spatialScopeId,
   spatialSelection,
   problemStatementText,
+  missingSettings = [],
 }: MintParametersProps) {
   const modelIds = Object.keys(threadData.models ?? {});
   const isConfigured = modelIds.length > 0;
@@ -216,7 +227,26 @@ export function MintParameters({
   // step had written anything, and the Runs step would have nothing to submit.
   const isDone = parametersComplete(threadData);
 
-  const [editMode, setEditMode] = useState(!isDone);
+  // A missing value opens the form, so the marked field can be filled at once.
+  const [editMode, setEditMode] = useState(!isDone || missingSettings.length > 0);
+  const missingSet = new Set(missingSettings.map((item) => missingKey(item.modelId, item.setting)));
+  const missingRows = useRef(new Map<string, HTMLTableRowElement | null>());
+  const showMissing = (key: string) => {
+    const row = missingRows.current.get(key);
+    // An advanced setting sits in a closed section: open it first.
+    const section = row?.closest('details');
+    if (section) section.open = true;
+    row?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+    row?.querySelector<HTMLElement>('input, select, textarea')?.focus({ preventScroll: true });
+  };
+  const firstMissing = missingSettings[0]
+    ? missingKey(missingSettings[0].modelId, missingSettings[0].setting)
+    : null;
+  useEffect(() => {
+    if (firstMissing) showMissing(firstMissing);
+    // Once, when the step opens with something to fill.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [waiting, setWaiting] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   // Text put in a setting's box by "Use my problem statement"; `n` remounts the box so it shows.
@@ -495,6 +525,15 @@ export function MintParameters({
     );
   }
 
+  // The missing settings this form has a field for. One the author fixed or hid has none.
+  const onThisPage = new Set(
+    modelIds.flatMap((mid) => {
+      const model = threadData.models[mid]!;
+      if (!model.isFlow) return [];
+      return partitionParameters(mid, model).adjustable.map((p) => missingKey(mid, p.name ?? ''));
+    }),
+  );
+
   // ─ Latest events ──────────────────────────────────────────────────────────
 
   return (
@@ -503,6 +542,48 @@ export function MintParameters({
         This step is for specifying values for the adjustable parameters of the models that you
         selected earlier.
       </p>
+
+      {missingSettings.length > 0 && (
+        <Alert
+          variant="warning"
+          title={
+            missingSettings.length === 1
+              ? 'This setting needs a value before the run can start'
+              : 'These settings need a value before the run can start'
+          }
+          className="mb-4"
+          data-testid="parameters-missing-settings"
+        >
+          <ul className="space-y-1">
+            {missingSettings.map((item) => {
+              const key = missingKey(item.modelId, item.setting);
+              const onPage = onThisPage.has(key);
+              return (
+                <li key={key} className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{item.label}</span>
+                  {onPage ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => showMissing(key)}
+                      data-testid={`show-missing-setting-${item.setting}`}
+                    >
+                      Show me
+                    </Button>
+                  ) : (
+                    <span className="text-muted-foreground">
+                      Not shown on this page: the flow&apos;s author fixed or hid it. Ask them to
+                      give it a default, or link a node&apos;s output to it on the Run map.
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+          <p className="mt-1">Fill each marked field below, save, then prepare the run again.</p>
+        </Alert>
+      )}
 
       {adapterPlanError && (
         <p
@@ -598,13 +679,27 @@ export function MintParameters({
                 ? [...new Set(selected.filter((value) => !accepted.includes(value)))]
                 : [];
 
+              const rowKey = missingKey(mid, p.name ?? '');
+              const isMissing = model.isFlow && missingSet.has(rowKey);
               return (
-                <tr key={p.id} className="odd:bg-white even:bg-gray-50">
+                <tr
+                  key={p.id}
+                  ref={(el) => {
+                    if (isMissing) missingRows.current.set(rowKey, el);
+                  }}
+                  className={
+                    isMissing
+                      ? 'border-l-4 border-warning bg-warning/10'
+                      : 'odd:bg-white even:bg-gray-50'
+                  }
+                  data-testid={isMissing ? `missing-setting-${p.id}` : undefined}
+                >
                   <td className="px-2 py-1">
-                    <div className="font-medium">
+                    <div className="flex flex-wrap items-center gap-2 font-medium">
                       {view
                         ? settingTitle(p.name ?? '', view.details)
                         : (p.name ?? '').replace(/_/g, ' ')}
+                      {isMissing && <StatusBadge tone="warning">needs a value</StatusBadge>}
                     </div>
                     {(view?.details.description ?? p.description) && (
                       <div className="text-gray-500">
@@ -806,7 +901,15 @@ export function MintParameters({
                           <tbody>{shownParams.map(renderRow)}</tbody>
                         </table>
                         {advancedParams.length > 0 && (
-                          <details className="mt-2" data-testid={`advanced-settings-${mid}`}>
+                          <details
+                            className="mt-2"
+                            data-testid={`advanced-settings-${mid}`}
+                            open={
+                              advancedParams.some((p) =>
+                                missingSet.has(missingKey(mid, p.name ?? '')),
+                              ) || undefined
+                            }
+                          >
                             <summary className="cursor-pointer text-xs font-semibold text-gray-700">
                               Advanced settings ({advancedParams.length})
                             </summary>

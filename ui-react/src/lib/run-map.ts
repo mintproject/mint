@@ -54,6 +54,10 @@ export interface InputPort {
 export interface SettingPort {
   name: string;
   label: string;
+  /** The piece cannot run without it, and nothing gives it a value: no default, none on the thread. */
+  needsValue?: boolean;
+  /** The value a run starts from when nothing is linked: the default or the thread's value. */
+  valueText?: string;
 }
 
 export interface OutputPort {
@@ -146,11 +150,30 @@ export function isLinkableSetting(setting: FlowSetting, threadBound: readonly st
   );
 }
 
-export function settingPorts(settings: FlowSettings | undefined): SettingPort[] {
+const valueText = (value: unknown): string =>
+  value === undefined || value === null ? '' : String(value).trim();
+
+/**
+ * The settings a link may feed, each with what fills it when nothing is linked. `values` are the
+ * thread's saved values by parameter id (a model ensemble's bindings).
+ */
+export function settingPorts(
+  settings: FlowSettings | undefined,
+  values: Record<string, readonly string[]> = {},
+): SettingPort[] {
   if (!settings) return [];
   return settings.settings
     .filter((setting) => isLinkableSetting(setting, settings.thread_bound))
-    .map((setting) => ({ name: setting.name, label: settingTitle(setting.name, setting) }));
+    .map((setting) => {
+      const saved = (values[setting.parameter_id] ?? []).map(valueText).filter(Boolean).join(', ');
+      const text = saved || valueText(setting.default);
+      return {
+        name: setting.name,
+        label: settingTitle(setting.name, setting),
+        ...(text ? { valueText: text } : {}),
+        ...(setting.required && !text ? { needsValue: true } : {}),
+      };
+    });
 }
 
 // ---- Rules -----------------------------------------------------------------------------
@@ -1473,7 +1496,10 @@ export function buildRunMapView(args: {
       ...port,
       linked: touched(settingHandleId(port.name)),
     }));
-    const shown = settings.filter((port) => port.linked || openSettings.has(model.id));
+    // A setting the run cannot do without is always drawn, so what is missing is in view.
+    const shown = settings.filter(
+      (port) => port.linked || port.needsValue || openSettings.has(model.id),
+    );
     const addReason =
       node || stopped === null
         ? null
@@ -1499,7 +1525,7 @@ export function buildRunMapView(args: {
         linked: touched(inputHandleId(port.id)),
       })),
       settings: shown,
-      offerableSettings: settings.filter((port) => !port.linked).length,
+      offerableSettings: settings.filter((port) => !port.linked && !port.needsValue).length,
       outputs: outputPorts(model),
       status,
       addReason,

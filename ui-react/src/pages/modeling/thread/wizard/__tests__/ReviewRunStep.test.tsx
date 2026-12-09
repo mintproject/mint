@@ -325,7 +325,9 @@ describe('ReviewRunStep: required settings', () => {
     expect(await screen.findByTestId('run-missing-settings')).toHaveTextContent(
       'Ingest: problem statement',
     );
-    expect(onMissing).toHaveBeenLastCalledWith(['Ingest: problem statement']);
+    expect(onMissing).toHaveBeenLastCalledWith([
+      expect.objectContaining({ label: 'Ingest: problem statement', setting: 'problem_statement' }),
+    ]);
     expect(screen.getByTestId('start-run')).toBeDisabled();
     await user.click(screen.getByTestId('run-missing-settings-edit'));
     expect(onEdit).toHaveBeenCalledWith('parameters');

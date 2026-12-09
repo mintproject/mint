@@ -17,6 +17,7 @@ import {
   Controls,
   Handle,
   MarkerType,
+  Panel,
   Position,
   ReactFlow,
   useConnection,
@@ -26,12 +27,23 @@ import {
   type NodeHandle,
   type NodeProps,
 } from '@xyflow/react';
-import { CheckCircle2, ChevronDown, ChevronRight, Target, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Info,
+  LayoutGrid,
+  Lightbulb,
+  Target,
+  X,
+} from 'lucide-react';
 import {
   createContext,
   useContext,
   useEffect,
   useRef,
+  useState,
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
@@ -54,7 +66,6 @@ import {
   RUN_MAP_MAKE_DOT_Y,
   chosenKey,
   connectionToLink,
-  fromFitText,
   fromOptions,
   inputHandleId,
   outputHandleId,
@@ -69,7 +80,8 @@ import {
   type RunMapView,
 } from '@/lib/run-map';
 import { cn } from '@/lib/utils';
-import { asConnection, connectionHandlers } from './runMapConnect';
+import { humanizeVariable } from '@/lib/variable-names';
+import { applyCardMoves, asConnection, connectionHandlers, type MovedCards } from './runMapConnect';
 
 /** How one node of a graph run is doing, for the map drawn in Monitor. */
 export interface RunMapNodeRun {
@@ -160,16 +172,63 @@ const DOT_FILLED = `${DOT} !bg-foreground`;
 const DOT_OPEN = `${DOT} !bg-background`;
 const DOT_NEEDS = '!h-3 !w-3 !border-2 !border-warning !bg-warning/40';
 
-type Tone = 'muted' | 'warn';
+/**
+ * What a row means for the run, in one of five words. Only `needs` and `choose` stop the run, so
+ * only they are drawn in the warning colour; a suggestion is dashed, a built-in value is info.
+ */
+type NeedKind = 'ready' | 'needs' | 'choose' | 'suggested' | 'fallback';
+
+const NEED_KIND_WORD: Record<NeedKind, string> = {
+  ready: 'Ready',
+  needs: 'Needs you',
+  choose: 'Choose',
+  suggested: 'Suggested',
+  fallback: 'Built-in',
+};
+
+const NEED_KIND_STYLE: Record<
+  NeedKind,
+  { icon: typeof CheckCircle2; text: string; icon_: string }
+> = {
+  ready: { icon: CheckCircle2, text: 'text-muted-foreground', icon_: 'text-success-foreground' },
+  needs: {
+    icon: AlertTriangle,
+    text: 'font-medium text-warning-foreground',
+    icon_: 'text-warning-foreground',
+  },
+  choose: {
+    icon: AlertTriangle,
+    text: 'font-medium text-warning-foreground',
+    icon_: 'text-warning-foreground',
+  },
+  suggested: {
+    icon: Lightbulb,
+    text: 'text-suggested-foreground',
+    icon_: 'text-suggested-foreground',
+  },
+  fallback: { icon: Info, text: 'text-info-foreground', icon_: 'text-info-foreground' },
+};
 
 /** What one input or setting row says under its menu, and how its dot looks. */
 interface NeedState {
   /** The menu's chosen entry. */
   value: string;
+  kind: NeedKind;
   text: string;
-  tone: Tone;
+  /** Why the row says what it says: shown on hover and focus. */
+  why?: string;
   dot: 'filled' | 'open' | 'needs';
   action?: { label: string; aria: string; run: () => void };
+}
+
+const FALLBACK_WHY =
+  'Nothing is linked and no value is set, so the piece uses its own built-in value. Link an output to use yours instead.';
+
+/** The outputs that fit an input, as "Output — Model", for a row that has to choose. */
+function fittingNames(map: RunMapContext, node: RunMapNodeView, target: FromTarget): string[] {
+  return fromOptions(map.view, node.id, target)
+    .filter((option) => option.kind === 'output' && !option.group)
+    .map((option) => option.label);
 }
 
 function needState(
@@ -189,11 +248,13 @@ function needState(
   if (link) {
     const source = view.nodes.find((item) => item.id === link.fromId);
     const value = `${link.fromId}#${link.output}`;
+    const sourceName = source?.name ?? link.fromId;
     if (build?.autoIndexes.has(link.index)) {
       return {
         value,
-        text: 'Linked automatically',
-        tone: 'muted',
+        kind: 'ready',
+        text: `Linked automatically from ${sourceName}`,
+        why: `${sourceName} is the only model on the map that makes what this takes.`,
         dot: 'filled',
         action: {
           label: 'Undo',
@@ -202,15 +263,35 @@ function needState(
         },
       };
     }
-    return {
-      value,
-      text: `From ${source?.name ?? link.fromId}`,
-      tone: 'muted',
-      dot: 'filled',
-    };
+    return { value, kind: 'ready', text: `From ${sourceName}`, dot: 'filled' };
   }
   if ('setting' in target) {
-    return { value: 'default', text: "Uses the flow's default", tone: 'muted', dot: 'open' };
+    const port = node.settings.find((item) => item.name === target.setting);
+    if (port?.needsValue) {
+      return {
+        value: 'default',
+        kind: 'needs',
+        text: 'Needs a value: set it in Settings',
+        why: 'The piece cannot run without it, and it has no default. Give it a value in the Settings step, or link an output to it.',
+        dot: 'needs',
+      };
+    }
+    if (port?.valueText) {
+      return {
+        value: 'default',
+        kind: 'ready',
+        text: `Uses "${port.valueText}"`,
+        why: "The value set on this thread, or the flow's default. Change it in the Settings step.",
+        dot: 'open',
+      };
+    }
+    return {
+      value: 'default',
+      kind: 'fallback',
+      text: 'Empty: the piece uses its built-in value',
+      why: FALLBACK_WHY,
+      dot: 'open',
+    };
   }
   const key = chosenKey(node.modelId, target.input);
   const offer = build?.offers.find(
@@ -219,31 +300,62 @@ function needState(
   if (offer && build) {
     return {
       value: '',
-      text: `Link from ${offer.fromName}?`,
-      tone: 'muted',
+      kind: 'suggested',
+      text: `Suggested: from ${offer.fromName}`,
+      why: `${offer.fromName} makes ${humanizeVariable(offer.uri)}, which this input takes. Accept to link it.`,
       dot: 'needs',
       action: {
-        label: 'Link',
+        label: 'Accept',
         aria: `Link ${label} of ${node.name} from ${offer.fromName}`,
         run: () => build.onAcceptOffer(offer),
       },
     };
   }
   if (build?.datasetInputs.has(key)) {
-    return { value: 'dataset', text: 'You pick the files on Inputs', tone: 'muted', dot: 'open' };
+    return { value: 'dataset', kind: 'ready', text: 'Files chosen on Inputs', dot: 'open' };
   }
   if (optional) {
-    return build?.emptyInputs.has(key)
-      ? { value: 'empty', text: "Uses the flow's default", tone: 'muted', dot: 'open' }
-      : {
-          value: '',
-          text: "Optional: uses the flow's default when empty",
-          tone: 'muted',
-          dot: 'open',
-        };
+    const leftEmpty = build?.emptyInputs.has(key) ?? false;
+    return {
+      value: leftEmpty ? 'empty' : '',
+      kind: 'fallback',
+      text: leftEmpty
+        ? 'Left empty: the flow uses its built-in value'
+        : 'Empty: the flow uses its built-in value',
+      why: FALLBACK_WHY,
+      dot: 'open',
+    };
   }
-  const fit = fromFitText(view, node.id, target.input);
-  return { value: '', text: fit ?? 'Needs a source', tone: 'warn', dot: 'needs' };
+  const fits = fittingNames(map, node, target);
+  if (fits.length >= 2) {
+    return {
+      value: '',
+      kind: 'choose',
+      text: `${fits.length} sources fit: choose one`,
+      why: `These all make what this input takes: ${fits.join('; ')}. Pick the one you mean in the menu above.`,
+      dot: 'needs',
+    };
+  }
+  return {
+    value: '',
+    kind: 'needs',
+    text: 'Needs a source: link an output or pick a dataset on Inputs',
+    why: 'No model on the map makes what this input takes. Choose a dataset in the Inputs step, or link an output from the menu above.',
+    dot: 'needs',
+  };
+}
+
+/** Every row a card draws, each with its state: what the card's count and the map's summary read. */
+function nodeNeedKinds(node: RunMapNodeView, map: RunMapContext): NeedKind[] {
+  if (!node.isFlow || !node.model) return [];
+  const optionalOf = (inputId: string) =>
+    Boolean(node.model?.needs?.find((need) => need.id === inputId)?.optional);
+  return [
+    ...node.inputs.map(
+      (port) => needState(node, { input: port.id }, map, optionalOf(port.id)).kind,
+    ),
+    ...node.settings.map((port) => needState(node, { setting: port.name }, map, false).kind),
+  ];
 }
 
 const DOT_CLASS = { filled: DOT_FILLED, open: DOT_OPEN, needs: DOT_NEEDS };
@@ -257,6 +369,26 @@ function SectionLabel({ children }: { children: ReactNode }) {
       {children}
     </div>
   );
+}
+
+/** A row's state: its icon and words, with the reason on hover and keyboard focus. */
+function NeedLine({ state }: { state: NeedState }) {
+  const style = NEED_KIND_STYLE[state.kind];
+  const Icon = style.icon;
+  const words = (
+    <span
+      className={cn(
+        'flex min-w-0 items-center gap-1',
+        state.why && 'cursor-help rounded underline decoration-dotted underline-offset-2',
+      )}
+      tabIndex={state.why ? 0 : undefined}
+    >
+      <Icon className={cn('h-3.5 w-3.5 shrink-0', style.icon_)} aria-hidden="true" />
+      <span className="sr-only">{NEED_KIND_WORD[state.kind]}: </span>
+      <span className="min-w-0 truncate">{state.text}</span>
+    </span>
+  );
+  return state.why ? <Tooltip content={state.why}>{words}</Tooltip> : words;
 }
 
 function NeedRow({
@@ -341,11 +473,12 @@ function NeedRow({
           <p
             className={cn(
               'flex h-5 items-center gap-1 px-3 text-xs',
-              state.tone === 'warn' ? 'text-warning-foreground' : 'text-muted-foreground',
+              NEED_KIND_STYLE[state.kind].text,
             )}
             data-testid={`run-map-line-${node.id}-${testSuffix}`}
+            data-kind={state.kind}
           >
-            <span className="min-w-0 truncate">{state.text}</span>
+            <NeedLine state={state} />
             {state.action && (
               <>
                 <span aria-hidden="true">·</span>
@@ -627,6 +760,23 @@ function frameClass(node: RunMapNodeView, selected: boolean, run?: RunMapNodeRun
   );
 }
 
+/** "2 need you" on a card that has rows to settle, "Ready" on one that has none. */
+function ReadinessBadge({ node }: { node: RunMapNodeView }) {
+  const map = useMap();
+  const kinds = nodeNeedKinds(node, map);
+  if (!node.inRun || kinds.length === 0) return null;
+  const open = kinds.filter((kind) => kind === 'needs' || kind === 'choose').length;
+  return open > 0 ? (
+    <StatusBadge tone="warning" data-testid={`run-map-readiness-${node.id}`}>
+      {open} {open === 1 ? 'needs' : 'need'} you
+    </StatusBadge>
+  ) : (
+    <StatusBadge tone="success" data-testid={`run-map-readiness-${node.id}`}>
+      Ready
+    </StatusBadge>
+  );
+}
+
 function BuildNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
   const map = useMap();
   const { node } = data;
@@ -637,7 +787,9 @@ function BuildNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
       data-testid={`run-map-node-${node.id}`}
       data-in-run={node.inRun ? 'true' : 'false'}
     >
-      <NodeHeader node={node} />
+      <NodeHeader node={node}>
+        <ReadinessBadge node={node} />
+      </NodeHeader>
       <NodeBody node={node} />
     </div>
   );
@@ -712,8 +864,72 @@ export function RunMapLegend() {
           className="inline-block h-3 w-3 rounded-full border-2 border-warning bg-warning/40"
           aria-hidden="true"
         />
-        needs a source
+        needs you
       </span>
+    </div>
+  );
+}
+
+const SUMMARY_ORDER: NeedKind[] = ['needs', 'choose', 'suggested', 'fallback', 'ready'];
+const SUMMARY_WORDS: Record<NeedKind, (count: number) => string> = {
+  ready: (count) => `${count} ready`,
+  needs: (count) => `${count} ${count === 1 ? 'needs' : 'need'} you`,
+  choose: (count) => `${count} to choose`,
+  suggested: (count) => `${count} suggested`,
+  fallback: (count) => `${count} built-in`,
+};
+
+/**
+ * One line for the whole map: how many rows are ready, need the person, have a choice to make,
+ * a suggestion to accept, or fall back to a built-in value. A part that asks something of the
+ * person opens the first card it counts.
+ */
+function ReadinessSummary() {
+  const map = useMap();
+  const counts = new Map<NeedKind, { count: number; first: string }>();
+  for (const node of map.view.nodes) {
+    if (!node.inRun) continue;
+    for (const kind of nodeNeedKinds(node, map)) {
+      const known = counts.get(kind);
+      counts.set(kind, { count: (known?.count ?? 0) + 1, first: known?.first ?? node.id });
+    }
+  }
+  if (counts.size === 0) return null;
+  return (
+    <div
+      className="mb-2 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm"
+      data-testid="run-map-readiness"
+    >
+      {SUMMARY_ORDER.flatMap((kind) => {
+        const item = counts.get(kind);
+        if (!item) return [];
+        const style = NEED_KIND_STYLE[kind];
+        const Icon = style.icon;
+        const words = (
+          <>
+            <Icon className={cn('h-4 w-4', style.icon_)} aria-hidden="true" />
+            {SUMMARY_WORDS[kind](item.count)}
+          </>
+        );
+        return kind === 'ready' ? (
+          <span key={kind} className="flex items-center gap-1 text-muted-foreground">
+            {words}
+          </span>
+        ) : (
+          <Button
+            key={kind}
+            type="button"
+            variant="link"
+            className={cn('h-auto gap-1 p-0 text-sm', style.text)}
+            onClick={() => {
+              if (map.selectedId !== item.first) map.onSelect(item.first);
+            }}
+            data-testid={`run-map-readiness-${kind}`}
+          >
+            {words}
+          </Button>
+        );
+      })}
     </div>
   );
 }
@@ -784,6 +1000,30 @@ function FitOnChange({
   return null;
 }
 
+/** Puts every slid card back where the layout has it, and fits the view. */
+function RearrangeButton({ moved, onReset }: { moved: boolean; onReset: () => void }) {
+  const { fitView } = useReactFlow();
+  return (
+    <Panel position="top-right">
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="gap-1 bg-background"
+        disabled={!moved}
+        onClick={() => {
+          onReset();
+          requestAnimationFrame(() => void fitView(FIT_OPTIONS));
+        }}
+        data-testid="run-map-rearrange"
+      >
+        <LayoutGrid className="h-4 w-4" aria-hidden="true" />
+        Rearrange
+      </Button>
+    </Panel>
+  );
+}
+
 export function RunMap(
   props: RunMapContext & {
     /** Fill the height the parent gives instead of sizing from the layout (Build workspace). */
@@ -799,24 +1039,28 @@ export function RunMap(
   const { view, outcomeLabel, notice, onCancel, onRemoveMissing, locked, monitor, build, fill } =
     props;
   const canvasRef = useRef<HTMLDivElement>(null);
+  // Cards the person slid aside to see what is underneath. Rearrange puts them back.
+  const [moved, setMoved] = useState<MovedCards>({});
   const nodeIds = view.nodes
     .map((node) => node.id)
     .sort()
     .join('|');
   const missingNames = view.nodes.filter((node) => node.missing).map((node) => node.name);
   const nodeType = monitor ? 'runMapMonitor' : 'runMapBuild';
+  const interactive = import.meta.env.MODE !== 'test';
 
   const flowNodes: Node[] = view.nodes.map((node) => ({
     id: node.id,
     type: nodeType,
-    position: { x: node.x, y: node.y },
+    position: moved[node.id] ?? { x: node.x, y: node.y },
     data: { node },
     width: RUN_MAP_NODE_WIDTH,
     height: node.height,
     initialWidth: RUN_MAP_NODE_WIDTH,
     initialHeight: node.height,
     handles: handlesFor(node),
-    draggable: false,
+    // Sliding a card is for looking. The test DOM cannot run the drag (it has no window on events).
+    draggable: interactive,
     // A node that is not selectable has pointer events switched off, and its controls must work.
     selectable: true,
     connectable: Boolean(build) && !locked,
@@ -845,13 +1089,13 @@ export function RunMap(
     focusable: false,
   }));
 
-  const interactive = import.meta.env.MODE !== 'test';
   // Connecting is on for a writable Build map only; Monitor and a locked map stay inert.
   const connectable = Boolean(build) && !locked && !monitor;
   const handlers = build && connectable ? connectionHandlers(view, build) : null;
   return (
     <MapContext.Provider value={props}>
       <OutcomeStrip view={view} label={outcomeLabel} />
+      {build && !monitor && <ReadinessSummary />}
       {notice}
       {onRemoveMissing && monitor === undefined && missingNames.length > 0 && (
         <div
@@ -901,7 +1145,8 @@ export function RunMap(
             fitView
             minZoom={0.1}
             fitViewOptions={{ padding: 0.1, minZoom: 0.1, maxZoom: 1 }}
-            nodesDraggable={false}
+            nodesDraggable={interactive}
+            onNodesChange={(changes) => setMoved((current) => applyCardMoves(current, changes))}
             nodesConnectable={connectable}
             isValidConnection={handlers?.isValidConnection}
             onConnect={handlers?.onConnect}
@@ -919,13 +1164,14 @@ export function RunMap(
             <Background variant={BackgroundVariant.Dots} gap={16} size={1.2} color="#cbd5e1" />
             <Controls showInteractive={false} position="bottom-left" />
             <FitOnChange nodeIds={nodeIds} containerRef={canvasRef} />
+            <RearrangeButton moved={Object.keys(moved).length > 0} onReset={() => setMoved({})} />
           </ReactFlow>
         </div>
       )}
       {build && view.nodes.length >= 2 && (
         <p className="mt-2 shrink-0 text-xs text-muted-foreground" data-testid="run-map-drag-hint">
           Filled dot = linked. Change a source with an input&apos;s From menu, or drag from an
-          output dot to an input dot.
+          output dot to an input dot. Drag a card to slide it aside; Rearrange puts them back.
         </p>
       )}
     </MapContext.Provider>

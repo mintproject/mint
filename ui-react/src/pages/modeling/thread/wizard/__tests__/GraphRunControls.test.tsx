@@ -513,7 +513,13 @@ describe('GraphRunControls: required settings', () => {
     await waitFor(() => expect(onMissing).toHaveBeenLastCalledWith([]));
     await user.click(await screen.findByTestId('prepare-run'));
     await waitFor(() =>
-      expect(onMissing).toHaveBeenLastCalledWith(['Formulation draft: problem statement']),
+      expect(onMissing).toHaveBeenLastCalledWith([
+        expect.objectContaining({
+          label: 'Formulation draft: problem statement',
+          setting: 'problem_statement',
+          modelId: expect.stringMatching(/.+/),
+        }),
+      ]),
     );
     view.rerender(
       <GraphRunControls

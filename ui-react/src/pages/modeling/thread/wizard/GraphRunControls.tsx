@@ -28,6 +28,7 @@ import {
   credentialsLink,
   describeFlowLink,
   missingGraphSettings,
+  type MissingRunSetting,
   type NodeNames,
 } from '@/lib/flow-errors';
 import { reuseDefaultText, unprefixedSettings } from '@/lib/thread-graph';
@@ -98,7 +99,7 @@ export function GraphRunControls({
    * Told the display names ("Flow: setting") of the required settings the prepared plan finds
    * empty, whenever they change; empty once the plan resets.
    */
-  onMissingSettingsChange?: (labels: string[]) => void;
+  onMissingSettingsChange?: (missing: MissingRunSetting[]) => void;
   /** Told whether a prepared plan is held, so Review can say whether settings were checked. */
   onPreparedChange?: (prepared: boolean) => void;
 }) {
@@ -147,10 +148,17 @@ export function GraphRunControls({
   const missingKey = missing.map((item) => item.label).join('\n');
   const reportMissing = useRef(onMissingSettingsChange);
   reportMissing.current = onMissingSettingsChange;
+  // Which model each one belongs to, so the Settings step can point at the field itself.
+  const missingTargets = useRef<MissingRunSetting[]>([]);
+  missingTargets.current = missing.map((item) => ({
+    label: item.label,
+    modelId: graph.nodes.find((node) => node.key === item.nodeKey)?.model_id ?? '',
+    setting: item.setting,
+  }));
   const reportPrepared = useRef(onPreparedChange);
   reportPrepared.current = onPreparedChange;
   useEffect(() => {
-    reportMissing.current?.(missingKey ? missingKey.split('\n') : []);
+    reportMissing.current?.(missingKey ? missingTargets.current : []);
   }, [missingKey]);
   const hasPlan = plan !== null;
   useEffect(() => {

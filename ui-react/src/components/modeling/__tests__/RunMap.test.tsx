@@ -91,16 +91,21 @@ function renderMap({
   open,
   onRemoveMissing,
   catalog,
+  onSelect = vi.fn(),
 }: {
   g?: ThreadGraph | null;
   list?: RunMapModel[];
   build?: RunMapBuildControls;
   locked?: boolean;
   outcome?: string | null;
-  settings?: Record<string, { name: string; label: string }[]>;
+  settings?: Record<
+    string,
+    { name: string; label: string; needsValue?: boolean; valueText?: string }[]
+  >;
   open?: Set<string>;
   onRemoveMissing?: () => void;
   catalog?: Record<string, { name: string }>;
+  onSelect?: (id: string) => void;
 } = {}) {
   const view = buildRunMapView({
     graph: g,
@@ -116,7 +121,7 @@ function renderMap({
       locked={locked}
       outcomeLabel="transcript"
       selectedId={null}
-      onSelect={vi.fn()}
+      onSelect={onSelect}
       build={build}
       onRemoveMissing={onRemoveMissing}
     />,
@@ -188,10 +193,15 @@ describe('RunMap (Build)', () => {
     });
     const audio = screen.getByTestId('run-map-need-n1-in-in-audio');
     expect(screen.getByTestId('run-map-line-n1-in-in-audio')).toHaveTextContent('Needs a source');
+    expect(screen.getByTestId('run-map-line-n1-in-in-audio')).toHaveAttribute('data-kind', 'needs');
     expect(audio.querySelector('[data-dot]')).toHaveAttribute('data-dot', 'needs');
     // The lexicon is optional: never amber.
     expect(screen.getByTestId('run-map-line-n2-in-in-lex')).toHaveTextContent(
-      "Optional: uses the flow's default when empty",
+      'Empty: the flow uses its built-in value',
+    );
+    expect(screen.getByTestId('run-map-line-n2-in-in-lex')).toHaveAttribute(
+      'data-kind',
+      'fallback',
     );
     expect(
       screen.getByTestId('run-map-need-n2-in-in-lex').querySelector('[data-dot]'),
@@ -204,12 +214,12 @@ describe('RunMap (Build)', () => {
     expect(build.onChooseSource).not.toHaveBeenCalled();
   });
 
-  it('shows "You pick the files on Inputs" for an input sent to the Inputs step', () => {
+  it('shows "Files chosen on Inputs" for an input sent to the Inputs step', () => {
     renderMap({
       build: controls({ datasetInputs: new Set([chosenKey('trans', 'in-audio')]) }),
     });
     expect(screen.getByTestId('run-map-line-n1-in-in-audio')).toHaveTextContent(
-      'You pick the files on Inputs',
+      'Files chosen on Inputs',
     );
     expect(screen.getByRole('combobox', { name: /in-audio of Transcribe/ })).toHaveValue('dataset');
   });
@@ -222,7 +232,7 @@ describe('RunMap (Build)', () => {
     expect(build.onUndoAuto).toHaveBeenCalledWith(expect.objectContaining({ index: 0 }));
   });
 
-  it('offers a link with "Link from X?" and a Link button', async () => {
+  it('suggests a link, says why, and Accept links it', async () => {
     const offer = {
       from: { modelId: 'trans', output: 0 },
       to: { modelId: 'narr', input: 'in-n' },
@@ -238,16 +248,70 @@ describe('RunMap (Build)', () => {
       build: controls({ offers: [offer] }),
     });
     const line = screen.getByTestId('run-map-line-m:narr-in-in-n');
-    expect(line).toHaveTextContent('Link from Transcribe?');
+    expect(line).toHaveTextContent('Suggested: from Transcribe');
+    expect(line).toHaveAttribute('data-kind', 'suggested');
+    expect(within(line).getByRole('button', { name: /Link in-n of Narrative/ })).toHaveTextContent(
+      'Accept',
+    );
     await userEvent.click(within(line).getByRole('button', { name: /Link in-n of Narrative/ }));
     expect(build.onAcceptOffer).toHaveBeenCalledWith(offer);
   });
 
-  it('says "2 outputs fit: choose one" for an input with two producers', () => {
+  it('says "2 sources fit: choose one" for an input with two producers', () => {
     const trans2 = { ...trans, id: 'trans2', name: 'Transcribe two' };
     renderMap({ g: null, list: [trans, trans2, narr] });
     expect(screen.getByTestId('run-map-line-m:narr-in-in-n')).toHaveTextContent(
-      '2 outputs fit: choose one',
+      '2 sources fit: choose one',
+    );
+    expect(screen.getByTestId('run-map-line-m:narr-in-in-n')).toHaveAttribute(
+      'data-kind',
+      'choose',
+    );
+  });
+
+  it('offers Rearrange only once a card has been slid aside', () => {
+    renderMap();
+    expect(screen.getByTestId('run-map-rearrange')).toBeDisabled();
+  });
+
+  it('says on each card how many rows need the person, and Ready when none do', () => {
+    renderMap();
+    // Transcribe's audio has no source; Dictionary's transcript is linked and its lexicon is optional.
+    expect(screen.getByTestId('run-map-readiness-n1')).toHaveTextContent('1 needs you');
+    expect(screen.getByTestId('run-map-readiness-n2')).toHaveTextContent('Ready');
+  });
+
+  it('sums the map in one line, and a part that needs the person opens its first card', async () => {
+    const onSelect = vi.fn();
+    renderMap({ onSelect });
+    const summary = screen.getByTestId('run-map-readiness');
+    expect(summary).toHaveTextContent('1 needs you');
+    expect(summary).toHaveTextContent('1 built-in');
+    expect(summary).toHaveTextContent('1 ready');
+    await userEvent.click(screen.getByTestId('run-map-readiness-needs'));
+    expect(onSelect).toHaveBeenCalledWith('n1');
+  });
+
+  it('shows a required setting with no value without the disclosure, as needing a value', () => {
+    renderMap({
+      settings: {
+        dict: [{ name: 'problem_statement', label: 'problem statement', needsValue: true }],
+      },
+    });
+    const line = screen.getByTestId('run-map-line-n2-setting-problem_statement');
+    expect(line).toHaveTextContent('Needs a value: set it in Settings');
+    expect(line).toHaveAttribute('data-kind', 'needs');
+    expect(screen.getByTestId('run-map-readiness-n2')).toHaveTextContent('1 needs you');
+  });
+
+  it('names the value a setting starts from', () => {
+    renderMap({
+      settings: { dict: [{ name: 'match_mode', label: 'match mode', valueText: 'auto' }] },
+      open: new Set(['dict']),
+      build: controls({ openSettings: new Set(['dict']) }),
+    });
+    expect(screen.getByTestId('run-map-line-n2-setting-match_mode')).toHaveTextContent(
+      'Uses "auto"',
     );
   });
 
@@ -271,7 +335,7 @@ describe('RunMap (Build)', () => {
     expect(row).toHaveTextContent('lexicon uri');
     expect(row).toHaveTextContent('· setting');
     expect(screen.getByTestId('run-map-line-n2-setting-lexicon_uri')).toHaveTextContent(
-      "Uses the flow's default",
+      'Empty: the piece uses its built-in value',
     );
   });
 
@@ -510,7 +574,8 @@ describe('RunMapMonitor', () => {
         .getAllByRole('button')
         .map((button) => button.getAttribute('data-testid'))
         .filter(Boolean),
-    ).toEqual(['run-map-select-n1', 'run-map-select-n2']);
+      // Rearrange only moves cards back for looking; it changes nothing.
+    ).toEqual(['run-map-select-n1', 'run-map-select-n2', 'run-map-rearrange']);
     expect(container.querySelectorAll('.react-flow__handle').length).toBeGreaterThan(0);
     expect(container.querySelectorAll('.react-flow__handle.connectable')).toHaveLength(0);
   });

@@ -69,6 +69,7 @@ export function ThreadGraphSection({
   catalog = {},
   chosen = new Set<string>(),
   removeReason = null,
+  settingValues,
 }: {
   editor: RunEditor;
   rows: GraphModelRow[];
@@ -85,6 +86,8 @@ export function ThreadGraphSection({
   chosen?: ReadonlySet<string>;
   /** Why Remove is unavailable (a run is moving), or null. */
   removeReason?: string | null;
+  /** The thread's saved values by model, as each model ensemble binds them by parameter id. */
+  settingValues?: Record<string, { bindings?: Record<string, readonly string[]> } | undefined>;
 }) {
   const api = getEnsembleManagerApiUrl();
   const [problem, setProblem] = useState<Problem | null>(null);
@@ -99,8 +102,14 @@ export function ThreadGraphSection({
   const flowIds = useMemo(() => rows.filter((row) => row.isFlow).map((row) => row.id), [rows]);
   const flowSettings = useFlowSettings(flowIds);
   const portsByModel = useMemo(
-    () => Object.fromEntries(flowIds.map((id) => [id, settingPorts(flowSettings[id])])),
-    [flowIds, flowSettings],
+    () =>
+      Object.fromEntries(
+        flowIds.map((id) => [
+          id,
+          settingPorts(flowSettings[id], settingValues?.[id]?.bindings ?? {}),
+        ]),
+      ),
+    [flowIds, flowSettings, settingValues],
   );
 
   // What the map draws: the saved nodes, or every model while nothing is saved. With no model

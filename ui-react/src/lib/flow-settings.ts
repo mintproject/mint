@@ -45,6 +45,8 @@ export interface FlowSetting extends SettingDetails {
   parameter_id: string;
   visibility: Visibility;
   fixed?: boolean;
+  /** The piece cannot run without a value. An older adapter does not say. */
+  required?: boolean;
 }
 
 export interface FlowSettings {

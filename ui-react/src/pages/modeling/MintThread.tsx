@@ -82,7 +82,11 @@ import { useAuth } from '@/lib/auth/useAuth';
 import { cn } from '@/lib/utils';
 
 import { FlowSettingsDialog, type FlowRunGate } from './thread/FlowSettingsDialog';
-import { FlowSettingsMissingError, missingFlowSettings } from '@/lib/flow-errors';
+import {
+  FlowSettingsMissingError,
+  missingFlowSettings,
+  type MissingRunSetting,
+} from '@/lib/flow-errors';
 import { MintParameters } from './thread/MintParameters';
 import type { PublishRequest } from '@/lib/publish-outputs';
 import type { SpatialSelection } from './thread/SpatialScopeMap';
@@ -221,14 +225,24 @@ export function MintThread({
   const [adapterPlansLoading, setAdapterPlansLoading] = useState(false);
   const [spatialSelection, setSpatialSelection] = useState<SpatialSelection | null>(null);
   // Required flow settings the prepared run found empty ("Flow: setting"), from Review & run.
-  const [missingSettings, setMissingSettings] = useState<string[]>([]);
-  const updateMissingSettings = useCallback((labels: string[]) => {
+  const [missingRunSettings, setMissingSettings] = useState<MissingRunSetting[]>([]);
+  const updateMissingSettings = useCallback((next: MissingRunSetting[]) => {
     setMissingSettings((current) =>
-      current.length === labels.length && current.every((label, i) => label === labels[i])
+      current.length === next.length &&
+      current.every(
+        (item, i) =>
+          item.label === next[i]!.label &&
+          item.modelId === next[i]!.modelId &&
+          item.setting === next[i]!.setting,
+      )
         ? current
-        : labels,
+        : next,
     );
   }, []);
+  const missingSettings = useMemo(
+    () => missingRunSettings.map((item) => item.label),
+    [missingRunSettings],
+  );
   // What the user must settle before the flow run starts, while they decide.
   const [flowAcceptance, setFlowAcceptance] = useState<{
     gate: FlowRunGate;
@@ -1455,6 +1469,7 @@ export function MintThread({
               spatialScopeId={spatialScopeId}
               spatialSelection={spatialSelection}
               problemStatementText={problemStatementText}
+              missingSettings={missingRunSettings}
             />
           </StepShell>
         );

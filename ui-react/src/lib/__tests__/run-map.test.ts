@@ -187,6 +187,55 @@ describe('ports', () => {
     ]);
     expect(settingPorts(undefined)).toEqual([]);
   });
+
+  it('says what fills a setting: the thread value, the default, or nothing a required one needs', () => {
+    const setting = (name: string, over: Partial<FlowSettings['settings'][number]> = {}) => ({
+      name,
+      parameter_id: `cfg_setting_${name}`,
+      visibility: 'shown' as const,
+      type: 'string',
+      ...over,
+    });
+    const settings: FlowSettings = {
+      settings: [
+        setting('problem_statement', { required: true }),
+        setting('saved_one', { required: true }),
+        setting('match_mode', { default: 'auto' }),
+        setting('lexicon_uri', { default: '' }),
+      ],
+      thread_bound: [],
+    };
+    expect(settingPorts(settings, { cfg_setting_saved_one: ['from the thread'] })).toEqual([
+      { name: 'problem_statement', label: 'problem statement', needsValue: true },
+      { name: 'saved_one', label: 'saved one', valueText: 'from the thread' },
+      { name: 'match_mode', label: 'match mode', valueText: 'auto' },
+      { name: 'lexicon_uri', label: 'lexicon uri' },
+    ]);
+  });
+
+  it('always draws a setting that needs a value, and leaves it out of the disclosure count', () => {
+    const view = buildRunMapView({
+      graph: null,
+      models: [
+        {
+          id: 'draft',
+          name: 'Draft',
+          isFlow: true,
+          outputLabels: [],
+          needs: [],
+        },
+      ],
+      settingPortsByModel: {
+        draft: [
+          { name: 'problem_statement', label: 'problem statement', needsValue: true },
+          { name: 'lexicon_uri', label: 'lexicon uri' },
+        ],
+      },
+    });
+    const node = view.nodes[0]!;
+    expect(node.settings.map((port) => port.name)).toEqual(['problem_statement']);
+    expect(node.offerableSettings).toBe(1);
+  });
 });
 
 describe('adding a node', () => {
