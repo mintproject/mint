@@ -8,7 +8,6 @@ import {
   chosenKey,
   inputHandleId,
   outputHandleId,
-  type OfferedLink,
   type RunMapModel,
 } from '@/lib/run-map';
 import { RunMap, RunMapMonitor, type RunMapBuildControls } from '../RunMap';
@@ -68,8 +67,6 @@ function controls(over: Partial<RunMapBuildControls> = {}): RunMapBuildControls 
     autoIndexes: new Set<number>(),
     datasetInputs: new Set<string>(),
     emptyInputs: new Set<string>(),
-    openSettings: new Set<string>(),
-    onToggleSettings: vi.fn(),
     onChooseSource: vi.fn(),
     onConnectLink: vi.fn(),
     onRefuseLink: vi.fn(),
@@ -88,7 +85,6 @@ function renderMap({
   locked = false,
   outcome = null,
   settings = {},
-  open,
   onRemoveMissing,
   catalog,
   onSelect = vi.fn(),
@@ -102,17 +98,15 @@ function renderMap({
     string,
     { name: string; label: string; needsValue?: boolean; valueText?: string }[]
   >;
-  open?: Set<string>;
   onRemoveMissing?: () => void;
   catalog?: Record<string, { name: string }>;
-  onSelect?: (id: string) => void;
+  onSelect?: (id: string, port?: string) => void;
 } = {}) {
   const view = buildRunMapView({
     graph: g,
     models: list,
     settingPortsByModel: settings,
     outcome,
-    openSettings: open,
     catalog,
   });
   render(
@@ -157,116 +151,87 @@ describe('RunMap (Build)', () => {
     expect(screen.getByTestId('run-map-make-n1-0')).toHaveTextContent('transcript');
   });
 
-  it('puts a labelled From select on every flow input, left to the canvas by class', () => {
+  /** A card row's state, as its button reads to a screen reader. */
+  const row = (id: string) => screen.getByTestId(`run-map-line-${id}`);
+
+  it('keeps each card row to a name and a state icon, with the From menus off the card', () => {
     renderMap();
-    const select = screen.getByRole('combobox', {
-      name: 'Where in-t of Dictionary comes from',
-    });
-    for (const name of ['nodrag', 'nopan', 'nowheel']) expect(select).toHaveClass(name);
-    expect(select).toHaveValue('n1#0');
-    expect(
-      within(select)
-        .getAllByRole('option')
-        .map((option) => option.textContent),
-    ).toEqual(['transcript — Transcribe', 'A dataset (pick it on Inputs)']);
-    expect(screen.getByTestId('run-map-line-n2-in-in-t')).toHaveTextContent('From Transcribe');
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(row('n2-in-in-t')).toHaveTextContent(/^in-t$/);
+    expect(row('n2-in-in-t')).toHaveAccessibleName('in-t: Ready. From Transcribe');
+    expect(row('n2-in-in-t')).toHaveAttribute('data-kind', 'ready');
   });
 
-  it('reports a chosen entry with its node and target', async () => {
-    const build = renderMap();
-    await userEvent.selectOptions(
-      screen.getByRole('combobox', { name: 'Where in-t of Dictionary comes from' }),
-      'dataset',
-    );
-    expect(build.onChooseSource).toHaveBeenCalledWith(
-      expect.objectContaining({ modelId: 'dict' }),
-      { input: 'in-t' },
-      expect.objectContaining({ kind: 'dataset' }),
-    );
+  it('opens the card at a row when the row is chosen', async () => {
+    const onSelect = vi.fn();
+    renderMap({ onSelect });
+    await userEvent.click(row('n2-in-in-t'));
+    expect(onSelect).toHaveBeenCalledWith('n2', inputHandleId('in-t'));
   });
 
-  it('says what each input has: needs a source (amber), a dataset, optional, an offer', async () => {
-    const build = renderMap({
-      build: controls({
-        datasetInputs: new Set([chosenKey('dict', 'in-t')]),
-      }),
-    });
+  it('says what each input has: needs a source (amber), optional, built-in', () => {
+    renderMap();
     const audio = screen.getByTestId('run-map-need-n1-in-in-audio');
-    expect(screen.getByTestId('run-map-line-n1-in-in-audio')).toHaveTextContent('Needs a source');
-    expect(screen.getByTestId('run-map-line-n1-in-in-audio')).toHaveAttribute('data-kind', 'needs');
+    expect(row('n1-in-in-audio')).toHaveAccessibleName(/Needs you\. Needs a source/);
+    expect(row('n1-in-in-audio')).toHaveAttribute('data-kind', 'needs');
     expect(audio.querySelector('[data-dot]')).toHaveAttribute('data-dot', 'needs');
     // The lexicon is optional: never amber.
-    expect(screen.getByTestId('run-map-line-n2-in-in-lex')).toHaveTextContent(
-      'Empty: the flow uses its built-in value',
-    );
-    expect(screen.getByTestId('run-map-line-n2-in-in-lex')).toHaveAttribute(
-      'data-kind',
-      'fallback',
-    );
+    expect(row('n2-in-in-lex')).toHaveAccessibleName(/Empty: the flow uses its built-in value/);
+    expect(row('n2-in-in-lex')).toHaveAttribute('data-kind', 'fallback');
     expect(
       screen.getByTestId('run-map-need-n2-in-in-lex').querySelector('[data-dot]'),
     ).toHaveAttribute('data-dot', 'open');
-    expect(
-      within(screen.getByTestId('run-map-need-n2-in-in-lex')).getByRole('option', {
-        name: "Leave empty (the flow's default)",
-      }),
-    ).toBeInTheDocument();
-    expect(build.onChooseSource).not.toHaveBeenCalled();
   });
 
   it('shows "Files chosen on Inputs" for an input sent to the Inputs step', () => {
     renderMap({
       build: controls({ datasetInputs: new Set([chosenKey('trans', 'in-audio')]) }),
     });
-    expect(screen.getByTestId('run-map-line-n1-in-in-audio')).toHaveTextContent(
-      'Files chosen on Inputs',
-    );
-    expect(screen.getByRole('combobox', { name: /in-audio of Transcribe/ })).toHaveValue('dataset');
-  });
-
-  it('marks a link made automatically, with Undo', async () => {
-    const build = renderMap({ build: controls({ autoIndexes: new Set([0]) }) });
-    const line = screen.getByTestId('run-map-line-n2-in-in-t');
-    expect(line).toHaveTextContent('Linked automatically');
-    await userEvent.click(within(line).getByRole('button', { name: /Undo/ }));
-    expect(build.onUndoAuto).toHaveBeenCalledWith(expect.objectContaining({ index: 0 }));
-  });
-
-  it('suggests a link, says why, and Accept links it', async () => {
-    const offer = {
-      from: { modelId: 'trans', output: 0 },
-      to: { modelId: 'narr', input: 'in-n' },
-      uri: 'sv:transcript',
-      label: 'transcript',
-      fromName: 'Transcribe',
-      toName: 'Narrative',
-      inputLabel: 'in-n',
-    } satisfies OfferedLink;
-    const build = renderMap({
-      g: null,
-      list: [trans, narr],
-      build: controls({ offers: [offer] }),
-    });
-    const line = screen.getByTestId('run-map-line-m:narr-in-in-n');
-    expect(line).toHaveTextContent('Suggested: from Transcribe');
-    expect(line).toHaveAttribute('data-kind', 'suggested');
-    expect(within(line).getByRole('button', { name: /Link in-n of Narrative/ })).toHaveTextContent(
-      'Accept',
-    );
-    await userEvent.click(within(line).getByRole('button', { name: /Link in-n of Narrative/ }));
-    expect(build.onAcceptOffer).toHaveBeenCalledWith(offer);
+    expect(row('n1-in-in-audio')).toHaveAccessibleName(/Files chosen on Inputs/);
   });
 
   it('says "2 sources fit: choose one" for an input with two producers', () => {
     const trans2 = { ...trans, id: 'trans2', name: 'Transcribe two' };
     renderMap({ g: null, list: [trans, trans2, narr] });
-    expect(screen.getByTestId('run-map-line-m:narr-in-in-n')).toHaveTextContent(
-      '2 sources fit: choose one',
+    expect(row('m:narr-in-in-n')).toHaveAccessibleName(/2 sources fit: choose one/);
+    expect(row('m:narr-in-in-n')).toHaveAttribute('data-kind', 'choose');
+  });
+
+  it('asks to check a link that is not from the source the input names', () => {
+    const draft: RunMapModel = {
+      id: 'draft',
+      name: 'Formulation draft',
+      isFlow: true,
+      outputLabels: ['lexicon'],
+      outputVarIds: [['sv:lexicon']],
+      needs: [],
+    };
+    const disc: RunMapModel = { ...draft, id: 'disc', name: 'Dictionary maker' };
+    const compare: RunMapModel = {
+      id: 'cmp',
+      name: 'Compare',
+      isFlow: true,
+      outputLabels: [],
+      needs: [
+        { ...need('in-lex', 'sv:lexicon'), description: "The lexicon, e.g. Formulation draft's" },
+      ],
+    };
+    const g: ThreadGraph = {
+      nodes: [
+        { key: 'a', model_id: 'draft', kind: 'flow' },
+        { key: 'b', model_id: 'disc', kind: 'flow' },
+        { key: 'c', model_id: 'cmp', kind: 'flow' },
+      ],
+      links: [{ from: { node: 'b', output: 0 }, to: { node: 'c', input: 'in-lex' } }],
+      edits: [],
+    };
+    renderMap({ g, list: [draft, disc, compare] });
+    expect(row('c-in-in-lex')).toHaveAttribute('data-kind', 'check');
+    expect(row('c-in-in-lex')).toHaveAccessibleName(
+      'in-lex: Check source. From Dictionary maker: check the source',
     );
-    expect(screen.getByTestId('run-map-line-m:narr-in-in-n')).toHaveAttribute(
-      'data-kind',
-      'choose',
-    );
+    expect(screen.getByTestId('run-map-readiness-c')).toHaveTextContent('1 to settle');
+    expect(screen.getByTestId('run-map-readiness')).toHaveTextContent('1 to check');
   });
 
   it('offers Rearrange only once a card has been slid aside', () => {
@@ -277,11 +242,11 @@ describe('RunMap (Build)', () => {
   it('says on each card how many rows need the person, and Ready when none do', () => {
     renderMap();
     // Transcribe's audio has no source; Dictionary's transcript is linked and its lexicon is optional.
-    expect(screen.getByTestId('run-map-readiness-n1')).toHaveTextContent('1 needs you');
+    expect(screen.getByTestId('run-map-readiness-n1')).toHaveTextContent('1 to settle');
     expect(screen.getByTestId('run-map-readiness-n2')).toHaveTextContent('Ready');
   });
 
-  it('sums the map in one line, and a part that needs the person opens its first card', async () => {
+  it('sums the map in one line, and a part that needs the person opens its first row', async () => {
     const onSelect = vi.fn();
     renderMap({ onSelect });
     const summary = screen.getByTestId('run-map-readiness');
@@ -289,57 +254,28 @@ describe('RunMap (Build)', () => {
     expect(summary).toHaveTextContent('1 built-in');
     expect(summary).toHaveTextContent('1 ready');
     await userEvent.click(screen.getByTestId('run-map-readiness-needs'));
-    expect(onSelect).toHaveBeenCalledWith('n1');
+    expect(onSelect).toHaveBeenCalledWith('n1', inputHandleId('in-audio'));
   });
 
-  it('shows a required setting with no value without the disclosure, as needing a value', () => {
+  it('shows a required setting with no value as needing a value', () => {
     renderMap({
       settings: {
         dict: [{ name: 'problem_statement', label: 'problem statement', needsValue: true }],
       },
     });
-    const line = screen.getByTestId('run-map-line-n2-setting-problem_statement');
-    expect(line).toHaveTextContent('Needs a value: set it in Settings');
+    const line = row('n2-setting-problem_statement');
+    expect(line).toHaveAccessibleName(/Needs a value: set it in Settings/);
     expect(line).toHaveAttribute('data-kind', 'needs');
-    expect(screen.getByTestId('run-map-readiness-n2')).toHaveTextContent('1 needs you');
+    expect(screen.getByTestId('run-map-readiness-n2')).toHaveTextContent('1 to settle');
   });
 
-  it('names the value a setting starts from', () => {
-    renderMap({
-      settings: { dict: [{ name: 'match_mode', label: 'match mode', valueText: 'auto' }] },
-      open: new Set(['dict']),
-      build: controls({ openSettings: new Set(['dict']) }),
-    });
-    expect(screen.getByTestId('run-map-line-n2-setting-match_mode')).toHaveTextContent(
-      'Uses "auto"',
-    );
-  });
-
-  it('keeps settings behind a disclosure, and a linked setting always shows', async () => {
-    const settings = { dict: [{ name: 'lexicon_uri', label: 'lexicon uri' }] };
-    const build = renderMap({ settings });
-    const toggle = screen.getByRole('button', { name: /Settings a link can fill \(1\)/ });
-    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  it('keeps a setting that is neither linked nor missing off the card', () => {
+    renderMap({ settings: { dict: [{ name: 'lexicon_uri', label: 'lexicon uri' }] } });
     expect(screen.queryByTestId('run-map-need-n2-setting-lexicon_uri')).toBeNull();
-    await userEvent.click(toggle);
-    expect(build.onToggleSettings).toHaveBeenCalledWith('dict');
+    expect(screen.queryByText(/Settings a link can fill/)).toBeNull();
   });
 
-  it('draws the setting rows once the disclosure is open', () => {
-    renderMap({
-      settings: { dict: [{ name: 'lexicon_uri', label: 'lexicon uri' }] },
-      open: new Set(['dict']),
-      build: controls({ openSettings: new Set(['dict']) }),
-    });
-    const row = screen.getByTestId('run-map-need-n2-setting-lexicon_uri');
-    expect(row).toHaveTextContent('lexicon uri');
-    expect(row).toHaveTextContent('· setting');
-    expect(screen.getByTestId('run-map-line-n2-setting-lexicon_uri')).toHaveTextContent(
-      'Empty: the piece uses its built-in value',
-    );
-  });
-
-  it('shows a linked setting without opening the disclosure', () => {
+  it('shows a linked setting on the card', () => {
     const linked: ThreadGraph = {
       ...graph,
       links: [
@@ -348,10 +284,12 @@ describe('RunMap (Build)', () => {
       ],
     };
     renderMap({ g: linked, settings: { dict: [{ name: 'lexicon_uri', label: 'lexicon uri' }] } });
-    expect(screen.getByTestId('run-map-need-n2-setting-lexicon_uri')).toBeInTheDocument();
+    expect(screen.getByTestId('run-map-need-n2-setting-lexicon_uri')).toHaveTextContent(
+      'lexicon urisetting',
+    );
   });
 
-  it('gives a plain model fixed text and no menu, and its other outputs a reason', () => {
+  it('gives a plain model no state icons, and dims its other outputs', () => {
     const fed: ThreadGraph = {
       nodes: [
         { key: 'n1', model_id: 'plain', kind: 'model' },
@@ -361,11 +299,10 @@ describe('RunMap (Build)', () => {
       edits: [],
     };
     renderMap({ g: fed, list: [plain, narr] });
-    const node = screen.getByTestId('run-map-node-n1');
-    expect(node).toHaveTextContent('From a dataset (pick it on Inputs)');
-    expect(within(node).queryByRole('combobox')).toBeNull();
-    expect(screen.getByTestId('run-map-make-n1-1')).toHaveTextContent(
-      'a plain model feeds the run from one output',
+    expect(row('n1-in-in-p')).not.toHaveAttribute('data-kind');
+    expect(row('n1-in-in-p')).toHaveAccessibleName('in-p');
+    expect(within(screen.getByTestId('run-map-make-n1-1')).getByText('other')).toHaveClass(
+      'text-muted-foreground',
     );
   });
 
@@ -381,11 +318,6 @@ describe('RunMap (Build)', () => {
     expect(button).toHaveAttribute('aria-disabled', 'true');
     await userEvent.click(button);
     expect(build.onRemoveNode).not.toHaveBeenCalled();
-  });
-
-  it('locks the menus while a save is in flight', () => {
-    renderMap({ locked: true });
-    expect(screen.getByRole('combobox', { name: /in-t of Dictionary/ })).toBeDisabled();
   });
 
   it('opens the side panel from the name, and draws a model the graph lacks as not in it', () => {
@@ -546,7 +478,7 @@ describe('RunMap (Build): dragging a link', () => {
   it('shows the drag hint with two models', () => {
     renderMap();
     expect(screen.getByTestId('run-map-drag-hint')).toHaveTextContent(
-      "Filled dot = linked. Change a source with an input's From menu, or drag from an output dot to an input dot.",
+      'Filled dot = linked. Choose an input to see what it takes and pick its source, or drag from an output dot to an input dot.',
     );
   });
 });

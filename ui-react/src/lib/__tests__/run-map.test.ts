@@ -7,7 +7,6 @@ import {
   RUN_GRAPH_ONE_PLAIN_REASON,
   RUN_MAP_HEAD_HEIGHT,
   RUN_MAP_NEED_DOT_Y,
-  RUN_MAP_NEED_ROW_HEIGHT,
   RUN_MAP_SECTION_HEIGHT,
   RUN_GRAPH_PAUSES_REASON,
   addModelChange,
@@ -21,6 +20,7 @@ import {
   fromOptions,
   linkKey,
   matchingOutputs,
+  namesSource,
   modelsWithRuns,
   offeredLinks,
   openInputCount,
@@ -234,7 +234,10 @@ describe('ports', () => {
     });
     const node = view.nodes[0]!;
     expect(node.settings.map((port) => port.name)).toEqual(['problem_statement']);
-    expect(node.offerableSettings).toBe(1);
+    expect(node.linkableSettings.map((port) => port.name)).toEqual([
+      'problem_statement',
+      'lexicon_uri',
+    ]);
   });
 });
 
@@ -481,25 +484,15 @@ describe('buildRunMapView layout and ports', () => {
     expect(x('trans')).toBeLessThan(x('dict'));
   });
 
-  it('shows a setting only when linked or while its disclosure is open', () => {
+  it('draws a setting on the card only when linked, and lists it for the side panel', () => {
     const settingPortsByModel = { narr: [{ name: 'lexicon_uri', label: 'lexicon uri' }] };
     const idle = buildRunMapView({ graph: saved(), models, settingPortsByModel });
-    expect(idle.nodes.find((n) => n.modelId === 'narr')).toMatchObject({
-      settings: [],
-      offerableSettings: 1,
-    });
-    const open = buildRunMapView({
-      graph: saved(),
-      models,
-      settingPortsByModel,
-      openSettings: new Set(['narr']),
-    });
-    const narr = open.nodes.find((n) => n.modelId === 'narr')!;
-    expect(narr.settings).toHaveLength(1);
-    expect(narr.height).toBe(
-      idle.nodes.find((n) => n.modelId === 'narr')!.height + RUN_MAP_NEED_ROW_HEIGHT,
-    );
-    expect(narr.handles.map((handle) => handle.id)).toContain('set:lexicon_uri');
+    const narr = idle.nodes.find((n) => n.modelId === 'narr')!;
+    expect(narr.settings).toEqual([]);
+    expect(narr.linkableSettings).toEqual([
+      expect.objectContaining({ name: 'lexicon_uri', linked: false }),
+    ]);
+    expect(narr.handles.map((handle) => handle.id)).not.toContain('set:lexicon_uri');
   });
 
   it('puts a dot on each need row and each make row, at the row positions', () => {
@@ -548,7 +541,7 @@ describe('buildRunMapView', () => {
       addReason: null,
     });
     expect(node('narr').settings).toEqual([]);
-    expect(node('narr').offerableSettings).toBe(1);
+    expect(node('narr').linkableSettings).toHaveLength(1);
     expect(node('pause').addReason).toBe(RUN_GRAPH_PAUSES_REASON);
     expect(view.links).toEqual([
       expect.objectContaining({ index: 0, fromId: 'n1', toId: 'n2', label: 'transcript' }),
@@ -1293,5 +1286,79 @@ describe('what Remove loses', () => {
     expect([
       ...modelsWithRuns({ a: { total_runs: 1 }, b: { total_runs: 0 }, c: { submitted_runs: 2 } }),
     ]).toEqual(['a', 'c']);
+  });
+});
+
+describe('what an input says it takes', () => {
+  it('names a source by its whole name or the part before a colon, as words', () => {
+    const text = "The lexicon to compare, e.g. Formulation draft's lexicon";
+    expect(namesSource(text, 'Formulation draft')).toBe(true);
+    expect(namesSource(text, 'Formulation draft: read the documents')).toBe(true);
+    expect(namesSource(text, 'Dictionary')).toBe(false);
+    expect(namesSource(text, 'lex')).toBe(false);
+    expect(namesSource(undefined, 'Formulation draft')).toBe(false);
+  });
+
+  it('carries descriptions to the ports, and recommends the source an input names', () => {
+    const draft: RunMapModel = {
+      id: 'draft',
+      name: 'Formulation draft',
+      isFlow: true,
+      outputLabels: ['Draft lexicon'],
+      outputVarIds: [['sv:lexicon']],
+      outputDescriptions: ['The terms the draft found.'],
+      needs: [],
+    };
+    const disc: RunMapModel = { ...draft, id: 'disc', name: 'Dictionary', outputDescriptions: [] };
+    const cmp: RunMapModel = {
+      id: 'cmp',
+      name: 'Compare',
+      isFlow: true,
+      outputLabels: [],
+      needs: [
+        {
+          id: 'in-lex',
+          name: 'Lexicon',
+          varIds: ['sv:lexicon'],
+          varLabels: ['lexicon'],
+          optional: false,
+          description: 'e.g. Formulation draft lexicon',
+        },
+      ],
+    };
+    expect(outputPorts(draft)[0]!.description).toBe('The terms the draft found.');
+    expect(inputPorts(cmp)[0]!.description).toBe('e.g. Formulation draft lexicon');
+    const view = buildRunMapView({ graph: null, models: [draft, disc, cmp] });
+    const options = fromOptions(view, 'm:cmp', { input: 'in-lex' }).filter(
+      (option) => option.kind === 'output',
+    );
+    expect(options.map((option) => [option.sourceName, Boolean(option.recommended)])).toEqual([
+      ['Formulation draft', true],
+      ['Dictionary', false],
+    ]);
+    expect(options[0]).toMatchObject({
+      outputLabel: 'Draft lexicon',
+      description: 'The terms the draft found.',
+    });
+  });
+
+  it("carries a setting's description", () => {
+    const settings: FlowSettings = {
+      settings: [
+        {
+          name: 'lexicon_uri',
+          parameter_id: 'p1',
+          type: 'string',
+          visibility: 'shown',
+          description: ' Drop weak pairs. ',
+          default: 'file.json',
+        },
+      ],
+      thread_bound: [],
+    };
+    expect(settingPorts(settings)[0]).toMatchObject({
+      description: 'Drop weak pairs.',
+      valueText: 'file.json',
+    });
   });
 });

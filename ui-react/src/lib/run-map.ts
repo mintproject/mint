@@ -38,7 +38,17 @@ export interface RunMapModel {
   outputVarIds?: string[][];
   outputContracts?: { id: string; label?: string | null; format?: string | null }[];
   /** `id` is the input's catalog id: what a link's `to.input` takes. */
-  needs?: { id?: string; name: string; varIds: string[]; varLabels: string[]; optional: boolean }[];
+  needs?: {
+    id?: string;
+    name: string;
+    varIds: string[];
+    varLabels: string[];
+    optional: boolean;
+    /** What the input takes, in the flow author's words. */
+    description?: string | null;
+  }[];
+  /** What each declared output is, in the flow author's words, in declaration order. */
+  outputDescriptions?: (string | null | undefined)[];
 }
 
 export interface InputPort {
@@ -49,11 +59,15 @@ export interface InputPort {
   varIds: string[];
   /** Full text for a tooltip: the name and its standard variable. */
   title: string;
+  /** What the input takes, in the flow author's words. */
+  description?: string;
 }
 
 export interface SettingPort {
   name: string;
   label: string;
+  /** What the setting does, in the piece's words. */
+  description?: string;
   /** The piece cannot run without it, and nothing gives it a value: no default, none on the thread. */
   needsValue?: boolean;
   /** The value a run starts from when nothing is linked: the default or the thread's value. */
@@ -67,6 +81,8 @@ export interface OutputPort {
   varIds: string[];
   /** Full text for a tooltip: the label and its standard variable. */
   title: string;
+  /** What the output is, in the flow author's words. */
+  description?: string;
 }
 
 /** The last path segment of a standard-variable URI. */
@@ -120,6 +136,7 @@ export function inputPorts(model: RunMapModel): InputPort[] {
             label: ioDisplayName({ label: need.name, variableLabel: need.varLabels[0] }),
             varIds: need.varIds,
             title: withVariable(need.name, need.varIds[0]),
+            ...(need.description?.trim() ? { description: need.description.trim() } : {}),
           },
         ]
       : [],
@@ -133,7 +150,14 @@ export function outputPorts(model: RunMapModel): OutputPort[] {
     const varId = varIds[0] ?? contract?.id;
     const label =
       contract?.label || declared || (varId ? humanizeVariable(variableSlug(varId)) : '');
-    return { index, label, varIds, title: withVariable(label, varId) };
+    const description = model.outputDescriptions?.[index]?.trim();
+    return {
+      index,
+      label,
+      varIds,
+      title: withVariable(label, varId),
+      ...(description ? { description } : {}),
+    };
   });
 }
 
@@ -170,6 +194,7 @@ export function settingPorts(
       return {
         name: setting.name,
         label: settingTitle(setting.name, setting),
+        ...(setting.description?.trim() ? { description: setting.description.trim() } : {}),
         ...(text ? { valueText: text } : {}),
         ...(setting.required && !text ? { needsValue: true } : {}),
       };
@@ -596,6 +621,27 @@ export interface FromOption {
   group?: string;
   /** The output an `output` option chooses. */
   from?: LinkSource & { nodeId: string };
+  /** An output option's parts and what the output is, for the side panel. */
+  outputLabel?: string;
+  sourceName?: string;
+  description?: string;
+  /** The input's own description names this source ("e.g. Formulation draft's lexicon"). */
+  recommended?: boolean;
+}
+
+/**
+ * Whether an input's description names a model: its name, or the part before a colon
+ * ("Formulation draft" of "Formulation draft: read the documents..."), as words.
+ */
+export function namesSource(description: string | undefined, sourceName: string): boolean {
+  if (!description) return false;
+  const text = ` ${description.toLowerCase().replace(/[^a-z0-9]+/g, ' ')} `;
+  const short = sourceName
+    .split(':')[0]!
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  return short.length >= 4 && text.includes(` ${short} `);
 }
 
 export const OTHER_OUTPUTS_GROUP = 'Other outputs';
@@ -636,6 +682,10 @@ export function fromOptions(view: RunMapView, nodeId: string, target: FromTarget
     label: `${output.label} — ${source.name}`,
     ...(group ? { group } : {}),
     from: { nodeId: source.id, modelId: source.modelId, output: output.index },
+    outputLabel: output.label,
+    sourceName: source.name,
+    ...(output.description ? { description: output.description } : {}),
+    ...(!group && namesSource(port?.description, source.name) ? { recommended: true } : {}),
   });
   const options: FromOption[] = [];
   if (!linked) options.push({ kind: 'unset', value: '', label: 'Choose a source…' });
@@ -1304,25 +1354,28 @@ export function removeMissingBody(graph: ThreadGraph, models: readonly RunMapMod
 
 // ---- The drawn map ---------------------------------------------------------------------
 
-export const RUN_MAP_NODE_WIDTH = 340;
-// Name, badges and the remove button, then one line under them.
-export const RUN_MAP_HEAD_HEIGHT = 64;
+/**
+ * A card is a summary: its name, its state, and one short line per input and output. What each
+ * input takes and where it comes from is chosen in the side panel, so a card stays small enough
+ * for the whole map to fit at a readable size.
+ */
+export const RUN_MAP_NODE_WIDTH = 240;
+/** The name on up to two lines, then the badges. */
+export const RUN_MAP_HEAD_HEIGHT = 76;
 /** The "Needs" and "Makes" labels. */
-export const RUN_MAP_SECTION_HEIGHT = 24;
-/** A need: its label, the From menu, and the line under the menu. */
-export const RUN_MAP_NEED_ROW_HEIGHT = 76;
+export const RUN_MAP_SECTION_HEIGHT = 20;
+/** A need: its dot, its name and its state icon on one line. */
+export const RUN_MAP_NEED_ROW_HEIGHT = 26;
 /** A make: its label and the Outcome tag. */
-export const RUN_MAP_MAKE_ROW_HEIGHT = 32;
-/** The "Settings a link can fill" disclosure. */
-export const RUN_MAP_DISCLOSURE_HEIGHT = 32;
-const FOOT_LINE_HEIGHT = 24;
+export const RUN_MAP_MAKE_ROW_HEIGHT = 26;
+const FOOT_LINE_HEIGHT = 20;
 const NODE_PAD = 8;
-/** Where a need's dot sits from the top of its row: the middle of the label line. */
-export const RUN_MAP_NEED_DOT_Y = 14;
+/** Where a need's dot sits from the top of its row: the middle of the line. */
+export const RUN_MAP_NEED_DOT_Y = RUN_MAP_NEED_ROW_HEIGHT / 2;
 /** Where a make's dot sits from the top of its row. */
 export const RUN_MAP_MAKE_DOT_Y = RUN_MAP_MAKE_ROW_HEIGHT / 2;
 /** Wide enough for an edge to bend between two columns without touching a card. */
-export const RUN_MAP_COLUMN_GAP = 160;
+export const RUN_MAP_COLUMN_GAP = 120;
 const ROW_GAP = 24;
 
 export const inputHandleId = (id: string) => `in:${id}`;
@@ -1351,10 +1404,10 @@ export interface RunMapNodeView {
   inRun: boolean;
   model: RunMapModel | null;
   inputs: Array<InputPort & { linked: boolean }>;
-  /** The setting rows drawn: the linked ones, and every linkable one while the disclosure is open. */
+  /** The setting rows drawn on the card: the linked ones and the ones that need a value. */
   settings: Array<SettingPort & { linked: boolean }>;
-  /** Linkable settings that are not linked yet: what the disclosure counts. */
-  offerableSettings: number;
+  /** Every setting a link may feed, for the side panel. */
+  linkableSettings: Array<SettingPort & { linked: boolean }>;
   outputs: OutputPort[];
   /** "Not in the run graph yet" and the like. */
   status: string | null;
@@ -1399,7 +1452,6 @@ export interface RunMapView {
 function nodeGeometry(entry: {
   inputs: unknown[];
   settings: unknown[];
-  offerableSettings: number;
   outputs: unknown[];
   footLines: number;
   handleIds: { inputs: string[]; settings: string[]; outputs: string[] };
@@ -1407,12 +1459,11 @@ function nodeGeometry(entry: {
   const handles: RunMapHandleView[] = [];
   let y = RUN_MAP_HEAD_HEIGHT;
   const needRows = entry.inputs.length + entry.settings.length;
-  if (needRows + entry.offerableSettings > 0) y += RUN_MAP_SECTION_HEIGHT;
+  if (needRows > 0) y += RUN_MAP_SECTION_HEIGHT;
   for (const id of [...entry.handleIds.inputs, ...entry.handleIds.settings]) {
     handles.push({ id, type: 'target', y: y + RUN_MAP_NEED_DOT_Y });
     y += RUN_MAP_NEED_ROW_HEIGHT;
   }
-  if (entry.offerableSettings > 0) y += RUN_MAP_DISCLOSURE_HEIGHT;
   if (entry.outputs.length > 0) y += RUN_MAP_SECTION_HEIGHT;
   for (const id of entry.handleIds.outputs) {
     handles.push({ id, type: 'source', y: y + RUN_MAP_MAKE_DOT_Y });
@@ -1472,14 +1523,11 @@ export function buildRunMapView(args: {
   settingPortsByModel?: Record<string, SettingPort[]>;
   transforms?: AdapterTransform[];
   outcome?: string | null;
-  /** Models whose "Settings a link can fill" disclosure is open: their linkable settings get rows. */
-  openSettings?: ReadonlySet<string>;
   /** Catalog names (and retired flags) by model id, for a node whose model left the thread. */
   catalog?: Record<string, { name: string; retired?: boolean }>;
 }): RunMapView {
   const { graph, models, transforms = [], outcome = null } = args;
   const catalog = args.catalog ?? {};
-  const openSettings = args.openSettings ?? new Set<string>();
   const settingPortsByModel = args.settingPortsByModel ?? {};
   const links = graph?.links ?? [];
   const idOf = (modelId: string) => nodeFor(graph, modelId)?.key ?? `m:${modelId}`;
@@ -1496,10 +1544,9 @@ export function buildRunMapView(args: {
       ...port,
       linked: touched(settingHandleId(port.name)),
     }));
-    // A setting the run cannot do without is always drawn, so what is missing is in view.
-    const shown = settings.filter(
-      (port) => port.linked || port.needsValue || openSettings.has(model.id),
-    );
+    // A linked setting has a link to draw; one the run cannot do without is drawn so what is
+    // missing is in view. The rest are chosen in the side panel.
+    const shown = settings.filter((port) => port.linked || port.needsValue);
     const addReason =
       node || stopped === null
         ? null
@@ -1525,7 +1572,7 @@ export function buildRunMapView(args: {
         linked: touched(inputHandleId(port.id)),
       })),
       settings: shown,
-      offerableSettings: settings.filter((port) => !port.linked && !port.needsValue).length,
+      linkableSettings: settings,
       outputs: outputPorts(model),
       status,
       addReason,
@@ -1547,7 +1594,7 @@ export function buildRunMapView(args: {
       model: null,
       inputs: [],
       settings: [],
-      offerableSettings: 0,
+      linkableSettings: [],
       outputs: [],
       status: 'This model is not part of the thread.',
       addReason: null,

@@ -1,11 +1,12 @@
 /**
- * RunMapPanel — the side panel of the Build map: what the chosen model needs and makes in words,
- * how it is reused, the edits recorded on its outputs, and Remove from run. The contract detail
- * (standard-variable ids and formats) sits behind "Show variable ids".
+ * RunMapPanel — the side panel of the Build map: what the chosen model does, each input and
+ * setting with what it takes and the sources it can take (where a source is chosen), what it
+ * makes, how it is reused, the edits recorded on its outputs, and Remove from run. The contract
+ * detail (standard-variable ids and formats) sits behind "Show variable ids".
  *
  * It draws and reports; the section that hosts it owns the saved graph and every save.
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 
 import { FlowBadge } from '@/components/common/FlowBadge';
@@ -14,17 +15,26 @@ import { Tooltip } from '@/components/ui/tooltip';
 import { displayVariable } from '@/lib/model-map';
 import { ioDisplayName } from '@/lib/variable-names';
 import type { ThreadGraph, ThreadGraphEdit, ThreadGraphReusePolicy } from '@/lib/ensemble-manager';
-import { chosenKey, type RunMapNodeView, type RunMapView } from '@/lib/run-map';
+import {
+  inputHandleId,
+  settingHandleId,
+  type RunMapNodeView,
+  type RunMapView,
+} from '@/lib/run-map';
 import { ageText, reuseDefaultText } from '@/lib/thread-graph';
+
+import type { RunMapBuildControls } from './RunMap';
+import { nodeNeedRows, optionalInput, ATTENTION_KINDS } from './runMapNeeds';
+import { RunMapSource } from './RunMapSources';
 
 export interface RunMapPanelProps {
   node: RunMapNodeView;
   view: RunMapView;
   graph: ThreadGraph | null;
-  /** Indexes of the saved links made automatically this session. */
-  autoIndexes: ReadonlySet<number>;
-  /** `chosenKey(model, input)` of inputs whose data is picked on the Inputs step. */
-  datasetInputs: ReadonlySet<string>;
+  /** The Build map's controls: what has been chosen, and where a source choice goes. */
+  build: RunMapBuildControls;
+  /** The handle id of the row chosen on the card, whose details open first. */
+  focusedPort?: string | null;
   /** Every control waits: a save is in flight, or the user may not write. */
   locked: boolean;
   /** Why Remove from run is unavailable, or null. */
@@ -52,17 +62,29 @@ export function RunMapPanel(props: RunMapPanelProps) {
   const model = node.model;
   const graphNode = graph?.nodes.find((item) => item.key === node.key);
   const nameOf = (id: string) => view.nodes.find((item) => item.id === id)?.name ?? id;
-
-  const sourceWords = (handle: string, key: string | null, optional: boolean) => {
-    const link = view.links.find((item) => item.toId === node.id && item.targetHandle === handle);
-    if (link) {
-      const auto = props.autoIndexes.has(link.index) ? ' (linked automatically)' : '';
-      return `From ${nameOf(link.fromId)} · ${link.label}${auto}`;
-    }
-    if (key && props.datasetInputs.has(key)) return 'A dataset you pick on Inputs';
-    if (!node.isFlow) return 'A dataset you pick on Inputs';
-    return optional ? "Optional: uses the flow's default when empty" : 'No source yet';
-  };
+  const map = { view, build: props.build };
+  // The rows open in the panel: the one chosen on the card, else the first that needs the person.
+  const [open, setOpen] = useState<ReadonlySet<string>>(() => {
+    const first =
+      props.focusedPort ??
+      nodeNeedRows(node, map).find((row) => ATTENTION_KINDS.has(row.kind))?.port;
+    return new Set(first ? [first] : []);
+  });
+  const focusedPort = props.focusedPort;
+  useEffect(() => {
+    if (!focusedPort) return;
+    setOpen((current) => (current.has(focusedPort) ? current : new Set([...current, focusedPort])));
+    document
+      .querySelector(`[data-port-row="${CSS.escape(focusedPort)}"]`)
+      ?.scrollIntoView?.({ block: 'nearest' });
+  }, [focusedPort]);
+  const toggle = (port: string) =>
+    setOpen((current) => {
+      const next = new Set(current);
+      if (next.has(port)) next.delete(port);
+      else next.add(port);
+      return next;
+    });
 
   const edits = view.links.flatMap((link) =>
     link.fromId === node.id && link.edit ? [{ link, edit: link.edit }] : [],
@@ -120,36 +142,70 @@ export function RunMapPanel(props: RunMapPanelProps) {
           graph or added back to the thread.
         </p>
       )}
-      {model?.description && <p className="mt-2 text-foreground">{model.description}</p>}
+      {model && (
+        <Section title="What it does">
+          <p
+            className={
+              model.description ? 'mt-1 text-foreground' : 'mt-1 italic text-muted-foreground'
+            }
+            data-testid="run-map-panel-description"
+          >
+            {model.description || 'No description yet.'}
+          </p>
+        </Section>
+      )}
 
       {model && (
         <>
           <Section title="Needs">
+            {node.inputs.length + node.linkableSettings.length === 0 ? (
+              <p className="mt-1 text-muted-foreground">Nothing declared</p>
+            ) : (
+              <p className="mt-1 text-xs text-muted-foreground">
+                Open one to see what it takes and pick its source.
+              </p>
+            )}
             <ul className="mt-1 space-y-1" data-testid="run-map-panel-needs">
-              {node.inputs.length + node.settings.length === 0 && (
-                <li className="text-muted-foreground">Nothing declared</li>
-              )}
-              {node.inputs.map((port) => (
-                <li key={port.id}>
-                  <span className="font-medium">{port.label}</span>
-                  <span className="block text-muted-foreground">
-                    {sourceWords(
-                      `in:${port.id}`,
-                      chosenKey(node.modelId, port.id),
-                      Boolean(model.needs?.find((need) => need.id === port.id)?.optional),
-                    )}
-                  </span>
-                </li>
-              ))}
-              {node.settings.map((port) => (
-                <li key={port.name}>
-                  <span className="font-medium">{port.label}</span>{' '}
-                  <span className="text-muted-foreground">· setting</span>
-                  <span className="block text-muted-foreground">
-                    {sourceWords(`set:${port.name}`, null, true)}
-                  </span>
-                </li>
-              ))}
+              {node.inputs.map((port) => {
+                const handle = inputHandleId(port.id);
+                return (
+                  <RunMapSource
+                    key={port.id}
+                    node={node}
+                    target={{ input: port.id }}
+                    label={port.label}
+                    description={port.description}
+                    optional={optionalInput(node, port.id)}
+                    map={map}
+                    locked={locked}
+                    expanded={open.has(handle)}
+                    onToggle={() => toggle(handle)}
+                    onChoose={(option) =>
+                      props.build.onChooseSource(node, { input: port.id }, option)
+                    }
+                  />
+                );
+              })}
+              {node.linkableSettings.map((port) => {
+                const handle = settingHandleId(port.name);
+                return (
+                  <RunMapSource
+                    key={port.name}
+                    node={node}
+                    target={{ setting: port.name }}
+                    label={port.label}
+                    description={port.description}
+                    optional={false}
+                    map={map}
+                    locked={locked}
+                    expanded={open.has(handle)}
+                    onToggle={() => toggle(handle)}
+                    onChoose={(option) =>
+                      props.build.onChooseSource(node, { setting: port.name }, option)
+                    }
+                  />
+                );
+              })}
             </ul>
           </Section>
 
@@ -176,6 +232,9 @@ export function RunMapPanel(props: RunMapPanelProps) {
                 return (
                   <li key={port.index}>
                     <span className="font-medium">{port.label}</span>
+                    {port.description && (
+                      <span className="block text-foreground">{port.description}</span>
+                    )}
                     <span className="block text-muted-foreground">
                       {parts.length > 0 ? parts.join('. ') : 'Not used by another model yet'}
                     </span>
