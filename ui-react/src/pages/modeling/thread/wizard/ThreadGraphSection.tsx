@@ -35,6 +35,8 @@ import {
   settingPorts,
   type FromOption,
   type FromTarget,
+  type LinkSource,
+  type LinkTarget,
   type OfferedLink,
   type RunMapModel,
   type RunMapNodeView,
@@ -87,6 +89,8 @@ export function ThreadGraphSection({
   const api = getEnsembleManagerApiUrl();
   const [problem, setProblem] = useState<Problem | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  // Why the last drag was refused; it takes the status line until the next action.
+  const [refusal, setRefusal] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [openSettings, setOpenSettings] = useState<ReadonlySet<string>>(new Set());
   // What the user chose from a From menu this session, for the menu's shown entry.
@@ -148,6 +152,7 @@ export function ThreadGraphSection({
   }
 
   async function chooseSource(node: RunMapNodeView, target: FromTarget, option: FromOption) {
+    setRefusal(null);
     setProblem(null);
     setNote(null);
     const full = { modelId: node.modelId, ...target };
@@ -165,7 +170,22 @@ export function ThreadGraphSection({
     setEmptyPicks((set) => toggle(set, option.kind === 'empty'));
   }
 
+  /** A drop the check accepted: the same save as choosing that output in the input's From menu. */
+  async function connectLink({ from, to }: { from: LinkSource; to: LinkTarget }) {
+    const node = view.nodes.find((item) => item.modelId === to.modelId);
+    const source = view.nodes.find((item) => item.modelId === from.modelId);
+    if (!node || !source) return;
+    const target: FromTarget = 'setting' in to ? { setting: to.setting } : { input: to.input };
+    await chooseSource(node, target, {
+      kind: 'output',
+      value: `${source.id}#${from.output}`,
+      label: '',
+      from: { nodeId: source.id, modelId: from.modelId, output: from.output },
+    });
+  }
+
   async function acceptOffer(offer: OfferedLink) {
+    setRefusal(null);
     setProblem(null);
     setNote(null);
     finish(await editor.acceptOffer({ from: offer.from, to: offer.to }));
@@ -174,6 +194,7 @@ export function ThreadGraphSection({
   function undoAuto(index: number) {
     const link = graph?.links[index];
     if (!link) return;
+    setRefusal(null);
     setProblem(null);
     setNote(null);
     void editor.undoAuto(link).then(finish);
@@ -242,29 +263,39 @@ export function ThreadGraphSection({
 
   const notice = (
     <>
-      {status && (
+      {refusal ? (
         <p
           className="mb-2 flex flex-wrap items-center gap-2 text-sm text-foreground"
           role="status"
           data-testid="run-map-status-line"
         >
-          <span>{status.text}</span>
-          {status.undo && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={locked}
-              onClick={() => {
-                setNote(null);
-                void status.undo?.().then(finish);
-              }}
-              data-testid="run-map-status-undo"
-            >
-              Undo
-            </Button>
-          )}
+          <span>{refusal}</span>
         </p>
+      ) : (
+        status && (
+          <p
+            className="mb-2 flex flex-wrap items-center gap-2 text-sm text-foreground"
+            role="status"
+            data-testid="run-map-status-line"
+          >
+            <span>{status.text}</span>
+            {status.undo && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={locked}
+                onClick={() => {
+                  setNote(null);
+                  void status.undo?.().then(finish);
+                }}
+                data-testid="run-map-status-undo"
+              >
+                Undo
+              </Button>
+            )}
+          </p>
+        )
       )}
       {note && (
         <Alert variant="info" className="mb-2" data-testid="run-map-first-link-note">
@@ -391,6 +422,8 @@ export function ThreadGraphSection({
                   return next;
                 }),
               onChooseSource: (node, target, option) => void chooseSource(node, target, option),
+              onConnectLink: (link) => void connectLink(link),
+              onRefuseLink: (reason) => setRefusal(reason),
               onUndoAuto: (link) => undoAuto(link.index),
               onAcceptOffer: (offer) => void acceptOffer(offer),
               onRemoveNode: removeNode,

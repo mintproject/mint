@@ -3,14 +3,34 @@ import { http, HttpResponse } from 'msw';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 
+import { act } from '@testing-library/react';
 import { renderWithProviders, screen, waitFor, within } from '@/test/utils/render';
 import { server } from '@/test/msw/server';
 import { setMintConfig } from '@/test/utils/mint-config';
 import { stripNodePrefix } from '@/lib/thread-graph';
 import { RUN_ACTIVE_REASON, useRunEditor, type ExecutionData } from '@/hooks/useRunEditor';
-import { chosenKey } from '@/lib/run-map';
+import { chosenKey, inputHandleId, outputHandleId } from '@/lib/run-map';
+import { connectionHandlers } from '@/components/modeling/runMapConnect';
+import type { RunMap as RunMapType } from '@/components/modeling/RunMap';
 import { saveProblemFor } from '../graphRun';
 import { ThreadGraphSection, type GraphModelRow } from '../ThreadGraphSection';
+
+// The latest props the section gave the map, so a test can make the drops jsdom cannot drag.
+const mapProps = vi.hoisted(() => ({ current: null as unknown }));
+vi.mock('@/components/modeling/RunMap', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/modeling/RunMap')>();
+  return {
+    ...actual,
+    RunMap: (props: Parameters<typeof actual.RunMap>[0]) => {
+      mapProps.current = props;
+      return actual.RunMap(props);
+    },
+  };
+});
+const handlers = () => {
+  const props = mapProps.current as Parameters<typeof RunMapType>[0];
+  return connectionHandlers(props.view, props.build!);
+};
 
 const flowSettingsMock = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
 vi.mock('@/hooks/useFlowSettings', () => ({ useFlowSettings: () => flowSettingsMock.value }));
@@ -295,6 +315,56 @@ describe('ThreadGraphSection: links', () => {
     await user.click(screen.getByTestId('run-map-status-undo'));
     await waitFor(() => expect(puts).toHaveLength(2));
     expect(puts[1]!.links[0]!.from.node).toBe('n1');
+  });
+
+  it('saves a drop onto a linked input like the From menu does, and Undo restores it', async () => {
+    serveGraph({
+      ...aToB,
+      nodes: [...aToB.nodes, { key: 'n3', model_id: 'flowT', kind: 'flow' }],
+    });
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB, flowT] });
+    await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' });
+    const connection = {
+      source: 'n3',
+      sourceHandle: outputHandleId(0),
+      target: 'n2',
+      targetHandle: inputHandleId('in-1'),
+    };
+    expect(handlers().isValidConnection(connection)).toBe(true);
+    await act(async () => handlers().onConnect(connection));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.links).toEqual([
+      { from: { node: 'n3', output: 0 }, to: { node: 'n2', input: 'in-1' } },
+    ]);
+    const status = await screen.findByTestId('run-map-status-line');
+    expect(status).toHaveTextContent('in-1 now comes from Transcribe two instead of Transcribe');
+    await user.click(screen.getByTestId('run-map-status-undo'));
+    await waitFor(() => expect(puts).toHaveLength(2));
+    expect(puts[1]!.links[0]!.from.node).toBe('n1');
+  });
+
+  it('writes the reason of a refused drop to the status line and saves nothing', async () => {
+    serveGraph(aToB);
+    const puts = putRecorder((body) => saveAs(body));
+    render({ rows: [flowA, flowB] });
+    await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' });
+    const handle = (nodeId: string, id: string, type: 'source' | 'target') => ({
+      nodeId,
+      id,
+      type,
+    });
+    await act(async () =>
+      handlers().onConnectEnd(new MouseEvent('mouseup'), {
+        isValid: false,
+        fromHandle: handle('n2', outputHandleId(0), 'source'),
+        toHandle: handle('n1', inputHandleId('in-audio'), 'target'),
+      } as never),
+    );
+    const line = await screen.findByTestId('run-map-status-line');
+    expect(line.textContent).not.toBe('');
+    expect(puts).toHaveLength(0);
   });
 
   it('removes the link when the dataset entry is chosen, and the line says so', async () => {

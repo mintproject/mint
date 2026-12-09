@@ -5,7 +5,9 @@
  * A model on the map is in the run. Each input has a From menu that says where its data comes
  * from; choosing an output links it. `BuildNode` is the card you edit, `MonitorNode` the same
  * card read-only; both are laid out by `lib/run-map` and share the rows, so the dots sit where the
- * layout says. Handles are dots that are not connectable yet: dragging a link comes later.
+ * layout says. On a Build map the dots are real handles: dragging from an output dot to an input
+ * dot links them, through the same check (`connectionToLink`) and the same save as a From menu.
+ * Monitor's dots are inert.
  *
  * The component draws and reports; the section that hosts it owns the saved graph and every save.
  */
@@ -17,6 +19,7 @@ import {
   MarkerType,
   Position,
   ReactFlow,
+  useConnection,
   type Edge,
   type Node,
   type NodeHandle,
@@ -41,6 +44,7 @@ import {
   RUN_MAP_SECTION_HEIGHT,
   RUN_MAP_MAKE_DOT_Y,
   chosenKey,
+  connectionToLink,
   fromFitText,
   fromOptions,
   inputHandleId,
@@ -48,12 +52,15 @@ import {
   settingHandleId,
   type FromOption,
   type FromTarget,
+  type LinkSource,
+  type LinkTarget,
   type OfferedLink,
   type RunMapLinkView,
   type RunMapNodeView,
   type RunMapView,
 } from '@/lib/run-map';
 import { cn } from '@/lib/utils';
+import { asConnection, connectionHandlers } from './runMapConnect';
 
 /** How one node of a graph run is doing, for the map drawn in Monitor. */
 export interface RunMapNodeRun {
@@ -104,6 +111,10 @@ export interface RunMapBuildControls {
   openSettings: ReadonlySet<string>;
   onToggleSettings: (modelId: string) => void;
   onChooseSource: (node: RunMapNodeView, target: FromTarget, option: FromOption) => void;
+  /** A drag ended on an input the check accepts: save it as the From menu would. */
+  onConnectLink: (link: { from: LinkSource; to: LinkTarget }) => void;
+  /** A drag ended on an input the check refused: the reason, or null for the generic one. */
+  onRefuseLink: (reason: string | null) => void;
   onUndoAuto: (link: RunMapLinkView) => void;
   onAcceptOffer: (offer: OfferedLink) => void;
   onRemoveNode: (node: RunMapNodeView) => void;
@@ -258,6 +269,16 @@ function NeedRow({
     'setting' in target ? settingHandleId(target.setting) : inputHandleId(target.input);
   const plain = !node.isFlow;
   const state = needState(node, target, map, optional);
+  const drag = useConnection();
+  // While an output is being dragged, a target that would take it is ringed and the rest fade.
+  const dragTarget = (() => {
+    if (!build || !drag.inProgress || drag.fromHandle?.type !== 'source') return '';
+    const accepts = !(
+      'refusal' in
+      connectionToLink(asConnection(drag.fromHandle, { nodeId: node.id, id: handle }), map.view)
+    );
+    return accepts ? 'ring-2 ring-info ring-offset-1' : 'opacity-30';
+  })();
   const options = build && !plain ? fromOptions(map.view, node.id, target) : [];
   const readOnlyLine = (() => {
     if (!monitor) return null;
@@ -278,10 +299,11 @@ function NeedRow({
         type="target"
         position={Position.Left}
         id={handle}
-        isConnectable={false}
-        className={
-          DOT_CLASS[plain || monitor ? (state.dot === 'filled' ? 'filled' : 'open') : state.dot]
-        }
+        isConnectable={Boolean(build) && !locked}
+        className={cn(
+          DOT_CLASS[plain || monitor ? (state.dot === 'filled' ? 'filled' : 'open') : state.dot],
+          dragTarget,
+        )}
         style={{ top: RUN_MAP_NEED_DOT_Y }}
         data-dot={plain || monitor ? (state.dot === 'filled' ? 'filled' : 'open') : state.dot}
       />
@@ -353,7 +375,7 @@ function MakeRow({
   feedsOne: boolean;
   blocked: boolean;
 }) {
-  const { view } = useMap();
+  const { view, build, locked } = useMap();
   const feeds = view.links.some((link) => link.fromId === node.id && link.output === index);
   const isOutcome = view.outcomeEdges.some(
     (edge) => edge.fromId === node.id && edge.output === index && edge.inRun,
@@ -378,7 +400,7 @@ function MakeRow({
           type="source"
           position={Position.Right}
           id={outputHandleId(index)}
-          isConnectable={false}
+          isConnectable={Boolean(build) && !locked}
           className={feeds || feedsOne ? DOT_FILLED : DOT_OPEN}
           style={{ top: RUN_MAP_MAKE_DOT_Y }}
         />
@@ -728,7 +750,7 @@ export function RunMap(
     onRemoveMissing?: () => void;
   },
 ) {
-  const { view, outcomeLabel, notice, onCancel, onRemoveMissing, locked, monitor } = props;
+  const { view, outcomeLabel, notice, onCancel, onRemoveMissing, locked, monitor, build } = props;
   const missingNames = view.nodes.filter((node) => node.missing).map((node) => node.name);
   const nodeType = monitor ? 'runMapMonitor' : 'runMapBuild';
 
@@ -745,7 +767,7 @@ export function RunMap(
     draggable: false,
     // A node that is not selectable has pointer events switched off, and its controls must work.
     selectable: true,
-    connectable: false,
+    connectable: Boolean(build) && !locked,
     focusable: false,
   }));
 
@@ -772,7 +794,9 @@ export function RunMap(
   }));
 
   const interactive = import.meta.env.MODE !== 'test';
-  const shape = view.nodes.map((node) => `${node.id}@${node.x},${node.y},${node.height}`).join('|');
+  // Connecting is on for a writable Build map only; Monitor and a locked map stay inert.
+  const connectable = Boolean(build) && !locked && !monitor;
+  const handlers = build && connectable ? connectionHandlers(view, build) : null;
   return (
     <MapContext.Provider value={props}>
       <OutcomeStrip view={view} label={outcomeLabel} />
@@ -814,7 +838,6 @@ export function RunMap(
           }}
         >
           <ReactFlow
-            key={shape}
             nodes={flowNodes}
             edges={flowEdges}
             nodeTypes={nodeTypes}
@@ -822,7 +845,10 @@ export function RunMap(
             minZoom={0.1}
             fitViewOptions={{ padding: 0.1, minZoom: 0.1, maxZoom: 1 }}
             nodesDraggable={false}
-            nodesConnectable={false}
+            nodesConnectable={connectable}
+            isValidConnection={handlers?.isValidConnection}
+            onConnect={handlers?.onConnect}
+            onConnectEnd={handlers?.onConnectEnd}
             nodesFocusable={false}
             edgesFocusable={false}
             elementsSelectable={false}
@@ -837,6 +863,12 @@ export function RunMap(
             <Controls showInteractive={false} position="bottom-left" />
           </ReactFlow>
         </div>
+      )}
+      {build && view.nodes.length >= 2 && (
+        <p className="mt-2 text-xs text-muted-foreground" data-testid="run-map-drag-hint">
+          Filled dot = linked. Change a source with an input&apos;s From menu, or drag from an
+          output dot to an input dot.
+        </p>
       )}
     </MapContext.Provider>
   );

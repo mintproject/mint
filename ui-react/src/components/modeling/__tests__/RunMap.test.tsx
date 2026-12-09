@@ -3,8 +3,16 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 import type { ThreadGraph } from '@/lib/ensemble-manager';
-import { buildRunMapView, chosenKey, type OfferedLink, type RunMapModel } from '@/lib/run-map';
+import {
+  buildRunMapView,
+  chosenKey,
+  inputHandleId,
+  outputHandleId,
+  type OfferedLink,
+  type RunMapModel,
+} from '@/lib/run-map';
 import { RunMap, RunMapMonitor, type RunMapBuildControls } from '../RunMap';
+import { GENERIC_REFUSAL, connectionHandlers } from '../runMapConnect';
 
 const need = (id: string, sv: string, optional = false) => ({
   id,
@@ -63,6 +71,8 @@ function controls(over: Partial<RunMapBuildControls> = {}): RunMapBuildControls 
     openSettings: new Set<string>(),
     onToggleSettings: vi.fn(),
     onChooseSource: vi.fn(),
+    onConnectLink: vi.fn(),
+    onRefuseLink: vi.fn(),
     onUndoAuto: vi.fn(),
     onAcceptOffer: vi.fn(),
     onRemoveNode: vi.fn(),
@@ -346,6 +356,115 @@ describe('RunMap (Build)', () => {
     renderMap({ list: [{ ...trans, retired: true }, dict, narr] });
     expect(screen.getByTestId('run-map-retired-n1')).toHaveTextContent('Retired');
     expect(screen.queryByTestId('run-map-retired-n2')).not.toBeInTheDocument();
+  });
+});
+
+describe('RunMap (Build): dragging a link', () => {
+  const drag = (from: string, output: number, to: string, input: string) => ({
+    source: from,
+    sourceHandle: outputHandleId(output),
+    target: to,
+    targetHandle: inputHandleId(input),
+  });
+
+  it('makes the dots connectable on a Build map, and a locked map inert', () => {
+    const { container, unmount } = render(
+      <RunMap
+        view={buildRunMapView({ graph, models: [trans, dict] })}
+        locked={false}
+        selectedId={null}
+        onSelect={vi.fn()}
+        build={controls()}
+      />,
+    );
+    expect(container.querySelectorAll('.react-flow__handle.connectable').length).toBeGreaterThan(0);
+    unmount();
+    const locked = render(
+      <RunMap
+        view={buildRunMapView({ graph, models: [trans, dict] })}
+        locked
+        selectedId={null}
+        onSelect={vi.fn()}
+        build={controls()}
+      />,
+    );
+    expect(locked.container.querySelectorAll('.react-flow__handle.connectable')).toHaveLength(0);
+  });
+
+  it('refuses what connectionToLink refuses and accepts what it accepts', () => {
+    const view = buildRunMapView({ graph, models: [trans, dict] });
+    const { isValidConnection } = connectionHandlers(view, controls());
+    expect(isValidConnection(drag('n1', 0, 'n2', 'in-t'))).toBe(true);
+    expect(isValidConnection(drag('n1', 0, 'n1', 'in-audio'))).toBe(false);
+    expect(isValidConnection(drag('n2', 0, 'n1', 'in-audio'))).toBe(false);
+  });
+
+  it('hands an accepted drop to the save, and nothing for a refused one', () => {
+    const view = buildRunMapView({ graph, models: [trans, dict] });
+    const build = controls();
+    const { onConnect } = connectionHandlers(view, build);
+    onConnect(drag('n1', 0, 'n2', 'in-t'));
+    expect(build.onConnectLink).toHaveBeenCalledWith({
+      from: { modelId: 'trans', output: 0 },
+      to: { modelId: 'dict', input: 'in-t' },
+    });
+    onConnect(drag('n1', 0, 'n1', 'in-audio'));
+    expect(build.onConnectLink).toHaveBeenCalledTimes(1);
+  });
+
+  it('writes the reason of a refused drop from onConnectEnd, and ignores other drops', () => {
+    const view = buildRunMapView({ graph, models: [trans, dict] });
+    const build = controls();
+    const { onConnectEnd } = connectionHandlers(view, build);
+    const handle = (nodeId: string, id: string, type: 'source' | 'target') => ({
+      nodeId,
+      id,
+      type,
+      position: 'right',
+      x: 0,
+      y: 0,
+      width: 12,
+      height: 12,
+    });
+    const end = (isValid: boolean | null, toHandle: ReturnType<typeof handle> | null) =>
+      onConnectEnd(new MouseEvent('mouseup'), {
+        isValid,
+        from: { x: 0, y: 0 },
+        fromHandle: handle('n2', outputHandleId(0), 'source'),
+        fromPosition: 'right',
+        fromNode: null,
+        to: { x: 0, y: 0 },
+        toHandle,
+        toPosition: null,
+        toNode: null,
+        pointer: { x: 0, y: 0 },
+      } as never);
+    end(null, null);
+    end(true, handle('n1', inputHandleId('in-audio'), 'target'));
+    expect(build.onRefuseLink).not.toHaveBeenCalled();
+    end(false, handle('n1', inputHandleId('in-audio'), 'target'));
+    expect(build.onRefuseLink).toHaveBeenCalledTimes(1);
+    const reason = vi.mocked(build.onRefuseLink).mock.calls[0]![0];
+    expect(typeof reason).toBe('string');
+    expect(reason).not.toBe('');
+    // A target the check cannot read still gets the generic reason.
+    end(false, handle('n1', 'junk', 'target'));
+    expect(vi.mocked(build.onRefuseLink).mock.calls[1]![0]).toBe(
+      'that is not a link between an output and an input',
+    );
+    expect(GENERIC_REFUSAL).toBe('That output cannot feed this input');
+  });
+
+  it('shows the drag hint once two models are on the map, and not for one', () => {
+    renderMap({ g: null, list: [trans] });
+    expect(screen.queryByTestId('run-map-drag-hint')).toBeNull();
+  });
+
+  it('shows the drag hint with two models', () => {
+    renderMap();
+    expect(screen.getByTestId('run-map-drag-hint')).toHaveTextContent(
+      "Filled dot = linked. Change a source with an input's From menu, or drag from an output dot to an input dot.",
+    );
   });
 });
 
