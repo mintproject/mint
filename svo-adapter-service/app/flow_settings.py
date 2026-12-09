@@ -149,11 +149,17 @@ def rules_problems(rules: Any, known: Iterable[str]) -> list[str]:
     return problems
 
 
+# Settings a run fills in itself when nobody gives them: the output folder becomes the
+# run's own folder (see the flow plan). A runner is never asked for one.
+RUN_FILLED = ("output_uri",)
+
+
 def resolve(
     rules: Any,
     pieces: Iterable[dict[str, Any] | None],
     step_settings: Iterable[dict[str, Any]],
     refused: Iterable[str] = (),
+    run_filled: Iterable[str] = RUN_FILLED,
 ) -> list[dict[str, Any]]:
     """Every setting of the flow's pieces as a runner meets it, by name.
 
@@ -164,6 +170,7 @@ def resolve(
     entry, described by the first piece that declares it.
     """
     refused_names = {str(name).lower() for name in refused}
+    run_filled_names = {str(name) for name in run_filled}
     author: dict[str, Any] = {}
     for settings in step_settings:
         for name, value in (settings or {}).items():
@@ -187,7 +194,7 @@ def resolve(
                 **({"author_default": True} if name in author else {}),
                 # The piece cannot run without it. Whether anything gives it a value is the
                 # caller's to say: a default above, a link, or the thread's own value.
-                **({"required": True} if name in required else {}),
+                **({"required": True} if name in required and name not in run_filled_names else {}),
             }
     return [found[name] for name in sorted(found)]
 
