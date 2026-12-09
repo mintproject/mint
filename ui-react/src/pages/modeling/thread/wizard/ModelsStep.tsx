@@ -66,6 +66,7 @@ import { RunPrerequisitesNotice } from './RunPrerequisitesNotice';
 import { assignmentsFromBindings } from './DatasetsStep';
 import { saveProblemFor } from './graphRun';
 import { ThreadGraphSection } from './ThreadGraphSection';
+import { ioDisplayName, variableDisplayName } from '@/lib/variable-names';
 
 export const ModelOutcomeAdapterInferenceDocument = gql`
   query GetModelOutcomeAdapterInference {
@@ -134,13 +135,21 @@ function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConf
     region: regions.map((r) => r.region.label ?? r.region.id).join(', '),
     producesIds: io.producesVariableIds,
     producesLabels: io.outputs.flatMap((o) => o.variableLabels),
-    outputLabels: io.outputs.map((output) => output.variableLabels[0] ?? output.name),
+    producesNames: io.outputs.flatMap((o) =>
+      o.variableLabels.map((variableLabel) => ioDisplayName({ label: o.name, variableLabel })),
+    ),
+    outputLabels: io.outputs.map((output) =>
+      ioDisplayName({ label: output.name, variableLabel: output.variableLabels[0] }),
+    ),
     outputVarIds: io.outputs.map((output) => output.variableIds),
     outputContracts: io.outputs.flatMap((output) => {
       const ids = output.variableIds.length > 0 ? output.variableIds : [''];
       return ids.map((id, index) => ({
         id,
-        label: output.variableLabels[index] ?? output.variableLabels[0] ?? output.name,
+        label: ioDisplayName({
+          label: output.name,
+          variableLabel: output.variableLabels[index] ?? output.variableLabels[0],
+        }),
         format: output.format,
       }));
     }),
@@ -360,13 +369,12 @@ function ModelCard({
         )}
         <div className="mt-1.5 flex flex-wrap gap-1">
           {row.producesLabels.length > 0 ? (
-            row.producesLabels.map((p, index) => (
-              <span
-                key={`${row.id}-produces-${index}`}
-                className="rounded bg-green-100 px-1.5 py-0.5 text-xs text-green-800"
-              >
-                Produces: {p}
-              </span>
+            row.producesLabels.map((code, index) => (
+              <Tooltip key={`${row.id}-produces-${index}`} content={code}>
+                <span className="rounded bg-green-100 px-1.5 py-0.5 text-xs text-green-800">
+                  Produces: {row.producesNames[index] ?? code}
+                </span>
+              </Tooltip>
             ))
           ) : (
             <span className="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600">
@@ -376,7 +384,9 @@ function ModelCard({
           {row.needs.length > 0 ? (
             <span className="rounded bg-blue-100 px-1.5 py-0.5 text-xs text-blue-800">
               Model inputs ({row.needs.length}):{' '}
-              {row.needs.map((n) => n.varLabels[0] ?? n.name).join(', ')}
+              {row.needs
+                .map((n) => ioDisplayName({ label: n.name, variableLabel: n.varLabels[0] }))
+                .join(', ')}
             </span>
           ) : (
             <span className="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600">
@@ -554,6 +564,12 @@ export function ModelsStep({
   // prefer the label the relationship carries. A thread whose relationship did
   // not resolve falls back to the URI's trailing slug — never the whole URI.
   const indicatorLabel = thread.response_variable?.label ?? (indicator && slugFromUri(indicator));
+  // What a person reads: an output of a catalog model that carries the variable names it, else
+  // the code name in words. `indicatorLabel` stays the code name, for matching.
+  const indicatorName = useMemo(
+    () => (indicator ? variableDisplayName(indicator, allRows, indicatorLabel) : null),
+    [indicator, allRows, indicatorLabel],
+  );
   const debouncedSearchText = useDebouncedValue(searchText, 300);
   // Outcome compatibility is evaluated locally from model outputs and the
   // adapter graph. Applying the semantic endpoint's direct-output filter here
@@ -724,7 +740,7 @@ export function ModelsStep({
                 ? `all ${totalCount} models`
                 : `${dataFilteredRows.length} of ${totalCount} models`,
             source: indicatorLabel
-              ? `produces or transforms to ${indicatorLabel}`
+              ? `produces or transforms to ${indicatorName}`
               : 'compatible with available data',
           },
         ],
@@ -817,7 +833,7 @@ export function ModelsStep({
                   ? 'One model in the run'
                   : 'Some models in the run'}{' '}
                 {incompatibleSelectedRows.length === 1 ? 'does' : 'do'} not produce{' '}
-                {indicatorLabel ?? 'the desired outcome'}.
+                {indicatorName ?? 'the desired outcome'}.
               </p>
               <p className="mt-1 text-xs">
                 Remove {incompatibleSelectedRows.length === 1 ? 'it' : 'them'} or choose a different
@@ -882,7 +898,7 @@ export function ModelsStep({
                     // which choice empties the list, rather than a bare "none".
                     <>
                       <p className="text-gray-600">
-                        No model produces or transforms to <strong>{indicatorLabel}</strong>.
+                        No model produces or transforms to <strong>{indicatorName}</strong>.
                       </p>
                       <p className="mt-1 text-xs">
                         This sub-task stores it as its indicator, but no configuration in the
@@ -921,7 +937,7 @@ export function ModelsStep({
                     onAdd={(item) => void addModel(item)}
                     onRemove={(item) => void removeModel(item.id)}
                     outcomeMatch={outcomeMatchById.get(row.id) ?? null}
-                    outcomeLabel={indicatorLabel}
+                    outcomeLabel={indicatorName}
                   />
                 ))
               )}
@@ -948,7 +964,7 @@ export function ModelsStep({
               rows={threadRows}
               transforms={adapterTransformDetails}
               outcome={indicator}
-              outcomeLabel={indicatorLabel}
+              outcomeLabel={indicatorName}
               canEdit={perm.write}
               catalog={catalog}
             />

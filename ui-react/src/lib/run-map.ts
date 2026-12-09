@@ -20,6 +20,7 @@ import type { ThreadModel } from '@/graphql/generated/execution';
 import type { FlowSetting, FlowSettings } from '@/lib/flow-settings';
 import { settingTitle } from '@/lib/flow-settings';
 import { findAdapterPath, contractUri, type AdapterTransform } from '@/lib/model-map';
+import { humanizeVariable, ioDisplayName } from '@/lib/variable-names';
 
 /** What the map needs to know about a thread model. `ModelRow` of the Models step fits. */
 export interface RunMapModel {
@@ -95,7 +96,7 @@ function plainInputPorts(model: RunMapModel): InputPort[] {
       ? [
           {
             id: need.id,
-            label: need.varLabels[0] ?? need.name,
+            label: ioDisplayName({ label: need.name, variableLabel: need.varLabels[0] }),
             varIds: need.varIds,
             title: withVariable(need.name, need.varIds[0]),
           },
@@ -112,7 +113,7 @@ export function inputPorts(model: RunMapModel): InputPort[] {
       ? [
           {
             id: need.id,
-            label: need.varLabels[0] ?? need.name,
+            label: ioDisplayName({ label: need.name, variableLabel: need.varLabels[0] }),
             varIds: need.varIds,
             title: withVariable(need.name, need.varIds[0]),
           },
@@ -126,7 +127,8 @@ export function outputPorts(model: RunMapModel): OutputPort[] {
     const contract = model.outputContracts?.[index];
     const varIds = model.outputVarIds?.[index] ?? [];
     const varId = varIds[0] ?? contract?.id;
-    const label = contract?.label || declared || variableSlug(varId);
+    const label =
+      contract?.label || declared || (varId ? humanizeVariable(variableSlug(varId)) : '');
     return { index, label, varIds, title: withVariable(label, varId) };
   });
 }
@@ -1641,13 +1643,18 @@ export function runMapModelFromThreadModel(model: ThreadModel): RunMapModel {
     name: model.name ?? model.id,
     isFlow: Boolean(model.isFlow),
     pauses: Boolean(model.pauses),
-    outputLabels: outputs.map((output) => output.variableLabels?.[0] ?? output.name),
+    outputLabels: outputs.map((output) =>
+      ioDisplayName({ label: output.name, variableLabel: output.variableLabels?.[0] }),
+    ),
     outputVarIds: outputs.map((output) => output.variables ?? []),
     outputContracts: outputs.flatMap((output) => {
       const ids = (output.variables ?? []).length > 0 ? (output.variables as string[]) : [''];
       return ids.map((id, index) => ({
         id,
-        label: output.variableLabels?.[index] ?? output.variableLabels?.[0] ?? output.name,
+        label: ioDisplayName({
+          label: output.name,
+          variableLabel: output.variableLabels?.[index] ?? output.variableLabels?.[0],
+        }),
         format: output.format ?? null,
       }));
     }),

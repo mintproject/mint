@@ -471,7 +471,7 @@ describe('ModelsStep', () => {
       />,
       { apolloMocks: treeMocks },
     );
-    expect(await screen.findByText(/no model produces/i)).toHaveTextContent('100hr_dead_moisture');
+    expect(await screen.findByText(/no model produces/i)).toHaveTextContent('100hr dead moisture');
     expect(screen.queryByText('No models found.')).not.toBeInTheDocument();
   });
 
@@ -1304,7 +1304,7 @@ describe('ModelsStep', () => {
         );
         const card = await screen.findByTestId('model-card-cons');
         expect(within(card).getByTestId('model-fit-line')).toHaveTextContent(
-          'Can take sv-x label from Producer',
+          'Can take precipitation from Producer',
         );
       });
     });

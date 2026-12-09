@@ -25,6 +25,7 @@ import {
   type ThreadGraphReusePolicy,
 } from '@/lib/ensemble-manager';
 import type { AdapterTransform } from '@/lib/model-map';
+import { ioDisplayName } from '@/lib/variable-names';
 import {
   buildRunMapView,
   effectiveGraph,
@@ -246,7 +247,7 @@ export function ThreadGraphSection({
     const node = graph?.nodes.find((candidate) => candidate.key === gap.node);
     const row = node ? rows.find((item) => item.id === node.model_id) : undefined;
     const need = row?.needs?.find((item) => item.id === gap.input);
-    return `${row?.name ?? gap.node}: ${need?.varLabels[0] ?? need?.name ?? gap.input}`;
+    return `${row?.name ?? gap.node}: ${need ? ioDisplayName({ label: need.name, variableLabel: need.varLabels[0] }) : gap.input}`;
   });
 
   const outside = diff.addable.length + diff.ineligible.length;
