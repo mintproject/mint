@@ -136,7 +136,7 @@ describe('ports', () => {
     expect(inputPorts(dict)).toEqual([
       {
         id: 'in-t',
-        label: 'sv:transcript',
+        label: 'in-t',
         varIds: ['sv:transcript'],
         title: 'in-t\nsv:transcript',
       },
@@ -399,6 +399,33 @@ describe('dataFlowColumns', () => {
 });
 
 describe('buildRunMapView layout and ports', () => {
+  it('spreads models with no links over columns instead of one tall column', () => {
+    const four = [trans, dict, plainA, plainB];
+    const graph = saved({
+      nodes: four.map((m, i) => ({ key: `n${i}`, model_id: m.id, kind: 'model' as const })),
+      links: [],
+    });
+    const view = buildRunMapView({ graph, models: four });
+    const xs = new Set(view.nodes.map((n) => n.x));
+    expect(xs.size).toBeGreaterThanOrEqual(2);
+    const stacked = view.nodes.reduce((sum, n) => sum + n.height + 24, 24);
+    expect(view.height).toBeLessThan(stacked * 0.75);
+  });
+
+  it('keeps a linked chain in depth columns and puts a loose model in an existing column', () => {
+    const graph = saved({
+      nodes: [
+        { key: 'n1', model_id: 'trans', kind: 'flow' },
+        { key: 'n2', model_id: 'dict', kind: 'flow' },
+        { key: 'n3', model_id: 'plainA', kind: 'model' },
+      ],
+    });
+    const view = buildRunMapView({ graph, models });
+    const x = (id: string) => view.nodes.find((n) => n.modelId === id)!.x;
+    expect(x('trans')).toBeLessThan(x('dict'));
+    expect([x('trans'), x('dict')]).toContain(x('plainA'));
+  });
+
   it('places a source left of its consumer', () => {
     const view = buildRunMapView({ graph: saved(), models });
     const x = (id: string) => view.nodes.find((n) => n.modelId === id)!.x;
@@ -450,7 +477,7 @@ describe('buildRunMapView layout and ports', () => {
       outputLabels: [''],
       outputVarIds: [['https://x.org/standard_variables/document_collection__text']],
     };
-    expect(outputPorts(bare)[0]!.label).toBe('document_collection__text');
+    expect(outputPorts(bare)[0]!.label).toBe('Document collection text');
   });
 });
 
@@ -574,11 +601,41 @@ describe('the Run map of a graph run', () => {
         { id: 'o2', name: 'report', variables: [] },
       ],
     });
-    expect(row.outputLabels).toEqual(['Transcript', 'report']);
+    expect(row.outputLabels).toEqual(['transcripts', 'report']);
     expect(row.outputVarIds).toEqual([['sv:text'], []]);
     expect(row.needs).toEqual([
       { id: 'i1', name: 'recordings', varIds: ['sv:audio'], varLabels: ['Audio'], optional: false },
     ]);
+  });
+});
+
+describe('readable names on a thread model', () => {
+  it('prefers the dataset label over the standard-variable code name', () => {
+    const row = runMapModelFromThreadModel({
+      id: 'm',
+      name: 'Sensemaking',
+      isFlow: true,
+      input_parameters: [],
+      input_files: [
+        {
+          id: 'i1',
+          name: 'Documents',
+          variables: ['document_collection__text'],
+          variableIds: ['sv:text'],
+        },
+      ],
+      output_files: [
+        {
+          id: 'o1',
+          name: 'Sensemaking report',
+          variables: ['sv:report'],
+          variableLabels: ['document_collection__sensemaking_report'],
+        },
+      ],
+    });
+    expect(row.outputLabels).toEqual(['Sensemaking report']);
+    expect(outputPorts(row)[0]!.label).toBe('Sensemaking report');
+    expect(inputPorts(row)[0]!.label).toBe('Documents');
   });
 });
 
@@ -745,9 +802,7 @@ describe('autoLinks', () => {
     const graph = graphOf([nodeOf('n1', trans), nodeOf('n2', trans2), nodeOf('n3', dict)]);
     const result = autoLinks(graph, [trans, trans2, dict], 'dict', none);
     expect(result.links).toEqual([]);
-    expect(result.ambiguous).toEqual([
-      { modelId: 'dict', input: 'in-t', label: 'sv:transcript', count: 2 },
-    ]);
+    expect(result.ambiguous).toEqual([{ modelId: 'dict', input: 'in-t', label: 'in-t', count: 2 }]);
   });
 
   it('skips an input with a dataset chosen', () => {
@@ -782,10 +837,10 @@ describe('autoLinks', () => {
     const result = autoLinks(graph, [trans, dict, trans2], 'trans2', none);
     expect(result.links).toEqual([]);
     expect(result.later).toEqual([
-      { modelId: 'dict', input: 'in-t', label: 'sv:transcript', keptFrom: 'Transcribe' },
+      { modelId: 'dict', input: 'in-t', label: 'in-t', keptFrom: 'Transcribe' },
     ]);
     expect(addedStatus(trans2, [trans, dict, trans2], result)).toBe(
-      "Transcribe two was added. Dictionary's sv:transcript could also come from Transcribe two; it stays on Transcribe.",
+      "Transcribe two was added. Dictionary's in-t could also come from Transcribe two; it stays on Transcribe.",
     );
   });
 
@@ -795,7 +850,7 @@ describe('autoLinks', () => {
     const g2 = graphOf([nodeOf('n1', trans), nodeOf('n2', dict)]);
     const made = autoLinks(g2, [trans, dict], 'dict', none);
     expect(addedStatus(dict, [trans, dict], made)).toBe(
-      'Dictionary was added: its sv:transcript input linked itself to Transcribe.',
+      'Dictionary was added: its in-t input linked itself to Transcribe.',
     );
   });
 
@@ -841,9 +896,7 @@ describe('offeredLinks', () => {
     ).toEqual([]);
     const two = offeredLinks(null, [trans, trans2, dict], { chosen: new Set() });
     expect(two.offers.filter((o) => o.to.modelId === 'dict')).toEqual([]);
-    expect(two.ambiguous).toEqual([
-      { modelId: 'dict', input: 'in-t', label: 'sv:transcript', count: 2 },
-    ]);
+    expect(two.ambiguous).toEqual([{ modelId: 'dict', input: 'in-t', label: 'in-t', count: 2 }]);
   });
 
   it('names what the first link leaves out', () => {
@@ -1043,13 +1096,11 @@ describe('connectionToLink', () => {
 describe('fit lines', () => {
   it('says how a model not on the map would fit', () => {
     const graph = graphOf([nodeOf('n1', trans), nodeOf('n2', form)]);
-    expect(fitLine(dict, [trans, form], graph, null)).toBe(
-      'Can take sv:transcript from Transcribe',
-    );
+    expect(fitLine(dict, [trans, form], graph, null)).toBe('Can take in-t from Transcribe');
     // dict makes sv:dictionary: form's Lexicon input is unlinked
     const maker: RunMapModel = { ...dict, needs: [] };
     expect(fitLine(maker, [trans, form], graph, null)).toBe(
-      'Can fill Lexicon on Formulation finish',
+      'Can fill in-lex on Formulation finish',
     );
     const outcomeOnly: RunMapModel = { ...dict, needs: [], outputVarIds: [['sv:goal']] };
     expect(fitLine(outcomeOnly, [trans, form], graph, 'SV:Goal')).toBe('Makes the desired outcome');

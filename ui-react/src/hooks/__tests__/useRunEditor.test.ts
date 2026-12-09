@@ -164,7 +164,7 @@ describe('useRunEditor', () => {
       expect(result.current.graph?.links).toEqual([LINK]);
       expect(result.current.isAuto(LINK)).toBe(true);
       expect(result.current.status?.text).toBe(
-        'Dictionary was added: its sv:transcript input linked itself to Transcribe.',
+        'Dictionary was added: its in-t input linked itself to Transcribe.',
       );
       expect(result.current.status?.undo).toBeTypeOf('function');
     });
@@ -296,7 +296,7 @@ describe('useRunEditor', () => {
       });
       expect(outcome?.note).toMatch(/run together as one graph/);
       expect(outcome?.note).toMatch(/sweep a setting/);
-      expect(result.current.status?.text).toBe('sv:transcript now comes from Transcribe');
+      expect(result.current.status?.text).toBe('in-t now comes from Transcribe');
       // Once a graph exists, no more offers.
       expect(result.current.offers.offers).toEqual([]);
     });
@@ -338,7 +338,7 @@ describe('useRunEditor', () => {
         { from: { node: 'n3', output: 0 }, to: { node: 'n2', input: 'in-t' } },
       ]);
       expect(result.current.status?.text).toBe(
-        'sv:transcript now comes from Transcribe two instead of Transcribe',
+        'in-t now comes from Transcribe two instead of Transcribe',
       );
       await act(async () => {
         await result.current.status?.undo?.();
@@ -357,9 +357,7 @@ describe('useRunEditor', () => {
         );
       });
       expect(put.mock.calls[0]?.[2].links).toEqual([]);
-      expect(result.current.status?.text).toBe(
-        'sv:transcript will use a dataset you pick on Inputs',
-      );
+      expect(result.current.status?.text).toBe('in-t will use a dataset you pick on Inputs');
       await act(async () => {
         await result.current.status?.undo?.();
       });
@@ -789,7 +787,7 @@ describe('useRunEditor', () => {
         await result.current.setSource({ modelId: 'dict', input: 'in-t' }, optionFor('trans', 0));
       });
       expect(result.current.status?.text).toBe(
-        'sv:transcript now comes from Transcribe instead of Transcribe two',
+        'in-t now comes from Transcribe instead of Transcribe two',
       );
       await act(async () => {
         await result.current.status?.undo?.();

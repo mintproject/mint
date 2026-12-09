@@ -26,7 +26,14 @@ vi.mock('@/hooks/useSemanticSearch', () => ({
 const REPORT = 'https://w3id.org/okn/i/mint/document_collection__sensemaking_report';
 const RAW = 'https://w3id.org/okn/i/mint/document_collection__raw_text';
 
-function config(id: string, label: string, outId: string, outLabel: string, isFlow = false) {
+function config(
+  id: string,
+  label: string,
+  outId: string,
+  outLabel: string,
+  isFlow = false,
+  specLabel = outLabel,
+) {
   return {
     id,
     label,
@@ -39,7 +46,7 @@ function config(id: string, label: string, outId: string, outLabel: string, isFl
         output_id: `${id}-out`,
         output: {
           id: `${id}-out`,
-          label: outLabel,
+          label: specLabel,
           has_format: null,
           presentations: [
             {
@@ -69,7 +76,14 @@ const treeMock: MockedResponse = {
               label: '1',
               configurations: [
                 config('alpha', 'Alpha model', RAW, 'document_collection__raw_text'),
-                config('mid', 'Mid model', REPORT, 'document_collection__sensemaking_report'),
+                config(
+                  'mid',
+                  'Mid model',
+                  REPORT,
+                  'document_collection__sensemaking_report',
+                  false,
+                  'Sensemaking report',
+                ),
                 // Registered under another namespace: only the name matches.
                 config(
                   'zeta',
@@ -77,6 +91,7 @@ const treeMock: MockedResponse = {
                   'https://example.org/vocab/document_collection__sensemaking_report',
                   'document_collection__sensemaking_report',
                   true,
+                  'Sensemaking report',
                 ),
               ],
             },
@@ -152,10 +167,15 @@ describe('ModelsStep outcome ranking', () => {
     await waitFor(() => expect(screen.getAllByTestId('outcome-reason')).toHaveLength(3));
     const reasons = screen.getAllByTestId('outcome-reason').map((el) => el.textContent);
     expect(reasons).toEqual([
-      'Produces document_collection__sensemaking_report',
-      'Produces document_collection__sensemaking_report',
-      'Can be transformed into document_collection__sensemaking_report',
+      'Produces Sensemaking report',
+      'Produces Sensemaking report',
+      'Can be transformed into Sensemaking report',
     ]);
+    // The chip reads the output's own name and keeps the code name in a tooltip.
+    expect(screen.getAllByText('Produces: Sensemaking report')).toHaveLength(2);
+    expect(screen.queryByText(/document_collection__sensemaking_report/)).not.toBeInTheDocument();
+    // The outcome strip and the filter bar read the same name.
+    expect(screen.getByText(/produces or transforms to Sensemaking report/)).toBeInTheDocument();
   });
 
   it('keeps exact matches ahead of semantic-only hits, and keeps a row the index lacks', async () => {

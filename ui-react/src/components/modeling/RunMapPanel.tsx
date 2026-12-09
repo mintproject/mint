@@ -12,6 +12,7 @@ import { FlowBadge } from '@/components/common/FlowBadge';
 import { Button } from '@/components/ui/button';
 import { Tooltip } from '@/components/ui/tooltip';
 import { displayVariable } from '@/lib/model-map';
+import { ioDisplayName } from '@/lib/variable-names';
 import type { ThreadGraph, ThreadGraphEdit, ThreadGraphReusePolicy } from '@/lib/ensemble-manager';
 import { chosenKey, type RunMapNodeView, type RunMapView } from '@/lib/run-map';
 import { ageText, reuseDefaultText } from '@/lib/thread-graph';
@@ -265,7 +266,7 @@ export function RunMapPanel(props: RunMapPanelProps) {
                   )}
                   {(model.needs ?? []).map((input, index) => (
                     <li key={input.id ?? `${input.name}-${index}`}>
-                      {input.varLabels[0] ?? input.name}
+                      {ioDisplayName({ label: input.name, variableLabel: input.varLabels[0] })}
                       {input.optional && <span className="text-muted-foreground"> · optional</span>}
                       {input.varIds[0] && (
                         <code className="block break-all text-muted-foreground">

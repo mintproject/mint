@@ -20,13 +20,22 @@ import {
   Position,
   ReactFlow,
   useConnection,
+  useReactFlow,
   type Edge,
   type Node,
   type NodeHandle,
   type NodeProps,
 } from '@xyflow/react';
 import { CheckCircle2, ChevronDown, ChevronRight, Target, X } from 'lucide-react';
-import { createContext, useContext, type KeyboardEvent, type ReactNode } from 'react';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useRef,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import '@xyflow/react/dist/style.css';
 
 import { FlowBadge } from '@/components/common/FlowBadge';
@@ -681,7 +690,7 @@ const MARKER = { type: MarkerType.ArrowClosed, color: '#475569', width: 16, heig
 export function RunMapLegend() {
   return (
     <div
-      className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground"
+      className="mt-2 flex shrink-0 flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground"
       data-testid="run-map-legend"
     >
       <span className="flex items-center gap-1.5">
@@ -719,7 +728,7 @@ function OutcomeStrip({ view, label }: { view: RunMapView; label: string | null 
   const names = [...new Set(makers)];
   return (
     <div
-      className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm"
+      className="mb-2 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm"
       data-testid="run-map-outcome"
     >
       <span className="flex items-center gap-1.5 text-foreground">
@@ -740,8 +749,45 @@ function OutcomeStrip({ view, label }: { view: RunMapView; label: string | null 
   );
 }
 
+const FIT_OPTIONS = { padding: 0.1, minZoom: 0.1, maxZoom: 1 };
+
+/**
+ * Refits the view when the set of models on the map changes or the canvas is resized. A link
+ * change keeps the viewport, so saving a link does not move what the user is looking at.
+ */
+function FitOnChange({
+  nodeIds,
+  containerRef,
+}: {
+  nodeIds: string;
+  containerRef: RefObject<HTMLDivElement | null>;
+}) {
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => void fitView(FIT_OPTIONS));
+    return () => cancelAnimationFrame(frame);
+  }, [fitView, nodeIds]);
+  useEffect(() => {
+    const element = containerRef.current;
+    if (!element || typeof ResizeObserver === 'undefined') return undefined;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => void fitView(FIT_OPTIONS));
+    });
+    observer.observe(element);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, [fitView, containerRef]);
+  return null;
+}
+
 export function RunMap(
   props: RunMapContext & {
+    /** Fill the height the parent gives instead of sizing from the layout (Build workspace). */
+    fill?: boolean;
     outcomeLabel?: string | null;
     /** Drawn under the outcome strip: the status line and the like. */
     notice?: ReactNode;
@@ -750,7 +796,13 @@ export function RunMap(
     onRemoveMissing?: () => void;
   },
 ) {
-  const { view, outcomeLabel, notice, onCancel, onRemoveMissing, locked, monitor, build } = props;
+  const { view, outcomeLabel, notice, onCancel, onRemoveMissing, locked, monitor, build, fill } =
+    props;
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const nodeIds = view.nodes
+    .map((node) => node.id)
+    .sort()
+    .join('|');
   const missingNames = view.nodes.filter((node) => node.missing).map((node) => node.name);
   const nodeType = monitor ? 'runMapMonitor' : 'runMapBuild';
 
@@ -830,8 +882,13 @@ export function RunMap(
         </p>
       ) : (
         <div
-          className="rounded border border-border bg-background"
-          style={{ height: Math.min(900, Math.max(480, view.height)) }}
+          ref={canvasRef}
+          className={
+            fill
+              ? 'min-h-[420px] flex-1 rounded border border-border bg-background'
+              : 'rounded border border-border bg-background'
+          }
+          style={fill ? undefined : { height: Math.min(900, Math.max(480, view.height)) }}
           data-testid="run-map-canvas"
           onKeyDown={(event) => {
             if (event.key === 'Escape') onCancel?.();
@@ -861,11 +918,12 @@ export function RunMap(
           >
             <Background variant={BackgroundVariant.Dots} gap={16} size={1.2} color="#cbd5e1" />
             <Controls showInteractive={false} position="bottom-left" />
+            <FitOnChange nodeIds={nodeIds} containerRef={canvasRef} />
           </ReactFlow>
         </div>
       )}
       {build && view.nodes.length >= 2 && (
-        <p className="mt-2 text-xs text-muted-foreground" data-testid="run-map-drag-hint">
+        <p className="mt-2 shrink-0 text-xs text-muted-foreground" data-testid="run-map-drag-hint">
           Filled dot = linked. Change a source with an input&apos;s From menu, or drag from an
           output dot to an input dot.
         </p>

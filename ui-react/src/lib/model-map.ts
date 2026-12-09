@@ -16,6 +16,8 @@ export interface ModelRow {
   region: string;
   producesIds: string[];
   producesLabels: string[];
+  /** One reader-facing name per declared output that has a variable, for the card's chips. */
+  producesNames: string[];
   outputContracts: { id: string; label?: string | null; format?: string | null }[];
   /** One label per declared output, in declaration order. */
   outputLabels: string[];

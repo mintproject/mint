@@ -229,6 +229,21 @@ describe('ModelsStep', () => {
     expect(screen.getByTestId('filtered-by-banner')).toHaveTextContent(/all/i);
   });
 
+  it('scrolls the catalog inside its own column instead of lengthening the page', async () => {
+    renderWithProviders(
+      <ModelsStep
+        thread={makeThread()}
+        onUpdated={vi.fn()}
+        onContinue={vi.fn()}
+        onBack={vi.fn()}
+      />,
+      { apolloMocks: treeMocks },
+    );
+    await screen.findByText('PIHM Flood A');
+    expect(screen.getByTestId('build-catalog').className).toMatch(/overflow-y-auto/);
+    expect(screen.getByTestId('build-workspace').className).toMatch(/lg:h-\[calc/);
+  });
+
   it('filters model candidates by spatially available input data with an all-models fallback', async () => {
     server.use(
       http.get('*/api/3/action/package_search', () =>
@@ -456,7 +471,7 @@ describe('ModelsStep', () => {
       />,
       { apolloMocks: treeMocks },
     );
-    expect(await screen.findByText(/no model produces/i)).toHaveTextContent('100hr_dead_moisture');
+    expect(await screen.findByText(/no model produces/i)).toHaveTextContent('100hr dead moisture');
     expect(screen.queryByText('No models found.')).not.toBeInTheDocument();
   });
 
@@ -1289,7 +1304,7 @@ describe('ModelsStep', () => {
         );
         const card = await screen.findByTestId('model-card-cons');
         expect(within(card).getByTestId('model-fit-line')).toHaveTextContent(
-          'Can take sv-x label from Producer',
+          'Can take precipitation from Producer',
         );
       });
     });
