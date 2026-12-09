@@ -1,7 +1,13 @@
 import { cn } from '@/lib/utils';
 import { Check, Circle, CircleDot, Lock, type LucideIcon } from 'lucide-react';
 import type { StepStateMap } from './deriveStepStates';
-import { WIZARD_STEPS, type StepStatus, type WizardStep, type WizardStepId } from './types';
+import {
+  WIZARD_GROUPS,
+  WIZARD_STEPS,
+  type StepStatus,
+  type WizardStep,
+  type WizardStepId,
+} from './types';
 
 /** Everything a step list needs; MintThread is the single source of these. */
 export interface ThreadStepNav {
@@ -69,6 +75,38 @@ export function WizardStepButton({
   );
 }
 
+/** The steps under their three phase headings. Shared by the rail and the task tree. */
+export function WizardStepGroups({
+  states,
+  currentStep,
+  onSelect,
+  className,
+}: ThreadStepNav & { className?: string }) {
+  return (
+    <>
+      {WIZARD_GROUPS.map((group) => (
+        <div key={group.label} role="group" aria-label={group.label} className={className}>
+          <h3 className="px-3 pt-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            {group.label}
+          </h3>
+          {group.steps.map((id) => {
+            const step = WIZARD_STEPS.find((item) => item.id === id);
+            return step ? (
+              <WizardStepButton
+                key={id}
+                step={step}
+                states={states}
+                currentStep={currentStep}
+                onSelect={onSelect}
+              />
+            ) : null;
+          })}
+        </div>
+      ))}
+    </>
+  );
+}
+
 export function WizardRail({ states, currentStep, onSelect }: WizardRailProps) {
   return (
     <details open className="mt-2">
@@ -82,15 +120,7 @@ export function WizardRail({ states, currentStep, onSelect }: WizardRailProps) {
         </span>
       </summary>
       <nav aria-label="Sub-task steps" className="grid gap-1 py-2">
-        {WIZARD_STEPS.map((step) => (
-          <WizardStepButton
-            key={step.id}
-            step={step}
-            states={states}
-            currentStep={currentStep}
-            onSelect={onSelect}
-          />
-        ))}
+        <WizardStepGroups states={states} currentStep={currentStep} onSelect={onSelect} />
       </nav>
     </details>
   );

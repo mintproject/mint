@@ -1,7 +1,7 @@
 import { Search } from 'lucide-react';
 import { Target } from 'lucide-react';
 import { gql, useQuery } from '@apollo/client';
-import { useCallback, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 
 import { FlowBadge } from '@/components/common/FlowBadge';
 import { LoadingSpinner } from '@/components/common/LoadingSpinner';
@@ -12,27 +12,18 @@ import {
   ThreadModel,
   extractModelIO,
   useGetModelTreeWithRegionsQuery,
-  useSetThreadModelsMutation,
 } from '@/graphql/generated/modeling';
 import { threadAccess } from '@/lib/modeling/thread-access';
 import { useAuth } from '@/lib/auth/useAuth';
 import { collectionInputsFromFlow } from '@/lib/thread-execution';
-import { diffThreadModels } from '@/lib/thread-models';
 import { slugFromUri } from '@/lib/uri';
 import type { ModelRow } from '@/lib/model-map';
 import { useRetiredConfigurationIds } from '@/hooks/useRetiredConfigurationIds';
 import { withoutRetired } from '@/lib/retired-configurations';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { Button } from '@/components/ui/button';
 import { StatusBadge } from '@/components/ui/status-badge';
+import { Tooltip } from '@/components/ui/tooltip';
+import { useRemoveModel } from '@/components/modeling/useRemoveModel';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useDataCatalogVariableAvailability } from '@/hooks/useDataCatalog';
 import { useSemanticSearch } from '@/hooks/useSemanticSearch';
@@ -40,9 +31,29 @@ import { useFlowAvailability } from '@/hooks/useFlowAvailability';
 import { flowUnavailableMessage } from '@/lib/flow-availability';
 import { useToast } from '@/components/ui/use-toast';
 import { getEnsembleManagerApiUrl } from '@/lib/config';
-import { EnsembleManagerError, getThreadGraph, putThreadGraph } from '@/lib/ensemble-manager';
-import { pruneBody, type GraphBody } from '@/lib/run-map';
-import { graphCodeMessage } from '@/lib/thread-graph';
+import type { ThreadGraph } from '@/lib/ensemble-manager';
+import {
+  RUN_GRAPH_ONE_PLAIN_REASON,
+  RUN_GRAPH_PAUSES_REASON,
+  PAUSES_REASON,
+  addRefusal,
+  chosenKey,
+  fitLine,
+  inRun,
+  openInputCount,
+  openInputsText,
+} from '@/lib/run-map';
+import type {
+  ExecutionSummaryMap,
+  ModelEnsembleMap,
+  ThreadExecutionData,
+} from '@/graphql/generated/execution';
+import {
+  RUN_ACTIVE_REASON,
+  useRunEditor,
+  type ExecutionData,
+  type Problem,
+} from '@/hooks/useRunEditor';
 import { cn } from '@/lib/utils';
 import {
   inferReachableModelConfigurationIds,
@@ -52,6 +63,8 @@ import {
 import { StepShell } from './StepShell';
 import { FilteredByBanner } from './FilteredByBanner';
 import { RunPrerequisitesNotice } from './RunPrerequisitesNotice';
+import { assignmentsFromBindings } from './DatasetsStep';
+import { saveProblemFor } from './graphRun';
 import { ThreadGraphSection } from './ThreadGraphSection';
 
 export const ModelOutcomeAdapterInferenceDocument = gql`
@@ -93,8 +106,20 @@ interface ModelsStepProps {
   onBack?: () => void;
   /** Optional: jump back to the Variables step (banner edit link). */
   onEditIndicator?: () => void;
+  /** The run graph the editor last read or saved, so the rest of the page follows its edits. */
+  onGraphChange?: (graph: ThreadGraph | null) => void;
   /** Geometry selected in Problem Framing, used for data-feasibility filtering. */
   regionGeometry?: unknown;
+  /** What the Run map reads of the sub-task's runs, datasets and settings. */
+  execution?: {
+    summary?: ExecutionSummaryMap;
+    ensembles?: ModelEnsembleMap;
+    persistedData?: ThreadExecutionData['data'];
+    /** A run on the sub-task is not terminal. */
+    runActive?: boolean;
+  };
+  /** Read the execution data again, before a Remove counts what it would lose. */
+  refetchExecution?: () => Promise<ExecutionData | undefined>;
 }
 
 function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConfigInfo): ModelRow {
@@ -133,24 +158,6 @@ function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConf
 }
 
 type OutcomeMatch = 'produces' | 'transforms';
-
-/** What deselecting models does to the saved Run map, shown for confirmation first. */
-interface GraphPrune {
-  /** The pruned graph to save, or null when nothing would be left (a graph needs a model). */
-  body: GraphBody | null;
-  names: string[];
-  links: number;
-}
-
-/** Why a Run map save failed, in words for a toast. */
-function graphSaveFailure(error: unknown): string {
-  if (error instanceof EnsembleManagerError && error.code === 'GRAPH_STALE') {
-    return 'Someone else saved the Run map. Reload the step and try again.';
-  }
-  const known = graphCodeMessage(error);
-  if (known) return [known.title, ...known.lines].join(' ');
-  return error instanceof Error ? error.message : String(error);
-}
 
 /** The part of a standard-variable id or label that names it, lower-cased. */
 function outcomeName(value: string): string {
@@ -198,48 +205,134 @@ function flattenToRows(
   return rows;
 }
 
+/** Why a run graph cannot take a model, or null when it can (or there is no saved graph). */
+function graphReason(
+  graph: ThreadGraph | null,
+  row: ModelRow,
+  models: readonly ModelRow[],
+): string | null {
+  const reason = addRefusal(graph, row, [...models.filter((m) => m.id !== row.id), row]);
+  if (!reason) return null;
+  return reason === PAUSES_REASON ? RUN_GRAPH_PAUSES_REASON : RUN_GRAPH_ONE_PLAIN_REASON;
+}
+
+/** The Remove button of a model in the run: the cards and the outcome alert gate it the same way. */
+function RemoveModelButton({
+  busy,
+  canEdit,
+  removeReason,
+  onRemove,
+  label,
+  children = 'Remove',
+  className,
+}: {
+  busy: boolean;
+  canEdit: boolean;
+  /** Why Remove is unavailable (a run is moving), or null. */
+  removeReason: string | null;
+  onRemove: () => void;
+  label: string;
+  children?: ReactNode;
+  className?: string;
+}) {
+  if (removeReason) {
+    return (
+      <Tooltip content={removeReason}>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className={className}
+          aria-disabled
+          aria-label={label}
+        >
+          {children}
+        </Button>
+      </Tooltip>
+    );
+  }
+  return (
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      className={className}
+      disabled={busy || !canEdit}
+      aria-label={label}
+      onClick={onRemove}
+    >
+      {children}
+    </Button>
+  );
+}
+
 function ModelCard({
   row,
-  checked,
-  onToggle,
+  onMap,
+  fit,
+  reason,
+  offGraph,
+  busy,
+  canEdit,
+  removeReason,
+  onAdd,
+  onRemove,
   outcomeMatch,
   outcomeLabel,
 }: {
   row: ModelRow;
-  checked: boolean;
-  onToggle: (id: string, checked: boolean) => void;
+  /** The model is on the sub-task, so it is on the map and in the run. */
+  onMap: boolean;
+  /** How the model would fit the map, for a model not on it. */
+  fit: string | null;
+  /** On a sub-task with a saved graph: why the graph cannot take the model. */
+  reason: string | null;
+  /** On the sub-task but not in the saved graph (§2a); "Not in the run graph yet". */
+  offGraph: boolean;
+  busy: boolean;
+  canEdit: boolean;
+  /** Why Remove is unavailable (a run is moving), or null. */
+  removeReason: string | null;
+  onAdd: (row: ModelRow) => void;
+  onRemove: (row: ModelRow) => void;
   /** How the row reaches the chosen outcome, when one is chosen. */
   outcomeMatch?: OutcomeMatch | null;
   outcomeLabel?: string | null;
 }) {
   // Asked only for a flow, and only once per flow per session. An unanswered or
-  // failed check leaves the card pickable: plan and submit still refuse correctly.
+  // failed check leaves the card addable: plan and submit still refuse correctly.
   const unavailable = flowUnavailableMessage(useFlowAvailability(row.isFlow ? row.id : null));
-  // An already-picked flow can still be unpicked.
-  const blocked = unavailable !== null && !checked;
+  // A model already on the map can still be removed.
+  const blocked = unavailable !== null && !onMap;
+  const removeButton = (
+    <RemoveModelButton
+      busy={busy}
+      canEdit={canEdit}
+      removeReason={removeReason}
+      label={`Remove ${row.name} from the run`}
+      onRemove={() => onRemove(row)}
+    />
+  );
   return (
-    <label
+    <div
       className={cn(
-        'flex gap-3 rounded border p-3 text-sm transition-colors',
+        'rounded border p-3 text-sm transition-colors',
         unavailable !== null && 'opacity-60',
-        blocked ? 'cursor-not-allowed bg-gray-50' : 'cursor-pointer',
-        checked ? 'border-blue-400 bg-blue-50' : !blocked && 'hover:bg-gray-50',
+        onMap ? 'border-info/50 bg-info/10' : blocked && 'bg-muted',
       )}
+      data-testid={`model-card-${row.id}`}
     >
-      <input
-        type="checkbox"
-        checked={checked}
-        disabled={blocked}
-        onChange={(e) => onToggle(row.id, e.target.checked)}
-        aria-label={`Select ${row.name}`}
-        className="mt-1"
-      />
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0">
         <div className="flex items-center gap-2 font-medium">
           {row.name}
           {row.isFlow && <FlowBadge />}
           {row.retired && <StatusBadge tone="warning">Retired</StatusBadge>}
         </div>
+        {fit && (
+          <div className="text-xs font-medium text-foreground" data-testid="model-fit-line">
+            {fit}
+          </div>
+        )}
         {outcomeMatch && outcomeLabel && (
           <div
             className={cn(
@@ -261,9 +354,9 @@ function ModelCard({
             {unavailable}
           </div>
         )}
-        {row.region && <div className="text-xs text-gray-500">{row.region}</div>}
+        {row.region && <div className="text-xs text-muted-foreground">{row.region}</div>}
         {row.description && (
-          <p className="mt-0.5 line-clamp-2 text-xs text-gray-500">{row.description}</p>
+          <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{row.description}</p>
         )}
         <div className="mt-1.5 flex flex-wrap gap-1">
           {row.producesLabels.length > 0 ? (
@@ -291,8 +384,36 @@ function ModelCard({
             </span>
           )}
         </div>
+        <div className="mt-2 flex flex-wrap items-center gap-2" data-testid="model-card-action">
+          {onMap ? (
+            <>
+              <span className="text-xs font-medium text-foreground">
+                {reason
+                  ? `Not in the run graph: ${reason}`
+                  : offGraph
+                    ? 'On the sub-task. Not in the run graph yet'
+                    : 'On the map, in the run'}
+              </span>
+              {removeButton}
+            </>
+          ) : reason ? (
+            <span className="text-xs text-muted-foreground" data-testid="model-card-reason">
+              {reason}
+            </span>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy || !canEdit || blocked}
+              aria-label={`Add ${row.name} to the run`}
+              onClick={() => onAdd(row)}
+            >
+              Add to run
+            </Button>
+          )}
+        </div>
       </div>
-    </label>
+    </div>
   );
 }
 
@@ -302,7 +423,10 @@ export function ModelsStep({
   onContinue,
   onBack,
   onEditIndicator,
+  onGraphChange,
   regionGeometry,
+  execution,
+  refetchExecution,
 }: ModelsStepProps) {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -311,23 +435,12 @@ export function ModelsStep({
   const [searchText, setSearchText] = useState('');
   const [showAllRegions, setShowAllRegions] = useState(false);
   const [showAllDataModels, setShowAllDataModels] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [prune, setPrune] = useState<GraphPrune | null>(null);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => {
-    const ids = new Set<string>();
-    (thread.thread_models ?? []).forEach((tm: ThreadModel) => {
-      if (tm.modelcatalog_configuration_id) ids.add(tm.modelcatalog_configuration_id);
-    });
-    return ids;
-  });
-
   const indicator = thread.response_variable_id ?? null;
   const { data, loading, error } = useGetModelTreeWithRegionsQuery();
   const adapterInferenceQ = useQuery<ModelOutcomeAdapterInferenceData>(
     ModelOutcomeAdapterInferenceDocument,
     { fetchPolicy: 'cache-first', skip: !indicator },
   );
-  const [setThreadModels] = useSetThreadModelsMutation();
 
   const { retiredIds } = useRetiredConfigurationIds();
   // Models already on the thread stay listed, marked Retired when they are.
@@ -357,6 +470,62 @@ export function ModelsStep({
     }
     return names;
   }, [data, retiredIds]);
+  // Inputs with a dataset chosen on the Inputs step: a link is never made into one.
+  const chosen = useMemo(() => {
+    const keys = new Set<string>();
+    const found = assignmentsFromBindings(
+      execution?.ensembles ?? {},
+      execution?.persistedData ?? {},
+    );
+    for (const [modelId, inputs] of Object.entries(found)) {
+      for (const inputId of Object.keys(inputs)) keys.add(chosenKey(modelId, inputId));
+    }
+    return keys;
+  }, [execution?.ensembles, execution?.persistedData]);
+  // Every write of the map goes through this one editor.
+  const editor = useRunEditor({
+    api: getEnsembleManagerApiUrl(),
+    threadId: thread.id,
+    userid: user?.username,
+    threadModels: thread.thread_models ?? [],
+    rows: threadRows,
+    execution: {
+      summary: execution?.summary,
+      ensembles: execution?.ensembles,
+      runActive: execution?.runActive,
+      chosen,
+    },
+    refetchExecution,
+    onUpdated,
+    describeError: saveProblemFor,
+  });
+  useEffect(() => {
+    if (editor.loaded) onGraphChange?.(editor.graph);
+  }, [editor.graph, editor.loaded, onGraphChange]);
+  // A graph whose nodes all point at models no longer on the sub-task (the last model was
+  // removed) is not one a new model must fit into: the next Add replaces it.
+  const liveGraph = useMemo(
+    () =>
+      editor.graph && editor.graph.nodes.some((node) => threadConfigurationIds.has(node.model_id))
+        ? editor.graph
+        : null,
+    [editor.graph, threadConfigurationIds],
+  );
+  const removeReason = execution?.runActive ? RUN_ACTIVE_REASON : null;
+  const report = (problem: Problem | null) => {
+    if (problem) {
+      toast({
+        title: problem.title,
+        description: problem.lines.join(' '),
+        variant: 'destructive',
+      });
+    }
+  };
+  const { removeModel, dialog: removeDialog } = useRemoveModel(editor, { onProblem: report });
+  async function addModel(row: ModelRow) {
+    const result = await editor.add(row);
+    if (!result.ok && !result.busy) report(result.problem ?? null);
+  }
   const totalCount = allRows.length;
   const candidateVariableNames = useMemo(
     () => [
@@ -460,13 +629,13 @@ export function ModelsStep({
   const dataFilteredRows = useMemo(() => {
     if (showAllDataModels) return indicatorRows;
     const visible = new Map(dataFeasibleRows.map((row) => [row.id, row]));
-    // Keep an already-selected model visible so a scope change never hides the
-    // user's selection or makes it impossible to remove before continuing.
+    // Keep a model already on the map listed so a scope change never hides it or makes it
+    // impossible to remove.
     for (const row of indicatorRows) {
-      if (selectedIds.has(row.id)) visible.set(row.id, row);
+      if (threadConfigurationIds.has(row.id)) visible.set(row.id, row);
     }
     return [...visible.values()];
-  }, [dataFeasibleRows, indicatorRows, selectedIds, showAllDataModels]);
+  }, [dataFeasibleRows, indicatorRows, threadConfigurationIds, showAllDataModels]);
 
   const localSearchedRows = useMemo(() => {
     if (!searchText.trim()) return dataFilteredRows;
@@ -536,113 +705,13 @@ export function ModelsStep({
   const displayedRows = showAllRegions ? searchedRows : regionRows;
   const incompatibleSelectedRows = useMemo(() => {
     if (!indicator) return [];
-    const selected = new Set(selectedIds);
-    return allRows.filter(
-      (row) =>
-        selected.has(row.id) &&
-        !rowProducesOutcome(row, indicator, indicatorLabel) &&
-        !inferredModelIds.has(row.id),
+    return threadRows.filter(
+      (row) => !rowProducesOutcome(row, indicator, indicatorLabel) && !inferredModelIds.has(row.id),
     );
-  }, [allRows, indicator, indicatorLabel, inferredModelIds, selectedIds]);
+  }, [threadRows, indicator, indicatorLabel, inferredModelIds]);
 
   // A flow keeps its files in the user's scratch folder on the computing system.
-  const selectionIncludesFlow = useMemo(
-    () => allRows.some((row) => row.isFlow && selectedIds.has(row.id)),
-    [allRows, selectedIds],
-  );
-
-  const toggleModel = useCallback((id: string, checked: boolean) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (checked) next.add(id);
-      else next.delete(id);
-      return next;
-    });
-  }, []);
-
-  /**
-   * What deselecting does to the saved Run map: its nodes (with their links) that the new
-   * selection drops. Null when there is no graph, no write route, or nothing to drop.
-   */
-  async function pruneForSelection(): Promise<GraphPrune | null> {
-    const api = getEnsembleManagerApiUrl();
-    if (!api) return null;
-    const removedModels = new Set([...threadConfigurationIds].filter((id) => !selectedIds.has(id)));
-    if (removedModels.size === 0) return null;
-    let graph;
-    try {
-      graph = (await getThreadGraph(api, thread.id)).graph;
-    } catch {
-      // As on the Run map, a graph that cannot be read counts as none.
-      return null;
-    }
-    if (!graph || graph.nodes.length === 0) return null;
-    const pruned = pruneBody(graph, removedModels);
-    if (!pruned) return null;
-    const nameOf = (id: string) => catalog[id]?.name ?? slugFromUri(id);
-    return {
-      body: pruned.body.nodes.length > 0 ? pruned.body : null,
-      names: pruned.droppedNodes.map((node) => nameOf(node.model_id)),
-      links: pruned.droppedLinks,
-    };
-  }
-
-  /** The graph first, then the selection: a refused graph save leaves the selection as it was. */
-  async function saveSelection(plan: GraphPrune | null) {
-    if (!user?.username) return;
-    const changes = diffThreadModels(thread.id, thread.thread_models ?? [], selectedIds);
-    setSaving(true);
-    try {
-      if (plan?.body) {
-        try {
-          await putThreadGraph(getEnsembleManagerApiUrl(), thread.id, plan.body);
-        } catch (err) {
-          toast({
-            title: 'The Run map could not be updated',
-            description: `${graphSaveFailure(err)} Your model selection was not changed.`,
-            variant: 'destructive',
-          });
-          return;
-        }
-      }
-      await setThreadModels({
-        variables: {
-          threadId: thread.id,
-          removedIds: changes.removedIds,
-          models: changes.added,
-          userid: user.username,
-          notes: null,
-        },
-      });
-      onUpdated();
-      onContinue();
-    } catch (err) {
-      toast({ title: 'Save failed', description: String(err), variant: 'destructive' });
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleContinue() {
-    if (!user?.username || selectedIds.size === 0) return;
-
-    const changes = diffThreadModels(thread.id, thread.thread_models ?? [], selectedIds);
-    // Nothing to write: walking back through the step must not touch the
-    // bindings the later steps have already stored against these rows.
-    if (changes.unchanged) {
-      onContinue();
-      return;
-    }
-
-    setSaving(true);
-    const plan = await pruneForSelection();
-    setSaving(false);
-    if (plan) {
-      setPrune(plan);
-      return;
-    }
-    await saveSelection(null);
-  }
+  const selectionIncludesFlow = useMemo(() => threadRows.some((row) => row.isFlow), [threadRows]);
 
   const banner = indicator
     ? {
@@ -674,23 +743,24 @@ export function ModelsStep({
         ],
       };
 
-  const canContinue =
-    selectedIds.size >= 1 && incompatibleSelectedRows.length === 0 && !saving && perm.write;
+  const canContinue = threadRows.length >= 1 && incompatibleSelectedRows.length === 0 && perm.write;
+  // Continue writes nothing: every Add and Remove saved as it happened.
+  const openText = openInputsText(openInputCount(editor.graph, threadRows, chosen));
 
   return (
     <StepShell
       title="Build the run"
-      description="Choose the models, then link outputs to inputs on the Run map. Nothing runs from this step: the run starts on Review & run."
+      description="Add the models to the run, then link outputs to inputs on the Run map. Nothing runs from this step: the run starts on Review & run."
       canContinue={canContinue}
       continueHint={
         incompatibleSelectedRows.length > 0
           ? `Remove ${incompatibleSelectedRows.length} model${incompatibleSelectedRows.length === 1 ? '' : 's'} that do not produce the desired outcome`
-          : selectedIds.size === 0
-            ? 'Select at least one model'
-            : `${selectedIds.size} selected`
+          : threadRows.length === 0
+            ? 'Add at least one model'
+            : (openText ?? `${threadRows.length} in the run · datasets to pick next`)
       }
-      continueLabel={saving ? 'Saving…' : 'Continue'}
-      onContinue={handleContinue}
+      continueLabel="Continue"
+      onContinue={onContinue}
       onBack={onBack}
     >
       <FilteredByBanner
@@ -700,196 +770,189 @@ export function ModelsStep({
       />
 
       <RunPrerequisitesNotice
-        enabled={selectedIds.size > 0}
+        enabled={threadRows.length > 0}
         needsRunFolder={selectionIncludesFlow}
         className="mb-3"
       />
 
-      {!loading && (
-        <ThreadGraphSection
-          threadId={thread.id}
-          rows={threadRows}
-          transforms={adapterTransformDetails}
-          outcome={indicator}
-          outcomeLabel={indicatorLabel}
-          canEdit={perm.write}
-          catalog={catalog}
-        />
-      )}
-
-      {!availabilityLoading && !availabilityError && unavailableModelCount > 0 && (
-        <div className="mb-3 rounded border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
-          {unavailableModelCount} model candidate{unavailableModelCount === 1 ? '' : 's'} have no
-          usable input data for this spatial scope.
-          <button
-            type="button"
-            onClick={() => setShowAllDataModels((value) => !value)}
-            className="ml-1 underline"
-          >
-            {showAllDataModels ? 'Show feasible models only' : 'Show all model candidates'}
-          </button>
-        </div>
-      )}
-      {availabilityLoading && (
-        <p className="mb-3 text-xs text-gray-500">
-          Checking data availability for this spatial scope…
-        </p>
-      )}
-      {availabilityError && (
-        <p className="mb-3 text-xs text-amber-700">
-          Data availability could not be checked; showing all compatible models.
-        </p>
-      )}
-
-      {indicator && !loading && !error && incompatibleSelectedRows.length > 0 && (
-        <div
-          className="mb-4 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
-          role="alert"
-        >
-          <p className="font-medium">
-            {incompatibleSelectedRows.length === 1 ? 'One selected model' : 'Some selected models'}{' '}
-            {incompatibleSelectedRows.length === 1 ? 'does' : 'do'} not produce{' '}
-            {indicatorLabel ?? 'the desired outcome'}.
-          </p>
-          <p className="mt-1 text-xs">
-            Remove {incompatibleSelectedRows.length === 1 ? 'it' : 'them'} or choose a different
-            outcome before continuing.
-          </p>
-          <div className="mt-2 flex flex-wrap gap-2">
-            {incompatibleSelectedRows.map((row) => (
+      <div
+        className="flex flex-wrap items-start gap-4 lg:flex-nowrap"
+        data-testid="build-workspace"
+      >
+        <div className="w-full shrink-0 lg:w-[300px]" data-testid="build-catalog">
+          {!availabilityLoading && !availabilityError && unavailableModelCount > 0 && (
+            <div className="mb-3 rounded border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
+              {unavailableModelCount} model candidate{unavailableModelCount === 1 ? '' : 's'} have
+              no usable input data for this spatial scope.
               <button
-                key={row.id}
                 type="button"
-                className="rounded border border-amber-400 bg-white px-2 py-1 text-xs text-amber-900 hover:bg-amber-100"
-                onClick={() => toggleModel(row.id, false)}
-                aria-label={`Remove ${row.name}`}
+                onClick={() => setShowAllDataModels((value) => !value)}
+                className="ml-1 underline"
               >
-                Remove {row.name}
+                {showAllDataModels ? 'Show feasible models only' : 'Show all model candidates'}
               </button>
-            ))}
+            </div>
+          )}
+          {availabilityLoading && (
+            <p className="mb-3 text-xs text-gray-500">
+              Checking data availability for this spatial scope…
+            </p>
+          )}
+          {availabilityError && (
+            <p className="mb-3 text-xs text-amber-700">
+              Data availability could not be checked; showing all compatible models.
+            </p>
+          )}
+
+          {indicator && !loading && !error && incompatibleSelectedRows.length > 0 && (
+            <div
+              className="mb-4 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+              role="alert"
+            >
+              <p className="font-medium">
+                {incompatibleSelectedRows.length === 1
+                  ? 'One model in the run'
+                  : 'Some models in the run'}{' '}
+                {incompatibleSelectedRows.length === 1 ? 'does' : 'do'} not produce{' '}
+                {indicatorLabel ?? 'the desired outcome'}.
+              </p>
+              <p className="mt-1 text-xs">
+                Remove {incompatibleSelectedRows.length === 1 ? 'it' : 'them'} or choose a different
+                outcome before continuing.
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {incompatibleSelectedRows.map((row) => (
+                  <RemoveModelButton
+                    key={row.id}
+                    busy={editor.busy}
+                    canEdit={perm.write}
+                    removeReason={removeReason}
+                    label={`Remove ${row.name}`}
+                    onRemove={() => void removeModel(row.id)}
+                  >
+                    Remove {row.name}
+                  </RemoveModelButton>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {!indicator && !loading && !error && (
+            <p className="mb-4 text-xs text-gray-600" role="status">
+              No desired outcome selected — all models are available. Choose an outcome in Outcome &
+              drivers to narrow this list to models that produce it.
+            </p>
+          )}
+
+          <div className="relative mb-3">
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+            <input
+              type="text"
+              placeholder="Filter models by name, region or description…"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              className="w-full rounded border py-2 pl-9 pr-3 text-sm focus:outline-none focus:ring-1 focus:ring-blue-500"
+            />
           </div>
-        </div>
-      )}
 
-      {!indicator && !loading && !error && (
-        <p className="mb-4 text-xs text-gray-600" role="status">
-          No desired outcome selected — all models are available. Choose an outcome in Outcome &
-          drivers to narrow this list to models that produce it.
-        </p>
-      )}
+          {loading && (
+            <div className="flex justify-center py-8">
+              <LoadingSpinner />
+            </div>
+          )}
+          {error && (
+            <p className="text-sm text-destructive" role="alert">
+              Failed to load models: {error.message}
+            </p>
+          )}
 
-      <div className="relative mb-3">
-        <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-        <input
-          type="text"
-          placeholder="Filter models by name, region or description…"
-          value={searchText}
-          onChange={(e) => setSearchText(e.target.value)}
-          className="w-full rounded border py-2 pl-9 pr-3 text-sm focus:outline-none focus:ring-1 focus:ring-blue-500"
-        />
-      </div>
-
-      {loading && (
-        <div className="flex justify-center py-8">
-          <LoadingSpinner />
-        </div>
-      )}
-      {error && (
-        <p className="text-sm text-destructive" role="alert">
-          Failed to load models: {error.message}
-        </p>
-      )}
-
-      {!loading && !error && (
-        <div className="space-y-2">
-          {displayedRows.length === 0 ? (
-            <div className="py-6 text-center text-sm text-muted-foreground">
-              {searchText ? (
-                'No models match your search.'
-              ) : indicator && indicatorRows.length === 0 ? (
-                // The Variables step now offers only producible indicators, so
-                // this is reachable for a stored value alone — a thread saved
-                // before that rule, or one whose model lost its output. Say
-                // which choice empties the list, rather than a bare "none".
-                <>
-                  <p className="text-gray-600">
-                    No model produces or transforms to <strong>{indicatorLabel}</strong>.
-                  </p>
-                  <p className="mt-1 text-xs">
-                    This sub-task stores it as its indicator, but no configuration in the catalog
-                    carries it as an output.
-                  </p>
-                  {onEditIndicator && (
-                    <button
-                      type="button"
-                      onClick={onEditIndicator}
-                      className="mt-2 text-xs text-blue-600 underline"
-                    >
-                      Choose a different indicator
-                    </button>
+          {!loading && !error && (
+            <div className="space-y-2">
+              {displayedRows.length === 0 ? (
+                <div className="py-6 text-center text-sm text-muted-foreground">
+                  {searchText ? (
+                    'No models match your search.'
+                  ) : indicator && indicatorRows.length === 0 ? (
+                    // The Variables step now offers only producible indicators, so
+                    // this is reachable for a stored value alone — a thread saved
+                    // before that rule, or one whose model lost its output. Say
+                    // which choice empties the list, rather than a bare "none".
+                    <>
+                      <p className="text-gray-600">
+                        No model produces or transforms to <strong>{indicatorLabel}</strong>.
+                      </p>
+                      <p className="mt-1 text-xs">
+                        This sub-task stores it as its indicator, but no configuration in the
+                        catalog carries it as an output.
+                      </p>
+                      {onEditIndicator && (
+                        <button
+                          type="button"
+                          onClick={onEditIndicator}
+                          className="mt-2 text-xs text-blue-600 underline"
+                        >
+                          Choose a different indicator
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    'No models found.'
                   )}
-                </>
+                </div>
               ) : (
-                'No models found.'
+                displayedRows.map((row) => (
+                  <ModelCard
+                    key={row.id}
+                    row={row}
+                    onMap={threadConfigurationIds.has(row.id)}
+                    fit={fitLine(row, threadRows, liveGraph, indicator)}
+                    reason={graphReason(liveGraph, row, threadRows)}
+                    offGraph={
+                      liveGraph !== null &&
+                      threadConfigurationIds.has(row.id) &&
+                      !inRun(liveGraph, row.id)
+                    }
+                    busy={editor.busy}
+                    canEdit={perm.write}
+                    removeReason={removeReason}
+                    onAdd={(item) => void addModel(item)}
+                    onRemove={(item) => void removeModel(item.id)}
+                    outcomeMatch={outcomeMatchById.get(row.id) ?? null}
+                    outcomeLabel={indicatorLabel}
+                  />
+                ))
+              )}
+
+              {!searchText && otherRows.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllRegions((v) => !v)}
+                  className="text-sm text-blue-600 underline hover:text-blue-800"
+                >
+                  {showAllRegions ? 'Hide' : 'Show'} {otherRows.length} model
+                  {otherRows.length !== 1 ? 's' : ''} calibrated for other regions
+                </button>
               )}
             </div>
-          ) : (
-            displayedRows.map((row) => (
-              <ModelCard
-                key={row.id}
-                row={row}
-                checked={selectedIds.has(row.id)}
-                onToggle={toggleModel}
-                outcomeMatch={outcomeMatchById.get(row.id) ?? null}
-                outcomeLabel={indicatorLabel}
-              />
-            ))
-          )}
-
-          {!searchText && otherRows.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setShowAllRegions((v) => !v)}
-              className="text-sm text-blue-600 underline hover:text-blue-800"
-            >
-              {showAllRegions ? 'Hide' : 'Show'} {otherRows.length} model
-              {otherRows.length !== 1 ? 's' : ''} calibrated for other regions
-            </button>
           )}
         </div>
-      )}
-      <AlertDialog open={prune !== null} onOpenChange={(open) => !open && setPrune(null)}>
-        <AlertDialogContent data-testid="models-prune-confirm">
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              Take {prune?.names.length === 1 ? 'it' : 'them'} off the Run map?
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              You deselected {prune?.names.join(', ')}, which{' '}
-              {prune?.names.length === 1 ? 'is' : 'are'} on the Run map.
-              {prune && prune.links > 0
-                ? ` ${prune.links} link${prune.links === 1 ? '' : 's'} ${prune.links === 1 ? 'goes' : 'go'} with ${prune.names.length === 1 ? 'it' : 'them'}.`
-                : ''}
-              {prune && prune.body === null
-                ? ' No model would be left on the map, so the map is kept as saved; remove its missing models from the Run map afterwards.'
-                : ''}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                const plan = prune;
-                setPrune(null);
-                void saveSelection(plan);
-              }}
-              data-testid="models-prune-confirm-action"
-            >
-              Deselect and continue
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        <div className="min-w-0 flex-1 basis-full lg:basis-0" data-testid="build-map">
+          {!loading && (
+            <ThreadGraphSection
+              editor={editor}
+              chosen={chosen}
+              removeReason={removeReason}
+              rows={threadRows}
+              transforms={adapterTransformDetails}
+              outcome={indicator}
+              outcomeLabel={indicatorLabel}
+              canEdit={perm.write}
+              catalog={catalog}
+            />
+          )}
+        </div>
+      </div>
+      {removeDialog}
     </StepShell>
   );
 }

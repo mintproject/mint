@@ -61,6 +61,7 @@ import {
   publishExecution,
   publishResults,
   submitExecutionPlan,
+  type ThreadGraph,
   type UnifiedRunSnapshot,
 } from '@/lib/ensemble-manager';
 import {
@@ -170,10 +171,25 @@ export function MintThread({
   // entering Datasets. The last answer is kept while a reread is in flight, so the
   // rail does not flicker; a failed read leaves every input needing data.
   const {
-    graph: threadGraph,
-    loaded: threadGraphLoaded,
+    graph: fetchedGraph,
+    loaded: fetchedGraphLoaded,
     refetch: refetchThreadGraph,
   } = useThreadGraph(threadId);
+  // The latest graph either source knows: a fresh read, or what the Models step's editor last
+  // saved (it does not reach this copy otherwise). Kept while a reread is in flight.
+  const [latestGraph, setLatestGraph] = useState<{
+    threadId: string | undefined;
+    graph: ThreadGraph | null;
+  } | null>(null);
+  useEffect(() => {
+    if (fetchedGraphLoaded) setLatestGraph({ threadId, graph: fetchedGraph });
+  }, [threadId, fetchedGraph, fetchedGraphLoaded]);
+  const handleEditorGraph = useCallback(
+    (graph: ThreadGraph | null) => setLatestGraph({ threadId, graph }),
+    [threadId],
+  );
+  const threadGraphLoaded = latestGraph !== null && latestGraph.threadId === threadId;
+  const threadGraph = threadGraphLoaded ? latestGraph.graph : null;
   const [linked, setLinked] = useState<LinkedInputs>({});
   useEffect(() => {
     if (threadGraphLoaded) setLinked(linkedInputs(threadGraph));
@@ -588,6 +604,18 @@ export function MintThread({
     else stopPolling();
     return () => stopPolling();
   }, [runsInFlight, startPolling, stopPolling]);
+
+  // The Build the run step reads the execution data fresh before Remove counts what it would lose.
+  const refetchRunEditorData = useCallback(async () => {
+    const result = await refetchExecution();
+    const fresh = threadExecutionFromGQL(result.data?.thread_by_pk);
+    if (!fresh) return undefined;
+    return {
+      summary: fresh.execution_summary,
+      ensembles: fresh.model_ensembles,
+      runActive: hasUnfinishedRuns(fresh.execution_summary) || activeGraphRunId !== undefined,
+    };
+  }, [activeGraphRunId, refetchExecution]);
 
   const handleThreadUpdated = useCallback(async () => {
     await Promise.all([refetch(), refetchExecution(), loadAdapterPlans()]);
@@ -1340,6 +1368,7 @@ export function MintThread({
   };
 
   const stepStates = deriveStepStates(thread, {
+    ...(threadGraph ? { graphLinks: threadGraph.links.length } : {}),
     missingSettings,
     datasetsComplete: datasetsComplete(threadExecutionData, linked),
     parametersComplete:
@@ -1380,7 +1409,15 @@ export function MintThread({
             onContinue={goNext}
             onBack={goBack}
             onEditIndicator={() => setCurrentSection('framing')}
+            onGraphChange={handleEditorGraph}
             regionGeometry={regionGeometry}
+            execution={{
+              summary: execData.execution_summary,
+              ensembles: execData.model_ensembles,
+              persistedData: execData.data,
+              runActive: runsInFlight || activeGraphRunId !== undefined,
+            }}
+            refetchExecution={refetchRunEditorData}
           />
         );
       case 'datasets':

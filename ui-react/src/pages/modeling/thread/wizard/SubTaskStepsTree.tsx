@@ -2,7 +2,7 @@ import * as AccordionPrimitive from '@radix-ui/react-accordion';
 import { ChevronRight } from 'lucide-react';
 
 import { WIZARD_STEPS } from './types';
-import { WizardStepButton, type ThreadStepNav } from './WizardRail';
+import { WizardStepGroups, type ThreadStepNav } from './WizardRail';
 
 /**
  * The open sub-task's steps, nested under its row in the problem-statement
@@ -24,15 +24,7 @@ export function SubTaskStepsTree({ states, currentStep, onSelect }: ThreadStepNa
         </AccordionPrimitive.Trigger>
         <AccordionPrimitive.Content className="overflow-hidden data-[state=closed]:animate-accordion-up data-[state=open]:animate-accordion-down motion-reduce:animate-none">
           <nav aria-label="Sub-task steps" className="grid gap-0.5 pb-1">
-            {WIZARD_STEPS.map((step) => (
-              <WizardStepButton
-                key={step.id}
-                step={step}
-                states={states}
-                currentStep={currentStep}
-                onSelect={onSelect}
-              />
-            ))}
+            <WizardStepGroups states={states} currentStep={currentStep} onSelect={onSelect} />
           </nav>
         </AccordionPrimitive.Content>
       </AccordionPrimitive.Item>

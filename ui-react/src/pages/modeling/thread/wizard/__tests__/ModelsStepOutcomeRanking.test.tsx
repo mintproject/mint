@@ -131,8 +131,8 @@ function renderStep() {
 
 const cardNames = () =>
   screen
-    .getAllByRole('checkbox')
-    .map((box) => box.getAttribute('aria-label')?.replace(/^Select /, ''));
+    .getAllByRole('button', { name: /^Add .* to the run$/ })
+    .map((button) => button.getAttribute('aria-label')?.replace(/^Add (.*) to the run$/, '$1'));
 
 describe('ModelsStep outcome ranking', () => {
   beforeEach(() => {

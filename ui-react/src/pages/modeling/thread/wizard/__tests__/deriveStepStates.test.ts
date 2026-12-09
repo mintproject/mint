@@ -48,6 +48,13 @@ describe('deriveStepStates', () => {
     expect(s.datasets.summary).toBe('Add a model first');
   });
 
+  it('summarises the models step as models and saved links', () => {
+    const thread = makeThread({ name: 'X', thread_models: oneModel });
+    expect(deriveStepStates(thread).models.summary).toBe('1 model');
+    expect(deriveStepStates(thread, { graphLinks: 0 }).models.summary).toBe('1 model, 0 links');
+    expect(deriveStepStates(thread, { graphLinks: 2 }).models.summary).toBe('1 model, 2 links');
+  });
+
   it('unlocks Inputs and Review & run when >=1 model is selected, and keeps Settings locked', () => {
     const s = deriveStepStates(makeThread({ name: 'Flood extent', thread_models: oneModel }));
     expect(s.models.status).toBe('done');

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import userEvent from '@testing-library/user-event';
 
-import { render, screen } from '@/test/utils/render';
+import { render, screen, within } from '@/test/utils/render';
 import { server } from '@/test/msw/server';
 import type { RunMapModel } from '@/lib/run-map';
 import { ThreadGraphRunPanel } from '../ThreadGraphRunPanel';
@@ -120,5 +120,61 @@ describe('ThreadGraphRunPanel drawn as the Run map', () => {
       'Sensemaking: ingest corpus',
     );
     expect(screen.queryByTestId('graph-run-node-t')).not.toBeInTheDocument();
+  });
+
+  it('puts the selected node in a side panel, and moves it with the selection', async () => {
+    serve();
+    render(
+      <ThreadGraphRunPanel
+        ensembleManagerApi={EM}
+        threadId="t1"
+        runId="ue_9"
+        names={{ trans: 'Transcribe only', dict: 'Dictionary' }}
+        models={models}
+      />,
+    );
+    const panel = await screen.findByTestId('graph-run-side-panel');
+    expect(within(panel).getByTestId('graph-run-node-t')).toBeInTheDocument();
+    expect(screen.getByTestId('run-map-select-t')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText(/listed under Results below/)).toBeInTheDocument();
+    await userEvent.click(screen.getByTestId('run-map-select-d'));
+    expect(
+      within(screen.getByTestId('graph-run-side-panel')).getByTestId('graph-run-node-d'),
+    ).toBeInTheDocument();
+  });
+
+  it('opens on the running node when none failed, and on the first when all wait', async () => {
+    const respond = (statuses: [string, string]) =>
+      server.use(
+        http.get(`${EM}/threads/t1/graph`, () => HttpResponse.json({ graph: null })),
+        http.get(`${EM}/threads/t1/graph/runs/ue_9`, () =>
+          HttpResponse.json({
+            run: { run_id: 'ue_9', status: 'running' },
+            nodes: [
+              { key: 't', model_id: 'trans', status: statuses[0], steps: [] },
+              { key: 'd', model_id: 'dict', status: statuses[1], steps: [] },
+            ],
+          }),
+        ),
+      );
+    const panel = (
+      <ThreadGraphRunPanel
+        ensembleManagerApi={EM}
+        threadId="t1"
+        runId="ue_9"
+        names={{ trans: 'Transcribe only', dict: 'Dictionary' }}
+        models={models}
+      />
+    );
+    respond(['completed', 'running']);
+    const first = render(panel);
+    expect(await screen.findByTestId('graph-run-node-d')).toBeInTheDocument();
+    first.unmount();
+    respond(['waiting', 'waiting']);
+    render(panel);
+    expect(await screen.findByTestId('graph-run-node-t')).toBeInTheDocument();
+    expect(screen.getByTestId('run-map-run-t')).toHaveTextContent('Waiting');
+    // The side panel uses the same word as the map.
+    expect(screen.getByTestId('graph-run-status-t')).toHaveTextContent('Waiting');
   });
 });

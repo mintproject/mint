@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { WizardRail } from '../WizardRail';
 import type { StepStateMap } from '../deriveStepStates';
@@ -28,12 +28,24 @@ describe('WizardRail', () => {
       .map((row) => row.querySelector('.font-medium')?.textContent);
     expect(labels).toEqual([
       'Framing',
-      'Build the run',
+      'Models & links',
       'Inputs',
       'Settings',
       'Review & run',
       'Monitor & results',
     ]);
+  });
+
+  it('groups the steps under three phase headings', () => {
+    render(<WizardRail states={states} currentStep="models" onSelect={vi.fn()} />);
+    expect(screen.getAllByRole('heading', { level: 3 }).map((h) => h.textContent)).toEqual([
+      'Problem formulation',
+      'Build the run',
+      'Monitor results',
+    ]);
+    const build = screen.getByRole('group', { name: 'Build the run' });
+    expect(within(build).getAllByTestId(/^rail-step-/)).toHaveLength(4);
+    expect(within(build).getByText('Models & links')).toBeInTheDocument();
   });
 
   it('says why a locked step is locked', () => {

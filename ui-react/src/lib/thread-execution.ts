@@ -118,6 +118,7 @@ export function threadModelFromGQL(tm: ThreadModelRow): ThreadModel | null {
     name: cfg.label ?? cfg.id,
     usage_notes: cfg.usage_notes ?? null,
     isFlow: Boolean(cfg.flow),
+    pauses: (cfg.flow?.steps ?? []).some((step) => step.pause_after === true),
     collectionInputs: collectionInputsFromFlow(cfg.flow),
     // The data catalog filters by standard-variable NAME, so inputs carry the
     // labels. Outputs carry the ids, because the response variable they are
