@@ -255,6 +255,16 @@ export interface MissingGraphSetting {
   label: string;
 }
 
+/** A required setting a prepared run found empty, by the thread model that holds it. */
+export interface MissingRunSetting {
+  /** "<Flow name>: <title>", as the run controls list it. */
+  label: string;
+  /** The thread's model (the flow) the setting belongs to. */
+  modelId: string;
+  /** The setting's name within its flow: the flow parameter's name. */
+  setting: string;
+}
+
 /**
  * The required settings of a planned graph's flows that nothing fills: no default, no
  * value on the thread, and no link from another node. A model node holds only run

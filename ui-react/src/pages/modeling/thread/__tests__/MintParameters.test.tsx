@@ -706,6 +706,56 @@ describe('the settings of a flow', () => {
     expect(screen.getByTestId('param-input-p-mode').closest('details')).toBeNull();
   });
 
+  describe('a setting the prepared run found empty', () => {
+    const openMissing = async (missing: { setting: string; label: string }[]) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue({
+          ok: true,
+          json: async () => ({ settings: [MODE, FILES, SECRET, PINNED], thread_bound: [] }),
+        }),
+      );
+      renderWithProviders(
+        <MintParameters
+          threadData={flowData()}
+          canWrite
+          canExecute
+          onSave={vi.fn()}
+          onContinue={vi.fn()}
+          missingSettings={missing.map((item) => ({ ...item, modelId: 'model-1' }))}
+        />,
+      );
+      await screen.findByText('How terms are counted');
+    };
+
+    it('lists it at the top, marks its field, and opens the form to fill it', async () => {
+      await openMissing([{ setting: 'title', label: 'Ingest: title' }]);
+      expect(screen.getByTestId('parameters-missing-settings')).toHaveTextContent('Ingest: title');
+      // Opened for editing without the edit button.
+      expect(screen.getByTestId('param-input-p-plain')).toBeInTheDocument();
+      const row = screen.getByTestId('missing-setting-p-plain');
+      expect(row).toHaveTextContent('needs a value');
+      expect(row).toContainElement(screen.getByTestId('param-input-p-plain'));
+      expect(screen.queryByTestId('missing-setting-p-mode')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('show-missing-setting-title'));
+      expect(screen.getByTestId('param-input-p-plain')).toHaveFocus();
+    });
+
+    it('opens the advanced section when the empty setting is in it', async () => {
+      await openMissing([{ setting: 'max_files', label: 'Ingest: Most files' }]);
+      const advanced = screen.getByTestId('advanced-settings-model-1') as HTMLDetailsElement;
+      expect(advanced.open).toBe(true);
+      expect(advanced).toContainElement(screen.getByTestId('missing-setting-p-files'));
+    });
+
+    it('says so when the empty setting has no field here, because the author hid it', async () => {
+      await openMissing([{ setting: 'internal', label: 'Ingest: internal' }]);
+      const notice = screen.getByTestId('parameters-missing-settings');
+      expect(notice).toHaveTextContent('Not shown on this page');
+      expect(screen.queryByTestId('show-missing-setting-internal')).not.toBeInTheDocument();
+    });
+  });
+
   it('does not show a hidden setting, and lists a fixed one read-only', async () => {
     await open();
     expect(screen.queryByTestId('param-input-p-internal')).not.toBeInTheDocument();
