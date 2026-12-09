@@ -7294,7 +7294,16 @@ _STEP_FETCH_RATE: dict[tuple[str, str], list[float]] = {}
 _STEP_FETCH_RATE_MAX_KEYS = 4096
 
 
-def _step_fetch_rate_ok(caller: str, run_id: str, now_ts: float) -> bool:
+def _step_fetch_limit(run: dict[str, Any]) -> int:
+    """How many step fetches a run may make per window: two for each step bound to
+    secrets (each step is served once; the second covers a retried task), and never
+    fewer than the flat limit. A graph run binds every step that loads a private
+    library, so a flat 10 refused its later steps."""
+    entries = step_secrets.bound_steps(run.get("bound_secrets")) or []
+    return max(_CREDENTIALS_RATE_LIMIT, 2 * len(entries))
+
+
+def _step_fetch_rate_ok(caller: str, run_id: str, now_ts: float, limit: int = _CREDENTIALS_RATE_LIMIT) -> bool:
     if len(_STEP_FETCH_RATE) >= _STEP_FETCH_RATE_MAX_KEYS:
         for key in [k for k, stamps in _STEP_FETCH_RATE.items()
                     if not stamps or now_ts - stamps[-1] >= _CREDENTIALS_RATE_WINDOW]:
@@ -7303,7 +7312,7 @@ def _step_fetch_rate_ok(caller: str, run_id: str, now_ts: float) -> bool:
             del _STEP_FETCH_RATE[min(_STEP_FETCH_RATE, key=lambda k: _STEP_FETCH_RATE[k][-1])]
     key = (caller, run_id)
     stamps = [t for t in _STEP_FETCH_RATE.get(key, []) if now_ts - t < _CREDENTIALS_RATE_WINDOW]
-    ok = len(stamps) < _CREDENTIALS_RATE_LIMIT
+    ok = len(stamps) < limit
     if ok:
         stamps.append(now_ts)
     _STEP_FETCH_RATE[key] = stamps
@@ -7341,7 +7350,7 @@ async def fetch_step_secrets(
         # The same answer whether the run is someone else's or does not exist.
         raise _refuse(403, "STEP_SECRET_REFUSED")
     # After ownership, so that nobody can spend another user's bucket.
-    if not _step_fetch_rate_ok(caller, run_id, now.timestamp()):
+    if not _step_fetch_rate_ok(caller, run_id, now.timestamp(), _step_fetch_limit(run)):
         raise _refuse(429, "RUN_CREDENTIALS_RATE_LIMITED")
     if str(run.get("status") or "") not in _STEP_SECRET_ACTIVE:
         raise _refuse(409, "RUN_NOT_ACTIVE")
