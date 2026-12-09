@@ -23,6 +23,8 @@ export interface ModelRow {
   outputLabels: string[];
   /** The standard-variable ids of each declared output, in declaration order. */
   outputVarIds: string[][];
+  /** The catalog id of each declared output, in declaration order. */
+  outputIds?: string[];
   /** `id` is the catalog id of the input, which is what a graph link names. */
   needs: { id: string; name: string; varIds: string[]; varLabels: string[]; optional: boolean }[];
   /** The configuration is a flow (a graph of pieces), not a single model. */

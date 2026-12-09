@@ -293,13 +293,16 @@ def test_the_run_form_reads_each_setting_resolved(monkeypatch):
 
 
 def test_the_run_form_says_which_settings_the_piece_requires(monkeypatch):
-    piece = register("score", {"match_mode": MATCH_MODE, "problem": COLOR_URL}, required=["problem"])
+    piece = register("score", {"match_mode": MATCH_MODE, "problem": COLOR_URL, "output_uri": COLOR_URL},
+                     required=["problem", "output_uri"])
     stored_flow(piece, monkeypatch)
     response = client.get("/flows/cfg-1/settings", headers=AUTH)
     assert response.status_code == 200, response.text
     by_name = {item["name"]: item for item in response.json()["settings"]}
     assert by_name["problem"]["required"] is True
     assert "required" not in by_name["match_mode"]
+    # The run fills the output folder in itself: nobody is asked for one.
+    assert "required" not in by_name["output_uri"]
 
 
 def test_the_run_form_settings_of_a_configuration_that_is_not_a_flow_are_refused(monkeypatch):

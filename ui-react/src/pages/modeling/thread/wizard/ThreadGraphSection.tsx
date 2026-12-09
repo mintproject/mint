@@ -9,7 +9,7 @@
  */
 import { useMemo, useState } from 'react';
 
-import { RunMap, RunMapLegend } from '@/components/modeling/RunMap';
+import { RunMap, RunMapLegend, type RunMapBuildControls } from '@/components/modeling/RunMap';
 import { RunMapPanel } from '@/components/modeling/RunMapPanel';
 import { useRemoveModel } from '@/components/modeling/useRemoveModel';
 import { Alert } from '@/components/ui/alert';
@@ -95,7 +95,8 @@ export function ThreadGraphSection({
   // Why the last drag was refused; it takes the status line until the next action.
   const [refusal, setRefusal] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [openSettings, setOpenSettings] = useState<ReadonlySet<string>>(new Set());
+  // The row chosen on a card, whose details the side panel opens.
+  const [focusedPort, setFocusedPort] = useState<string | null>(null);
   // What the user chose from a From menu this session lives in the editor, so the next Add sees it.
   const { graph, loaded, diff, datasetPicks, emptyPicks } = editor;
 
@@ -126,10 +127,9 @@ export function ThreadGraphSection({
         settingPortsByModel: portsByModel,
         transforms,
         outcome,
-        openSettings,
         catalog,
       }),
-    [drawn, rows, portsByModel, transforms, outcome, openSettings, catalog],
+    [drawn, rows, portsByModel, transforms, outcome, catalog],
   );
 
   const { removeModel, dialog: removeDialog } = useRemoveModel(editor, {
@@ -307,6 +307,20 @@ export function ThreadGraphSection({
     </>
   );
 
+  const build: RunMapBuildControls = {
+    offers: editor.offers.offers,
+    autoIndexes,
+    datasetInputs,
+    emptyInputs: emptyPicks,
+    onChooseSource: (node, target, option) => void chooseSource(node, target, option),
+    onConnectLink: (link) => void connectLink(link),
+    onRefuseLink: (reason) => setRefusal(reason),
+    onUndoAuto: (link) => undoAuto(link.index),
+    onAcceptOffer: (offer) => void acceptOffer(offer),
+    onRemoveNode: removeNode,
+    removeReason: nodeRemoveReason,
+  };
+
   return (
     <section
       className="mb-4 rounded-md border bg-muted/30 p-3 lg:mb-0 lg:flex lg:h-full lg:flex-col"
@@ -416,43 +430,32 @@ export function ThreadGraphSection({
             outcomeLabel={outcomeLabel}
             selectedId={selectedId}
             notice={notice}
-            onSelect={(id) => setSelectedId((current) => (current === id ? null : id))}
-            onRemoveMissing={missing.length > 0 ? removeMissing : undefined}
-            build={{
-              offers: editor.offers.offers,
-              autoIndexes,
-              datasetInputs,
-              emptyInputs: emptyPicks,
-              openSettings,
-              onToggleSettings: (modelId) =>
-                setOpenSettings((current) => {
-                  const next = new Set(current);
-                  if (next.has(modelId)) next.delete(modelId);
-                  else next.add(modelId);
-                  return next;
-                }),
-              onChooseSource: (node, target, option) => void chooseSource(node, target, option),
-              onConnectLink: (link) => void connectLink(link),
-              onRefuseLink: (reason) => setRefusal(reason),
-              onUndoAuto: (link) => undoAuto(link.index),
-              onAcceptOffer: (offer) => void acceptOffer(offer),
-              onRemoveNode: removeNode,
-              removeReason: nodeRemoveReason,
+            focusedPort={focusedPort}
+            onSelect={(id, port) => {
+              // A row opens its card at that row; the card's name toggles the card.
+              setFocusedPort(port ?? null);
+              setSelectedId((current) => (port ? id : current === id ? null : id));
             }}
+            onRemoveMissing={missing.length > 0 ? removeMissing : undefined}
+            build={build}
           />
           <RunMapLegend />
         </div>
         {selected && (
-          <div className="w-full shrink-0 lg:w-[300px] lg:overflow-y-auto">
+          <div className="w-full shrink-0 lg:w-[360px] lg:overflow-y-auto">
             <RunMapPanel
               node={selected}
               view={view}
+              key={selected.id}
               graph={graph}
-              autoIndexes={autoIndexes}
-              datasetInputs={datasetInputs}
+              build={build}
+              focusedPort={focusedPort}
               locked={locked}
               removeReason={nodeRemoveReason(selected)}
-              onClose={() => setSelectedId(null)}
+              onClose={() => {
+                setSelectedId(null);
+                setFocusedPort(null);
+              }}
               onRemove={() => removeNode(selected)}
               onReuse={(policy) => selected.key && setReuse(selected.key, policy)}
               onRemoveEdit={removeEdit}

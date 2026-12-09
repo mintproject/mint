@@ -28,6 +28,7 @@ import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useDataCatalogVariableAvailability } from '@/hooks/useDataCatalog';
 import { useSemanticSearch } from '@/hooks/useSemanticSearch';
 import { useFlowAvailability } from '@/hooks/useFlowAvailability';
+import { useModelDescriptions } from '@/hooks/useModelDescriptions';
 import { flowUnavailableMessage } from '@/lib/flow-availability';
 import { useToast } from '@/components/ui/use-toast';
 import { getEnsembleManagerApiUrl } from '@/lib/config';
@@ -142,6 +143,7 @@ function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConf
       ioDisplayName({ label: output.name, variableLabel: output.variableLabels[0] }),
     ),
     outputVarIds: io.outputs.map((output) => output.variableIds),
+    outputIds: io.outputs.map((output) => output.id),
     outputContracts: io.outputs.flatMap((output) => {
       const ids = output.variableIds.length > 0 ? output.variableIds : [''];
       return ids.map((id, index) => ({
@@ -472,6 +474,8 @@ export function ModelsStep({
     () => allRows.filter((row) => threadConfigurationIds.has(row.id)),
     [allRows, threadConfigurationIds],
   );
+  // The same rows with what each model, input and output is: the Run map panel's help text.
+  const describedRows = useModelDescriptions(threadRows);
   // Every catalog name, so a graph node whose model left the thread is still named.
   const catalog = useMemo(() => {
     const names: Record<string, { name: string; retired?: boolean }> = {};
@@ -961,7 +965,7 @@ export function ModelsStep({
               editor={editor}
               chosen={chosen}
               removeReason={removeReason}
-              rows={threadRows}
+              rows={describedRows}
               transforms={adapterTransformDetails}
               outcome={indicator}
               outcomeLabel={indicatorName}

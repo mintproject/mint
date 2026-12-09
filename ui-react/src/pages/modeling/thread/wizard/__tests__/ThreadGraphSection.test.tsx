@@ -27,6 +27,23 @@ vi.mock('@/components/modeling/RunMap', async (importOriginal) => {
     },
   };
 });
+type User = ReturnType<typeof userEvent.setup>;
+
+/** Choose a card row, which opens its details in the side panel; returns those details. */
+async function openRow(user: User, node: string, row: string) {
+  await user.click(await screen.findByTestId(`run-map-line-${node}-${row}`));
+  return screen.findByTestId(`run-map-source-${node}-${row}`);
+}
+
+/** Choose a row's source in the side panel, as a person does: pick it, then Use. */
+async function chooseSource(user: User, node: string, row: string, option: string | RegExp) {
+  const details = await openRow(user, node, row);
+  await user.click(within(details).getByRole('radio', { name: option }));
+  await user.click(within(details).getByTestId(`run-map-source-use-${node}-${row}`));
+}
+
+const DATASET = 'A dataset (pick it on Inputs)';
+
 const handlers = () => {
   const props = mapProps.current as Parameters<typeof RunMapType>[0];
   return connectionHandlers(props.view, props.build!);
@@ -210,9 +227,10 @@ describe('ThreadGraphSection: the map', () => {
     expect(screen.queryByTestId('thread-graph-links')).toBeNull();
     expect(screen.queryByTestId('thread-graph-reuse')).toBeNull();
     expect(screen.queryByTestId('run-map-pending')).toBeNull();
-    expect(
-      screen.getByRole('combobox', { name: 'Where in-1 of Dictionary comes from' }),
-    ).toHaveValue('n1#0');
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.getByTestId('run-map-line-n2-in-in-1')).toHaveAccessibleName(
+      'in-1: Ready. From Transcribe',
+    );
   });
 
   it('shows the empty map invitation when the sub-task has no models', async () => {
@@ -257,9 +275,10 @@ describe('ThreadGraphSection: links', () => {
     const user = userEvent.setup();
     render({ rows: [flowA, flowC] });
     const line = await screen.findByTestId('run-map-line-n2-in-in-c');
-    expect(line).toHaveTextContent('Suggested: from Transcribe');
+    expect(line).toHaveAccessibleName(/Suggested: from Transcribe/);
     expect(puts).toHaveLength(0);
-    await user.click(within(line).getByRole('button', { name: /Link in-c of Narrative/ }));
+    const details = await openRow(user, 'n2', 'in-in-c');
+    await user.click(within(details).getByRole('button', { name: /Link in-c of Narrative/ }));
     await waitFor(() => expect(puts).toHaveLength(1));
     expect(puts[0]!.links).toEqual([
       { from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-c' } },
@@ -282,19 +301,20 @@ describe('ThreadGraphSection: links', () => {
     await waitFor(() => expect(puts).toHaveLength(1));
     expect(puts[0]!.links).toHaveLength(2);
     const line = await screen.findByTestId('run-map-line-n3-in-in-c');
-    expect(line).toHaveTextContent('Linked automatically');
+    expect(line).toHaveAccessibleName(/Linked automatically/);
     expect(screen.getByTestId('run-map-status-line')).toHaveTextContent(
       'Narrative was added: its in-c input linked itself to Transcribe.',
     );
-    await user.click(within(line).getByRole('button', { name: /Undo/ }));
+    const details = await openRow(user, 'n3', 'in-in-c');
+    await user.click(within(details).getByRole('button', { name: /Undo the automatic link/ }));
     await waitFor(() => expect(puts).toHaveLength(2));
     expect(puts[1]!.links).toHaveLength(1);
     await waitFor(() =>
-      expect(screen.getByTestId('run-map-line-n3-in-in-c')).toHaveTextContent('Needs a source'),
+      expect(screen.getByTestId('run-map-line-n3-in-in-c')).toHaveAccessibleName(/Needs a source/),
     );
   });
 
-  it('replaces a link from the From menu, names the old source, and Undo restores it', async () => {
+  it('replaces a link from the side panel, names the old source, and Undo restores it', async () => {
     serveGraph({
       ...aToB,
       nodes: [...aToB.nodes, { key: 'n3', model_id: 'flowT', kind: 'flow' }],
@@ -302,10 +322,7 @@ describe('ThreadGraphSection: links', () => {
     const puts = putRecorder((body) => saveAs(body));
     const user = userEvent.setup();
     render({ rows: [flowA, flowB, flowT] });
-    const menu = await screen.findByRole('combobox', {
-      name: 'Where in-1 of Dictionary comes from',
-    });
-    await user.selectOptions(menu, 'n3#0');
+    await chooseSource(user, 'n2', 'in-in-1', /from Transcribe two/);
     await waitFor(() => expect(puts).toHaveLength(1));
     expect(puts[0]!.links).toEqual([
       { from: { node: 'n3', output: 0 }, to: { node: 'n2', input: 'in-1' } },
@@ -317,7 +334,7 @@ describe('ThreadGraphSection: links', () => {
     expect(puts[1]!.links[0]!.from.node).toBe('n1');
   });
 
-  it('saves a drop onto a linked input like the From menu does, and Undo restores it', async () => {
+  it('saves a drop onto a linked input like the side panel does, and Undo restores it', async () => {
     serveGraph({
       ...aToB,
       nodes: [...aToB.nodes, { key: 'n3', model_id: 'flowT', kind: 'flow' }],
@@ -325,7 +342,7 @@ describe('ThreadGraphSection: links', () => {
     const puts = putRecorder((body) => saveAs(body));
     const user = userEvent.setup();
     render({ rows: [flowA, flowB, flowT] });
-    await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' });
+    await screen.findByTestId('run-map-line-n2-in-in-1');
     const connection = {
       source: 'n3',
       sourceHandle: outputHandleId(0),
@@ -349,7 +366,7 @@ describe('ThreadGraphSection: links', () => {
     serveGraph(aToB);
     const puts = putRecorder((body) => saveAs(body));
     render({ rows: [flowA, flowB] });
-    await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' });
+    await screen.findByTestId('run-map-line-n2-in-in-1');
     const handle = (nodeId: string, id: string, type: 'source' | 'target') => ({
       nodeId,
       id,
@@ -372,7 +389,7 @@ describe('ThreadGraphSection: links', () => {
     const puts = putRecorder((body) => saveAs(body));
     const user = userEvent.setup();
     render({ rows: [flowA, flowB] });
-    await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' });
+    await screen.findByTestId('run-map-line-n2-in-in-1');
     const handle = (nodeId: string, id: string, type: 'source' | 'target') => ({
       nodeId,
       id,
@@ -386,10 +403,7 @@ describe('ThreadGraphSection: links', () => {
       } as never),
     );
     const refusedText = (await screen.findByTestId('run-map-status-line')).textContent;
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: 'Where in-1 of Dictionary comes from' }),
-      'dataset',
-    );
+    await chooseSource(user, 'n2', 'in-in-1', DATASET);
     await waitFor(() => expect(puts).toHaveLength(1));
     await waitFor(() =>
       expect(screen.getByTestId('run-map-status-line')).toHaveTextContent(
@@ -404,15 +418,12 @@ describe('ThreadGraphSection: links', () => {
     const puts = putRecorder((body) => saveAs(body));
     const user = userEvent.setup();
     render({ rows: [flowA, flowB] });
-    await user.selectOptions(
-      await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' }),
-      'dataset',
-    );
+    await chooseSource(user, 'n2', 'in-in-1', DATASET);
     await waitFor(() => expect(puts).toHaveLength(1));
     expect(puts[0]!.links).toEqual([]);
     await waitFor(() =>
-      expect(screen.getByTestId('run-map-line-n2-in-in-1')).toHaveTextContent(
-        'Files chosen on Inputs',
+      expect(screen.getByTestId('run-map-line-n2-in-in-1')).toHaveAccessibleName(
+        /Files chosen on Inputs/,
       ),
     );
     expect(screen.getByTestId('run-map-status-line')).toHaveTextContent(
@@ -426,21 +437,20 @@ describe('ThreadGraphSection: links', () => {
     const user = userEvent.setup();
     render({ rows: [flowA, flowB] });
     const line = await screen.findByTestId('run-map-line-n2-in-in-lex');
-    expect(line).toHaveTextContent('Empty: the flow uses its built-in value');
+    expect(line).toHaveAccessibleName(/Empty: the flow uses its built-in value/);
     expect(
       screen.getByTestId('run-map-need-n2-in-in-lex').querySelector('[data-dot]'),
     ).toHaveAttribute('data-dot', 'open');
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: 'Where in-lex of Dictionary comes from' }),
-      'empty',
-    );
+    await chooseSource(user, 'n2', 'in-in-lex', "Leave empty (the flow's default)");
     await waitFor(() =>
-      expect(line).toHaveTextContent('Left empty: the flow uses its built-in value'),
+      expect(screen.getByTestId('run-map-line-n2-in-in-lex')).toHaveAccessibleName(
+        /Left empty: the flow uses its built-in value/,
+      ),
     );
     expect(puts).toHaveLength(0);
   });
 
-  it('keeps the linkable settings behind a disclosure, and a link into one fills it', async () => {
+  it('lists the linkable settings in the side panel, and a link into one draws it on the card', async () => {
     serveGraph(aToB);
     const puts = putRecorder((body) => saveAs(body));
     const setting = (name: string, over: Record<string, unknown> = {}) => ({
@@ -462,16 +472,14 @@ describe('ThreadGraphSection: links', () => {
     };
     const user = userEvent.setup();
     render({ rows: [flowA, flowB] });
-    const toggle = await screen.findByRole('button', { name: /Settings a link can fill \(1\)/ });
+    await user.click(await screen.findByTestId('run-map-select-n2'));
     expect(screen.queryByTestId('run-map-need-n2-setting-lexicon_uri')).toBeNull();
-    await user.click(toggle);
-    expect(screen.getByTestId('run-map-need-n2-setting-lexicon_uri')).toHaveTextContent(
-      '· setting',
-    );
-    await user.selectOptions(
-      screen.getByRole('combobox', { name: 'Where lexicon uri of Dictionary comes from' }),
-      'n1#0',
-    );
+    expect(screen.queryByTestId('run-map-source-n2-setting-top_n')).toBeNull();
+    const details = screen.getByTestId('run-map-source-n2-setting-lexicon_uri');
+    expect(details).toHaveTextContent('lexicon uri · setting');
+    await user.click(within(details).getByRole('button', { name: /lexicon uri/ }));
+    await user.click(within(details).getByRole('radio', { name: /from Transcribe/ }));
+    await user.click(within(details).getByTestId('run-map-source-use-n2-setting-lexicon_uri'));
     await waitFor(() => expect(puts).toHaveLength(1));
     expect(puts[0]!.links).toContainEqual({
       from: { node: 'n1', output: 0 },
@@ -493,10 +501,7 @@ describe('ThreadGraphSection: links', () => {
     );
     const user = userEvent.setup();
     render({ rows: [flowA, flowB, flowT] });
-    await user.selectOptions(
-      await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' }),
-      'dataset',
-    );
+    await chooseSource(user, 'n2', 'in-in-1', DATASET);
     expect(await screen.findByTestId('thread-graph-problem')).toBeInTheDocument();
   });
 
@@ -518,10 +523,7 @@ describe('ThreadGraphSection: links', () => {
     );
     const user = userEvent.setup();
     render({ rows: [flowA, flowB] });
-    await user.selectOptions(
-      await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' }),
-      'dataset',
-    );
+    await chooseSource(user, 'n2', 'in-in-1', DATASET);
     await waitFor(() => expect(puts).toHaveLength(2));
     expect(puts[1]!.base_updated_at).toBe('2026-12-03T12:00:00Z');
     expect(screen.queryByTestId('thread-graph-problem')).toBeNull();
@@ -598,9 +600,9 @@ describe('ThreadGraphSection: Remove', () => {
   it('locks every control when the user may not edit', async () => {
     serveGraph(aToB);
     render({ rows: [flowA, flowB], canEdit: false });
-    expect(
-      await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' }),
-    ).toBeDisabled();
+    const user = userEvent.setup();
+    const details = await openRow(user, 'n2', 'in-in-1');
+    for (const radio of within(details).getAllByRole('radio')) expect(radio).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Remove Dictionary from the run' })).toHaveAttribute(
       'aria-disabled',
       'true',
@@ -639,15 +641,13 @@ describe('ThreadGraphSection: the side panel', () => {
     await user.click(await screen.findByTestId('run-map-select-n1'));
     const panel = screen.getByTestId('run-map-details');
     expect(panel).toHaveTextContent('Transcribe');
-    expect(within(panel).getByTestId('run-map-panel-needs')).toHaveTextContent('No source yet');
+    expect(within(panel).getByTestId('run-map-panel-needs')).toHaveTextContent('Needs a source');
     expect(within(panel).getByTestId('run-map-panel-makes')).toHaveTextContent('Feeds Dictionary');
     await user.click(screen.getByTestId('run-map-select-n2'));
     const second = screen.getByTestId('run-map-details');
+    expect(within(second).getByTestId('run-map-panel-needs')).toHaveTextContent('From Transcribe');
     expect(within(second).getByTestId('run-map-panel-needs')).toHaveTextContent(
-      'From Transcribe · clean transcript',
-    );
-    expect(within(second).getByTestId('run-map-panel-needs')).toHaveTextContent(
-      "Optional: uses the flow's default when empty",
+      'Empty: the flow uses its built-in value',
     );
     expect(within(second).getByTestId('run-map-panel-makes')).toHaveTextContent(
       'The desired outcome',
@@ -727,9 +727,7 @@ describe('ThreadGraphSection: the side panel', () => {
     const user = userEvent.setup();
     render({ rows: [flowA, flowB], chosen: new Set([chosenKey('flowA', 'in-audio')]) });
     await user.click(await screen.findByTestId('run-map-select-n1'));
-    expect(screen.getByTestId('run-map-panel-needs')).toHaveTextContent(
-      'A dataset you pick on Inputs',
-    );
+    expect(screen.getByTestId('run-map-panel-needs')).toHaveTextContent('Files chosen on Inputs');
   });
 });
 
