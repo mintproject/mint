@@ -967,6 +967,7 @@ export function ModelsStep({
               outcomeLabel={indicatorName}
               canEdit={perm.write}
               catalog={catalog}
+              settingValues={execution?.ensembles}
             />
           )}
         </div>

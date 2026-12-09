@@ -170,7 +170,9 @@ def resolve(
             author.setdefault(name, value)
     found: dict[str, dict[str, Any]] = {}
     for piece in pieces:
-        properties = ((piece or {}).get("parameters_schema_json") or {}).get("properties") or {}
+        schema = (piece or {}).get("parameters_schema_json") or {}
+        properties = schema.get("properties") or {}
+        required = {str(item) for item in schema.get("required") or []}
         for name, prop in properties.items():
             if str(name).lower() in refused_names or name in found:
                 continue
@@ -183,6 +185,9 @@ def resolve(
                 "visibility": visibility_of(rules, name, bool(details.get("advanced"))),
                 **({"fixed": True} if fixed else {}),
                 **({"author_default": True} if name in author else {}),
+                # The piece cannot run without it. Whether anything gives it a value is the
+                # caller's to say: a default above, a link, or the thread's own value.
+                **({"required": True} if name in required else {}),
             }
     return [found[name] for name in sorted(found)]
 

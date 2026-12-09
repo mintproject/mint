@@ -257,7 +257,7 @@ describe('ThreadGraphSection: links', () => {
     const user = userEvent.setup();
     render({ rows: [flowA, flowC] });
     const line = await screen.findByTestId('run-map-line-n2-in-in-c');
-    expect(line).toHaveTextContent('Link from Transcribe?');
+    expect(line).toHaveTextContent('Suggested: from Transcribe');
     expect(puts).toHaveLength(0);
     await user.click(within(line).getByRole('button', { name: /Link in-c of Narrative/ }));
     await waitFor(() => expect(puts).toHaveLength(1));
@@ -412,7 +412,7 @@ describe('ThreadGraphSection: links', () => {
     expect(puts[0]!.links).toEqual([]);
     await waitFor(() =>
       expect(screen.getByTestId('run-map-line-n2-in-in-1')).toHaveTextContent(
-        'You pick the files on Inputs',
+        'Files chosen on Inputs',
       ),
     );
     expect(screen.getByTestId('run-map-status-line')).toHaveTextContent(
@@ -426,7 +426,7 @@ describe('ThreadGraphSection: links', () => {
     const user = userEvent.setup();
     render({ rows: [flowA, flowB] });
     const line = await screen.findByTestId('run-map-line-n2-in-in-lex');
-    expect(line).toHaveTextContent("Optional: uses the flow's default when empty");
+    expect(line).toHaveTextContent('Empty: the flow uses its built-in value');
     expect(
       screen.getByTestId('run-map-need-n2-in-in-lex').querySelector('[data-dot]'),
     ).toHaveAttribute('data-dot', 'open');
@@ -434,7 +434,9 @@ describe('ThreadGraphSection: links', () => {
       screen.getByRole('combobox', { name: 'Where in-lex of Dictionary comes from' }),
       'empty',
     );
-    await waitFor(() => expect(line).toHaveTextContent("Uses the flow's default"));
+    await waitFor(() =>
+      expect(line).toHaveTextContent('Left empty: the flow uses its built-in value'),
+    );
     expect(puts).toHaveLength(0);
   });
 
