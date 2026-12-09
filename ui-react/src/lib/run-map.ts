@@ -235,6 +235,785 @@ export function linkRefusal(
   return null;
 }
 
+// ---- The match -------------------------------------------------------------------------
+
+const uriOf = (id: string) => contractUri({ standard_variable_uri: id });
+
+/**
+ * The standard-variable URI an output and an input share, or null. This is the one match rule:
+ * linking, offered links, the From menu and the cards' fit lines all read it. It never matches on
+ * format alone, and a setting has no standard variable, so a setting never matches.
+ */
+export function sharedVariable(
+  output: Pick<OutputPort, 'varIds'>,
+  input: Pick<InputPort, 'varIds'>,
+): string | null {
+  const outUris = output.varIds.map(uriOf).filter(Boolean);
+  if (outUris.length === 0) return null;
+  return input.varIds.map(uriOf).find((uri) => uri !== '' && outUris.includes(uri)) ?? null;
+}
+
+export interface OutputMatch {
+  modelId: string;
+  modelName: string;
+  output: OutputPort;
+  /** The standard variable both ends share. */
+  uri: string;
+}
+
+/**
+ * The outputs of `models` that match an input of the model `targetModelId`: another model's output
+ * with the same standard variable. Outputs of the target model itself never count.
+ */
+export function matchingOutputs(
+  models: readonly RunMapModel[],
+  targetModelId: string,
+  input: Pick<InputPort, 'varIds'>,
+): OutputMatch[] {
+  const found: OutputMatch[] = [];
+  for (const source of models) {
+    if (source.id === targetModelId) continue;
+    for (const output of outputPorts(source)) {
+      const uri = sharedVariable(output, input);
+      if (uri) found.push({ modelId: source.id, modelName: source.name, output, uri });
+    }
+  }
+  return found;
+}
+
+/** The two ends of a link as the graph writes it, or null when an end has no node yet. */
+export function linkBetween(
+  graph: ThreadGraph | null,
+  from: LinkSource,
+  to: LinkTarget,
+): ThreadGraphLink | null {
+  const fromNode = nodeFor(graph, from.modelId);
+  const toNode = nodeFor(graph, to.modelId);
+  if (!fromNode || !toNode) return null;
+  return {
+    from: { node: fromNode.key, output: from.output },
+    to:
+      'setting' in to
+        ? { node: toNode.key, setting: to.setting }
+        : { node: toNode.key, input: to.input },
+  };
+}
+
+/** A link as one string: from node and output, to node and input or setting. Not an index. */
+export function linkKey(link: ThreadGraphLink): string {
+  const target = 'setting' in link.to ? `set:${link.to.setting}` : `in:${link.to.input}`;
+  return `${link.from.node}#${link.from.output}>${link.to.node}#${target}`;
+}
+
+function linkFeeds(link: ThreadGraphLink, key: string, port: string): boolean {
+  return link.to.node === key && targetPort(link) === port;
+}
+
+/** Whether an input of a node has a link in the graph. */
+function inputLinked(graph: ThreadGraph | null, modelId: string, inputId: string): boolean {
+  const key = nodeFor(graph, modelId)?.key;
+  const port = inputHandleId(inputId);
+  return key !== undefined && (graph?.links ?? []).some((link) => linkFeeds(link, key, port));
+}
+
+/** The key a dataset choice is looked up by: a model and one of its inputs. */
+export const chosenKey = (modelId: string, inputId: string) => `${modelId}\n${inputId}`;
+
+/** What the automatic links need to know that the graph does not say. */
+export interface LinkContext {
+  /** Models whose node already has runs. Rewiring them is offered, never made. */
+  modelsWithRuns: ReadonlySet<string>;
+  /** `chosenKey(model, input)` for every input with a dataset chosen on the Inputs step. */
+  chosen: ReadonlySet<string>;
+}
+
+/** The models with at least one run in an execution summary. */
+export function modelsWithRuns(
+  summary: Record<string, { total_runs?: number; submitted_runs?: number }> | undefined,
+): Set<string> {
+  return new Set(
+    Object.entries(summary ?? {})
+      .filter(([, item]) => (item.total_runs ?? 0) > 0 || (item.submitted_runs ?? 0) > 0)
+      .map(([modelId]) => modelId),
+  );
+}
+
+// ---- Automatic and offered links ---------------------------------------------------------
+
+export interface AutoLink {
+  link: ThreadGraphLink;
+  from: LinkSource;
+  to: { modelId: string; input: string };
+  /** The input's label. */
+  label: string;
+  /** The link runs into the model that was just added (else out of it). */
+  intoNew: boolean;
+}
+
+export interface AmbiguousInput {
+  modelId: string;
+  input: string;
+  label: string;
+  /** How many outputs fit. */
+  count: number;
+}
+
+/** An input already linked that the new model could also feed. It is never moved. */
+export interface LaterProducer {
+  modelId: string;
+  input: string;
+  label: string;
+  /** The model the input stays linked to. */
+  keptFrom: string;
+}
+
+export interface AutoLinks {
+  links: AutoLink[];
+  ambiguous: AmbiguousInput[];
+  later: LaterProducer[];
+}
+
+/**
+ * The links a newly added model makes on a graph. `graph` already holds the new model's node and
+ * `models` is every thread model including it.
+ *
+ * Into the new model: each input with exactly one match. Out of it: each unlinked input elsewhere
+ * whose only match is now the new model, unless that model has runs or a reuse policy. Never into
+ * an input that has a link or a chosen dataset, a plain model or a setting. Two or more matches are
+ * reported, not guessed. Every link passes `linkRefusal` against the links made before it.
+ */
+export function autoLinks(
+  graph: ThreadGraph,
+  models: readonly RunMapModel[],
+  newModelId: string,
+  ctx: LinkContext,
+): AutoLinks {
+  const result: AutoLinks = { links: [], ambiguous: [], later: [] };
+  const added = models.find((model) => model.id === newModelId);
+  if (!added || !nodeFor(graph, newModelId)) return result;
+  const onMap = models.filter((model) => nodeFor(graph, model.id) !== undefined);
+  let work = graph;
+
+  const consider = (target: RunMapModel, input: InputPort, intoNew: boolean) => {
+    const matches = matchingOutputs(onMap, target.id, input);
+    const fromNew = matches.filter((match) => match.modelId === newModelId);
+    if (inputLinked(work, target.id, input.id)) {
+      const key = nodeFor(work, target.id)?.key;
+      const existing = work.links.find(
+        (link) => key && linkFeeds(link, key, inputHandleId(input.id)),
+      );
+      const keptFrom = work.nodes.find((node) => node.key === existing?.from.node)?.model_id;
+      if (!intoNew && fromNew.length > 0) {
+        result.later.push({
+          modelId: target.id,
+          input: input.id,
+          label: input.label,
+          keptFrom: models.find((model) => model.id === keptFrom)?.name ?? '',
+        });
+      }
+      return;
+    }
+    if (ctx.chosen.has(chosenKey(target.id, input.id))) return;
+    if (matches.length >= 2) {
+      if (intoNew || fromNew.length > 0) {
+        result.ambiguous.push({
+          modelId: target.id,
+          input: input.id,
+          label: input.label,
+          count: matches.length,
+        });
+      }
+      return;
+    }
+    const match = matches[0];
+    if (!match || (!intoNew && match.modelId !== newModelId)) return;
+    if (!intoNew && (ctx.modelsWithRuns.has(target.id) || nodeFor(work, target.id)?.reuse_policy)) {
+      return;
+    }
+    const from = { modelId: match.modelId, output: match.output.index };
+    const to = { modelId: target.id, input: input.id };
+    if (linkRefusal(work, models, from, to) !== null) return;
+    const link = linkBetween(work, from, to);
+    if (!link) return;
+    work = { ...work, links: [...work.links, link] };
+    result.links.push({ link, from, to, label: input.label, intoNew });
+  };
+
+  for (const input of inputPorts(added)) consider(added, input, true);
+  for (const target of onMap) {
+    if (target.id === newModelId || !target.isFlow) continue;
+    for (const input of inputPorts(target)) consider(target, input, false);
+  }
+  return result;
+}
+
+/** A link offered on a sub-task without a saved graph. */
+export interface OfferedLink extends Suggestion {
+  fromName: string;
+  toName: string;
+  /** The input's label. */
+  inputLabel: string;
+}
+
+/**
+ * The same matches as `autoLinks`, for a sub-task with no saved graph: one per input with exactly
+ * one match, none into an input with a chosen dataset. Nothing is saved; the user accepts them
+ * one at a time. A sub-task that has a graph makes its links itself, so it is offered none.
+ */
+export function offeredLinks(
+  graph: ThreadGraph | null,
+  models: readonly RunMapModel[],
+  ctx: Pick<LinkContext, 'chosen'>,
+): { offers: OfferedLink[]; ambiguous: AmbiguousInput[] } {
+  const offers: OfferedLink[] = [];
+  const ambiguous: AmbiguousInput[] = [];
+  if (graph && graph.nodes.length > 0) return { offers, ambiguous };
+  const base = editBase(null, models).graph;
+  const onMap = models.filter((model) => nodeFor(base, model.id) !== undefined);
+  for (const target of onMap) {
+    if (!target.isFlow) continue;
+    for (const input of inputPorts(target)) {
+      if (ctx.chosen.has(chosenKey(target.id, input.id))) continue;
+      const matches = matchingOutputs(onMap, target.id, input);
+      if (matches.length >= 2) {
+        ambiguous.push({
+          modelId: target.id,
+          input: input.id,
+          label: input.label,
+          count: matches.length,
+        });
+      }
+      const match = matches[0];
+      if (matches.length !== 1 || !match) continue;
+      const from = { modelId: match.modelId, output: match.output.index };
+      const to = { modelId: target.id, input: input.id };
+      if (linkRefusal(base, models, from, to) !== null) continue;
+      offers.push({
+        from,
+        to,
+        uri: match.uri,
+        label: match.output.label,
+        fromName: match.modelName,
+        toName: target.name,
+        inputLabel: input.label,
+      });
+    }
+  }
+  return { offers, ambiguous };
+}
+
+const nameOf = (models: readonly RunMapModel[], id: string) =>
+  models.find((model) => model.id === id)?.name ?? id;
+
+/** The status line after a model is added: what it was, which inputs linked themselves, what did not. */
+export function addedStatus(
+  added: RunMapModel,
+  models: readonly RunMapModel[],
+  auto: AutoLinks,
+): string {
+  const parts = auto.links.map((item) =>
+    item.intoNew
+      ? `its ${item.label} input linked itself to ${nameOf(models, item.from.modelId)}`
+      : `${nameOf(models, item.to.modelId)}'s ${item.label} input linked itself to ${added.name}`,
+  );
+  let text =
+    parts.length > 0 ? `${added.name} was added: ${parts.join('; ')}.` : `${added.name} was added.`;
+  for (const item of auto.later) {
+    text += ` ${nameOf(models, item.modelId)}'s ${item.label} could also come from ${added.name}; it stays on ${item.keptFrom}.`;
+  }
+  for (const item of auto.ambiguous) {
+    text += ` ${nameOf(models, item.modelId)}'s ${item.label}: ${outputsFitText(item.count)}.`;
+  }
+  return text;
+}
+
+export const outputsFitText = (count: number) => `${count} outputs fit: choose one`;
+
+/** What accepting the first offered link says: the graph now runs together, and what it leaves out. */
+export const FIRST_LINK_NOTE =
+  'These models will now run together as one graph. A graph run takes one value per setting; to sweep a setting over several values, run models one by one instead.';
+
+export function firstLinkNote(leftOut: readonly LeftOut[], models: readonly RunMapModel[]): string {
+  if (leftOut.length === 0) return FIRST_LINK_NOTE;
+  const names = leftOut.map((item) => nameOf(models, item.modelId)).join(', ');
+  return `${FIRST_LINK_NOTE} The graph leaves out ${names}.`;
+}
+
+// ---- The From menu -----------------------------------------------------------------------
+
+export type FromTarget = { input: string } | { setting: string };
+
+export interface FromOption {
+  kind: 'unset' | 'output' | 'dataset' | 'default' | 'empty';
+  /** Unique within one menu; an output's is its node id and output index. */
+  value: string;
+  label: string;
+  /** "Other outputs" for an output that does not match; unset otherwise. */
+  group?: string;
+  /** The output an `output` option chooses. */
+  from?: LinkSource & { nodeId: string };
+}
+
+export const OTHER_OUTPUTS_GROUP = 'Other outputs';
+
+function viewNode(view: RunMapView, nodeId: string): RunMapNodeView | undefined {
+  return view.nodes.find((node) => node.id === nodeId);
+}
+
+/** The nodes whose outputs a menu may offer: every other model on the map that can be a source. */
+function sourceNodes(view: RunMapView, nodeId: string): RunMapNodeView[] {
+  return view.nodes.filter((node) => node.id !== nodeId && node.model && node.addReason === null);
+}
+
+/**
+ * The From menu of one input or setting: "Choose a source…" while unset, the matching outputs,
+ * every other output, then a dataset (input) or the flow's default (setting), and for an optional
+ * input "Leave empty". A plain model has no menu.
+ */
+export function fromOptions(view: RunMapView, nodeId: string, target: FromTarget): FromOption[] {
+  const node = viewNode(view, nodeId);
+  if (!node || !node.model || !node.isFlow) return [];
+  const isSetting = 'setting' in target;
+  const handle = isSetting ? settingHandleId(target.setting) : inputHandleId(target.input);
+  const linked = view.links.some((link) => link.toId === nodeId && link.targetHandle === handle);
+  const sources = sourceNodes(view, nodeId);
+  const port = isSetting ? undefined : inputPorts(node.model).find((p) => p.id === target.input);
+  const matches = port
+    ? matchingOutputs(
+        sources.map((source) => source.model as RunMapModel),
+        node.modelId,
+        port,
+      )
+    : [];
+  const matched = new Set(matches.map((match) => `${match.modelId}#${match.output.index}`));
+  const optionFor = (source: RunMapNodeView, output: OutputPort, group?: string): FromOption => ({
+    kind: 'output',
+    value: `${source.id}#${output.index}`,
+    label: `${output.label} — ${source.name}`,
+    ...(group ? { group } : {}),
+    from: { nodeId: source.id, modelId: source.modelId, output: output.index },
+  });
+  const options: FromOption[] = [];
+  if (!linked) options.push({ kind: 'unset', value: '', label: 'Choose a source…' });
+  for (const match of matches) {
+    const source = sources.find((item) => item.modelId === match.modelId);
+    if (source) options.push(optionFor(source, match.output));
+  }
+  for (const source of sources) {
+    for (const output of source.outputs) {
+      if (!matched.has(`${source.modelId}#${output.index}`)) {
+        options.push(optionFor(source, output, OTHER_OUTPUTS_GROUP));
+      }
+    }
+  }
+  options.push(
+    isSetting
+      ? { kind: 'default', value: 'default', label: "The flow's default" }
+      : { kind: 'dataset', value: 'dataset', label: 'A dataset (pick it on Inputs)' },
+  );
+  const optional =
+    !isSetting && node.model.needs?.find((need) => need.id === target.input)?.optional;
+  if (optional) {
+    options.push({ kind: 'empty', value: 'empty', label: "Leave empty (the flow's default)" });
+  }
+  return options;
+}
+
+/** "N outputs fit: choose one" for an input with two or more matching outputs, else null. */
+export function fromFitText(view: RunMapView, nodeId: string, inputId: string): string | null {
+  const node = viewNode(view, nodeId);
+  if (!node?.model || !node.isFlow) return null;
+  const port = inputPorts(node.model).find((p) => p.id === inputId);
+  if (!port) return null;
+  const count = matchingOutputs(
+    sourceNodes(view, nodeId).map((source) => source.model as RunMapModel),
+    node.modelId,
+    port,
+  ).length;
+  return count >= 2 ? outputsFitText(count) : null;
+}
+
+// ---- Replacing and removing a link --------------------------------------------------------
+
+const sameTarget = (a: ThreadGraphLink['to'], b: ThreadGraphLink['to']) =>
+  a.node === b.node &&
+  ('setting' in a
+    ? 'setting' in b && a.setting === b.setting
+    : 'input' in b && a.input === b.input);
+
+/** The link now feeding a target, if any. */
+export function linkInto(
+  graph: ThreadGraph | null,
+  to: ThreadGraphLink['to'],
+): ThreadGraphLink | undefined {
+  return graph?.links.find((link) => sameTarget(link.to, to));
+}
+
+/**
+ * One body where the link's target takes this link, replacing any link already into it. An edit on
+ * the old source output is dropped when no remaining link reads it.
+ */
+export function replaceLinkBody(graph: ThreadGraph, link: ThreadGraphLink): GraphBody {
+  const links = [...graph.links.filter((item) => !sameTarget(item.to, link.to)), link];
+  return graphBody(graph, { links, edits: readEdits(links, graph.edits ?? []) });
+}
+
+/** The body with nothing linked into the target (the dataset, default and leave-empty choices). */
+export function unlinkBody(graph: ThreadGraph, to: ThreadGraphLink['to']): GraphBody {
+  const links = graph.links.filter((item) => !sameTarget(item.to, to));
+  return graphBody(graph, { links, edits: readEdits(links, graph.edits ?? []) });
+}
+
+/** A source chosen from a From menu or a drag: check it with the old link out of the way, then replace. */
+export function replaceSourceChange(
+  graph: ThreadGraph | null,
+  models: readonly RunMapModel[],
+  from: LinkSource,
+  to: LinkTarget,
+): Change {
+  const base = editBase(graph, models).graph;
+  const target = nodeFor(base, to.modelId);
+  const without: ThreadGraph = target
+    ? {
+        ...base,
+        links: base.links.filter(
+          (item) =>
+            !sameTarget(
+              item.to,
+              'setting' in to
+                ? { node: target.key, setting: to.setting }
+                : { node: target.key, input: to.input },
+            ),
+        ),
+      }
+    : base;
+  const refusal = linkRefusal(without, models, from, to);
+  if (refusal) return { refusal };
+  // The ends join the graph first (an end that is not a node yet), then the link replaces.
+  const joined = addLinkBodyNodes(without, models, from, to);
+  const link = linkBetween(joined, from, to);
+  if (!link) return { refusal: 'that model is not on this thread' };
+  return { body: replaceLinkBody(joined, link) };
+}
+
+/** The graph with the nodes a link's ends need. */
+function addLinkBodyNodes(
+  graph: ThreadGraph,
+  models: readonly RunMapModel[],
+  from: LinkSource,
+  to: LinkTarget,
+): ThreadGraph {
+  const nodes = [...graph.nodes];
+  for (const modelId of [from.modelId, to.modelId]) {
+    if (nodes.some((node) => node.model_id === modelId)) continue;
+    const model = models.find((m) => m.id === modelId) as RunMapModel;
+    nodes.push(
+      newNode(
+        model,
+        nextNodeKey(
+          nodes.map((node) => node.key),
+          [],
+        ),
+      ),
+    );
+  }
+  return { ...graph, nodes };
+}
+
+// ---- A drag on the map --------------------------------------------------------------------
+
+/** What xyflow hands `onConnect` and `isValidConnection`. */
+export interface MapConnection {
+  source: string | null;
+  target: string | null;
+  sourceHandle?: string | null;
+  targetHandle?: string | null;
+}
+
+export type ConnectionResult = { from: LinkSource; to: LinkTarget } | { refusal: string };
+
+/** The graph the drawn map shows, rebuilt from its view (nodes with a key, and the links). */
+function graphOfView(view: RunMapView): ThreadGraph {
+  const nodes = view.nodes.flatMap((node) =>
+    node.key
+      ? [{ key: node.key, model_id: node.modelId, kind: node.isFlow ? 'flow' : 'model' }]
+      : [],
+  ) as ThreadGraphNode[];
+  const links = view.links.flatMap((link): ThreadGraphLink[] => {
+    const to = parseTargetHandle(link.targetHandle);
+    return to
+      ? [{ from: { node: link.fromId, output: link.output }, to: { node: link.toId, ...to } }]
+      : [];
+  });
+  return { nodes, links, edits: [] };
+}
+
+/** The inverse of `inputHandleId` and `settingHandleId`. */
+export function parseTargetHandle(handle: string | null | undefined): FromTarget | null {
+  if (!handle) return null;
+  if (handle.startsWith('in:') && handle.length > 3) return { input: handle.slice(3) };
+  if (handle.startsWith('set:') && handle.length > 4) return { setting: handle.slice(4) };
+  return null;
+}
+
+/** The inverse of `outputHandleId`. */
+export function parseOutputHandle(handle: string | null | undefined): number | null {
+  const match = handle ? /^out:(\d+)$/.exec(handle) : null;
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * Read a dragged connection back into a link, or the reason it is refused. A drop onto a linked
+ * input replaces its link, so the old one does not count against it.
+ */
+export function connectionToLink(connection: MapConnection, view: RunMapView): ConnectionResult {
+  const source = connection.source ? viewNode(view, connection.source) : undefined;
+  const target = connection.target ? viewNode(view, connection.target) : undefined;
+  const output = parseOutputHandle(connection.sourceHandle);
+  const port = parseTargetHandle(connection.targetHandle);
+  if (!source?.model || !target?.model || output === null || !port) {
+    return { refusal: 'that is not a link between an output and an input' };
+  }
+  const from: LinkSource = { modelId: source.modelId, output };
+  const to: LinkTarget = { modelId: target.modelId, ...port };
+  const graph = graphOfView(view);
+  const targetNode = nodeFor(graph, target.modelId);
+  const without: ThreadGraph = targetNode
+    ? {
+        ...graph,
+        links: graph.links.filter(
+          (item) =>
+            !sameTarget(
+              item.to,
+              'setting' in port
+                ? { node: targetNode.key, setting: port.setting }
+                : { node: targetNode.key, input: port.input },
+            ),
+        ),
+      }
+    : graph;
+  const models = view.nodes.flatMap((node) => (node.model ? [node.model] : []));
+  const refusal = linkRefusal(without, models, from, to);
+  return refusal ? { refusal } : { from, to };
+}
+
+// ---- Card fit lines -----------------------------------------------------------------------
+
+/**
+ * One line on a catalog card for a model not on the map: how it would fit. "Can take X from Y" for
+ * an input a model on the map feeds, "Can fill X on Y" for an unlinked input it could feed, or
+ * "Makes the desired outcome". Null when none applies, or when the model is on the map.
+ */
+export function fitLine(
+  model: RunMapModel,
+  onMap: readonly RunMapModel[],
+  graph: ThreadGraph | null,
+  outcome: string | null | undefined,
+): string | null {
+  if (onMap.some((item) => item.id === model.id)) return null;
+  for (const input of inputPorts(model)) {
+    const match = matchingOutputs(onMap, model.id, input)[0];
+    if (match) return `Can take ${input.label} from ${match.modelName}`;
+  }
+  const outputs = outputPorts(model);
+  for (const target of onMap) {
+    if (!target.isFlow) continue;
+    for (const input of inputPorts(target)) {
+      if (inputLinked(graph, target.id, input.id)) continue;
+      if (outputs.some((output) => sharedVariable(output, input))) {
+        return `Can fill ${input.label} on ${target.name}`;
+      }
+    }
+  }
+  const wanted = outcome ? uriOf(outcome) : '';
+  if (wanted && outputs.some((output) => output.varIds.some((id) => uriOf(id) === wanted))) {
+    return 'Makes the desired outcome';
+  }
+  return null;
+}
+
+// ---- The last node, and the sub-task against its graph -----------------------------------
+
+/**
+ * Add a model to the saved graph on its own. `existing` is the thread's models before the add.
+ *
+ * When every node of the saved graph points at a model no longer on the thread (the last model
+ * was removed and a graph cannot be emptied), `addNodeBody` and `editBase` would both leave the
+ * graph as it is. The same model comes back as the node it was; another model replaces the stale
+ * nodes: the body is the live thread models' nodes plus the new one, with no links.
+ */
+export function addModelChange(
+  graph: ThreadGraph | null,
+  model: RunMapModel,
+  existing: readonly RunMapModel[],
+  retired: ReadonlySet<string> = new Set(),
+): Change {
+  const stale =
+    graph !== null &&
+    graph.nodes.length > 0 &&
+    graph.nodes.every((node) => !existing.some((item) => item.id === node.model_id));
+  if (graph && stale) {
+    const revived = graph.nodes.find((node) => node.model_id === model.id);
+    if (revived) {
+      const only = graph.nodes.length === 1;
+      return {
+        body: graphBody(graph, {
+          nodes: [revived],
+          ...(only ? {} : { links: [], edits: [] }),
+        }),
+      };
+    }
+    const live = [...existing, model];
+    const base = editBase(null, live).graph;
+    if (!nodeFor(base, model.id)) {
+      return { refusal: addRefusal(base, model, live) ?? LAST_NODE_REASON };
+    }
+    return { body: graphBody(graph, { nodes: base.nodes, links: [], edits: [] }) };
+  }
+  return addNodeBody(graph, model, [...existing, model], retired);
+}
+
+export const RUN_GRAPH_PAUSES_REASON = 'pauses for review; a run graph cannot take it';
+export const RUN_GRAPH_ONE_PLAIN_REASON = 'a run graph takes one plain model';
+
+export interface GraphDiff {
+  /** On the thread, not in the graph, and the graph can take it. */
+  addable: RunMapModel[];
+  /** On the thread, not in the graph, and the graph cannot take it. */
+  ineligible: Array<{ model: RunMapModel; reason: string }>;
+  /** Graph nodes whose model left the thread. */
+  missing: ThreadGraphNode[];
+}
+
+/** How the thread's models and its saved graph disagree. Nothing when there is no saved graph. */
+export function threadGraphDiff(
+  graph: ThreadGraph | null,
+  models: readonly RunMapModel[],
+): GraphDiff {
+  const diff: GraphDiff = { addable: [], ineligible: [], missing: [] };
+  if (!graph || graph.nodes.length === 0) return diff;
+  diff.missing = graph.nodes.filter((node) => !models.some((model) => model.id === node.model_id));
+  let work = graph;
+  for (const model of models) {
+    if (inRun(graph, model.id)) continue;
+    const reason = addRefusal(work, model, models);
+    if (reason) {
+      diff.ineligible.push({
+        model,
+        reason: reason === PAUSES_REASON ? RUN_GRAPH_PAUSES_REASON : RUN_GRAPH_ONE_PLAIN_REASON,
+      });
+    } else {
+      diff.addable.push(model);
+      work = {
+        ...work,
+        nodes: [...work.nodes, newNode(model, nextNodeKey(work.nodes.map((node) => node.key)))],
+      };
+    }
+  }
+  return diff;
+}
+
+/** One body adding every model the graph can take (the repair banner's button). */
+export function repairBody(graph: ThreadGraph, models: readonly RunMapModel[]): Change {
+  const { addable } = threadGraphDiff(graph, models);
+  if (addable.length === 0) return { refusal: 'every model is already in the run graph' };
+  const nodes = [...graph.nodes];
+  for (const model of addable) {
+    nodes.push(newNode(model, nextNodeKey(nodes.map((node) => node.key))));
+  }
+  return { body: graphBody(graph, { nodes }) };
+}
+
+// ---- Open inputs ------------------------------------------------------------------------
+
+/**
+ * Inputs of the models that run which have no source: no link, no chosen dataset, and not
+ * optional (an optional input uses the flow's default).
+ */
+export function openInputCount(
+  graph: ThreadGraph | null,
+  models: readonly RunMapModel[],
+  chosen: ReadonlySet<string> = new Set(),
+): number {
+  let open = 0;
+  for (const node of effectiveNodes(graph, models)) {
+    const model = models.find((item) => item.id === node.model_id);
+    if (!model?.isFlow) continue;
+    for (const input of inputPorts(model)) {
+      const optional = model.needs?.find((need) => need.id === input.id)?.optional;
+      if (optional || chosen.has(chosenKey(model.id, input.id))) continue;
+      if (!inputLinked(graph, model.id, input.id)) open += 1;
+    }
+  }
+  return open;
+}
+
+/** "1 input needs a source", or null when nothing is open. */
+export function openInputsText(count: number): string | null {
+  if (count <= 0) return null;
+  return `${count} ${plural(count, 'input needs', 'inputs need')} a source`;
+}
+
+// ---- Removing a model: what is lost ------------------------------------------------------
+
+export interface RemoveLoss {
+  runs: number;
+  /** Inputs of the model with a dataset chosen. */
+  datasetChoices: number;
+  /** Values set for the model's settings. */
+  settings: number;
+  links: number;
+}
+
+/**
+ * What removing a model deletes, from fresh execution data. Runs come from the execution summary,
+ * dataset choices and settings from the model's ensemble bindings (an input's id is a dataset
+ * choice, any other key a setting), links from the graph.
+ */
+export function removeLoss(
+  model: RunMapModel,
+  graph: ThreadGraph | null,
+  data: {
+    /** This model's execution summary. */
+    summary?: { total_runs?: number };
+    bindings?: Record<string, readonly string[] | undefined>;
+  },
+): RemoveLoss {
+  const inputIds = new Set((model.needs ?? []).flatMap((need) => (need.id ? [need.id] : [])));
+  const bound = Object.entries(data.bindings ?? {}).filter(([, value]) => (value ?? []).length > 0);
+  const key = nodeFor(graph, model.id)?.key;
+  return {
+    runs: data.summary?.total_runs ?? 0,
+    datasetChoices: bound.filter(([id]) => inputIds.has(id)).length,
+    settings: bound.filter(([id]) => !inputIds.has(id)).length,
+    links: key
+      ? (graph?.links ?? []).filter((l) => l.from.node === key || l.to.node === key).length
+      : 0,
+  };
+}
+
+/** The Remove dialog's text, or null when nothing would be lost. */
+export function removeConfirmText(name: string, loss: RemoveLoss): string | null {
+  const lost: string[] = [];
+  if (loss.runs > 0) lost.push(`${loss.runs} ${plural(loss.runs, 'run', 'runs')}`);
+  if (loss.datasetChoices > 0) lost.push('dataset choices');
+  if (loss.settings > 0) lost.push('settings');
+  if (lost.length === 0 && loss.links === 0) return null;
+  const sentences = [`Remove ${name}?`];
+  if (lost.length > 0) {
+    const items = lost.map((item, index) => `${index === 0 ? 'Its' : 'its'} ${item}`);
+    const list =
+      items.length > 1
+        ? `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`
+        : (items[0] ?? '');
+    sentences.push(`${list} on this sub-task are deleted.`);
+  }
+  if (loss.links > 0) {
+    sentences.push(`${loss.links} ${plural(loss.links, 'link goes', 'links go')} with it.`);
+  }
+  return sentences.join(' ');
+}
+
 // ---- Suggestions -----------------------------------------------------------------------
 
 export interface Suggestion {
@@ -257,16 +1036,10 @@ export function suggestions(
   const found: Suggestion[] = [];
   for (const source of models) {
     for (const out of outputPorts(source)) {
-      const outUris = out.varIds
-        .map((id) => contractUri({ standard_variable_uri: id }))
-        .filter(Boolean);
-      if (outUris.length === 0) continue;
       for (const target of models) {
         if (target.id === source.id || !target.isFlow) continue;
         for (const input of inputPorts(target)) {
-          const shared = input.varIds
-            .map((id) => contractUri({ standard_variable_uri: id }))
-            .find((uri) => outUris.includes(uri));
+          const shared = sharedVariable(out, input);
           if (!shared) continue;
           const from = { modelId: source.id, output: out.index };
           const to = { modelId: target.id, input: input.id };

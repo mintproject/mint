@@ -4,6 +4,31 @@ import type { ThreadGraph } from '@/lib/ensemble-manager';
 import type { FlowSettings } from '@/lib/flow-settings';
 import {
   LAST_NODE_REASON,
+  RUN_GRAPH_ONE_PLAIN_REASON,
+  RUN_GRAPH_PAUSES_REASON,
+  addModelChange,
+  addedStatus,
+  autoLinks,
+  chosenKey,
+  connectionToLink,
+  firstLinkNote,
+  fitLine,
+  fromFitText,
+  fromOptions,
+  linkKey,
+  matchingOutputs,
+  modelsWithRuns,
+  offeredLinks,
+  openInputCount,
+  openInputsText,
+  removeConfirmText,
+  removeLoss,
+  repairBody,
+  replaceLinkBody,
+  replaceSourceChange,
+  sharedVariable,
+  threadGraphDiff,
+  unlinkBody,
   ONE_OUTPUT_REASON,
   ONE_PLAIN_MODEL_REASON,
   PAUSES_REASON,
@@ -781,5 +806,521 @@ describe('missing nodes', () => {
     });
     expect(view.nodes.find((n) => n.modelId === 'trans')!.retired).toBe(true);
     expect(view.nodes.find((n) => n.modelId === 'dict')!.retired).toBe(false);
+  });
+});
+
+describe('the match', () => {
+  it('matches a standard variable on another model, ignoring case, never the same model', () => {
+    expect(sharedVariable({ varIds: ['SV:Transcript'] }, { varIds: ['sv:transcript'] })).toBe(
+      'sv:transcript',
+    );
+    expect(sharedVariable({ varIds: [] }, { varIds: ['sv:transcript'] })).toBeNull();
+    const input = inputPorts(dict)[0]!;
+    expect(matchingOutputs([trans, dict, narr], 'dict', input).map((m) => m.modelId)).toEqual([
+      'trans',
+    ]);
+    // dict makes sv:dictionary, so nothing but its own output could match itself: still excluded
+    const selfish: RunMapModel = { ...dict, outputVarIds: [['sv:transcript']] };
+    expect(matchingOutputs([selfish], 'dict', input)).toEqual([]);
+  });
+
+  it('never matches an input to a plain model (it has no input ports)', () => {
+    expect(inputPorts(plainA)).toEqual([]);
+  });
+});
+
+const trans2: RunMapModel = { ...trans, id: 'trans2', name: 'Transcribe two' };
+const form: RunMapModel = {
+  id: 'form',
+  name: 'Formulation finish',
+  isFlow: true,
+  outputLabels: ['draft'],
+  outputVarIds: [['sv:draft']],
+  needs: [
+    need('in-t2', 'sv:transcript'),
+    {
+      id: 'in-lex',
+      name: 'in-lex',
+      varIds: ['sv:dictionary'],
+      varLabels: ['Lexicon'],
+      optional: true,
+    },
+  ],
+};
+const none = { modelsWithRuns: new Set<string>(), chosen: new Set<string>() };
+const nodeOf = (key: string, model: RunMapModel) => ({
+  key,
+  model_id: model.id,
+  kind: model.isFlow ? ('flow' as const) : ('model' as const),
+});
+const graphOf = (nodes: ThreadGraph['nodes'], links: ThreadGraph['links'] = []): ThreadGraph => ({
+  nodes,
+  links,
+  edits: [],
+  updated_at: '2026-12-08T00:00:00Z',
+});
+
+describe('autoLinks', () => {
+  it('links each input of the new model with exactly one match', () => {
+    const graph = graphOf([nodeOf('n1', trans), nodeOf('n2', dict)]);
+    const result = autoLinks(graph, [trans, dict], 'dict', none);
+    expect(result.links.map((l) => l.link)).toEqual([
+      { from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-t' } },
+    ]);
+    expect(result.links[0]?.intoNew).toBe(true);
+  });
+
+  it('does not guess between two matches, and reports them', () => {
+    const graph = graphOf([nodeOf('n1', trans), nodeOf('n2', trans2), nodeOf('n3', dict)]);
+    const result = autoLinks(graph, [trans, trans2, dict], 'dict', none);
+    expect(result.links).toEqual([]);
+    expect(result.ambiguous).toEqual([
+      { modelId: 'dict', input: 'in-t', label: 'sv:transcript', count: 2 },
+    ]);
+  });
+
+  it('skips an input with a dataset chosen', () => {
+    const graph = graphOf([nodeOf('n1', trans), nodeOf('n2', dict)]);
+    const chosen = new Set([chosenKey('dict', 'in-t')]);
+    expect(autoLinks(graph, [trans, dict], 'dict', { ...none, chosen }).links).toEqual([]);
+  });
+
+  it('links out of the new model into an unlinked input whose only match it is', () => {
+    const graph = graphOf([nodeOf('n1', dict), nodeOf('n2', trans)]);
+    const result = autoLinks(graph, [dict, trans], 'trans', none);
+    expect(result.links.map((l) => [l.from.modelId, l.to.modelId, l.intoNew])).toEqual([
+      ['trans', 'dict', false],
+    ]);
+  });
+
+  it('leaves a node with runs, a reuse policy or a chosen dataset alone', () => {
+    const base = [nodeOf('n1', dict), nodeOf('n2', trans)];
+    const withRuns = { ...none, modelsWithRuns: new Set(['dict']) };
+    expect(autoLinks(graphOf(base), [dict, trans], 'trans', withRuns).links).toEqual([]);
+    const reuse = graphOf([{ ...nodeOf('n1', dict), reuse_policy: 'always_rerun' }, base[1]!]);
+    expect(autoLinks(reuse, [dict, trans], 'trans', none).links).toEqual([]);
+    const chosen = { ...none, chosen: new Set([chosenKey('dict', 'in-t')]) };
+    expect(autoLinks(graphOf(base), [dict, trans], 'trans', chosen).links).toEqual([]);
+  });
+
+  it('leaves a linked input where it is and says a later producer could also feed it', () => {
+    const graph = graphOf(
+      [nodeOf('n1', trans), nodeOf('n2', dict), nodeOf('n3', trans2)],
+      [{ from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-t' } }],
+    );
+    const result = autoLinks(graph, [trans, dict, trans2], 'trans2', none);
+    expect(result.links).toEqual([]);
+    expect(result.later).toEqual([
+      { modelId: 'dict', input: 'in-t', label: 'sv:transcript', keptFrom: 'Transcribe' },
+    ]);
+    expect(addedStatus(trans2, [trans, dict, trans2], result)).toBe(
+      "Transcribe two was added. Dictionary's sv:transcript could also come from Transcribe two; it stays on Transcribe.",
+    );
+  });
+
+  it('never links into a plain model, and reads the status line for a made link', () => {
+    const graph = graphOf([nodeOf('n1', trans), nodeOf('n2', plainA)]);
+    expect(autoLinks(graph, [trans, plainA], 'plainA', none).links).toEqual([]);
+    const g2 = graphOf([nodeOf('n1', trans), nodeOf('n2', dict)]);
+    const made = autoLinks(g2, [trans, dict], 'dict', none);
+    expect(addedStatus(dict, [trans, dict], made)).toBe(
+      'Dictionary was added: its sv:transcript input linked itself to Transcribe.',
+    );
+  });
+
+  it('refuses a loop and a link out of a model that cannot join', () => {
+    const a: RunMapModel = {
+      ...trans,
+      id: 'a',
+      name: 'A',
+      outputVarIds: [['sv:y']],
+      needs: [need('a-in', 'sv:x')],
+    };
+    const b: RunMapModel = {
+      ...trans,
+      id: 'b',
+      name: 'B',
+      outputVarIds: [['sv:x']],
+      needs: [need('b-in', 'sv:y')],
+    };
+    const result = autoLinks(graphOf([nodeOf('n1', a), nodeOf('n2', b)]), [a, b], 'b', none);
+    // A feeds B (b-in), then B would feed A: a loop.
+    expect(result.links.map((l) => l.to.modelId)).toEqual(['b']);
+    const lone: RunMapModel = { ...a, needs: [need('self', 'sv:y')] };
+    expect(autoLinks(graphOf([nodeOf('n1', lone)]), [lone], 'a', none).links).toEqual([]);
+  });
+});
+
+describe('offeredLinks', () => {
+  it('offers the same matches with no saved graph, and saves nothing', () => {
+    const { offers } = offeredLinks(null, [trans, dict], { chosen: new Set() });
+    expect(offers).toHaveLength(1);
+    expect(offers[0]).toMatchObject({
+      from: { modelId: 'trans', output: 0 },
+      to: { modelId: 'dict', input: 'in-t' },
+      fromName: 'Transcribe',
+      toName: 'Dictionary',
+    });
+  });
+
+  it('offers nothing once a graph exists, for a chosen input, or for two matches', () => {
+    expect(offeredLinks(saved(), [trans, dict], { chosen: new Set() }).offers).toEqual([]);
+    expect(
+      offeredLinks(null, [trans, dict], { chosen: new Set([chosenKey('dict', 'in-t')]) }).offers,
+    ).toEqual([]);
+    const two = offeredLinks(null, [trans, trans2, dict], { chosen: new Set() });
+    expect(two.offers.filter((o) => o.to.modelId === 'dict')).toEqual([]);
+    expect(two.ambiguous).toEqual([
+      { modelId: 'dict', input: 'in-t', label: 'sv:transcript', count: 2 },
+    ]);
+  });
+
+  it('names what the first link leaves out', () => {
+    expect(firstLinkNote([], [trans])).toMatch(/run together as one graph/);
+    expect(firstLinkNote([{ modelId: 'pause', reason: 'x' }], [pausing])).toMatch(
+      /leaves out Formulation\./,
+    );
+  });
+});
+
+describe('fromOptions', () => {
+  const view = buildRunMapView({
+    graph: graphOf([nodeOf('n1', trans), nodeOf('n2', dict), nodeOf('n3', form)]),
+    models: [trans, dict, form],
+  });
+
+  it('lists the matches, then every other output, then the dataset', () => {
+    const options = fromOptions(view, 'n2', { input: 'in-t' });
+    expect(options.map((o) => [o.kind, o.label, o.group])).toEqual([
+      ['unset', 'Choose a source…', undefined],
+      ['output', 'transcript — Transcribe', undefined],
+      ['output', 'draft — Formulation finish', 'Other outputs'],
+      ['dataset', 'A dataset (pick it on Inputs)', undefined],
+    ]);
+    expect(options[1]?.from).toEqual({ nodeId: 'n1', modelId: 'trans', output: 0 });
+  });
+
+  it('offers leave-empty for an optional input only, and no unset entry once linked', () => {
+    const lexicon = fromOptions(view, 'n3', { input: 'in-lex' }).map((o) => o.kind);
+    expect(lexicon).toContain('empty');
+    expect(fromOptions(view, 'n3', { input: 'in-t2' }).map((o) => o.kind)).not.toContain('empty');
+    const linked = buildRunMapView({
+      graph: saved(),
+      models: [trans, dict],
+    });
+    expect(fromOptions(linked, 'n2', { input: 'in-t' })[0]?.kind).toBe('output');
+  });
+
+  it('gives a setting the default and no match, and a plain model nothing', () => {
+    const options = fromOptions(view, 'n2', { setting: 'lexicon' });
+    expect(options.at(-1)).toMatchObject({ kind: 'default', label: "The flow's default" });
+    expect(options.filter((o) => o.group === undefined && o.kind === 'output')).toEqual([]);
+    const plainView = buildRunMapView({ graph: graphOf([nodeOf('n1', plainA)]), models: [plainA] });
+    expect(fromOptions(plainView, 'n1', { input: 'ignored' })).toEqual([]);
+  });
+
+  it('says how many outputs fit when two do', () => {
+    const two = buildRunMapView({
+      graph: graphOf([nodeOf('n1', trans), nodeOf('n2', trans2), nodeOf('n3', dict)]),
+      models: [trans, trans2, dict],
+    });
+    expect(fromFitText(two, 'n3', 'in-t')).toBe('2 outputs fit: choose one');
+    expect(fromFitText(view, 'n2', 'in-t')).toBeNull();
+  });
+});
+
+describe('replacing and removing a link', () => {
+  const edit = {
+    node: 'n1',
+    output: 0,
+    output_id: 'o',
+    url: 'u',
+    dataset_id: 'd',
+    resource_id: 'r',
+  };
+
+  it('puts one link into a target, replacing the old one, and drops an edit nothing reads', () => {
+    const graph = saved({
+      nodes: [...saved().nodes, nodeOf('n3', trans2)],
+      edits: [edit],
+    });
+    const next = replaceLinkBody(graph, {
+      from: { node: 'n3', output: 0 },
+      to: { node: 'n2', input: 'in-t' },
+    });
+    expect(next.links).toEqual([
+      { from: { node: 'n3', output: 0 }, to: { node: 'n2', input: 'in-t' } },
+    ]);
+    expect(next.edits).toEqual([]);
+    expect(next.base_updated_at).toBe('2026-12-03T00:00:00Z');
+  });
+
+  it('keeps an edit another link still reads', () => {
+    const graph = saved({
+      nodes: [...saved().nodes, nodeOf('n3', narr)],
+      links: [
+        ...saved().links,
+        { from: { node: 'n1', output: 0 }, to: { node: 'n3', input: 'in-n' } },
+      ],
+      edits: [edit],
+    });
+    const next = unlinkBody(graph, { node: 'n2', input: 'in-t' });
+    expect(next.links).toHaveLength(1);
+    expect(next.edits).toEqual([edit]);
+    expect(unlinkBody(next as unknown as ThreadGraph, { node: 'n3', input: 'in-n' }).edits).toEqual(
+      [],
+    );
+  });
+
+  it('checks a replacement with the old link out of the way', () => {
+    const graph = saved({ nodes: [...saved().nodes, nodeOf('n3', trans2)] });
+    const change = replaceSourceChange(
+      graph,
+      [trans, dict, trans2],
+      { modelId: 'trans2', output: 0 },
+      { modelId: 'dict', input: 'in-t' },
+    );
+    expect('body' in change && change.body.links).toEqual([
+      { from: { node: 'n3', output: 0 }, to: { node: 'n2', input: 'in-t' } },
+    ]);
+    expect(
+      replaceSourceChange(
+        graph,
+        [trans, dict, trans2],
+        { modelId: 'dict', output: 0 },
+        { modelId: 'dict', input: 'in-t' },
+      ),
+    ).toEqual({ refusal: 'a model cannot feed itself' });
+  });
+
+  it('keys a link by its ends, not its place in the list', () => {
+    expect(linkKey({ from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-t' } })).toBe(
+      'n1#0>n2#in:in-t',
+    );
+    expect(linkKey({ from: { node: 'n1', output: 1 }, to: { node: 'n2', setting: 'lex' } })).toBe(
+      'n1#1>n2#set:lex',
+    );
+  });
+});
+
+describe('connectionToLink', () => {
+  const view = buildRunMapView({
+    graph: graphOf(
+      [nodeOf('n1', trans), nodeOf('n2', dict), nodeOf('n3', form), nodeOf('n4', plainA)],
+      [{ from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-t' } }],
+    ),
+    models: [trans, dict, form, plainA],
+  });
+
+  it('reads handle ids back into a link', () => {
+    expect(
+      connectionToLink(
+        { source: 'n2', target: 'n3', sourceHandle: 'out:0', targetHandle: 'in:in-lex' },
+        view,
+      ),
+    ).toEqual({
+      from: { modelId: 'dict', output: 0 },
+      to: { modelId: 'form', input: 'in-lex' },
+    });
+    expect(
+      connectionToLink(
+        { source: 'n1', target: 'n3', sourceHandle: 'out:0', targetHandle: 'set:lex' },
+        view,
+      ),
+    ).toEqual({ from: { modelId: 'trans', output: 0 }, to: { modelId: 'form', setting: 'lex' } });
+  });
+
+  it('gives the refusal linkRefusal gives, but lets a drop replace a linked input', () => {
+    expect(
+      connectionToLink(
+        { source: 'n2', target: 'n2', sourceHandle: 'out:0', targetHandle: 'in:in-t' },
+        view,
+      ),
+    ).toEqual({ refusal: 'a model cannot feed itself' });
+    expect(
+      connectionToLink(
+        { source: 'n1', target: 'n4', sourceHandle: 'out:0', targetHandle: 'in:ignored' },
+        view,
+      ),
+    ).toEqual({ refusal: 'a plain model cannot take a link' });
+    // dict -> trans would loop (trans already feeds dict)
+    expect(
+      connectionToLink(
+        { source: 'n2', target: 'n1', sourceHandle: 'out:0', targetHandle: 'in:in-audio' },
+        view,
+      ),
+    ).toEqual({ refusal: 'that link would make a loop' });
+    // n3's draft onto dict's already linked input replaces it
+    expect(
+      connectionToLink(
+        { source: 'n3', target: 'n2', sourceHandle: 'out:0', targetHandle: 'in:in-t' },
+        view,
+      ),
+    ).toEqual({ from: { modelId: 'form', output: 0 }, to: { modelId: 'dict', input: 'in-t' } });
+  });
+
+  it('refuses a handle it cannot read', () => {
+    expect(
+      connectionToLink(
+        { source: 'n1', target: 'n2', sourceHandle: 'x', targetHandle: 'in:in-t' },
+        view,
+      ),
+    ).toHaveProperty('refusal');
+  });
+});
+
+describe('fit lines', () => {
+  it('says how a model not on the map would fit', () => {
+    const graph = graphOf([nodeOf('n1', trans), nodeOf('n2', form)]);
+    expect(fitLine(dict, [trans, form], graph, null)).toBe(
+      'Can take sv:transcript from Transcribe',
+    );
+    // dict makes sv:dictionary: form's Lexicon input is unlinked
+    const maker: RunMapModel = { ...dict, needs: [] };
+    expect(fitLine(maker, [trans, form], graph, null)).toBe(
+      'Can fill Lexicon on Formulation finish',
+    );
+    const outcomeOnly: RunMapModel = { ...dict, needs: [], outputVarIds: [['sv:goal']] };
+    expect(fitLine(outcomeOnly, [trans, form], graph, 'SV:Goal')).toBe('Makes the desired outcome');
+    expect(fitLine(outcomeOnly, [trans, form], graph, null)).toBeNull();
+    expect(fitLine(trans, [trans, form], graph, null)).toBeNull();
+  });
+
+  it('does not offer to fill an input that already has a link', () => {
+    const graph = graphOf(
+      [nodeOf('n1', trans), nodeOf('n2', form), nodeOf('n3', dict)],
+      [{ from: { node: 'n3', output: 0 }, to: { node: 'n2', input: 'in-lex' } }],
+    );
+    const maker: RunMapModel = { ...dict, id: 'dict2', needs: [] };
+    expect(fitLine(maker, [trans, form, dict], graph, null)).toBeNull();
+  });
+});
+
+describe('the last node', () => {
+  const stale = graphOf([nodeOf('n1', dict)]);
+
+  it('brings the same model back as the node it was', () => {
+    const change = addModelChange(stale, dict, []);
+    expect(change).toEqual({
+      body: {
+        nodes: [nodeOf('n1', dict)],
+        links: [],
+        edits: [],
+        base_updated_at: '2026-12-08T00:00:00Z',
+      },
+    });
+  });
+
+  it('replaces the stale node with the live models plus the new one for a different model', () => {
+    const change = addModelChange(stale, trans, [narr]);
+    expect('body' in change && change.body.nodes.map((n) => [n.key, n.model_id])).toEqual([
+      ['n1', 'narr'],
+      ['n2', 'trans'],
+    ]);
+    expect('body' in change && change.body.base_updated_at).toBe('2026-12-08T00:00:00Z');
+  });
+
+  it('refuses a model the fresh graph cannot take', () => {
+    expect(addModelChange(stale, pausing, [])).toEqual({ refusal: PAUSES_REASON });
+  });
+
+  it('adds beside the live nodes when the graph is not stale', () => {
+    const change = addModelChange(saved(), narr, [trans, dict]);
+    expect('body' in change && change.body.nodes.map((n) => n.model_id)).toEqual([
+      'trans',
+      'dict',
+      'narr',
+    ]);
+  });
+});
+
+describe('the sub-task against its graph', () => {
+  const graph = graphOf([nodeOf('n1', trans), nodeOf('n2', plainA), nodeOf('n9', dict)]);
+
+  it('splits models outside the graph into addable and ineligible, and lists missing nodes', () => {
+    const diff = threadGraphDiff(graph, [trans, plainA, narr, pausing, plainB]);
+    expect(diff.addable.map((m) => m.id)).toEqual(['narr']);
+    expect(diff.ineligible.map((i) => [i.model.id, i.reason])).toEqual([
+      ['pause', RUN_GRAPH_PAUSES_REASON],
+      ['plainB', RUN_GRAPH_ONE_PLAIN_REASON],
+    ]);
+    expect(diff.missing.map((n) => n.model_id)).toEqual(['dict']);
+  });
+
+  it('lets only the first of two new plain models in, and says nothing without a graph', () => {
+    const only = graphOf([nodeOf('n1', trans)]);
+    const diff = threadGraphDiff(only, [trans, plainA, plainB]);
+    expect(diff.addable.map((m) => m.id)).toEqual(['plainA']);
+    expect(diff.ineligible.map((i) => i.model.id)).toEqual(['plainB']);
+    expect(threadGraphDiff(null, [trans, plainA])).toEqual({
+      addable: [],
+      ineligible: [],
+      missing: [],
+    });
+  });
+
+  it('repairs with one body of every addable model', () => {
+    const only = graphOf([nodeOf('n1', trans)]);
+    const change = repairBody(only, [trans, narr, dict, pausing]);
+    expect('body' in change && change.body.nodes.map((n) => [n.key, n.model_id])).toEqual([
+      ['n1', 'trans'],
+      ['n2', 'narr'],
+      ['n3', 'dict'],
+    ]);
+    expect(repairBody(only, [trans])).toHaveProperty('refusal');
+  });
+});
+
+describe('open inputs', () => {
+  it('counts inputs with no link, no chosen dataset and not optional', () => {
+    const graph = graphOf([nodeOf('n1', trans), nodeOf('n2', form)]);
+    // trans: in-audio open; form: in-t2 open, in-lex optional
+    expect(openInputCount(graph, [trans, form])).toBe(2);
+    const linked = graphOf(
+      [nodeOf('n1', trans), nodeOf('n2', form)],
+      [{ from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-t2' } }],
+    );
+    expect(openInputCount(linked, [trans, form], new Set([chosenKey('trans', 'in-audio')]))).toBe(
+      0,
+    );
+    expect(openInputCount(null, [trans, plainA])).toBe(1);
+  });
+
+  it('words the hint', () => {
+    expect(openInputsText(1)).toBe('1 input needs a source');
+    expect(openInputsText(3)).toBe('3 inputs need a source');
+    expect(openInputsText(0)).toBeNull();
+  });
+});
+
+describe('what Remove loses', () => {
+  it('counts runs, dataset choices, settings and links, and words the dialog', () => {
+    const graph = graphOf(
+      [nodeOf('n1', trans), nodeOf('n2', dict)],
+      [{ from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-t' } }],
+    );
+    const loss = removeLoss(dict, graph, {
+      summary: { total_runs: 2 },
+      bindings: { 'in-t': ['slice'], max_words: ['10'], empty: [] },
+    });
+    expect(loss).toEqual({ runs: 2, datasetChoices: 1, settings: 1, links: 1 });
+    expect(removeConfirmText('Dictionary', loss)).toBe(
+      'Remove Dictionary? Its 2 runs, its dataset choices and its settings on this sub-task are deleted. 1 link goes with it.',
+    );
+  });
+
+  it('says nothing when nothing would be lost', () => {
+    const loss = removeLoss(dict, null, {});
+    expect(loss).toEqual({ runs: 0, datasetChoices: 0, settings: 0, links: 0 });
+    expect(removeConfirmText('Dictionary', loss)).toBeNull();
+    expect(removeConfirmText('Dictionary', { ...loss, links: 2 })).toBe(
+      'Remove Dictionary? 2 links go with it.',
+    );
+  });
+
+  it('reads the models with runs from a summary', () => {
+    expect([
+      ...modelsWithRuns({ a: { total_runs: 1 }, b: { total_runs: 0 }, c: { submitted_runs: 2 } }),
+    ]).toEqual(['a', 'c']);
   });
 });
