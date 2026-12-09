@@ -14,6 +14,15 @@ import {
   type RunMapNodeView,
   type RunMapView,
 } from '@/lib/run-map';
+import {
+  groupByMember,
+  membersDiffer,
+  nameList,
+  otherMemberNames,
+  sharedInputGroups,
+  sharedInputKey,
+  type SharedInputGroup,
+} from '@/lib/shared-inputs';
 import { humanizeVariable } from '@/lib/variable-names';
 
 import type { RunMapBuildControls } from './RunMap';
@@ -23,7 +32,13 @@ export interface NeedContext {
   view: RunMapView;
   build?: Pick<
     RunMapBuildControls,
-    'autoIndexes' | 'offers' | 'datasetInputs' | 'emptyInputs' | 'onUndoAuto' | 'onAcceptOffer'
+    | 'autoIndexes'
+    | 'offers'
+    | 'datasetInputs'
+    | 'datasetIds'
+    | 'emptyInputs'
+    | 'onUndoAuto'
+    | 'onAcceptOffer'
   >;
 }
 
@@ -81,6 +96,44 @@ export interface NeedState {
 
 const FALLBACK_WHY =
   'Nothing is linked and no value is set, so the piece uses its own built-in value. Link an output to use yours instead.';
+
+const sharedCache = new WeakMap<RunMapView, Map<string, SharedInputGroup>>();
+
+/**
+ * The map's shared inputs by `sharedInputKey(model, input)`: inputs on different models that take
+ * the same variable and that no link feeds, so they read a dataset and should read the same one.
+ */
+export function sharedGroupsOf(view: RunMapView): Map<string, SharedInputGroup> {
+  const known = sharedCache.get(view);
+  if (known) return known;
+  const groups = groupByMember(
+    sharedInputGroups(
+      view.nodes
+        .filter((node) => node.model && !node.missing)
+        .flatMap((node) =>
+          node.inputs.map((port) => ({
+            modelId: node.modelId,
+            modelName: node.name,
+            inputId: port.id,
+            inputName: port.label,
+            variableIds: port.varIds,
+            linked: port.linked,
+          })),
+        ),
+    ),
+  );
+  sharedCache.set(view, groups);
+  return groups;
+}
+
+/** The input's shared group, if it has one. */
+export function sharedGroupOf(
+  view: RunMapView,
+  node: RunMapNodeView,
+  inputId: string,
+): SharedInputGroup | undefined {
+  return sharedGroupsOf(view).get(sharedInputKey(node.modelId, inputId));
+}
 
 /** The outputs that fit an input, as "Output — Model", for a row that has to choose. */
 function fittingNames(map: NeedContext, node: RunMapNodeView, target: FromTarget): string[] {
@@ -180,6 +233,33 @@ export function needState(
         run: () => build.onAcceptOffer(offer),
       },
     };
+  }
+  const group = sharedGroupOf(view, node, target.input);
+  if (group && build) {
+    const others = nameList(otherMemberNames(group, node.modelId));
+    const datasetOf = (modelId: string, inputId: string) =>
+      build.datasetIds?.get(chosenKey(modelId, inputId));
+    if (membersDiffer(group, datasetOf)) {
+      return {
+        value: 'dataset',
+        kind: 'check',
+        text: `Reads a different dataset from ${others}`,
+        why: `${others} take the same input. On Inputs, tick "Same dataset for all" to give them one dataset.`,
+        dot: 'open',
+      };
+    }
+    const anyChosen = group.members.some((member) =>
+      build.datasetInputs.has(chosenKey(member.modelId, member.inputId)),
+    );
+    if (anyChosen) {
+      return {
+        value: 'dataset',
+        kind: 'ready',
+        text: `Same dataset as ${others}`,
+        why: `${others} take the same input, so they read one dataset, chosen on Inputs.`,
+        dot: 'open',
+      };
+    }
   }
   if (build?.datasetInputs.has(key)) {
     return { value: 'dataset', kind: 'ready', text: 'Files chosen on Inputs', dot: 'open' };

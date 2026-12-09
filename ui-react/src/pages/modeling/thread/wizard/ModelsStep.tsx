@@ -485,6 +485,20 @@ export function ModelsStep({
     return names;
   }, [data, retiredIds]);
   // Inputs with a dataset chosen on the Inputs step: a link is never made into one.
+  // The dataset each of those inputs reads, so the map can tell when shared inputs differ.
+  const chosenDatasets = useMemo(() => {
+    const ids = new Map<string, string>();
+    const found = assignmentsFromBindings(
+      execution?.ensembles ?? {},
+      execution?.persistedData ?? {},
+    );
+    for (const [modelId, inputs] of Object.entries(found)) {
+      for (const [inputId, assignment] of Object.entries(inputs)) {
+        ids.set(chosenKey(modelId, inputId), assignment.datasetId);
+      }
+    }
+    return ids;
+  }, [execution?.ensembles, execution?.persistedData]);
   const chosen = useMemo(() => {
     const keys = new Set<string>();
     const found = assignmentsFromBindings(
@@ -964,6 +978,7 @@ export function ModelsStep({
             <ThreadGraphSection
               editor={editor}
               chosen={chosen}
+              chosenDatasets={chosenDatasets}
               removeReason={removeReason}
               rows={describedRows}
               transforms={adapterTransformDetails}
