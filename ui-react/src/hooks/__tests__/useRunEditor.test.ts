@@ -2,14 +2,20 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { RUN_ACTIVE_REASON, useRunEditor, type UseRunEditorArgs } from '@/hooks/useRunEditor';
+import {
+  RUN_ACTIVE_REASON,
+  useRunEditor,
+  type EditResult,
+  type RemoveResult,
+  type UseRunEditorArgs,
+} from '@/hooks/useRunEditor';
 import {
   EnsembleManagerError,
   getThreadGraph,
   putThreadGraph,
   type ThreadGraph,
 } from '@/lib/ensemble-manager';
-import { chosenKey, type RunMapModel } from '@/lib/run-map';
+import { chosenKey, graphBody, type RunMapModel } from '@/lib/run-map';
 
 const { mutate } = vi.hoisted(() => ({ mutate: vi.fn() }));
 
@@ -643,6 +649,174 @@ describe('useRunEditor', () => {
       });
       expect(outcome).toMatchObject({ ok: false, problem: { title: 'Refused' } });
       expect(describeError).toHaveBeenCalledWith(expect.anything(), { n1: 'Transcribe' });
+    });
+  });
+
+  describe('review fixes', () => {
+    const optionFor = (modelId: string, output: number) =>
+      ({
+        kind: 'output',
+        value: 'x',
+        label: 'x',
+        from: { nodeId: 'k', modelId, output },
+      }) as const;
+    const datasetOption = { kind: 'dataset', value: 'dataset', label: 'A dataset' } as const;
+
+    it('never gives a new node the key a removed node had', async () => {
+      get.mockResolvedValue({ graph: graphOf([flow('n1', trans), flow('n2', dict)]) });
+      const { result, rerender, base } = setup([trans, dict]);
+      await loaded(result);
+      await act(async () => {
+        await result.current.remove('dict', { confirmed: true });
+      });
+      rerender({
+        ...base,
+        rows: [trans],
+        threadModels: [{ id: 'row-trans', modelcatalog_configuration_id: 'trans' }],
+      });
+      await act(async () => {
+        await result.current.add(narr);
+      });
+      const keys = put.mock.calls[1]?.[2].nodes.map((node) => node.key);
+      expect(keys).toEqual(['n1', 'n3']);
+    });
+
+    it('does not auto-link an input the user set to a dataset from the From menu', async () => {
+      get.mockResolvedValue({ graph: graphOf([flow('n1', dict)]) });
+      const { result } = setup([dict]);
+      await loaded(result);
+      await act(async () => {
+        await result.current.setSource({ modelId: 'dict', input: 'in-t' }, datasetOption);
+      });
+      expect(result.current.datasetPicks.has(chosenKey('dict', 'in-t'))).toBe(true);
+      await act(async () => {
+        await result.current.add(trans);
+      });
+      expect(put.mock.calls.at(-1)?.[2].links).toEqual([]);
+    });
+
+    it('does not auto-link an input the user left empty from the From menu', async () => {
+      get.mockResolvedValue({ graph: graphOf([flow('n1', dict)]) });
+      const { result } = setup([dict]);
+      await loaded(result);
+      await act(async () => {
+        await result.current.setSource(
+          { modelId: 'dict', input: 'in-t' },
+          { kind: 'empty', value: 'empty', label: 'Leave empty' },
+        );
+      });
+      await act(async () => {
+        await result.current.add(trans);
+      });
+      expect(put.mock.calls.at(-1)?.[2].links).toEqual([]);
+    });
+
+    describe('a failed row removal', () => {
+      const withLink = () => graphOf([flow('n1', trans), flow('n2', dict)], [LINK]);
+
+      it('puts the node and its link back', async () => {
+        get.mockResolvedValue({ graph: withLink() });
+        const { result, onUpdated } = setup([trans, dict]);
+        await loaded(result);
+        mutate.mockRejectedValueOnce(new Error('hasura down'));
+        let outcome: RemoveResult | undefined;
+        await act(async () => {
+          outcome = await result.current.remove('dict', { confirmed: true });
+        });
+        expect(outcome).toMatchObject({ status: 'failed' });
+        expect(put).toHaveBeenCalledTimes(2);
+        expect(put.mock.calls[1]?.[2]).toMatchObject({
+          nodes: [flow('n1', trans), flow('n2', dict)],
+          links: [LINK],
+        });
+        expect(result.current.graph?.links).toEqual([LINK]);
+        const lines = (outcome as Extract<RemoveResult, { status: 'failed' }>).problem.lines;
+        expect(lines).toEqual(['hasura down', 'The run graph was put back as it was.']);
+        expect(onUpdated).toHaveBeenCalledTimes(1);
+      });
+
+      it('says the links were lost when the restore also fails', async () => {
+        get.mockResolvedValue({ graph: withLink() });
+        const { result } = setup([trans, dict]);
+        await loaded(result);
+        mutate.mockRejectedValueOnce(new Error('hasura down'));
+        put.mockImplementationOnce(async (_api, _id, body) => ({
+          graph: { ...body, updated_at: 'x1' },
+        }));
+        put.mockRejectedValueOnce(refusal());
+        let outcome: RemoveResult | undefined;
+        await act(async () => {
+          outcome = await result.current.remove('dict', { confirmed: true });
+        });
+        const lines = (outcome as Extract<RemoveResult, { status: 'failed' }>).problem.lines;
+        expect(lines[0]).toBe('hasura down');
+        expect(lines[1]).toContain('links of Dictionary were lost');
+      });
+    });
+
+    it('shows no Undo for a dataset choice on an input with no link', async () => {
+      get.mockResolvedValue({ graph: graphOf([flow('n1', trans)]) });
+      const { result, rerender, base } = setup([trans]);
+      await loaded(result);
+      await act(async () => {
+        await result.current.add(dict);
+      });
+      expect(result.current.status?.undo).toBeTypeOf('function');
+      rerender({
+        ...base,
+        rows: [trans, dict],
+        threadModels: [
+          { id: 'row-trans', modelcatalog_configuration_id: 'trans' },
+          { id: 'row-dict', modelcatalog_configuration_id: 'dict' },
+        ],
+      });
+      await act(async () => {
+        await result.current.setSource({ modelId: 'trans', input: 'in-audio' }, datasetOption);
+      });
+      expect(result.current.status?.text).toContain('will use a dataset');
+      expect(result.current.status?.undo).toBeUndefined();
+    });
+
+    it('describes and undoes against the fresh graph after a stale retry', async () => {
+      const freshLink = { from: { node: 'n3', output: 0 }, to: { node: 'n2', input: 'in-t' } };
+      const nodes = [flow('n1', trans), flow('n2', dict), flow('n3', trans2)];
+      get.mockResolvedValueOnce({ graph: graphOf(nodes) });
+      const { result } = setup([trans, dict, trans2]);
+      await loaded(result);
+      get.mockResolvedValueOnce({ graph: graphOf(nodes, [freshLink], '2026-12-09T09:00:00Z') });
+      put.mockRejectedValueOnce(stale());
+      await act(async () => {
+        await result.current.setSource({ modelId: 'dict', input: 'in-t' }, optionFor('trans', 0));
+      });
+      expect(result.current.status?.text).toBe(
+        'sv:transcript now comes from Transcribe instead of Transcribe two',
+      );
+      await act(async () => {
+        await result.current.status?.undo?.();
+      });
+      expect(put.mock.calls.at(-1)?.[2].links).toEqual([freshLink]);
+    });
+
+    it('refuses every graph write without a signed-in user', async () => {
+      get.mockResolvedValue({ graph: graphOf([flow('n1', trans), flow('n2', dict)], [LINK]) });
+      const { result } = setup([trans, dict], { userid: undefined });
+      await loaded(result);
+      const outcomes: EditResult[] = [];
+      await act(async () => {
+        outcomes.push(
+          await result.current.setSource({ modelId: 'dict', input: 'in-t' }, datasetOption),
+          await result.current.undoAuto(LINK),
+          await result.current.apply((snap) => (snap ? { body: graphBody(snap) } : null)),
+          await result.current.acceptOffer({
+            from: { modelId: 'trans', output: 0 },
+            to: { modelId: 'dict', input: 'in-t' },
+          }),
+        );
+      });
+      for (const outcome of outcomes) {
+        expect(outcome).toMatchObject({ ok: false, problem: { title: 'Sign in first' } });
+      }
+      expect(put).not.toHaveBeenCalled();
     });
   });
 });

@@ -367,6 +367,38 @@ describe('ThreadGraphSection: links', () => {
     expect(puts).toHaveLength(0);
   });
 
+  it('clears a refused drop from the status line when the next action finishes', async () => {
+    serveGraph(aToB);
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB] });
+    await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' });
+    const handle = (nodeId: string, id: string, type: 'source' | 'target') => ({
+      nodeId,
+      id,
+      type,
+    });
+    await act(async () =>
+      handlers().onConnectEnd(new MouseEvent('mouseup'), {
+        isValid: false,
+        fromHandle: handle('n2', outputHandleId(0), 'source'),
+        toHandle: handle('n1', inputHandleId('in-audio'), 'target'),
+      } as never),
+    );
+    const refusedText = (await screen.findByTestId('run-map-status-line')).textContent;
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Where in-1 of Dictionary comes from' }),
+      'dataset',
+    );
+    await waitFor(() => expect(puts).toHaveLength(1));
+    await waitFor(() =>
+      expect(screen.getByTestId('run-map-status-line')).toHaveTextContent(
+        'in-1 will use a dataset you pick on Inputs',
+      ),
+    );
+    expect(screen.getByTestId('run-map-status-line').textContent).not.toBe(refusedText);
+  });
+
   it('removes the link when the dataset entry is chosen, and the line says so', async () => {
     serveGraph(aToB);
     const puts = putRecorder((body) => saveAs(body));

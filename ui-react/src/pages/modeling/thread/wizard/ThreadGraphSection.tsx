@@ -27,7 +27,6 @@ import {
 import type { AdapterTransform } from '@/lib/model-map';
 import {
   buildRunMapView,
-  chosenKey,
   effectiveGraph,
   graphBody,
   removeMissingBody,
@@ -93,10 +92,8 @@ export function ThreadGraphSection({
   const [refusal, setRefusal] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [openSettings, setOpenSettings] = useState<ReadonlySet<string>>(new Set());
-  // What the user chose from a From menu this session, for the menu's shown entry.
-  const [datasetPicks, setDatasetPicks] = useState<ReadonlySet<string>>(new Set());
-  const [emptyPicks, setEmptyPicks] = useState<ReadonlySet<string>>(new Set());
-  const { graph, loaded, diff } = editor;
+  // What the user chose from a From menu this session lives in the editor, so the next Add sees it.
+  const { graph, loaded, diff, datasetPicks, emptyPicks } = editor;
 
   const flowIds = useMemo(() => rows.filter((row) => row.isFlow).map((row) => row.id), [rows]);
   const flowSettings = useFlowSettings(flowIds);
@@ -147,6 +144,7 @@ export function ThreadGraphSection({
 
   function finish(result: EditResult) {
     if (result.busy) return;
+    setRefusal(null);
     setProblem(result.problem ?? null);
     setNote(result.note ?? null);
   }
@@ -156,18 +154,7 @@ export function ThreadGraphSection({
     setProblem(null);
     setNote(null);
     const full = { modelId: node.modelId, ...target };
-    const result = await editor.setSource(full, option);
-    finish(result);
-    if (!result.ok || 'setting' in target) return;
-    const key = chosenKey(node.modelId, target.input);
-    const toggle = (set: ReadonlySet<string>, on: boolean) => {
-      const next = new Set(set);
-      if (on) next.add(key);
-      else next.delete(key);
-      return next;
-    };
-    setDatasetPicks((set) => toggle(set, option.kind === 'dataset'));
-    setEmptyPicks((set) => toggle(set, option.kind === 'empty'));
+    finish(await editor.setSource(full, option));
   }
 
   /** A drop the check accepted: the same save as choosing that output in the input's From menu. */
@@ -201,6 +188,7 @@ export function ThreadGraphSection({
   }
 
   function removeNode(node: RunMapNodeView) {
+    setRefusal(null);
     if (node.missing && node.key) {
       const key = node.key;
       setProblem(null);
@@ -212,6 +200,7 @@ export function ThreadGraphSection({
   }
 
   function removeMissing() {
+    setRefusal(null);
     setProblem(null);
     setSelectedId(null);
     void editor.apply((snap) => (snap ? removeMissingBody(snap, rows) : null)).then(finish);
@@ -220,6 +209,7 @@ export function ThreadGraphSection({
   const nodeRemoveReason = (node: RunMapNodeView) => (node.missing ? null : removeReason);
 
   function setReuse(nodeKey: string, policy: '' | ThreadGraphReusePolicy) {
+    setRefusal(null);
     setProblem(null);
     void editor
       .apply((snap) =>
@@ -235,6 +225,7 @@ export function ThreadGraphSection({
   }
 
   function removeEdit(edit: ThreadGraphEdit) {
+    setRefusal(null);
     setProblem(null);
     void editor
       .apply((snap: ThreadGraph | null) =>
@@ -286,6 +277,7 @@ export function ThreadGraphSection({
                 size="sm"
                 disabled={locked}
                 onClick={() => {
+                  setRefusal(null);
                   setNote(null);
                   void status.undo?.().then(finish);
                 }}
@@ -350,7 +342,10 @@ export function ThreadGraphSection({
                       variant="outline"
                       disabled={locked}
                       aria-label={`Remove ${model.name} from this sub-task`}
-                      onClick={() => void removeModel(model.id)}
+                      onClick={() => {
+                        setRefusal(null);
+                        void removeModel(model.id);
+                      }}
                     >
                       Remove
                     </Button>
@@ -366,6 +361,7 @@ export function ThreadGraphSection({
               className="mt-2"
               disabled={locked}
               onClick={() => {
+                setRefusal(null);
                 setProblem(null);
                 setNote(null);
                 void editor.repair().then(finish);

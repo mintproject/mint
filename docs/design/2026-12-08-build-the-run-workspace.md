@@ -2,7 +2,7 @@
 
 ## Status
 
-Approved (2026-12-09, user: "ok lets implement the design"). Architect and skeptic reviews folded in (both
+Approved (2026-12-09, user: "ok lets implement the design"). Built in draft PR #547 (2026-12-09); the Done-when checks on dev are owed. Architect and skeptic reviews folded in (both
 "revise"; see Decisions). Written against `develop` at `e9389770`; built on branch `feat/build-the-run-workspace` from
 `e6e16614`, which adds optional flow inputs (#546, D11). Code references are to `e9389770`. Items marked
 **UNVERIFIED** were not confirmed in code or live.

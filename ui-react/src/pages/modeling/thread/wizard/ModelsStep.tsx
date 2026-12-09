@@ -1,7 +1,7 @@
 import { Search } from 'lucide-react';
 import { Target } from 'lucide-react';
 import { gql, useQuery } from '@apollo/client';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 
 import { FlowBadge } from '@/components/common/FlowBadge';
 import { LoadingSpinner } from '@/components/common/LoadingSpinner';
@@ -106,6 +106,8 @@ interface ModelsStepProps {
   onBack?: () => void;
   /** Optional: jump back to the Variables step (banner edit link). */
   onEditIndicator?: () => void;
+  /** The run graph the editor last read or saved, so the rest of the page follows its edits. */
+  onGraphChange?: (graph: ThreadGraph | null) => void;
   /** Geometry selected in Problem Framing, used for data-feasibility filtering. */
   regionGeometry?: unknown;
   /** What the Run map reads of the sub-task's runs, datasets and settings. */
@@ -214,6 +216,56 @@ function graphReason(
   return reason === PAUSES_REASON ? RUN_GRAPH_PAUSES_REASON : RUN_GRAPH_ONE_PLAIN_REASON;
 }
 
+/** The Remove button of a model in the run: the cards and the outcome alert gate it the same way. */
+function RemoveModelButton({
+  busy,
+  canEdit,
+  removeReason,
+  onRemove,
+  label,
+  children = 'Remove',
+  className,
+}: {
+  busy: boolean;
+  canEdit: boolean;
+  /** Why Remove is unavailable (a run is moving), or null. */
+  removeReason: string | null;
+  onRemove: () => void;
+  label: string;
+  children?: ReactNode;
+  className?: string;
+}) {
+  if (removeReason) {
+    return (
+      <Tooltip content={removeReason}>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className={className}
+          aria-disabled
+          aria-label={label}
+        >
+          {children}
+        </Button>
+      </Tooltip>
+    );
+  }
+  return (
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      className={className}
+      disabled={busy || !canEdit}
+      aria-label={label}
+      onClick={onRemove}
+    >
+      {children}
+    </Button>
+  );
+}
+
 function ModelCard({
   row,
   onMap,
@@ -252,29 +304,14 @@ function ModelCard({
   const unavailable = flowUnavailableMessage(useFlowAvailability(row.isFlow ? row.id : null));
   // A model already on the map can still be removed.
   const blocked = unavailable !== null && !onMap;
-  const removeButton = removeReason ? (
-    <Tooltip content={removeReason}>
-      <Button
-        type="button"
-        size="sm"
-        variant="outline"
-        aria-disabled
-        aria-label={`Remove ${row.name} from the run`}
-      >
-        Remove
-      </Button>
-    </Tooltip>
-  ) : (
-    <Button
-      type="button"
-      size="sm"
-      variant="outline"
-      disabled={busy || !canEdit}
-      aria-label={`Remove ${row.name} from the run`}
-      onClick={() => onRemove(row)}
-    >
-      Remove
-    </Button>
+  const removeButton = (
+    <RemoveModelButton
+      busy={busy}
+      canEdit={canEdit}
+      removeReason={removeReason}
+      label={`Remove ${row.name} from the run`}
+      onRemove={() => onRemove(row)}
+    />
   );
   return (
     <div
@@ -386,6 +423,7 @@ export function ModelsStep({
   onContinue,
   onBack,
   onEditIndicator,
+  onGraphChange,
   regionGeometry,
   execution,
   refetchExecution,
@@ -461,6 +499,9 @@ export function ModelsStep({
     onUpdated,
     describeError: saveProblemFor,
   });
+  useEffect(() => {
+    if (editor.loaded) onGraphChange?.(editor.graph);
+  }, [editor.graph, editor.loaded, onGraphChange]);
   // A graph whose nodes all point at models no longer on the sub-task (the last model was
   // removed) is not one a new model must fit into: the next Add replaces it.
   const liveGraph = useMemo(
@@ -781,15 +822,16 @@ export function ModelsStep({
               </p>
               <div className="mt-2 flex flex-wrap gap-2">
                 {incompatibleSelectedRows.map((row) => (
-                  <button
+                  <RemoveModelButton
                     key={row.id}
-                    type="button"
-                    className="rounded border border-amber-400 bg-white px-2 py-1 text-xs text-amber-900 hover:bg-amber-100"
-                    onClick={() => void removeModel(row.id)}
-                    aria-label={`Remove ${row.name}`}
+                    busy={editor.busy}
+                    canEdit={perm.write}
+                    removeReason={removeReason}
+                    label={`Remove ${row.name}`}
+                    onRemove={() => void removeModel(row.id)}
                   >
                     Remove {row.name}
-                  </button>
+                  </RemoveModelButton>
                 ))}
               </div>
             </div>

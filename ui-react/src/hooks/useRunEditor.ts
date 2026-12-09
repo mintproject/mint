@@ -14,6 +14,7 @@ import {
   addModelChange,
   addedStatus,
   autoLinks,
+  chosenKey,
   editBase,
   firstLinkNote,
   graphBody,
@@ -121,6 +122,10 @@ export interface RunEditor {
   clearStatus: () => void;
   /** Whether a link was made automatically this session. */
   isAuto: (link: ThreadGraphLink) => boolean;
+  /** Inputs the user set to "A dataset" from a From menu this session (picked on Inputs). */
+  datasetPicks: ReadonlySet<string>;
+  /** Inputs the user set to "Leave empty" from a From menu this session. */
+  emptyPicks: ReadonlySet<string>;
   /** Links offered on a sub-task with no saved graph; nothing saved. */
   offers: ReturnType<typeof offeredLinks>;
   /** How the thread and its graph disagree (§2a). */
@@ -184,6 +189,36 @@ function withoutLinks(graph: ThreadGraph, keys: ReadonlySet<string>) {
 }
 
 /**
+ * The body that puts a removed node back on the graph `snap`, with the links that touched it (whose
+ * other end is still a node) and the edits `before` held. Null when `snap` has the model already.
+ */
+function restoreNodeBody(
+  snap: ThreadGraph | null,
+  before: ThreadGraph,
+  modelId: string,
+): Change | null {
+  const node = before.nodes.find((item) => item.model_id === modelId);
+  if (!snap || !node) return null;
+  if (snap.nodes.some((item) => item.key === node.key || item.model_id === modelId)) return null;
+  const keys = new Set([...snap.nodes.map((item) => item.key), node.key]);
+  const present = new Set(snap.links.map(linkKey));
+  const links = before.links.filter(
+    (link) => keys.has(link.from.node) && keys.has(link.to.node) && !present.has(linkKey(link)),
+  );
+  const held = new Set((snap.edits ?? []).map((edit) => `${edit.node}\n${edit.output}`));
+  const edits = (before.edits ?? []).filter(
+    (edit) => keys.has(edit.node) && !held.has(`${edit.node}\n${edit.output}`),
+  );
+  return {
+    body: graphBody(snap, {
+      nodes: [...snap.nodes, node],
+      links: [...snap.links, ...links],
+      edits: [...(snap.edits ?? []), ...edits],
+    }),
+  };
+}
+
+/**
  * Everything that writes in the Build the run step: `SetThreadModels` and the graph PUT, behind
  * one lock, with the graph snapshot, the stale retry, the compensation for a refused Add, and the
  * status line. The pure body builders stay in `lib/run-map.ts`.
@@ -208,6 +243,13 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
   const [status, setStatus] = useState<RunStatus | null>(null);
   const autoRef = useRef<Set<string>>(new Set());
   const [autoKeys, setAutoKeys] = useState<ReadonlySet<string>>(new Set());
+  // Node keys a removal freed this session: a new node never takes one, so a key never means two models.
+  const retiredRef = useRef<Set<string>>(new Set());
+  // From-menu choices that leave an input to a dataset or to its default: no link is made into one.
+  const [datasetPicks, setDatasetPicks] = useState<ReadonlySet<string>>(new Set());
+  const [emptyPicks, setEmptyPicks] = useState<ReadonlySet<string>>(new Set());
+  const picksRef = useRef({ dataset: datasetPicks, empty: emptyPicks });
+  picksRef.current = { dataset: datasetPicks, empty: emptyPicks };
 
   /** A response (or a fresh read) becomes the snapshot; markers of links that are gone are dropped. */
   const applySnapshot = useCallback(
@@ -283,6 +325,10 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
       if ('refusal' in change) return { ok: false, problem: refused(change.refusal) };
       try {
         const saved = await putThreadGraph(api, threadId, change.body);
+        const kept = new Set(change.body.nodes.map((node) => node.key));
+        for (const node of snap?.nodes ?? []) {
+          if (!kept.has(node.key)) retiredRef.current.add(node.key);
+        }
         applySnapshot(saved.graph, saved.gaps ?? []);
         return { ok: true, skipped: false };
       } catch (error) {
@@ -302,7 +348,11 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
 
   const linkContext = () => ({
     modelsWithRuns: modelsWithRuns(argsRef.current.execution.summary),
-    chosen: argsRef.current.execution.chosen,
+    chosen: new Set([
+      ...argsRef.current.execution.chosen,
+      ...picksRef.current.dataset,
+      ...picksRef.current.empty,
+    ]),
   });
 
   const writeModels = (variables: { removedIds: string[]; models: string[] }) => {
@@ -345,6 +395,8 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
   const restore = (to: ThreadGraphLink['to'], previous: ThreadGraphLink | null, text: string) =>
     locked<EditResult>(
       async () => {
+        const blocked = needsUser();
+        if (blocked) return blocked;
         const saved = await save((snap) => {
           if (!snap) return null;
           const keys = new Set(snap.nodes.map((node) => node.key));
@@ -361,69 +413,102 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
       { ok: false, busy: true },
     );
 
-  /** Make `from` the source of `target` (or none), replacing what was there. */
-  function chooseSource(target: LinkTarget, from: LinkSource | null): Promise<EditResult> {
+  /**
+   * Make `from` the source of `target` (or none), replacing what was there. `noLinkText` words the
+   * status of a choice that leaves no link (a dataset, the default, empty). The status is built
+   * fresh each time and carries an Undo only when a link was made, replaced or removed.
+   */
+  function chooseSource(
+    target: LinkTarget,
+    from: LinkSource | null,
+    noLinkText?: string,
+  ): Promise<EditResult> {
     return locked<EditResult>(
       async () => {
-        const wasGraph = (graphRef.current?.nodes.length ?? 0) > 0;
-        const rows = argsRef.current.rows;
-        const end = endOf(graphRef.current, target);
-        const previous = (end && linkInto(graphRef.current, end)) || null;
+        const blocked = needsUser();
+        if (blocked) return blocked;
         const label = targetLabel(target);
-        let leftOut = editBase(graphRef.current, rows).leftOut;
+        // Read from the snapshot each build runs on, so a stale retry describes the fresh graph.
+        const seen: {
+          wasGraph: boolean;
+          previous: ThreadGraphLink | null;
+          oldName: string;
+          leftOut: ReturnType<typeof editBase>['leftOut'];
+        } = { wasGraph: false, previous: null, oldName: '', leftOut: [] };
         const saved = await save((snap) => {
-          if (from) {
-            leftOut = editBase(snap, rows).leftOut;
-            return replaceSourceChange(snap, rows, from, target);
-          }
-          const fresh = endOf(snap, target);
-          return snap && fresh && linkInto(snap, fresh) ? { body: unlinkBody(snap, fresh) } : null;
+          const rows = argsRef.current.rows;
+          const end = endOf(snap, target);
+          seen.wasGraph = (snap?.nodes.length ?? 0) > 0;
+          seen.previous = (end && linkInto(snap, end)) || null;
+          seen.oldName = seen.previous
+            ? nameOf(snap?.nodes.find((n) => n.key === seen.previous?.from.node)?.model_id ?? '')
+            : '';
+          seen.leftOut = editBase(snap, rows).leftOut;
+          if (from) return replaceSourceChange(snap, rows, from, target, retiredRef.current);
+          return snap && end && linkInto(snap, end) ? { body: unlinkBody(snap, end) } : null;
         });
         if (!saved.ok) return { ok: false, problem: saved.problem };
+        const { previous, oldName, wasGraph, leftOut } = seen;
         const after = endOf(graphRef.current, target);
-        if (after) {
-          const oldName = previous
-            ? nameOf(
-                graphRef.current?.nodes.find((n) => n.key === previous.from.node)?.model_id ?? '',
-              )
-            : '';
-          const text = from
-            ? previous
-              ? `${label} now comes from ${nameOf(from.modelId)} instead of ${oldName}`
-              : `${label} now comes from ${nameOf(from.modelId)}`
-            : `${label} no longer comes from ${oldName || 'a model'}`;
-          setStatus({
-            text,
-            undo: () => restore(after, previous, `${label}: change undone`),
-          });
-        }
+        const text = from
+          ? previous
+            ? `${label} now comes from ${nameOf(from.modelId)} instead of ${oldName}`
+            : `${label} now comes from ${nameOf(from.modelId)}`
+          : (noLinkText ?? `${label} no longer comes from ${oldName || 'a model'}`);
+        setStatus({
+          text,
+          ...(after && (from || previous)
+            ? { undo: () => restore(after, previous, `${label}: change undone`) }
+            : {}),
+        });
         return {
           ok: true,
-          ...(from && !wasGraph ? { note: firstLinkNote(leftOut, rows) } : {}),
+          ...(from && !wasGraph ? { note: firstLinkNote(leftOut, argsRef.current.rows) } : {}),
         };
       },
       { ok: false, busy: true },
     );
   }
 
-  const setSource = (target: LinkTarget, option: FromOption) => {
-    if (option.kind === 'output' && option.from) {
-      return chooseSource(target, { modelId: option.from.modelId, output: option.from.output });
-    }
-    if (option.kind === 'unset') return Promise.resolve<EditResult>({ ok: true });
-    return chooseSource(target, null).then((result) => {
-      if (result.ok) {
-        const label = targetLabel(target);
-        const text =
-          option.kind === 'dataset'
-            ? `${label} will use a dataset you pick on Inputs`
-            : option.kind === 'default'
-              ? `${label} uses the flow's default`
-              : `${label} is left empty; the flow's default is used`;
-        setStatus((current) => ({ ...(current ?? {}), text }));
-      }
-      return result;
-    });
+  /** Remember what a From-menu choice left the input to, for the map and for the auto-links. */
+  function recordPick(target: LinkTarget, kind: FromOption['kind']) {
+    if ('setting' in target) return;
+    const key = chosenKey(target.modelId, target.input);
+    const toggle = (set: ReadonlySet<string>, on: boolean) => {
+      const next = new Set(set);
+      if (on) next.add(key);
+      else next.delete(key);
+      return next;
+    };
+    // Written through the ref too, so the next action in this tick reads it.
+    picksRef.current = {
+      dataset: toggle(picksRef.current.dataset, kind === 'dataset'),
+      empty: toggle(picksRef.current.empty, kind === 'empty'),
+    };
+    setDatasetPicks(picksRef.current.dataset);
+    setEmptyPicks(picksRef.current.empty);
+  }
+
+  const setSource = async (target: LinkTarget, option: FromOption): Promise<EditResult> => {
+    if (option.kind === 'unset') return { ok: true };
+    const label = targetLabel(target);
+    const result =
+      option.kind === 'output' && option.from
+        ? await chooseSource(target, {
+            modelId: option.from.modelId,
+            output: option.from.output,
+          })
+        : await chooseSource(
+            target,
+            null,
+            option.kind === 'dataset'
+              ? `${label} will use a dataset you pick on Inputs`
+              : option.kind === 'default'
+                ? `${label} uses the flow's default`
+                : `${label} is left empty; the flow's default is used`,
+          );
+    if (result.ok) recordPick(target, option.kind);
+    return result;
   };
 
   const acceptOffer = (offer: { from: LinkSource; to: LinkTarget }) =>
@@ -432,6 +517,8 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
   const undoAuto = (link: ThreadGraphLink) =>
     locked<EditResult>(
       async () => {
+        const blocked = needsUser();
+        if (blocked) return blocked;
         const saved = await save((snap) =>
           snap && linkInto(snap, link.to) ? { body: unlinkBody(snap, link.to) } : null,
         );
@@ -477,7 +564,7 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
         const all = [...existing, model];
         const made: { auto: AutoLinks | null } = { auto: null };
         const saved = await save((snap) => {
-          const change = addModelChange(snap, model, existing);
+          const change = addModelChange(snap, model, existing, retiredRef.current);
           if ('refusal' in change) return change;
           const { body } = change;
           const base: ThreadGraph = {
@@ -525,6 +612,8 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
                 undo: () =>
                   locked<EditResult>(
                     async () => {
+                      const denied = needsUser();
+                      if (denied) return denied;
                       const undone = await save((snap) =>
                         snap ? { body: withoutLinks(snap, keys) } : null,
                       );
@@ -590,23 +679,36 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
         }
 
         // The graph first, so a refused save leaves the sub-task as it was.
+        let before: ThreadGraph | null = null;
         const saved = await save((snap) => {
+          before = null;
           const node = snap?.nodes.find((item) => item.model_id === modelId);
           // A graph needs one node and cannot be deleted: the last node stays behind (§2).
           if (!snap || !node || snap.nodes.length <= 1) return null;
-          return removeNodeBody(snap, node.key);
+          const change = removeNodeBody(snap, node.key);
+          if ('body' in change) before = snap;
+          return change;
         });
         if (!saved.ok) return { status: 'failed', problem: saved.problem };
         try {
           await writeModels({ removedIds: [row.id], models: [] });
         } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          // The graph already lost the node: put it back so the graph and the sub-task agree.
+          const gone = before as ThreadGraph | null;
+          const lines = [reason];
+          if (gone) {
+            const restored = await save((snap) => restoreNodeBody(snap, gone, modelId));
+            lines.push(
+              restored.ok
+                ? 'The run graph was put back as it was.'
+                : `The run graph could not be put back, so the links of ${name} were lost. Add them again on the map.`,
+            );
+          }
           current.onUpdated();
           return {
             status: 'failed',
-            problem: {
-              title: 'The model could not be removed',
-              lines: [error instanceof Error ? error.message : String(error)],
-            },
+            problem: { title: 'The model could not be removed', lines },
           };
         }
         current.onUpdated();
@@ -623,8 +725,12 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
       async () => {
         const blocked = needsUser();
         if (blocked) return blocked;
-        const count = threadGraphDiff(graphRef.current, argsRef.current.rows).addable.length;
-        const saved = await save((snap) => (snap ? repairBody(snap, argsRef.current.rows) : null));
+        const retired = retiredRef.current;
+        const count = threadGraphDiff(graphRef.current, argsRef.current.rows, retired).addable
+          .length;
+        const saved = await save((snap) =>
+          snap ? repairBody(snap, argsRef.current.rows, retired) : null,
+        );
         if (!saved.ok) return { ok: false, problem: saved.problem };
         setStatus({
           text: `${count} ${count === 1 ? 'model was' : 'models were'} added to the run graph.`,
@@ -637,6 +743,8 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
   const apply = (build: (snap: ThreadGraph | null) => Change | null) =>
     locked<EditResult>(
       async () => {
+        const blocked = needsUser();
+        if (blocked) return blocked;
         const saved = await save(build);
         return saved.ok ? { ok: true } : { ok: false, problem: saved.problem };
       },
@@ -644,10 +752,16 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
     );
 
   const offers = useMemo(
-    () => offeredLinks(graph, args.rows, { chosen: args.execution.chosen }),
-    [graph, args.rows, args.execution.chosen],
+    () =>
+      offeredLinks(graph, args.rows, {
+        chosen: new Set([...args.execution.chosen, ...datasetPicks, ...emptyPicks]),
+      }),
+    [graph, args.rows, args.execution.chosen, datasetPicks, emptyPicks],
   );
-  const diff = useMemo(() => threadGraphDiff(graph, args.rows), [graph, args.rows]);
+  const diff = useMemo(
+    () => threadGraphDiff(graph, args.rows, retiredRef.current),
+    [graph, args.rows],
+  );
 
   return {
     graph,
@@ -657,6 +771,8 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
     status,
     clearStatus: () => setStatus(null),
     isAuto: (link) => autoKeys.has(linkKey(link)),
+    datasetPicks,
+    emptyPicks,
     offers,
     diff,
     add,

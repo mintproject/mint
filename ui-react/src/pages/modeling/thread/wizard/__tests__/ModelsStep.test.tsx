@@ -400,6 +400,39 @@ describe('ModelsStep', () => {
     expect(screen.getByTestId('step-continue')).toBeDisabled();
   });
 
+  it('gates the outcome alert Remove like the card while a run is moving', async () => {
+    toastSpy.mockClear();
+    renderWithProviders(
+      <ModelsStep
+        thread={makeThread({
+          response_variable_id: 'sv-flood',
+          response_variable: {
+            __typename: 'modelcatalog_standard_variable',
+            id: 'sv-flood',
+            label: 'flood extent',
+          },
+          thread_models: [
+            {
+              __typename: 'thread_model',
+              id: 'tm-b',
+              thread_id: 't1',
+              modelcatalog_configuration_id: 'cfgB',
+            },
+          ],
+        })}
+        onUpdated={vi.fn()}
+        onContinue={vi.fn()}
+        onBack={vi.fn()}
+        execution={{ runActive: true }}
+      />,
+      { apolloMocks: treeMocks },
+    );
+    const button = await screen.findByRole('button', { name: 'Remove Crop Model B' });
+    expect(button).toHaveAttribute('aria-disabled', 'true');
+    await userEvent.click(button);
+    expect(toastSpy).not.toHaveBeenCalled();
+  });
+
   // ── An indicator that reaches nothing (monorepo#103) ──────────────────────
   //
   // The Variables step now offers producible indicators only, so an empty list
@@ -843,6 +876,28 @@ describe('ModelsStep', () => {
       expect(section).toHaveTextContent('Run map');
       expect(section).toHaveTextContent('PIHM Flood A');
       expect(screen.queryByTestId('model-map')).not.toBeInTheDocument();
+    });
+
+    it('reports the editor graph upward, so the page follows its saves', async () => {
+      const graph = { nodes: [{ key: 'n1', model_id: 'cfgA', kind: 'model' }], links: [] };
+      server.use(
+        http.get('http://em.test/v1/threads/t1/graph', () => HttpResponse.json({ graph })),
+      );
+      const onGraphChange = vi.fn();
+      renderWithProviders(
+        <ModelsStep
+          thread={savedThread()}
+          onUpdated={vi.fn()}
+          onContinue={vi.fn()}
+          onBack={vi.fn()}
+          onGraphChange={onGraphChange}
+        />,
+        { apolloMocks: treeMocks },
+      );
+      await screen.findByTestId('thread-graph');
+      await waitFor(() =>
+        expect(onGraphChange).toHaveBeenLastCalledWith(expect.objectContaining(graph)),
+      );
     });
 
     it('puts every selected model in the run when the thread has no graph yet', async () => {

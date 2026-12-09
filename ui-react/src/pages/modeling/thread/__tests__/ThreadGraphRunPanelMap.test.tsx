@@ -174,5 +174,7 @@ describe('ThreadGraphRunPanel drawn as the Run map', () => {
     render(panel);
     expect(await screen.findByTestId('graph-run-node-t')).toBeInTheDocument();
     expect(screen.getByTestId('run-map-run-t')).toHaveTextContent('Waiting');
+    // The side panel uses the same word as the map.
+    expect(screen.getByTestId('graph-run-status-t')).toHaveTextContent('Waiting');
   });
 });

@@ -689,6 +689,7 @@ export function replaceSourceChange(
   models: readonly RunMapModel[],
   from: LinkSource,
   to: LinkTarget,
+  retired: ReadonlySet<string> = new Set(),
 ): Change {
   const base = editBase(graph, models).graph;
   const target = nodeFor(base, to.modelId);
@@ -709,7 +710,7 @@ export function replaceSourceChange(
   const refusal = linkRefusal(without, models, from, to);
   if (refusal) return { refusal };
   // The ends join the graph first (an end that is not a node yet), then the link replaces.
-  const joined = addLinkBodyNodes(without, models, from, to);
+  const joined = addLinkBodyNodes(without, models, from, to, retired);
   const link = linkBetween(joined, from, to);
   if (!link) return { refusal: 'that model is not on this thread' };
   return { body: replaceLinkBody(joined, link) };
@@ -721,6 +722,7 @@ function addLinkBodyNodes(
   models: readonly RunMapModel[],
   from: LinkSource,
   to: LinkTarget,
+  retired: ReadonlySet<string>,
 ): ThreadGraph {
   const nodes = [...graph.nodes];
   for (const modelId of [from.modelId, to.modelId]) {
@@ -731,7 +733,7 @@ function addLinkBodyNodes(
         model,
         nextNodeKey(
           nodes.map((node) => node.key),
-          [],
+          retired,
         ),
       ),
     );
@@ -908,6 +910,7 @@ export interface GraphDiff {
 export function threadGraphDiff(
   graph: ThreadGraph | null,
   models: readonly RunMapModel[],
+  retired: ReadonlySet<string> = new Set(),
 ): GraphDiff {
   const diff: GraphDiff = { addable: [], ineligible: [], missing: [] };
   if (!graph || graph.nodes.length === 0) return diff;
@@ -925,7 +928,16 @@ export function threadGraphDiff(
       diff.addable.push(model);
       work = {
         ...work,
-        nodes: [...work.nodes, newNode(model, nextNodeKey(work.nodes.map((node) => node.key)))],
+        nodes: [
+          ...work.nodes,
+          newNode(
+            model,
+            nextNodeKey(
+              work.nodes.map((node) => node.key),
+              retired,
+            ),
+          ),
+        ],
       };
     }
   }
@@ -933,12 +945,24 @@ export function threadGraphDiff(
 }
 
 /** One body adding every model the graph can take (the repair banner's button). */
-export function repairBody(graph: ThreadGraph, models: readonly RunMapModel[]): Change {
-  const { addable } = threadGraphDiff(graph, models);
+export function repairBody(
+  graph: ThreadGraph,
+  models: readonly RunMapModel[],
+  retired: ReadonlySet<string> = new Set(),
+): Change {
+  const { addable } = threadGraphDiff(graph, models, retired);
   if (addable.length === 0) return { refusal: 'every model is already in the run graph' };
   const nodes = [...graph.nodes];
   for (const model of addable) {
-    nodes.push(newNode(model, nextNodeKey(nodes.map((node) => node.key))));
+    nodes.push(
+      newNode(
+        model,
+        nextNodeKey(
+          nodes.map((node) => node.key),
+          retired,
+        ),
+      ),
+    );
   }
   return { body: graphBody(graph, { nodes }) };
 }

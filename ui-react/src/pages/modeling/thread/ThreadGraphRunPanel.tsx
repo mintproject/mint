@@ -50,7 +50,7 @@ const STATUS_CLASS = {
 } as const;
 
 const STATUS_WORD: Record<string, string> = {
-  waiting: 'Pending',
+  waiting: 'Waiting',
   running: 'Running',
   completed: 'Completed',
   failed: 'Failed',
@@ -84,7 +84,7 @@ function nodeRunOf(node: ThreadGraphRunNode): RunMapNodeRun {
         : undefined;
   return {
     state,
-    word: state === 'waiting' ? 'Waiting' : (STATUS_WORD[state] ?? state),
+    word: STATUS_WORD[state] ?? state,
     ...(detail ? { detail } : {}),
     ...(node.kind !== 'model' && total > 0 ? { progress: { done, total } } : {}),
   };
