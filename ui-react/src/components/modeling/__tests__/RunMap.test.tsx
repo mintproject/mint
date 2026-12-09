@@ -125,6 +125,25 @@ function renderMap({
 }
 
 describe('RunMap (Build)', () => {
+  it('renders the canvas with its fit helper and watches the canvas size', () => {
+    const observed: Element[] = [];
+    const original = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      observe(el: Element) {
+        observed.push(el);
+      }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      renderMap();
+      const canvas = screen.getByTestId('run-map-canvas');
+      expect(observed).toContain(canvas);
+    } finally {
+      globalThis.ResizeObserver = original;
+    }
+  });
+
   it('draws no port buttons: inputs and outputs are labels with dots', () => {
     renderMap();
     expect(screen.queryByRole('button', { name: /^(Input|Output|Setting) .* of / })).toBeNull();

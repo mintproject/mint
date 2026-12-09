@@ -298,7 +298,10 @@ export function ThreadGraphSection({
   );
 
   return (
-    <section className="mb-4 rounded-md border bg-muted/30 p-3" data-testid="thread-graph">
+    <section
+      className="mb-4 rounded-md border bg-muted/30 p-3 lg:mb-0 lg:flex lg:h-full lg:flex-col"
+      data-testid="thread-graph"
+    >
       <div className="mb-3">
         <h3 className="text-sm font-semibold text-foreground">Run map</h3>
         <p className="text-sm text-muted-foreground">
@@ -394,9 +397,10 @@ export function ThreadGraphSection({
           </ul>
         </Alert>
       )}
-      <div className="flex flex-col gap-3 lg:flex-row">
-        <div className="min-w-0 flex-1">
+      <div className="flex flex-col gap-3 lg:min-h-0 lg:flex-1 lg:flex-row">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <RunMap
+            fill
             view={view}
             locked={locked}
             outcomeLabel={outcomeLabel}
@@ -429,7 +433,7 @@ export function ThreadGraphSection({
           <RunMapLegend />
         </div>
         {selected && (
-          <div className="w-full shrink-0 lg:w-[300px]">
+          <div className="w-full shrink-0 lg:w-[300px] lg:overflow-y-auto">
             <RunMapPanel
               node={selected}
               view={view}

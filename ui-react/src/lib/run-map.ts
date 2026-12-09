@@ -1528,22 +1528,45 @@ export function buildRunMapView(args: {
     });
   }
 
-  // Columns: the longest chain from a source over saved links.
+  // Columns: the longest chain from a source over saved links. A model with no link in or out
+  // has no depth, so it fills the shortest column instead of stacking under the others in column 0.
+  const linkEdges = links.map((link) => ({ from: link.from.node, to: link.to.node }));
   const column = dataFlowColumns(
     entries.map((entry) => entry.id),
-    links.map((link) => ({ from: link.from.node, to: link.to.node })),
+    linkEdges,
   );
+  const linkedIds = new Set(
+    linkEdges.flatMap((edge) => (edge.from === edge.to ? [] : [edge.from, edge.to])),
+  );
+  const isLinked = (id: string) => linkedIds.has(id);
+  const linkedColumns = Math.max(
+    0,
+    ...entries.filter((e) => isLinked(e.id)).map((e) => (column.get(e.id) ?? 0) + 1),
+  );
+  const isolatedCount = entries.filter((entry) => !isLinked(entry.id)).length;
+  // With no links the isolated models form a grid; with links they use the columns that exist.
+  const columnCount =
+    linkedColumns > 0 ? linkedColumns : Math.min(3, Math.ceil(Math.sqrt(isolatedCount)));
   const used = new Map<number, number>();
   const placed = [...entries].sort(
     (a, b) =>
-      (column.get(a.id) ?? 0) - (column.get(b.id) ?? 0) || Number(b.inRun) - Number(a.inRun),
+      Number(!isLinked(a.id)) - Number(!isLinked(b.id)) ||
+      (column.get(a.id) ?? 0) - (column.get(b.id) ?? 0) ||
+      Number(b.inRun) - Number(a.inRun),
   );
+  const shortestColumn = () => {
+    let best = 0;
+    for (let col = 1; col < columnCount; col += 1) {
+      if ((used.get(col) ?? 24) < (used.get(best) ?? 24)) best = col;
+    }
+    return best;
+  };
   const at = new Map<
     string,
     { x: number; y: number; height: number; handles: RunMapHandleView[] }
   >();
   for (const entry of placed) {
-    const col = column.get(entry.id) ?? 0;
+    const col = isLinked(entry.id) ? (column.get(entry.id) ?? 0) : shortestColumn();
     const { height, handles } = nodeGeometry({
       ...entry,
       handleIds: {

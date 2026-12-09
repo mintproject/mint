@@ -776,10 +776,13 @@ export function ModelsStep({
       />
 
       <div
-        className="flex flex-wrap items-start gap-4 lg:flex-nowrap"
+        className="flex flex-wrap items-start gap-4 lg:h-[calc(100dvh-7rem)] lg:min-h-[560px] lg:flex-nowrap lg:items-stretch"
         data-testid="build-workspace"
       >
-        <div className="w-full shrink-0 lg:w-[300px]" data-testid="build-catalog">
+        <div
+          className="max-h-[60vh] w-full shrink-0 overflow-y-auto pr-1 lg:h-full lg:max-h-none lg:w-[300px]"
+          data-testid="build-catalog"
+        >
           {!availabilityLoading && !availabilityError && unavailableModelCount > 0 && (
             <div className="mb-3 rounded border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
               {unavailableModelCount} model candidate{unavailableModelCount === 1 ? '' : 's'} have
@@ -936,7 +939,7 @@ export function ModelsStep({
             </div>
           )}
         </div>
-        <div className="min-w-0 flex-1 basis-full lg:basis-0" data-testid="build-map">
+        <div className="min-w-0 flex-1 basis-full lg:h-full lg:basis-0" data-testid="build-map">
           {!loading && (
             <ThreadGraphSection
               editor={editor}

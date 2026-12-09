@@ -229,6 +229,21 @@ describe('ModelsStep', () => {
     expect(screen.getByTestId('filtered-by-banner')).toHaveTextContent(/all/i);
   });
 
+  it('scrolls the catalog inside its own column instead of lengthening the page', async () => {
+    renderWithProviders(
+      <ModelsStep
+        thread={makeThread()}
+        onUpdated={vi.fn()}
+        onContinue={vi.fn()}
+        onBack={vi.fn()}
+      />,
+      { apolloMocks: treeMocks },
+    );
+    await screen.findByText('PIHM Flood A');
+    expect(screen.getByTestId('build-catalog').className).toMatch(/overflow-y-auto/);
+    expect(screen.getByTestId('build-workspace').className).toMatch(/lg:h-\[calc/);
+  });
+
   it('filters model candidates by spatially available input data with an all-models fallback', async () => {
     server.use(
       http.get('*/api/3/action/package_search', () =>

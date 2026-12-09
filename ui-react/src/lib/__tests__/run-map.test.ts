@@ -399,6 +399,33 @@ describe('dataFlowColumns', () => {
 });
 
 describe('buildRunMapView layout and ports', () => {
+  it('spreads models with no links over columns instead of one tall column', () => {
+    const four = [trans, dict, plainA, plainB];
+    const graph = saved({
+      nodes: four.map((m, i) => ({ key: `n${i}`, model_id: m.id, kind: 'model' as const })),
+      links: [],
+    });
+    const view = buildRunMapView({ graph, models: four });
+    const xs = new Set(view.nodes.map((n) => n.x));
+    expect(xs.size).toBeGreaterThanOrEqual(2);
+    const stacked = view.nodes.reduce((sum, n) => sum + n.height + 24, 24);
+    expect(view.height).toBeLessThan(stacked * 0.75);
+  });
+
+  it('keeps a linked chain in depth columns and puts a loose model in an existing column', () => {
+    const graph = saved({
+      nodes: [
+        { key: 'n1', model_id: 'trans', kind: 'flow' },
+        { key: 'n2', model_id: 'dict', kind: 'flow' },
+        { key: 'n3', model_id: 'plainA', kind: 'model' },
+      ],
+    });
+    const view = buildRunMapView({ graph, models });
+    const x = (id: string) => view.nodes.find((n) => n.modelId === id)!.x;
+    expect(x('trans')).toBeLessThan(x('dict'));
+    expect([x('trans'), x('dict')]).toContain(x('plainA'));
+  });
+
   it('places a source left of its consumer', () => {
     const view = buildRunMapView({ graph: saved(), models });
     const x = (id: string) => view.nodes.find((n) => n.modelId === id)!.x;
