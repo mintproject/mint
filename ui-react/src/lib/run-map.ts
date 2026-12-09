@@ -49,6 +49,8 @@ export interface RunMapModel {
   }[];
   /** What each declared output is, in the flow author's words, in declaration order. */
   outputDescriptions?: (string | null | undefined)[];
+  /** How to read what the model makes, in its author's words. */
+  usageNotes?: string;
 }
 
 export interface InputPort {

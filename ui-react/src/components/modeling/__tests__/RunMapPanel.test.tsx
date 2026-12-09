@@ -125,6 +125,23 @@ describe('RunMapPanel', () => {
     );
   });
 
+  it('opens how to read the results when the model has notes, and offers nothing when not', async () => {
+    renderPanel({
+      nodeId: 'a',
+      list: [{ ...draft, usageNotes: '**What a frame is.** A recurring way.' }, disc, compare],
+    });
+    expect(screen.queryByTestId('usage-notes')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: 'How to read the results' }));
+    expect(screen.getByTestId('usage-notes')).toHaveTextContent(
+      'What a frame is. A recurring way.',
+    );
+  });
+
+  it('offers no notes for a model without them', () => {
+    renderPanel({ nodeId: 'a' });
+    expect(screen.queryByTestId('run-map-panel-notes-toggle')).toBeNull();
+  });
+
   it('says so when the model has no description', () => {
     renderPanel();
     expect(screen.getByTestId('run-map-panel-description')).toHaveTextContent(
