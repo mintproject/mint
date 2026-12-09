@@ -19,9 +19,21 @@ export interface WizardStep {
   label: string;
 }
 
+/** The three phases the rail groups the steps under, in order. */
+export interface WizardStepGroup {
+  label: string;
+  steps: WizardStepId[];
+}
+
+export const WIZARD_GROUPS: WizardStepGroup[] = [
+  { label: 'Problem formulation', steps: ['framing'] },
+  { label: 'Build the run', steps: ['models', 'datasets', 'parameters', 'review'] },
+  { label: 'Monitor results', steps: ['runs'] },
+];
+
 export const WIZARD_STEPS: WizardStep[] = [
   { id: 'framing', label: 'Framing' },
-  { id: 'models', label: 'Build the run' },
+  { id: 'models', label: 'Models & links' },
   { id: 'datasets', label: 'Inputs' },
   { id: 'parameters', label: 'Settings' },
   { id: 'review', label: 'Review & run' },

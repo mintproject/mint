@@ -78,9 +78,16 @@ function nodeRunOf(node: ThreadGraphRunNode): RunMapNodeRun {
         ? 'job stalled'
         : undefined
       : total > 0
-        ? `${done} of ${total} steps`
+        ? state === 'running'
+          ? `Step ${Math.min(done + 1, total)} of ${total}`
+          : `${done} of ${total} steps`
         : undefined;
-  return { state, word: STATUS_WORD[state] ?? state, ...(detail ? { detail } : {}) };
+  return {
+    state,
+    word: state === 'waiting' ? 'Waiting' : (STATUS_WORD[state] ?? state),
+    ...(detail ? { detail } : {}),
+    ...(node.kind !== 'model' && total > 0 ? { progress: { done, total } } : {}),
+  };
 }
 
 /** A model node's Tapis job as one line while it runs: short uuid, verified, health. */
@@ -129,7 +136,7 @@ export interface ThreadGraphRunPanelProps {
   currentModelIds?: string[];
   /**
    * The thread's models as map rows. Given, the run is drawn as the Run map with one box per
-   * model and the chosen box's details under it; without them, each model is one card.
+   * model and the chosen box's details in a side panel; without them, each model is one card.
    */
   models?: RunMapModel[];
   /** The thread's desired outcome and its label, drawn as on the Run map. */
@@ -515,19 +522,25 @@ export function ThreadGraphRunPanel({
         </div>
       )}
       {run && view && (
-        <>
-          <RunMapMonitor
-            view={view}
-            runs={nodeRuns}
-            selectedId={selected?.key ?? null}
-            onSelect={setSelectedKey}
-            outcomeLabel={outcomeLabel}
-          />
-          <p className="text-muted-foreground">
-            Choose a box to see its steps. What the run made is listed under Results below.
-          </p>
-          {selected && renderNode(selected)}
-        </>
+        <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_300px]">
+          <div className="min-w-0">
+            <RunMapMonitor
+              view={view}
+              runs={nodeRuns}
+              selectedId={selected?.key ?? null}
+              onSelect={setSelectedKey}
+              outcomeLabel={outcomeLabel}
+            />
+            <p className="mt-2 text-muted-foreground">
+              Choose a box to see its steps. What the run made is listed under Results below.
+            </p>
+          </div>
+          {selected && (
+            <aside aria-label="Selected model details" data-testid="graph-run-side-panel">
+              {renderNode(selected)}
+            </aside>
+          )}
+        </div>
       )}
       {run && !view && <ul className="space-y-2">{(run.nodes ?? []).map(renderNode)}</ul>}
     </div>

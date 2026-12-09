@@ -1352,6 +1352,7 @@ export function MintThread({
   };
 
   const stepStates = deriveStepStates(thread, {
+    ...(threadGraph ? { graphLinks: threadGraph.links.length } : {}),
     missingSettings,
     datasetsComplete: datasetsComplete(threadExecutionData, linked),
     parametersComplete:

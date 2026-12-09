@@ -700,6 +700,8 @@ E5 (cross-user reuse off by default), and E6 (aggregate data path).
 
 ### Phase 3: one editable Run map (UI only)
 
+Superseded interaction model: see 2026-12-08-build-the-run-workspace.md.
+
 Why: on dev the Models step shows two pictures that disagree. The **Thread graph** (Phase 1) draws only the nodes and
 links saved in `thread.graph_json`, read-only, links set through the API. The older **Model map** draws every selected
 model on its own row with its adapter path to the outcome; its left-hand input labels and right-hand dangling arrows look

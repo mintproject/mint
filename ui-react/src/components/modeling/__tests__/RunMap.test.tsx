@@ -376,4 +376,33 @@ describe('RunMapMonitor', () => {
     expect(container.querySelectorAll('.react-flow__handle').length).toBeGreaterThan(0);
     expect(container.querySelectorAll('.react-flow__handle.connectable')).toHaveLength(0);
   });
+
+  it('shows state words, a progress bar and solid or dashed links by the source state', () => {
+    const view = buildRunMapView({ graph, models: [trans, dict] });
+    const draw = (first: 'completed' | 'running' | 'reused') =>
+      render(
+        <RunMapMonitor
+          view={view}
+          runs={{
+            n1: { state: first, word: first, progress: { done: 1, total: 2 } },
+            n2: { state: 'waiting', word: 'Waiting', detail: 'Step 1 of 3' },
+          }}
+          selectedId={null}
+          onSelect={vi.fn()}
+        />,
+      );
+    const first = draw('running');
+    expect(screen.getByTestId('run-map-run-n2')).toHaveTextContent('Waiting');
+    expect(screen.getByTestId('run-map-node-n2')).toHaveTextContent('Step 1 of 3');
+    expect(screen.getByTestId('run-map-progress-n1')).toHaveAttribute('aria-valuenow', '1');
+    expect(first.container.querySelectorAll('.run-map-edge-dashed')).toHaveLength(1);
+    expect(first.container.querySelectorAll('.run-map-edge-solid')).toHaveLength(0);
+    first.unmount();
+    for (const done of ['completed', 'reused'] as const) {
+      const again = draw(done);
+      expect(again.container.querySelectorAll('.run-map-edge-solid')).toHaveLength(1);
+      expect(again.container.querySelectorAll('.run-map-edge-dashed')).toHaveLength(0);
+      again.unmount();
+    }
+  });
 });

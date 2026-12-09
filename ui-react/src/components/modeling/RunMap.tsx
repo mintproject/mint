@@ -60,9 +60,15 @@ export interface RunMapNodeRun {
   state: 'waiting' | 'running' | 'completed' | 'failed' | 'cancelled' | 'skipped' | 'reused';
   /** The state in words: "Running", "Failed". */
   word: string;
-  /** A short second line: "1 of 2 steps". */
+  /** A short second line: "Step 2 of 3". */
   detail?: string;
+  /** Steps done over total, for the progress bar. Absent when the node has no steps. */
+  progress?: { done: number; total: number };
 }
+
+/** A source that has completed or been reused has produced what its links carry. */
+const hasProduced = (run: RunMapNodeRun | undefined) =>
+  run?.state === 'completed' || run?.state === 'reused';
 
 const RUN_TONE: Record<RunMapNodeRun['state'], StatusTone> = {
   waiting: 'neutral',
@@ -385,8 +391,9 @@ function MakeRow({
 function NodeHeader({ node, children }: { node: RunMapNodeView; children?: ReactNode }) {
   const map = useMap();
   const selected = map.selectedId === node.id;
+  const progress = map.monitor?.[node.id]?.progress;
   return (
-    <div className="overflow-hidden px-3 pt-2" style={{ height: RUN_MAP_HEAD_HEIGHT }}>
+    <div className="relative overflow-hidden px-3 pt-2" style={{ height: RUN_MAP_HEAD_HEIGHT }}>
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1 text-sm font-medium text-foreground">
           <button
@@ -422,6 +429,22 @@ function NodeHeader({ node, children }: { node: RunMapNodeView; children?: React
         {map.build && <RemoveButton node={node} build={map.build} locked={map.locked} />}
       </div>
       <div className="mt-1 flex items-center gap-2">{children}</div>
+      {progress && progress.total > 0 && (
+        <div
+          role="progressbar"
+          aria-label={`${node.name}: ${progress.done} of ${progress.total} steps done`}
+          aria-valuemin={0}
+          aria-valuemax={progress.total}
+          aria-valuenow={progress.done}
+          className="absolute inset-x-0 bottom-0 h-1 bg-muted"
+          data-testid={`run-map-progress-${node.id}`}
+        >
+          <div
+            className="h-full bg-success"
+            style={{ width: `${(progress.done / progress.total) * 100}%` }}
+          />
+        </div>
+      )}
     </div>
   );
 }
@@ -728,12 +751,23 @@ export function RunMap(
 
   const flowEdges: Edge[] = view.links.map((link) => ({
     id: `link-${link.index}`,
+    ...(monitor
+      ? {
+          className: hasProduced(monitor[link.fromId])
+            ? 'run-map-edge-solid'
+            : 'run-map-edge-dashed',
+        }
+      : {}),
     source: link.fromId,
     sourceHandle: outputHandleId(link.output),
     target: link.toId,
     targetHandle: link.targetHandle,
     markerEnd: MARKER,
-    style: { stroke: '#475569', strokeWidth: 2 },
+    style: {
+      stroke: '#475569',
+      strokeWidth: 2,
+      ...(monitor && !hasProduced(monitor[link.fromId]) ? { strokeDasharray: '6 4' } : {}),
+    },
     focusable: false,
   }));
 

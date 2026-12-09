@@ -17,6 +17,8 @@ export interface DeriveOpts {
   resultsAvailable?: boolean;
   /** A run has been sent for at least one model, or for the Run map. */
   runStarted?: boolean;
+  /** Links in the thread's saved graph; absent when no graph is saved. */
+  graphLinks?: number;
   /** Models whose runs have all finished, out of the thread's models. */
   finishedModels?: { finished: number; total: number };
 }
@@ -64,6 +66,11 @@ export function deriveStepStates(thread: Thread, opts: DeriveOpts = {}): StepSta
     summary: lockReason ?? summary,
   });
 
+  const modelsText = `${modelCount} model${modelCount === 1 ? '' : 's'}`;
+  const links = opts.graphLinks;
+  const modelsSummary =
+    links === undefined ? modelsText : `${modelsText}, ${links} link${links === 1 ? '' : 's'}`;
+
   const needsGoal = goalSet ? null : 'Set a goal in Framing first';
   const needsModel = modelsSet ? null : 'Add a model first';
   const monitorSummary = runsSet
@@ -74,11 +81,7 @@ export function deriveStepStates(thread: Thread, opts: DeriveOpts = {}): StepSta
 
   return {
     framing: state(goalSet, null, framingSummary),
-    models: state(
-      modelsSet,
-      needsGoal,
-      modelsSet ? `${modelCount} model${modelCount === 1 ? '' : 's'}` : 'None',
-    ),
+    models: state(modelsSet, needsGoal, modelsSet ? modelsSummary : 'None'),
     datasets: state(
       datasetsSet,
       needsGoal ?? needsModel,
