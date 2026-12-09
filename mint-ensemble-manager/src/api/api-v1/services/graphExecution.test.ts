@@ -945,6 +945,33 @@ describe("a thread's graph of flows", () => {
             expect(done.status).toBe("failed");
         });
 
+        it("settles a node whose model was removed from the thread", async () => {
+            const record = await running();
+            finishFlowExecution.mockImplementation(async (_t: string, model: string) => {
+                if (model === "cfg-b") throw new NotFoundError("Thread model not found");
+            });
+            poll("completed", [
+                nodeView("a", "completed", "out-a"),
+                nodeView("b", "completed", "out-b")
+            ]);
+
+            const done = await reconcileGraph(deps, record, AUTH);
+
+            expect(done.status).toBe("completed");
+            expect(graphRunNodes(done)[1]).toMatchObject({
+                error_message:
+                    "this model was removed from the thread, so its result was not recorded"
+            });
+        });
+
+        it("still fails the read on any other error while filing a node", async () => {
+            const record = await running(["a"]);
+            finishFlowExecution.mockRejectedValue(new Error("hasura down"));
+            poll("completed", [nodeView("a", "completed", "out-a")]);
+
+            await expect(reconcileGraph(deps, record, AUTH)).rejects.toThrow("hasura down");
+        });
+
         it("fails a completed node that did not say where its outputs are", async () => {
             const record = await running(["a"]);
             poll("completed", [nodeView("a", "completed")]);

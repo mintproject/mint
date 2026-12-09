@@ -2006,13 +2006,23 @@ async function closeNode(
     outputs: { model_io_id: string; name: string; url: string }[]
 ): Promise<void> {
     if (node.execution_id) {
-        await deps.flows.finishFlowExecution(
-            record.thread_id,
-            node.model_id,
-            node.execution_id,
-            status,
-            outputs
-        );
+        try {
+            await deps.flows.finishFlowExecution(
+                record.thread_id,
+                node.model_id,
+                node.execution_id,
+                status,
+                outputs
+            );
+        } catch (error) {
+            // The node's model left the thread while the run went on, and its execution
+            // went with it. There is nothing left to close, and a node that can never be
+            // closed would hold the run, and the thread's lock, open for good.
+            if (!(error instanceof NotFoundError)) throw error;
+            node.error_message =
+                node.error_message ||
+                "this model was removed from the thread, so its result was not recorded";
+        }
     }
     node.filed = true;
 }
