@@ -41,7 +41,13 @@ import { flowUnavailableMessage } from '@/lib/flow-availability';
 import { useToast } from '@/components/ui/use-toast';
 import { getEnsembleManagerApiUrl } from '@/lib/config';
 import { EnsembleManagerError, getThreadGraph, putThreadGraph } from '@/lib/ensemble-manager';
-import { pruneBody, type GraphBody } from '@/lib/run-map';
+import { chosenKey, pruneBody, type GraphBody } from '@/lib/run-map';
+import type {
+  ExecutionSummaryMap,
+  ModelEnsembleMap,
+  ThreadExecutionData,
+} from '@/graphql/generated/execution';
+import { RUN_ACTIVE_REASON, useRunEditor, type ExecutionData } from '@/hooks/useRunEditor';
 import { graphCodeMessage } from '@/lib/thread-graph';
 import { cn } from '@/lib/utils';
 import {
@@ -52,6 +58,8 @@ import {
 import { StepShell } from './StepShell';
 import { FilteredByBanner } from './FilteredByBanner';
 import { RunPrerequisitesNotice } from './RunPrerequisitesNotice';
+import { assignmentsFromBindings } from './DatasetsStep';
+import { saveProblemFor } from './graphRun';
 import { ThreadGraphSection } from './ThreadGraphSection';
 
 export const ModelOutcomeAdapterInferenceDocument = gql`
@@ -95,6 +103,16 @@ interface ModelsStepProps {
   onEditIndicator?: () => void;
   /** Geometry selected in Problem Framing, used for data-feasibility filtering. */
   regionGeometry?: unknown;
+  /** What the Run map reads of the sub-task's runs, datasets and settings. */
+  execution?: {
+    summary?: ExecutionSummaryMap;
+    ensembles?: ModelEnsembleMap;
+    persistedData?: ThreadExecutionData['data'];
+    /** A run on the sub-task is not terminal. */
+    runActive?: boolean;
+  };
+  /** Read the execution data again, before a Remove counts what it would lose. */
+  refetchExecution?: () => Promise<ExecutionData | undefined>;
 }
 
 function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConfigInfo): ModelRow {
@@ -303,6 +321,8 @@ export function ModelsStep({
   onBack,
   onEditIndicator,
   regionGeometry,
+  execution,
+  refetchExecution,
 }: ModelsStepProps) {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -357,6 +377,35 @@ export function ModelsStep({
     }
     return names;
   }, [data, retiredIds]);
+  // Inputs with a dataset chosen on the Inputs step: a link is never made into one.
+  const chosen = useMemo(() => {
+    const keys = new Set<string>();
+    const found = assignmentsFromBindings(
+      execution?.ensembles ?? {},
+      execution?.persistedData ?? {},
+    );
+    for (const [modelId, inputs] of Object.entries(found)) {
+      for (const inputId of Object.keys(inputs)) keys.add(chosenKey(modelId, inputId));
+    }
+    return keys;
+  }, [execution?.ensembles, execution?.persistedData]);
+  // Every write of the map goes through this one editor.
+  const editor = useRunEditor({
+    api: getEnsembleManagerApiUrl(),
+    threadId: thread.id,
+    userid: user?.username,
+    threadModels: thread.thread_models ?? [],
+    rows: threadRows,
+    execution: {
+      summary: execution?.summary,
+      ensembles: execution?.ensembles,
+      runActive: execution?.runActive,
+      chosen,
+    },
+    refetchExecution,
+    onUpdated,
+    describeError: saveProblemFor,
+  });
   const totalCount = allRows.length;
   const candidateVariableNames = useMemo(
     () => [
@@ -707,7 +756,9 @@ export function ModelsStep({
 
       {!loading && (
         <ThreadGraphSection
-          threadId={thread.id}
+          editor={editor}
+          chosen={chosen}
+          removeReason={execution?.runActive ? RUN_ACTIVE_REASON : null}
           rows={threadRows}
           transforms={adapterTransformDetails}
           outcome={indicator}

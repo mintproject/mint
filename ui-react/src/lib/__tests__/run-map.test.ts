@@ -5,6 +5,10 @@ import type { FlowSettings } from '@/lib/flow-settings';
 import {
   LAST_NODE_REASON,
   RUN_GRAPH_ONE_PLAIN_REASON,
+  RUN_MAP_HEAD_HEIGHT,
+  RUN_MAP_NEED_DOT_Y,
+  RUN_MAP_NEED_ROW_HEIGHT,
+  RUN_MAP_SECTION_HEIGHT,
   RUN_GRAPH_PAUSES_REASON,
   addModelChange,
   addedStatus,
@@ -499,32 +503,43 @@ describe('dataFlowColumns', () => {
 });
 
 describe('buildRunMapView layout and ports', () => {
-  it('places a source left of its consumer, and a suggestion-only consumer right of its source', () => {
+  it('places a source left of its consumer', () => {
     const view = buildRunMapView({ graph: saved(), models });
     const x = (id: string) => view.nodes.find((n) => n.modelId === id)!.x;
     expect(x('trans')).toBeLessThan(x('dict'));
-    // narr is not in the run, but the suggestion trans -> narr still puts it right of trans.
-    expect(x('trans')).toBeLessThan(x('narr'));
   });
 
-  it('shows a setting only when linked or while an output is picked', () => {
+  it('shows a setting only when linked or while its disclosure is open', () => {
     const settingPortsByModel = { narr: [{ name: 'lexicon_uri', label: 'lexicon uri' }] };
     const idle = buildRunMapView({ graph: saved(), models, settingPortsByModel });
     expect(idle.nodes.find((n) => n.modelId === 'narr')).toMatchObject({
       settings: [],
-      hiddenSettings: 1,
-      hiddenSettingLabels: ['lexicon uri'],
+      offerableSettings: 1,
     });
-    const picking = buildRunMapView({
+    const open = buildRunMapView({
       graph: saved(),
       models,
       settingPortsByModel,
-      picking: { modelId: 'trans', output: 0 },
+      openSettings: new Set(['narr']),
     });
-    expect(picking.nodes.find((n) => n.modelId === 'narr')!.settings).toHaveLength(1);
-    expect(picking.nodes.find((n) => n.modelId === 'narr')!.height).toBeGreaterThan(
-      idle.nodes.find((n) => n.modelId === 'narr')!.height - 31,
+    const narr = open.nodes.find((n) => n.modelId === 'narr')!;
+    expect(narr.settings).toHaveLength(1);
+    expect(narr.height).toBe(
+      idle.nodes.find((n) => n.modelId === 'narr')!.height + RUN_MAP_NEED_ROW_HEIGHT,
     );
+    expect(narr.handles.map((handle) => handle.id)).toContain('set:lexicon_uri');
+  });
+
+  it('puts a dot on each need row and each make row, at the row positions', () => {
+    const view = buildRunMapView({ graph: saved(), models });
+    const dict = view.nodes.find((n) => n.modelId === 'dict')!;
+    const target = dict.handles.find((handle) => handle.id === 'in:in-t')!;
+    expect(target.type).toBe('target');
+    expect(target.y).toBe(RUN_MAP_HEAD_HEIGHT + RUN_MAP_SECTION_HEIGHT + RUN_MAP_NEED_DOT_Y);
+    const source = view.nodes
+      .find((n) => n.modelId === 'trans')!
+      .handles.find((h) => h.type === 'source')!;
+    expect(source.y).toBeGreaterThan(RUN_MAP_HEAD_HEIGHT);
   });
 
   it('prefers the declared output label, else the standard-variable slug', () => {
@@ -544,7 +559,7 @@ describe('buildRunMapView layout and ports', () => {
 });
 
 describe('buildRunMapView', () => {
-  it('draws every model: in-run ones live, the rest dimmed with their reasons', () => {
+  it('draws every model: a node of the graph live, the rest as not in the run graph yet', () => {
     const view = buildRunMapView({
       graph: saved(),
       models,
@@ -557,29 +572,25 @@ describe('buildRunMapView', () => {
     expect(node('dict').inputs[0]).toMatchObject({ id: 'in-t', linked: true });
     expect(node('narr')).toMatchObject({
       inRun: false,
-      status: 'not in this run',
+      status: 'Not in the run graph yet',
       addReason: null,
     });
     expect(node('narr').settings).toEqual([]);
-    expect(node('narr').hiddenSettings).toBe(1);
-    expect(node('pause').addReason).toBe(PAUSES_REASON);
+    expect(node('narr').offerableSettings).toBe(1);
+    expect(node('pause').addReason).toBe(RUN_GRAPH_PAUSES_REASON);
     expect(view.links).toEqual([
       expect.objectContaining({ index: 0, fromId: 'n1', toId: 'n2', label: 'transcript' }),
     ]);
-    expect(view.suggestions).toHaveLength(1);
     expect(view.outcome).toMatchObject({ reached: true });
     expect(view.outcomeEdges).toHaveLength(1);
   });
 
-  it('says a node with no links runs on its own, and disables removing the last node', () => {
+  it('says nothing about a node with no links', () => {
     const view = buildRunMapView({
       graph: saved({ nodes: [{ key: 'n1', model_id: 'trans', kind: 'flow' }], links: [] }),
       models: [trans],
     });
-    expect(view.nodes[0]).toMatchObject({
-      status: 'runs on its own',
-      removeReason: LAST_NODE_REASON,
-    });
+    expect(view.nodes[0]).toMatchObject({ status: null, addReason: null });
   });
 
   it('keeps a graph node whose model left the thread as a missing node', () => {
@@ -592,9 +603,9 @@ describe('buildRunMapView', () => {
     expect(view.outcome?.reached).toBe(false);
   });
 
-  it('draws an empty map from no graph', () => {
+  it('draws the models of a thread with no graph as not in the run graph yet', () => {
     const view = buildRunMapView({ graph: null, models: [trans] });
-    expect(view.nodes[0]).toMatchObject({ inRun: false, status: 'not in this run' });
+    expect(view.nodes[0]).toMatchObject({ inRun: false, status: 'Not in the run graph yet' });
     expect(view.links).toEqual([]);
   });
 });
@@ -632,10 +643,7 @@ describe('the Run map of a graph run', () => {
     });
     expect(view.nodes.map((node) => node.id)).toEqual(['x', 'y']);
     expect(view.links.map((link) => `${link.fromId}>${link.toId}`)).toEqual(['x>y']);
-    expect(view.suggestions).toEqual([]);
-    expect(view.nodes.every((node) => !node.addReason && !node.removeReason && !node.hint)).toBe(
-      true,
-    );
+    expect(view.nodes.every((node) => !node.addReason && !node.hint)).toBe(true);
   });
 
   it('drops a link when a key now names another model', () => {
@@ -694,7 +702,7 @@ describe('what runs: one selector', () => {
       models: [trans, dict],
     });
     expect(view.nodes.every((node) => node.inRun && node.addReason === null)).toBe(true);
-    expect(view.nodes.map((node) => node.status)).toEqual(['runs on its own', 'runs on its own']);
+    expect(view.nodes.map((node) => node.status)).toEqual([null, null]);
   });
 });
 

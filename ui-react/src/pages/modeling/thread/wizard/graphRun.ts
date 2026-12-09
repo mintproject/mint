@@ -174,3 +174,49 @@ export function declaredLabels(plan: ThreadGraphPlan): Record<string, string> {
   }
   return labels;
 }
+
+const SAVE_CODES_FROM_RUN = new Set([
+  'GRAPH_TOO_MANY_MODELS',
+  'GRAPH_MODEL_LINK_TARGET',
+  'GRAPH_MODEL_ONE_OUTPUT',
+]);
+
+/**
+ * The adapter's reasons for refusing a graph, one line each, naming the model by the
+ * node key it was given in the body that was sent.
+ */
+function refusalLines(error: unknown, nodeNames: Record<string, string>): string[] {
+  if (!(error instanceof EnsembleManagerError)) return [];
+  const details =
+    error.details && typeof error.details === 'object'
+      ? (error.details as { problems?: unknown })
+      : {};
+  if (!Array.isArray(details.problems)) return [];
+  return details.problems.flatMap((item) => {
+    if (!item || typeof item !== 'object') return [];
+    const found = item as { code?: unknown; message?: unknown; node?: unknown };
+    const who = typeof found.node === 'string' ? (nodeNames[found.node] ?? found.node) : '';
+    const what =
+      found.code === 'FLOW_INPUT_NOT_BOUND'
+        ? 'an input has no source. Link it from another model, or add a dataset in the Inputs step.'
+        : typeof found.message === 'string'
+          ? found.message
+          : String(found.code ?? 'refused');
+    return [who ? `${who}: ${what}` : what];
+  });
+}
+
+/** What a refused or failed map save says; the Run editor takes this as its `describeError`. */
+export function saveProblemFor(error: unknown, nodeNames: Record<string, string> = {}): Problem {
+  if (error instanceof EnsembleManagerError && error.code && SAVE_CODES_FROM_RUN.has(error.code)) {
+    return problemFor(error);
+  }
+  const reasons = refusalLines(error, nodeNames);
+  if (reasons.length) return { title: 'The graph could not be saved', lines: reasons };
+  return (
+    graphCodeMessage(error) ?? {
+      title: 'The graph could not be saved',
+      lines: [error instanceof Error ? error.message : String(error)],
+    }
+  );
+}

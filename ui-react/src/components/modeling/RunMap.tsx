@@ -1,59 +1,59 @@
 /**
- * RunMap — every model on a thread as a node with a port per input, setting and output.
+ * RunMap — every model on a sub-task as a card with its needs on the left and what it makes on the
+ * right.
  *
- * What is drawn solid is exactly what "Run graph" runs. A model that is not in the saved graph is
- * dimmed with an "Add to run" control. The user links by choosing an output port, then an input or
- * setting port (click, click; Tab and Enter work the same, Escape cancels). Dashed edges are
- * suggestions that need a click; the dotted edges into the Outcome marker are not links.
+ * A model on the map is in the run. Each input has a From menu that says where its data comes
+ * from; choosing an output links it. `BuildNode` is the card you edit, `MonitorNode` the same
+ * card read-only; both are laid out by `lib/run-map` and share the rows, so the dots sit where the
+ * layout says. Handles are dots that are not connectable yet: dragging a link comes later.
  *
- * The component draws and reports; the section that hosts it owns the saved snapshot and every PUT.
+ * The component draws and reports; the section that hosts it owns the saved graph and every save.
  */
 import {
   Background,
   BackgroundVariant,
-  BaseEdge,
   Controls,
-  EdgeLabelRenderer,
   Handle,
   MarkerType,
   Position,
   ReactFlow,
-  getBezierPath,
   type Edge,
-  type EdgeProps,
   type Node,
   type NodeHandle,
   type NodeProps,
 } from '@xyflow/react';
+import { CheckCircle2, ChevronDown, ChevronRight, Target, X } from 'lucide-react';
 import { createContext, useContext, type KeyboardEvent, type ReactNode } from 'react';
 import '@xyflow/react/dist/style.css';
 
 import { FlowBadge } from '@/components/common/FlowBadge';
 import { Button } from '@/components/ui/button';
 import { StatusBadge, type StatusTone } from '@/components/ui/status-badge';
-import { displayVariable } from '@/lib/model-map';
+import { Tooltip } from '@/components/ui/tooltip';
+import { FromSelect } from '@/components/modeling/FromSelect';
 import {
-  ONE_OUTPUT_REASON,
-  OUTCOME_NODE_ID,
-  RUN_MAP_COLUMN_GAP,
+  RUN_MAP_DISCLOSURE_HEIGHT,
   RUN_MAP_HEAD_HEIGHT,
+  RUN_MAP_MAKE_ROW_HEIGHT,
+  RUN_MAP_NEED_DOT_Y,
+  RUN_MAP_NEED_ROW_HEIGHT,
   RUN_MAP_NODE_WIDTH,
-  RUN_MAP_ROW_HEIGHT,
+  RUN_MAP_SECTION_HEIGHT,
+  RUN_MAP_MAKE_DOT_Y,
+  chosenKey,
+  fromFitText,
+  fromOptions,
   inputHandleId,
   outputHandleId,
   settingHandleId,
+  type FromOption,
+  type FromTarget,
+  type OfferedLink,
   type RunMapLinkView,
   type RunMapNodeView,
-  type RunMapSuggestionView,
   type RunMapView,
 } from '@/lib/run-map';
 import { cn } from '@/lib/utils';
-
-/** An output the user has picked and is about to link. */
-export interface PendingOutput {
-  nodeId: string;
-  output: number;
-}
 
 /** How one node of a graph run is doing, for the map drawn in Monitor. */
 export interface RunMapNodeRun {
@@ -75,122 +75,337 @@ const RUN_TONE: Record<RunMapNodeRun['state'], StatusTone> = {
 };
 
 const RUN_BORDER: Record<RunMapNodeRun['state'], string> = {
-  waiting: 'border-gray-300 bg-white',
+  waiting: 'border-border bg-background',
   running: 'border-info/60 bg-info/5',
   completed: 'border-success/60 bg-success/5',
   failed: 'border-destructive/60 bg-destructive/5',
   cancelled: 'border-destructive/60 bg-destructive/5',
-  skipped: 'border-gray-300 bg-white',
+  skipped: 'border-border bg-background',
   reused: 'border-success/60 bg-success/5',
 };
 
-/** The input or setting a pick lands on. */
-export type TargetPick = { input: string } | { setting: string };
+/** What the Build map does with the user's choices. Absent on a map drawn read-only. */
+export interface RunMapBuildControls {
+  /** Links offered on a sub-task with no saved graph: "Link from X?". */
+  offers: readonly OfferedLink[];
+  /** Indexes of the saved links that were made automatically this session. */
+  autoIndexes: ReadonlySet<number>;
+  /** `chosenKey(model, input)` of inputs whose data is picked on the Inputs step. */
+  datasetInputs: ReadonlySet<string>;
+  /** `chosenKey(model, input)` of optional inputs left empty on purpose. */
+  emptyInputs: ReadonlySet<string>;
+  /** Model ids whose "Settings a link can fill" disclosure is open. */
+  openSettings: ReadonlySet<string>;
+  onToggleSettings: (modelId: string) => void;
+  onChooseSource: (node: RunMapNodeView, target: FromTarget, option: FromOption) => void;
+  onUndoAuto: (link: RunMapLinkView) => void;
+  onAcceptOffer: (offer: OfferedLink) => void;
+  onRemoveNode: (node: RunMapNodeView) => void;
+  /** Why a node cannot be removed right now, or null. */
+  removeReason: (node: RunMapNodeView) => string | null;
+}
 
-interface RunMapActions {
+interface RunMapContext {
   view: RunMapView;
-  pending: PendingOutput | null;
   /** The map cannot be changed right now: a save is in flight, or the user may not write. */
   locked: boolean;
-  onPickOutput: (node: RunMapNodeView, output: number) => void;
-  onPickTarget: (node: RunMapNodeView, pick: TargetPick) => void;
-  onAdd: (node: RunMapNodeView) => void;
-  onRemoveNode: (node: RunMapNodeView) => void;
-  onRemoveLink: (link: RunMapLinkView) => void;
-  onAcceptSuggestion: (item: RunMapSuggestionView) => void;
-  onSelect: (id: string) => void;
   selectedId: string | null;
-  /** Take every node whose model left the thread off the map in one save. */
-  onRemoveMissing?: () => void;
-  /**
-   * Draw a run instead of the map to edit: each node's state by node id, and nothing to add,
-   * remove or link. A node with no entry has not been heard from yet.
-   */
+  onSelect: (id: string) => void;
+  build?: RunMapBuildControls;
+  /** Draw a run instead of the map to edit: each node's state by node id. */
   monitor?: Record<string, RunMapNodeRun>;
 }
 
-const ActionsContext = createContext<RunMapActions | null>(null);
+const MapContext = createContext<RunMapContext | null>(null);
 
-/**
- * The card's note on settings a link can fill, by name: an empty one is left to the flow's own
- * default, so the person should see which they could link.
- */
-function settingsNote(labels: string[], count: number): string {
-  const named = labels.slice(0, 3);
-  const more = count - named.length;
-  const list =
-    named.length === 0
-      ? `${count} ${count === 1 ? 'setting' : 'settings'}`
-      : `${named.join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
-  return `A link can fill ${list}. Pick an output to link one.`;
+function useMap(): RunMapContext {
+  const context = useContext(MapContext);
+  if (!context) throw new Error('RunMap parts render inside RunMap');
+  return context;
 }
 
-function useActions(): RunMapActions {
-  const actions = useContext(ActionsContext);
-  if (!actions) throw new Error('RunMap parts render inside RunMap');
-  return actions;
-}
-
-/** Keep Enter and Space on a control from reaching the canvas; Escape still cancels a pick. */
+/** Keep Enter and Space on a control from reaching the canvas. */
 function keepKey(event: KeyboardEvent) {
   if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
 }
 
-const PORT_BUTTON =
-  'min-w-0 max-w-full truncate rounded border px-1.5 py-0.5 text-left text-xs disabled:cursor-not-allowed disabled:opacity-50';
+const DOT = '!h-3 !w-3 !border-2 !border-foreground';
+const DOT_FILLED = `${DOT} !bg-foreground`;
+const DOT_OPEN = `${DOT} !bg-background`;
+const DOT_NEEDS = '!h-3 !w-3 !border-2 !border-warning !bg-warning/40';
 
-function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
-  const actions = useActions();
-  const { node } = data;
-  const { view, pending, locked } = actions;
-  const selected = actions.selectedId === node.id;
-  const linkedOutputs = new Set(
-    view.links.filter((link) => link.fromId === node.id).map((link) => link.output),
+type Tone = 'muted' | 'warn';
+
+/** What one input or setting row says under its menu, and how its dot looks. */
+interface NeedState {
+  /** The menu's chosen entry. */
+  value: string;
+  text: string;
+  tone: Tone;
+  dot: 'filled' | 'open' | 'needs';
+  action?: { label: string; aria: string; run: () => void };
+}
+
+function needState(
+  node: RunMapNodeView,
+  target: FromTarget,
+  map: RunMapContext,
+  optional: boolean,
+): NeedState {
+  const { view, build } = map;
+  const handle =
+    'setting' in target ? settingHandleId(target.setting) : inputHandleId(target.input);
+  const link = view.links.find((item) => item.toId === node.id && item.targetHandle === handle);
+  const label =
+    'setting' in target
+      ? target.setting
+      : (node.inputs.find((port) => port.id === target.input)?.label ?? target.input);
+  if (link) {
+    const source = view.nodes.find((item) => item.id === link.fromId);
+    const value = `${link.fromId}#${link.output}`;
+    if (build?.autoIndexes.has(link.index)) {
+      return {
+        value,
+        text: 'Linked automatically',
+        tone: 'muted',
+        dot: 'filled',
+        action: {
+          label: 'Undo',
+          aria: `Undo the automatic link of ${label} on ${node.name}`,
+          run: () => build.onUndoAuto(link),
+        },
+      };
+    }
+    return {
+      value,
+      text: `From ${source?.name ?? link.fromId}`,
+      tone: 'muted',
+      dot: 'filled',
+    };
+  }
+  if ('setting' in target) {
+    return { value: 'default', text: "Uses the flow's default", tone: 'muted', dot: 'open' };
+  }
+  const key = chosenKey(node.modelId, target.input);
+  const offer = build?.offers.find(
+    (item) => item.to.modelId === node.modelId && item.to.input === target.input,
   );
-  const plainFeeding = node.model !== null && !node.isFlow && linkedOutputs.size > 0;
-  const rowStyle = { height: RUN_MAP_ROW_HEIGHT };
-  const monitoring = actions.monitor !== undefined;
-  const run = actions.monitor?.[node.id];
+  if (offer && build) {
+    return {
+      value: '',
+      text: `Link from ${offer.fromName}?`,
+      tone: 'muted',
+      dot: 'needs',
+      action: {
+        label: 'Link',
+        aria: `Link ${label} of ${node.name} from ${offer.fromName}`,
+        run: () => build.onAcceptOffer(offer),
+      },
+    };
+  }
+  if (build?.datasetInputs.has(key)) {
+    return { value: 'dataset', text: 'You pick the files on Inputs', tone: 'muted', dot: 'open' };
+  }
+  if (optional) {
+    return build?.emptyInputs.has(key)
+      ? { value: 'empty', text: "Uses the flow's default", tone: 'muted', dot: 'open' }
+      : {
+          value: '',
+          text: "Optional: uses the flow's default when empty",
+          tone: 'muted',
+          dot: 'open',
+        };
+  }
+  const fit = fromFitText(view, node.id, target.input);
+  return { value: '', text: fit ?? 'Needs a source', tone: 'warn', dot: 'needs' };
+}
 
+const DOT_CLASS = { filled: DOT_FILLED, open: DOT_OPEN, needs: DOT_NEEDS };
+
+function SectionLabel({ children }: { children: ReactNode }) {
   return (
     <div
-      className={cn(
-        'rounded border text-xs',
-        node.missing
-          ? 'border-amber-300 bg-amber-50'
-          : run
-            ? RUN_BORDER[run.state]
-            : 'border-gray-300 bg-white',
-        !node.inRun && 'border-dashed opacity-60',
-        selected && 'ring-2 ring-blue-400',
-      )}
-      style={{ width: RUN_MAP_NODE_WIDTH, minHeight: node.height }}
-      data-testid={`run-map-node-${node.id}`}
-      data-in-run={node.inRun ? 'true' : 'false'}
+      className="flex items-center px-3 text-xs font-semibold uppercase tracking-wide text-muted-foreground"
+      style={{ height: RUN_MAP_SECTION_HEIGHT }}
     >
-      <div className="overflow-hidden px-3 py-2" style={{ height: RUN_MAP_HEAD_HEIGHT }}>
-        <div className="text-xs font-semibold uppercase tracking-wide text-gray-500">
-          {node.missing ? 'Missing model' : 'Model'}
-        </div>
-        <div className="mt-0.5 flex flex-wrap items-center gap-1 font-medium text-gray-900">
+      {children}
+    </div>
+  );
+}
+
+function NeedRow({
+  node,
+  target,
+  label,
+  isSetting,
+  optional,
+}: {
+  node: RunMapNodeView;
+  target: FromTarget;
+  label: string;
+  isSetting: boolean;
+  optional: boolean;
+}) {
+  const map = useMap();
+  const { build, locked, monitor } = map;
+  const handle =
+    'setting' in target ? settingHandleId(target.setting) : inputHandleId(target.input);
+  const plain = !node.isFlow;
+  const state = needState(node, target, map, optional);
+  const options = build && !plain ? fromOptions(map.view, node.id, target) : [];
+  const readOnlyLine = (() => {
+    if (!monitor) return null;
+    const link = map.view.links.find(
+      (item) => item.toId === node.id && item.targetHandle === handle,
+    );
+    const source = link && map.view.nodes.find((item) => item.id === link.fromId);
+    return source ? `← ${source.name}` : '';
+  })();
+  const testSuffix = 'setting' in target ? `setting-${target.setting}` : `in-${target.input}`;
+  return (
+    <li
+      className="relative"
+      style={{ height: RUN_MAP_NEED_ROW_HEIGHT }}
+      data-testid={`run-map-need-${node.id}-${testSuffix}`}
+    >
+      <Handle
+        type="target"
+        position={Position.Left}
+        id={handle}
+        isConnectable={false}
+        className={
+          DOT_CLASS[plain || monitor ? (state.dot === 'filled' ? 'filled' : 'open') : state.dot]
+        }
+        style={{ top: RUN_MAP_NEED_DOT_Y }}
+        data-dot={plain || monitor ? (state.dot === 'filled' ? 'filled' : 'open') : state.dot}
+      />
+      <div className="flex h-7 items-center gap-1 px-3 text-xs font-medium text-foreground">
+        <span className="min-w-0 truncate" title={label}>
+          {label}
+        </span>
+        {isSetting && <span className="font-normal text-muted-foreground">· setting</span>}
+      </div>
+      {monitor ? (
+        <p className="h-8 truncate px-3 text-xs text-muted-foreground">{readOnlyLine}</p>
+      ) : plain ? (
+        <p className="px-3 text-xs text-muted-foreground">From a dataset (pick it on Inputs)</p>
+      ) : (
+        <>
+          <div className="h-8 px-3">
+            <FromSelect
+              options={options}
+              value={state.value}
+              label={`Where ${label} of ${node.name} comes from`}
+              disabled={locked || !build}
+              onChoose={(option) => build?.onChooseSource(node, target, option)}
+              data-testid={`run-map-from-${node.id}-${testSuffix}`}
+            />
+          </div>
+          <p
+            className={cn(
+              'flex h-5 items-center gap-1 px-3 text-xs',
+              state.tone === 'warn' ? 'text-warning-foreground' : 'text-muted-foreground',
+            )}
+            data-testid={`run-map-line-${node.id}-${testSuffix}`}
+          >
+            <span className="min-w-0 truncate">{state.text}</span>
+            {state.action && (
+              <>
+                <span aria-hidden="true">·</span>
+                <Button
+                  type="button"
+                  variant="link"
+                  className="nodrag nopan h-auto p-0 text-xs"
+                  disabled={locked}
+                  aria-label={state.action.aria}
+                  onClick={state.action.run}
+                  onKeyDown={keepKey}
+                >
+                  {state.action.label}
+                </Button>
+              </>
+            )}
+          </p>
+        </>
+      )}
+    </li>
+  );
+}
+
+function MakeRow({
+  node,
+  index,
+  label,
+  title,
+  feedsOne,
+  blocked,
+}: {
+  node: RunMapNodeView;
+  index: number;
+  label: string;
+  title: string;
+  feedsOne: boolean;
+  blocked: boolean;
+}) {
+  const { view } = useMap();
+  const feeds = view.links.some((link) => link.fromId === node.id && link.output === index);
+  const isOutcome = view.outcomeEdges.some(
+    (edge) => edge.fromId === node.id && edge.output === index && edge.inRun,
+  );
+  return (
+    <li
+      className="relative flex items-center justify-between gap-2 px-3 text-xs"
+      style={{ height: RUN_MAP_MAKE_ROW_HEIGHT }}
+      data-testid={`run-map-make-${node.id}-${index}`}
+    >
+      <span className="min-w-0 truncate font-medium text-foreground" title={title}>
+        {label}
+      </span>
+      {blocked && !feeds && (
+        <span className="min-w-0 truncate text-muted-foreground">
+          a plain model feeds the run from one output
+        </span>
+      )}
+      {isOutcome && <StatusBadge tone="info">Outcome</StatusBadge>}
+      {!(blocked && !feeds) && (
+        <Handle
+          type="source"
+          position={Position.Right}
+          id={outputHandleId(index)}
+          isConnectable={false}
+          className={feeds || feedsOne ? DOT_FILLED : DOT_OPEN}
+          style={{ top: RUN_MAP_MAKE_DOT_Y }}
+        />
+      )}
+    </li>
+  );
+}
+
+/** The card's name, badges and, on a Build card, its remove button. Shared by both kinds. */
+function NodeHeader({ node, children }: { node: RunMapNodeView; children?: ReactNode }) {
+  const map = useMap();
+  const selected = map.selectedId === node.id;
+  return (
+    <div className="overflow-hidden px-3 pt-2" style={{ height: RUN_MAP_HEAD_HEIGHT }}>
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1 text-sm font-medium text-foreground">
           <button
             type="button"
-            className="line-clamp-2 min-w-0 break-words text-left underline-offset-2 hover:underline"
+            className="min-w-0 break-words text-left underline underline-offset-2 hover:text-primary"
             title={node.name}
             aria-pressed={selected}
-            onClick={() => actions.onSelect(node.id)}
+            aria-label={`${node.name}: details`}
+            onClick={() => map.onSelect(node.id)}
             onKeyDown={keepKey}
             data-testid={`run-map-select-${node.id}`}
           >
-            {node.name}
+            <span className="line-clamp-1">{node.name}</span>
           </button>
-          {node.isFlow && !node.missing && <FlowBadge />}
-          {node.retired && (
-            <StatusBadge tone="warning" data-testid={`run-map-retired-${node.id}`}>
-              Retired
-            </StatusBadge>
-          )}
-          {!node.isFlow && (
+          {node.missing ? (
+            <StatusBadge tone="warning">Missing model</StatusBadge>
+          ) : node.isFlow ? (
+            <FlowBadge />
+          ) : (
             <span
               className="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-normal text-sky-800"
               data-testid={`thread-graph-model-badge-${node.id}`}
@@ -198,434 +413,305 @@ function RunMapNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
               Model
             </span>
           )}
-        </div>
-        <div className="mt-1 flex items-center gap-2">
-          {node.status && !node.missing && (
-            <span className="text-xs text-gray-600" data-testid={`run-map-status-${node.id}`}>
-              {node.status}
-            </span>
-          )}
-          {run && (
-            <>
-              <StatusBadge tone={RUN_TONE[run.state]} data-testid={`run-map-run-${node.id}`}>
-                {run.word}
-              </StatusBadge>
-              {run.detail && <span className="text-xs text-muted-foreground">{run.detail}</span>}
-            </>
-          )}
-          {!monitoring && !node.inRun && (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={locked || node.addReason !== null}
-              aria-label={`Add ${node.name} to run`}
-              onClick={() => actions.onAdd(node)}
-              onKeyDown={keepKey}
-              data-testid={`run-map-add-${node.id}`}
-            >
-              Add to run
-            </Button>
-          )}
-          {!monitoring && node.inRun && (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={locked || node.removeReason !== null}
-              aria-label={`Remove ${node.name} from run`}
-              onClick={() => actions.onRemoveNode(node)}
-              onKeyDown={keepKey}
-              data-testid={`run-map-remove-node-${node.id}`}
-            >
-              Remove from run
-            </Button>
+          {node.retired && (
+            <StatusBadge tone="warning" data-testid={`run-map-retired-${node.id}`}>
+              Retired
+            </StatusBadge>
           )}
         </div>
+        {map.build && <RemoveButton node={node} build={map.build} locked={map.locked} />}
       </div>
-      <div className="grid grid-cols-2 gap-x-3 px-3 pb-2 pt-2">
-        <ul className="min-w-0">
+      <div className="mt-1 flex items-center gap-2">{children}</div>
+    </div>
+  );
+}
+
+function RemoveButton({
+  node,
+  build,
+  locked,
+}: {
+  node: RunMapNodeView;
+  build: RunMapBuildControls;
+  locked: boolean;
+}) {
+  const reason = build.removeReason(node);
+  const blocked = locked || reason !== null;
+  const button = (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className="nodrag nopan h-7 w-7 shrink-0"
+      aria-label={`Remove ${node.name} from the run`}
+      aria-disabled={blocked}
+      onClick={() => {
+        if (!blocked) build.onRemoveNode(node);
+      }}
+      onKeyDown={keepKey}
+      data-testid={`run-map-remove-node-${node.id}`}
+    >
+      <X className="h-4 w-4" aria-hidden="true" />
+    </Button>
+  );
+  return reason ? <Tooltip content={reason}>{button}</Tooltip> : button;
+}
+
+/** Everything under the header that Build and Monitor cards share: needs, makes and notes. */
+function NodeBody({ node }: { node: RunMapNodeView }) {
+  const map = useMap();
+  const { build } = map;
+  const model = node.model;
+  const optionalOf = (inputId: string) =>
+    Boolean(model?.needs?.find((need) => need.id === inputId)?.optional);
+  const linkedOutputs = new Set(
+    map.view.links.filter((link) => link.fromId === node.id).map((link) => link.output),
+  );
+  const plainFeeding = node.model !== null && !node.isFlow && linkedOutputs.size > 0;
+  const needRows = node.inputs.length + node.settings.length;
+  const open = build?.openSettings.has(node.modelId) ?? false;
+  return (
+    <>
+      {needRows + node.offerableSettings > 0 && <SectionLabel>Needs</SectionLabel>}
+      {needRows > 0 && (
+        <ul>
           {node.inputs.map((port) => (
-            <li key={port.id} className="relative flex flex-col justify-center" style={rowStyle}>
-              <Handle
-                type="target"
-                position={Position.Left}
-                id={inputHandleId(port.id)}
-                isConnectable={false}
-                className="!h-2 !w-2 !border-gray-500 !bg-white"
-              />
-              <button
-                type="button"
-                className={cn(PORT_BUTTON, 'border-gray-300 bg-white')}
-                disabled={!pending || locked}
-                aria-label={`Input ${port.label} of ${node.name}`}
-                title={pending ? port.title : `${port.title}\nPick an output first`}
-                onClick={() => actions.onPickTarget(node, { input: port.id })}
-                onKeyDown={keepKey}
-                data-testid={`run-map-in-${node.id}-${port.id}`}
-              >
-                {port.label}
-              </button>
-              {node.inRun && !port.linked && (
-                <span className="truncate text-xs text-gray-500">
-                  not linked: the thread&apos;s data supplies it
-                </span>
-              )}
-            </li>
+            <NeedRow
+              key={port.id}
+              node={node}
+              target={{ input: port.id }}
+              label={port.label}
+              isSetting={false}
+              optional={optionalOf(port.id)}
+            />
           ))}
           {node.settings.map((port) => (
-            <li key={port.name} className="relative flex flex-col justify-center" style={rowStyle}>
-              <Handle
-                type="target"
-                position={Position.Left}
-                id={settingHandleId(port.name)}
-                isConnectable={false}
-                className="!h-2 !w-2 !border-gray-500 !bg-white"
-              />
-              <button
-                type="button"
-                className={cn(PORT_BUTTON, 'border-gray-300 bg-gray-50')}
-                disabled={!pending || locked}
-                aria-label={`Setting ${port.label} of ${node.name}`}
-                title={pending ? port.label : `${port.label}\nPick an output first`}
-                onClick={() => actions.onPickTarget(node, { setting: port.name })}
-                onKeyDown={keepKey}
-                data-testid={`run-map-setting-${node.id}-${port.name}`}
-              >
-                {port.label}
-              </button>
-              <span className="text-xs text-gray-500">setting</span>
-            </li>
+            <NeedRow
+              key={port.name}
+              node={node}
+              target={{ setting: port.name }}
+              label={port.label}
+              isSetting
+              optional={false}
+            />
           ))}
         </ul>
-        <ul className="min-w-0">
-          {node.outputs.map((port) => {
-            const here = pending?.nodeId === node.id && pending.output === port.index;
-            const blocked = plainFeeding && !linkedOutputs.has(port.index);
-            return (
-              <li
-                key={port.index}
-                className="relative flex flex-col items-end justify-center"
-                style={rowStyle}
-              >
-                <button
-                  type="button"
-                  className={cn(
-                    PORT_BUTTON,
-                    here ? 'border-blue-500 bg-blue-100' : 'border-gray-300 bg-white',
-                  )}
-                  disabled={locked || blocked}
-                  aria-pressed={here}
-                  aria-label={`Output ${port.label} of ${node.name}`}
-                  title={port.title}
-                  onClick={() => actions.onPickOutput(node, port.index)}
-                  onKeyDown={keepKey}
-                  data-testid={`run-map-out-${node.id}-${port.index}`}
-                >
-                  {port.label}
-                </button>
-                {blocked && (
-                  <span className="truncate text-xs text-gray-500">{ONE_OUTPUT_REASON}</span>
-                )}
-                <Handle
-                  type="source"
-                  position={Position.Right}
-                  id={outputHandleId(port.index)}
-                  isConnectable={false}
-                  className="!h-2 !w-2 !border-gray-500 !bg-white"
-                />
-              </li>
-            );
-          })}
+      )}
+      {node.offerableSettings > 0 && (
+        <div className="px-3" style={{ height: RUN_MAP_DISCLOSURE_HEIGHT }}>
+          {build ? (
+            <Button
+              type="button"
+              variant="ghost"
+              className="nodrag nopan h-8 gap-1 px-1 text-xs"
+              aria-expanded={open}
+              onClick={() => build.onToggleSettings(node.modelId)}
+              onKeyDown={keepKey}
+              data-testid={`run-map-settings-toggle-${node.id}`}
+            >
+              {open ? (
+                <ChevronDown className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="h-4 w-4" aria-hidden="true" />
+              )}
+              Settings a link can fill ({node.offerableSettings})
+            </Button>
+          ) : null}
+        </div>
+      )}
+      {node.outputs.length > 0 && <SectionLabel>Makes</SectionLabel>}
+      {node.outputs.length > 0 && (
+        <ul>
+          {node.outputs.map((port) => (
+            <MakeRow
+              key={port.index}
+              node={node}
+              index={port.index}
+              label={port.label}
+              title={port.title}
+              feedsOne={false}
+              blocked={plainFeeding}
+            />
+          ))}
         </ul>
-      </div>
+      )}
       <div className="space-y-0.5 px-3 pb-2 text-xs">
-        {node.hiddenSettings > 0 && !pending && (
-          <p className="text-gray-600" data-testid={`run-map-settings-note-${node.id}`}>
-            {settingsNote(node.hiddenSettingLabels, node.hiddenSettings)}
+        {node.status && (
+          <p
+            className={cn(
+              node.missing || !node.inRun ? 'text-warning-foreground' : 'text-muted-foreground',
+            )}
+            data-testid={`run-map-status-${node.id}`}
+          >
+            {node.status}
           </p>
         )}
-        {node.missing && node.status && <p className="text-amber-800">{node.status}</p>}
         {node.addReason && (
-          <p className="text-amber-800" data-testid={`run-map-add-reason-${node.id}`}>
+          <p className="text-warning-foreground" data-testid={`run-map-add-reason-${node.id}`}>
             {node.addReason}
           </p>
         )}
-        {node.removeReason && (
-          <p className="text-gray-600" data-testid={`run-map-remove-reason-${node.id}`}>
-            {node.removeReason}
-          </p>
-        )}
         {node.hint && (
-          <p className="text-gray-600" data-testid={`run-map-hint-${node.id}`}>
+          <p className="text-muted-foreground" data-testid={`run-map-hint-${node.id}`}>
             {node.hint}
           </p>
         )}
       </div>
-    </div>
-  );
-}
-
-function OutcomeNode({ data }: NodeProps<Node<{ label: string; reached: boolean }>>) {
-  return (
-    <div
-      className="rounded border border-dotted border-gray-500 bg-white px-3 py-2 text-xs"
-      style={{ width: 200 }}
-      data-testid="run-map-outcome"
-    >
-      <Handle
-        type="target"
-        position={Position.Left}
-        id="outcome-in"
-        isConnectable={false}
-        className="!h-2 !w-2 !border-gray-500 !bg-white"
-      />
-      <div className="text-xs font-semibold uppercase tracking-wide text-gray-500">Outcome</div>
-      <div className="font-medium text-gray-900">{data.label}</div>
-      <p className="text-xs text-gray-600">would satisfy the outcome (not a link)</p>
-      {!data.reached && (
-        <p className="mt-1 text-xs text-amber-800" data-testid="run-map-outcome-unreached">
-          No model in this run produces it.
-        </p>
-      )}
-    </div>
-  );
-}
-
-interface EdgeData extends Record<string, unknown> {
-  variant: 'saved' | 'suggestion' | 'outcome';
-  link?: RunMapLinkView;
-  suggestion?: RunMapSuggestionView;
-  label?: string;
-  fromName?: string;
-  toName?: string;
-}
-
-function RunMapEdge({
-  sourceX,
-  sourceY,
-  targetX,
-  targetY,
-  sourcePosition,
-  targetPosition,
-  markerEnd,
-  data,
-}: EdgeProps<Edge<EdgeData>>) {
-  const actions = useActions();
-  const [path] = getBezierPath({
-    sourceX,
-    sourceY,
-    sourcePosition,
-    targetX,
-    targetY,
-    targetPosition,
-    curvature: 0.25,
-  });
-  // The chip sits in the gap just right of the source column, never over a node card.
-  const span = targetX - sourceX;
-  const labelX = span > RUN_MAP_COLUMN_GAP ? sourceX + RUN_MAP_COLUMN_GAP / 2 : sourceX + span / 2;
-  const labelY = sourceY + (targetY - sourceY) * (span > 0 ? (labelX - sourceX) / span : 0.5);
-  const variant = data?.variant ?? 'saved';
-  const style =
-    variant === 'saved'
-      ? { stroke: '#475569', strokeWidth: 2 }
-      : variant === 'suggestion'
-        ? { stroke: '#2563eb', strokeWidth: 2, strokeDasharray: '7 5' }
-        : { stroke: '#64748b', strokeWidth: 2, strokeDasharray: '2 5' };
-  const chip = (children: ReactNode) => (
-    <EdgeLabelRenderer>
-      <div
-        className="nodrag nopan absolute z-10 flex max-w-[200px] items-center gap-1 rounded border border-slate-200 bg-white/95 px-1.5 py-0.5 text-xs font-medium text-slate-700 shadow-sm"
-        style={{
-          pointerEvents: 'all',
-          transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)`,
-        }}
-      >
-        {children}
-      </div>
-    </EdgeLabelRenderer>
-  );
-  return (
-    <>
-      <BaseEdge
-        path={path}
-        markerEnd={variant === 'outcome' ? undefined : markerEnd}
-        style={style}
-      />
-      {variant === 'saved' &&
-        data?.link &&
-        chip(
-          <>
-            <span className="truncate" title={data.label}>
-              {data.label}
-            </span>
-            {!actions.monitor && (
-              <button
-                type="button"
-                className="rounded border border-gray-300 px-1 text-xs disabled:opacity-50"
-                disabled={actions.locked}
-                aria-label={`Remove link ${data.label} from ${data.fromName} to ${data.toName}`}
-                onClick={() => data.link && actions.onRemoveLink(data.link)}
-                data-testid={`run-map-remove-link-${data.link.index}`}
-              >
-                Remove
-              </button>
-            )}
-          </>,
-        )}
-      {variant === 'suggestion' &&
-        data?.suggestion &&
-        chip(
-          <>
-            <span className="truncate" title={data.label}>
-              Suggested: {data.label}
-            </span>
-            <button
-              type="button"
-              className="rounded border border-blue-300 px-1 text-xs text-blue-800 disabled:opacity-50"
-              disabled={actions.locked}
-              aria-label={`Add suggested link ${data.label} from ${data.fromName} to ${data.toName}`}
-              onClick={() => data.suggestion && actions.onAcceptSuggestion(data.suggestion)}
-              data-testid={`run-map-accept-${data.suggestion.id}`}
-            >
-              Add link
-            </button>
-          </>,
-        )}
     </>
   );
 }
 
-const nodeTypes = { runMapNode: RunMapNode, runMapOutcome: OutcomeNode };
-const edgeTypes = { runMapEdge: RunMapEdge };
+function frameClass(node: RunMapNodeView, selected: boolean, run?: RunMapNodeRun) {
+  return cn(
+    'rounded border text-xs',
+    node.missing || !node.inRun
+      ? 'border-warning/60 bg-warning/10'
+      : run
+        ? RUN_BORDER[run.state]
+        : 'border-border bg-background',
+    selected && 'ring-2 ring-info',
+  );
+}
+
+function BuildNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
+  const map = useMap();
+  const { node } = data;
+  return (
+    <div
+      className={frameClass(node, map.selectedId === node.id)}
+      style={{ width: RUN_MAP_NODE_WIDTH, minHeight: node.height }}
+      data-testid={`run-map-node-${node.id}`}
+      data-in-run={node.inRun ? 'true' : 'false'}
+    >
+      <NodeHeader node={node} />
+      <NodeBody node={node} />
+    </div>
+  );
+}
+
+function MonitorNode({ data }: NodeProps<Node<{ node: RunMapNodeView }>>) {
+  const map = useMap();
+  const { node } = data;
+  const run = map.monitor?.[node.id];
+  return (
+    <div
+      className={frameClass(node, map.selectedId === node.id, run)}
+      style={{ width: RUN_MAP_NODE_WIDTH, minHeight: node.height }}
+      data-testid={`run-map-node-${node.id}`}
+      data-in-run="true"
+    >
+      <NodeHeader node={node}>
+        {run && (
+          <>
+            <StatusBadge tone={RUN_TONE[run.state]} data-testid={`run-map-run-${node.id}`}>
+              {run.word}
+            </StatusBadge>
+            {run.detail && <span className="text-xs text-muted-foreground">{run.detail}</span>}
+          </>
+        )}
+      </NodeHeader>
+      <NodeBody node={node} />
+    </div>
+  );
+}
+
+const nodeTypes = { runMapBuild: BuildNode, runMapMonitor: MonitorNode };
 
 /** The handles a node will have, so its edges draw before the browser has measured it. */
 function handlesFor(node: RunMapNodeView): NodeHandle[] {
-  const base = RUN_MAP_HEAD_HEIGHT + 8;
-  const at = (row: number) => base + row * RUN_MAP_ROW_HEIGHT + RUN_MAP_ROW_HEIGHT / 2 - 4;
-  const left = [
-    ...node.inputs.map((port) => inputHandleId(port.id)),
-    ...node.settings.map((port) => settingHandleId(port.name)),
-  ].map((id, row) => ({
-    id,
-    type: 'target' as const,
-    position: Position.Left,
-    x: -4,
-    y: at(row),
-    width: 8,
-    height: 8,
+  const size = 12;
+  return node.handles.map((handle) => ({
+    id: handle.id,
+    type: handle.type,
+    position: handle.type === 'target' ? Position.Left : Position.Right,
+    x: handle.type === 'target' ? -size / 2 : RUN_MAP_NODE_WIDTH - size / 2,
+    y: handle.y - size / 2,
+    width: size,
+    height: size,
   }));
-  const right = node.outputs.map((port, row) => ({
-    id: outputHandleId(port.index),
-    type: 'source' as const,
-    position: Position.Right,
-    x: RUN_MAP_NODE_WIDTH - 4,
-    y: at(row),
-    width: 8,
-    height: 8,
-  }));
-  return [...left, ...right];
 }
 
 const MARKER = { type: MarkerType.ArrowClosed, color: '#475569', width: 16, height: 16 };
 
-function LegendLine({ className, children }: { className: string; children: string }) {
-  return (
-    <span className="flex items-center gap-1.5">
-      <span className={cn('inline-block w-8 border-t-2', className)} aria-hidden="true" />
-      {children}
-    </span>
-  );
-}
-
 export function RunMapLegend() {
   return (
     <div
-      className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-600"
+      className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground"
       data-testid="run-map-legend"
     >
-      <LegendLine className="border-solid border-slate-600">solid = in the run</LegendLine>
-      <LegendLine className="border-dashed border-blue-600">dashed = suggestion</LegendLine>
-      <LegendLine className="border-dotted border-slate-500">dotted = outcome</LegendLine>
       <span className="flex items-center gap-1.5">
         <span
-          className="inline-block h-3 w-5 rounded border border-dashed border-gray-400 bg-white opacity-60"
+          className="inline-block w-8 border-t-2 border-solid border-slate-600"
           aria-hidden="true"
         />
-        dimmed = not in the run
+        link
+      </span>
+      <span className="flex items-center gap-1.5">
+        <span
+          className="inline-block h-3 w-3 rounded-full border-2 border-foreground bg-foreground"
+          aria-hidden="true"
+        />
+        linked
+      </span>
+      <span className="flex items-center gap-1.5">
+        <span
+          className="inline-block h-3 w-3 rounded-full border-2 border-warning bg-warning/40"
+          aria-hidden="true"
+        />
+        needs a source
       </span>
     </div>
   );
 }
 
-/** The contracts of the chosen node: its inputs, outputs and formats. */
-export function RunMapDetails({ node }: { node: RunMapNodeView }) {
-  const model = node.model;
+/** "Desired outcome X", then whether a model on the map makes it. */
+function OutcomeStrip({ view, label }: { view: RunMapView; label: string | null | undefined }) {
+  if (!view.outcome) return null;
+  const makers = view.outcomeEdges
+    .filter((edge) => edge.inRun)
+    .map((edge) => view.nodes.find((node) => node.id === edge.fromId)?.name)
+    .filter((name): name is string => Boolean(name));
+  const names = [...new Set(makers)];
   return (
-    <aside
-      className="mt-2 rounded border border-blue-200 bg-blue-50/50 p-3 text-xs"
-      data-testid="run-map-details"
+    <div
+      className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm"
+      data-testid="run-map-outcome"
     >
-      <div className="font-semibold text-blue-950">{node.name}</div>
-      {node.missing && (
-        <p className="mt-1 text-amber-800">
-          This model is not part of the thread, so the graph cannot run until it is removed from the
-          graph or added back to the thread.
-        </p>
+      <span className="flex items-center gap-1.5 text-foreground">
+        <Target className="h-4 w-4" aria-hidden="true" />
+        Desired outcome <strong>{label ?? 'set on this sub-task'}</strong>
+      </span>
+      {view.outcome.reached ? (
+        <span className="flex items-center gap-1 text-success-foreground">
+          <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+          {names.join(', ')} makes it
+        </span>
+      ) : (
+        <span className="text-warning-foreground" data-testid="run-map-outcome-unreached">
+          No model on the map makes it yet
+        </span>
       )}
-      {model?.description && <p className="mt-1 text-gray-700">{model.description}</p>}
-      {model && (
-        <div className="mt-2 grid gap-3 sm:grid-cols-2">
-          <div>
-            <div className="font-medium">Inputs</div>
-            <ul className="mt-1 space-y-1">
-              {(model.needs ?? []).length === 0 && <li className="text-gray-500">none declared</li>}
-              {(model.needs ?? []).map((input, index) => (
-                <li key={input.id ?? `${input.name}-${index}`}>
-                  {input.varLabels[0] ?? input.name}
-                  {input.optional && <span className="text-gray-500"> · optional</span>}
-                  {input.varIds[0] && (
-                    <code className="block break-all text-xs text-gray-500">{input.varIds[0]}</code>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </div>
-          <div>
-            <div className="font-medium">Outputs</div>
-            <ul className="mt-1 space-y-1">
-              {(model.outputContracts ?? []).length === 0 && (
-                <li className="text-gray-500">none declared</li>
-              )}
-              {(model.outputContracts ?? []).map((output, index) => (
-                <li key={`${output.id}-${index}`}>
-                  {displayVariable(output.id, output.label, output.format)}
-                  {output.format && <span className="text-gray-500"> · {output.format}</span>}
-                  {output.id && (
-                    <code className="block break-all text-xs text-gray-500">{output.id}</code>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      )}
-      {node.hint && <p className="mt-2 text-gray-600">{node.hint}</p>}
-    </aside>
+    </div>
   );
 }
 
 export function RunMap(
-  props: RunMapActions & { outcomeLabel?: string | null; onCancel: () => void },
+  props: RunMapContext & {
+    outcomeLabel?: string | null;
+    /** Drawn under the outcome strip: the status line and the like. */
+    notice?: ReactNode;
+    onCancel?: () => void;
+    /** Take every node whose model left the thread off the map in one save. */
+    onRemoveMissing?: () => void;
+  },
 ) {
-  const { view, outcomeLabel, onCancel, onRemoveMissing, locked, monitor } = props;
+  const { view, outcomeLabel, notice, onCancel, onRemoveMissing, locked, monitor } = props;
   const missingNames = view.nodes.filter((node) => node.missing).map((node) => node.name);
-  const byId = new Map(view.nodes.map((node) => [node.id, node]));
-  const nameOf = (id: string) => byId.get(id)?.name ?? id;
+  const nodeType = monitor ? 'runMapMonitor' : 'runMapBuild';
 
   const flowNodes: Node[] = view.nodes.map((node) => ({
     id: node.id,
-    type: 'runMapNode',
+    type: nodeType,
     position: { x: node.x, y: node.y },
     data: { node },
     width: RUN_MAP_NODE_WIDTH,
@@ -634,96 +720,29 @@ export function RunMap(
     initialHeight: node.height,
     handles: handlesFor(node),
     draggable: false,
-    // A node that is not selectable has pointer events switched off, and its ports must be clickable.
+    // A node that is not selectable has pointer events switched off, and its controls must work.
     selectable: true,
     connectable: false,
     focusable: false,
   }));
-  if (view.outcome) {
-    flowNodes.push({
-      id: OUTCOME_NODE_ID,
-      type: 'runMapOutcome',
-      position: { x: view.outcome.x, y: view.outcome.y },
-      data: { label: outcomeLabel ?? 'Desired outcome', reached: view.outcome.reached },
-      width: 200,
-      height: 96,
-      initialWidth: 200,
-      initialHeight: 96,
-      handles: [
-        {
-          id: 'outcome-in',
-          type: 'target',
-          position: Position.Left,
-          x: -4,
-          y: 40,
-          width: 8,
-          height: 8,
-        },
-      ],
-      draggable: false,
-      selectable: true,
-      connectable: false,
-      focusable: false,
-    });
-  }
 
-  const flowEdges: Edge<EdgeData>[] = [
-    ...view.links.map(
-      (link): Edge<EdgeData> => ({
-        id: `link-${link.index}`,
-        type: 'runMapEdge',
-        source: link.fromId,
-        sourceHandle: outputHandleId(link.output),
-        target: link.toId,
-        targetHandle: link.targetHandle,
-        markerEnd: MARKER,
-        focusable: false,
-        data: {
-          variant: 'saved',
-          link,
-          label: link.label,
-          fromName: nameOf(link.fromId),
-          toName: nameOf(link.toId),
-        },
-      }),
-    ),
-    ...view.suggestions.map(
-      (item): Edge<EdgeData> => ({
-        id: `suggestion-${item.id}`,
-        type: 'runMapEdge',
-        source: item.fromId,
-        sourceHandle: outputHandleId(item.suggestion.from.output),
-        target: item.toId,
-        targetHandle: item.targetHandle,
-        markerEnd: { ...MARKER, color: '#2563eb' },
-        focusable: false,
-        data: {
-          variant: 'suggestion',
-          suggestion: item,
-          label: item.suggestion.label,
-          fromName: nameOf(item.fromId),
-          toName: nameOf(item.toId),
-        },
-      }),
-    ),
-    ...view.outcomeEdges.map(
-      (edge): Edge<EdgeData> => ({
-        id: edge.id,
-        type: 'runMapEdge',
-        source: edge.fromId,
-        sourceHandle: outputHandleId(edge.output),
-        target: OUTCOME_NODE_ID,
-        targetHandle: 'outcome-in',
-        focusable: false,
-        data: { variant: 'outcome' },
-      }),
-    ),
-  ];
+  const flowEdges: Edge[] = view.links.map((link) => ({
+    id: `link-${link.index}`,
+    source: link.fromId,
+    sourceHandle: outputHandleId(link.output),
+    target: link.toId,
+    targetHandle: link.targetHandle,
+    markerEnd: MARKER,
+    style: { stroke: '#475569', strokeWidth: 2 },
+    focusable: false,
+  }));
 
   const interactive = import.meta.env.MODE !== 'test';
   const shape = view.nodes.map((node) => `${node.id}@${node.x},${node.y},${node.height}`).join('|');
   return (
-    <ActionsContext.Provider value={props}>
+    <MapContext.Provider value={props}>
+      <OutcomeStrip view={view} label={outcomeLabel} />
+      {notice}
       {onRemoveMissing && monitor === undefined && missingNames.length > 0 && (
         <div
           className="mb-2 flex flex-wrap items-center gap-2 text-sm"
@@ -744,48 +763,56 @@ export function RunMap(
           </Button>
         </div>
       )}
-      <div
-        className="rounded border border-gray-200 bg-white"
-        style={{ height: Math.min(900, Math.max(480, view.height)) }}
-        data-testid="run-map-canvas"
-        onKeyDown={(event) => {
-          if (event.key === 'Escape') onCancel();
-        }}
-      >
-        <ReactFlow
-          key={shape}
-          nodes={flowNodes}
-          edges={flowEdges}
-          nodeTypes={nodeTypes}
-          edgeTypes={edgeTypes}
-          fitView
-          minZoom={0.1}
-          fitViewOptions={{ padding: 0.1, minZoom: 0.1, maxZoom: 1 }}
-          nodesDraggable={false}
-          nodesConnectable={false}
-          nodesFocusable={false}
-          edgesFocusable={false}
-          elementsSelectable={false}
-          panOnDrag={interactive}
-          zoomOnScroll={false}
-          preventScrolling={false}
-          zoomOnDoubleClick={false}
-          proOptions={{ hideAttribution: true }}
-          aria-label="Run map"
+      {view.nodes.length === 0 ? (
+        <p
+          className="rounded border border-dashed border-border bg-background p-6 text-center text-sm text-muted-foreground"
+          data-testid="run-map-empty"
         >
-          <Background variant={BackgroundVariant.Dots} gap={16} size={1.2} color="#cbd5e1" />
-          <Controls showInteractive={false} position="bottom-left" />
-        </ReactFlow>
-      </div>
-    </ActionsContext.Provider>
+          Add a model from the list to start.
+        </p>
+      ) : (
+        <div
+          className="rounded border border-border bg-background"
+          style={{ height: Math.min(900, Math.max(480, view.height)) }}
+          data-testid="run-map-canvas"
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') onCancel?.();
+          }}
+        >
+          <ReactFlow
+            key={shape}
+            nodes={flowNodes}
+            edges={flowEdges}
+            nodeTypes={nodeTypes}
+            fitView
+            minZoom={0.1}
+            fitViewOptions={{ padding: 0.1, minZoom: 0.1, maxZoom: 1 }}
+            nodesDraggable={false}
+            nodesConnectable={false}
+            nodesFocusable={false}
+            edgesFocusable={false}
+            elementsSelectable={false}
+            panOnDrag={interactive}
+            zoomOnScroll={false}
+            preventScrolling={false}
+            zoomOnDoubleClick={false}
+            proOptions={{ hideAttribution: true }}
+            aria-label="Run map"
+          >
+            <Background variant={BackgroundVariant.Dots} gap={16} size={1.2} color="#cbd5e1" />
+            <Controls showInteractive={false} position="bottom-left" />
+          </ReactFlow>
+        </div>
+      )}
+    </MapContext.Provider>
   );
 }
 
 const ignore = () => {};
 
 /**
- * The Run map of a run, as Monitor shows it: the same boxes, ports and links as the map the
- * user built, each box with how its model is doing. Choosing a box reports its id.
+ * The Run map of a run, as Monitor shows it: the same cards and links as the map the user built,
+ * read-only, each card with how its model is doing. Choosing a name reports its id.
  */
 export function RunMapMonitor({
   view,
@@ -803,15 +830,8 @@ export function RunMapMonitor({
   return (
     <RunMap
       view={view}
-      pending={null}
       locked
       monitor={runs}
-      onPickOutput={ignore}
-      onPickTarget={ignore}
-      onAdd={ignore}
-      onRemoveNode={ignore}
-      onRemoveLink={ignore}
-      onAcceptSuggestion={ignore}
       onSelect={onSelect}
       selectedId={selectedId}
       outcomeLabel={outcomeLabel}

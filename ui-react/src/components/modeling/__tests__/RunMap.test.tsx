@@ -1,18 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useState } from 'react';
 
 import type { ThreadGraph } from '@/lib/ensemble-manager';
-import { buildRunMapView, type RunMapModel } from '@/lib/run-map';
-import { RunMap, RunMapDetails, type PendingOutput } from '../RunMap';
+import { buildRunMapView, chosenKey, type OfferedLink, type RunMapModel } from '@/lib/run-map';
+import { RunMap, RunMapMonitor, type RunMapBuildControls } from '../RunMap';
 
-const need = (id: string, sv: string) => ({
+const need = (id: string, sv: string, optional = false) => ({
   id,
   name: id,
   varIds: [sv],
-  varLabels: [sv],
-  optional: false,
+  varLabels: [id],
+  optional,
 });
 
 const trans: RunMapModel = {
@@ -28,7 +27,7 @@ const dict: RunMapModel = {
   name: 'Dictionary',
   isFlow: true,
   outputLabels: ['dictionary'],
-  needs: [need('in-t', 'sv:transcript')],
+  needs: [need('in-t', 'sv:transcript'), need('in-lex', 'sv:lexicon', true)],
 };
 const narr: RunMapModel = {
   id: 'narr',
@@ -37,8 +36,14 @@ const narr: RunMapModel = {
   outputLabels: [],
   needs: [need('in-n', 'sv:transcript')],
 };
-const pausing: RunMapModel = { ...narr, id: 'pause', name: 'Formulation', pauses: true };
-const models = [trans, dict, narr, pausing];
+const plain: RunMapModel = {
+  id: 'plain',
+  name: 'Gridded model',
+  isFlow: false,
+  outputLabels: ['grid', 'other'],
+  needs: [need('in-p', 'sv:x')],
+};
+const models = [trans, dict, narr];
 
 const graph: ThreadGraph = {
   nodes: [
@@ -49,312 +54,326 @@ const graph: ThreadGraph = {
   edits: [],
 };
 
-function Harness({
-  onPickTarget = vi.fn(),
-  onRemoveLink = vi.fn(),
-  onAccept = vi.fn(),
-  onAdd = vi.fn(),
-  onRemoveNode = vi.fn(),
-  locked = false,
-  outcome = null,
-  g = graph,
-  settings = {},
-}: {
-  onPickTarget?: (...args: unknown[]) => void;
-  onRemoveLink?: (...args: unknown[]) => void;
-  onAccept?: (...args: unknown[]) => void;
-  onAdd?: (...args: unknown[]) => void;
-  onRemoveNode?: (...args: unknown[]) => void;
-  locked?: boolean;
-  outcome?: string | null;
-  g?: ThreadGraph;
-  settings?: Record<string, { name: string; label: string }[]>;
-}) {
-  const [pending, setPending] = useState<PendingOutput | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const view = buildRunMapView({
-    graph: g,
-    models,
-    settingPortsByModel: settings,
-    outcome,
-    picking: pending
-      ? {
-          modelId:
-            g.nodes.find((n) => n.key === pending.nodeId)?.model_id ??
-            pending.nodeId.replace(/^m:/, ''),
-          output: pending.output,
-        }
-      : null,
-  });
-  return (
-    <>
-      <RunMap
-        view={view}
-        pending={pending}
-        locked={locked}
-        outcomeLabel="transcript"
-        selectedId={selectedId}
-        onPickOutput={(node, output) => setPending({ nodeId: node.id, output })}
-        onPickTarget={(node, pick) => {
-          onPickTarget(node.modelId, pick);
-          setPending(null);
-        }}
-        onAdd={(node) => onAdd(node.modelId)}
-        onRemoveNode={(node) => onRemoveNode(node.key)}
-        onRemoveLink={(link) => onRemoveLink(link.index)}
-        onAcceptSuggestion={(item) => onAccept(item.id)}
-        onSelect={setSelectedId}
-        onCancel={() => setPending(null)}
-      />
-      <span data-testid="pending">{pending ? 'pending' : 'idle'}</span>
-    </>
-  );
+function controls(over: Partial<RunMapBuildControls> = {}): RunMapBuildControls {
+  return {
+    offers: [],
+    autoIndexes: new Set<number>(),
+    datasetInputs: new Set<string>(),
+    emptyInputs: new Set<string>(),
+    openSettings: new Set<string>(),
+    onToggleSettings: vi.fn(),
+    onChooseSource: vi.fn(),
+    onUndoAuto: vi.fn(),
+    onAcceptOffer: vi.fn(),
+    onRemoveNode: vi.fn(),
+    removeReason: () => null,
+    ...over,
+  };
 }
 
-describe('RunMap', () => {
-  it('draws every model, dims those not in the run and disables Add with its reason', () => {
-    render(<Harness />);
-    expect(screen.getByTestId('run-map-node-n1')).toHaveAttribute('data-in-run', 'true');
-    const dimmed = screen.getByTestId('run-map-node-m:narr');
-    expect(dimmed).toHaveAttribute('data-in-run', 'false');
-    expect(screen.getByTestId('run-map-status-m:narr')).toHaveTextContent('not in this run');
-    expect(screen.getByRole('button', { name: 'Add Narrative to run' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Add Formulation to run' })).toBeDisabled();
-    expect(screen.getByTestId('run-map-add-reason-m:pause')).toHaveTextContent(
-      'pauses for review; not allowed in a graph',
+function renderMap({
+  g = graph,
+  list = models,
+  build = controls(),
+  locked = false,
+  outcome = null,
+  settings = {},
+  open,
+  onRemoveMissing,
+  catalog,
+}: {
+  g?: ThreadGraph | null;
+  list?: RunMapModel[];
+  build?: RunMapBuildControls;
+  locked?: boolean;
+  outcome?: string | null;
+  settings?: Record<string, { name: string; label: string }[]>;
+  open?: Set<string>;
+  onRemoveMissing?: () => void;
+  catalog?: Record<string, { name: string }>;
+} = {}) {
+  const view = buildRunMapView({
+    graph: g,
+    models: list,
+    settingPortsByModel: settings,
+    outcome,
+    openSettings: open,
+    catalog,
+  });
+  render(
+    <RunMap
+      view={view}
+      locked={locked}
+      outcomeLabel="transcript"
+      selectedId={null}
+      onSelect={vi.fn()}
+      build={build}
+      onRemoveMissing={onRemoveMissing}
+    />,
+  );
+  return build;
+}
+
+describe('RunMap (Build)', () => {
+  it('draws no port buttons: inputs and outputs are labels with dots', () => {
+    renderMap();
+    expect(screen.queryByRole('button', { name: /^(Input|Output|Setting) .* of / })).toBeNull();
+    expect(screen.queryByTestId(/^run-map-(in|out|add|accept)-/)).toBeNull();
+    expect(screen.queryByText('Add to run')).toBeNull();
+    expect(screen.getByTestId('run-map-make-n1-0')).toHaveTextContent('transcript');
+  });
+
+  it('puts a labelled From select on every flow input, left to the canvas by class', () => {
+    renderMap();
+    const select = screen.getByRole('combobox', {
+      name: 'Where in-t of Dictionary comes from',
+    });
+    for (const name of ['nodrag', 'nopan', 'nowheel']) expect(select).toHaveClass(name);
+    expect(select).toHaveValue('n1#0');
+    expect(
+      within(select)
+        .getAllByRole('option')
+        .map((option) => option.textContent),
+    ).toEqual(['transcript — Transcribe', 'A dataset (pick it on Inputs)']);
+    expect(screen.getByTestId('run-map-line-n2-in-in-t')).toHaveTextContent('From Transcribe');
+  });
+
+  it('reports a chosen entry with its node and target', async () => {
+    const build = renderMap();
+    await userEvent.selectOptions(
+      screen.getByRole('combobox', { name: 'Where in-t of Dictionary comes from' }),
+      'dataset',
+    );
+    expect(build.onChooseSource).toHaveBeenCalledWith(
+      expect.objectContaining({ modelId: 'dict' }),
+      { input: 'in-t' },
+      expect.objectContaining({ kind: 'dataset' }),
     );
   });
 
-  it('adds a dimmed model to the run', async () => {
-    const onAdd = vi.fn();
-    render(<Harness onAdd={onAdd} />);
-    await userEvent.click(screen.getByRole('button', { name: 'Add Narrative to run' }));
-    expect(onAdd).toHaveBeenCalledWith('narr');
-  });
-
-  it('says what an unlinked input of a node in the run is supplied by', () => {
-    render(<Harness />);
-    expect(screen.getByTestId('run-map-node-n1')).toHaveTextContent(
-      "not linked: the thread's data supplies it",
-    );
-    expect(screen.getByTestId('run-map-node-n2')).not.toHaveTextContent('not linked');
-    expect(screen.getByTestId('run-map-node-m:narr')).not.toHaveTextContent('not linked');
-  });
-
-  it('links by clicking an output, then an input', async () => {
-    const onPickTarget = vi.fn();
-    render(<Harness onPickTarget={onPickTarget} />);
-    const input = screen.getByRole('button', { name: 'Input sv:transcript of Narrative' });
-    expect(input).toBeDisabled();
-    await userEvent.click(screen.getByRole('button', { name: 'Output transcript of Transcribe' }));
-    expect(screen.getByRole('button', { name: 'Output transcript of Transcribe' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
-    await userEvent.click(input);
-    expect(onPickTarget).toHaveBeenCalledWith('narr', { input: 'in-n' });
-  });
-
-  it('links from the keyboard in focus order, and Escape cancels', async () => {
-    const onPickTarget = vi.fn();
-    const user = userEvent.setup();
-    render(<Harness onPickTarget={onPickTarget} />);
-    const output = screen.getByRole('button', { name: 'Output transcript of Transcribe' });
-    output.focus();
-    await user.keyboard('{Enter}');
-    expect(screen.getByTestId('pending')).toHaveTextContent('pending');
-    await user.keyboard('{Escape}');
-    expect(screen.getByTestId('pending')).toHaveTextContent('idle');
-
-    output.focus();
-    await user.keyboard('{Enter}');
-    const names: string[] = [];
-    for (let i = 0; i < 40 && names.length < 40; i += 1) {
-      await user.tab();
-      const label = document.activeElement?.getAttribute('aria-label') ?? '';
-      names.push(label);
-      if (label === 'Input sv:transcript of Narrative') break;
-    }
-    // Tab reaches the pickable inputs in document order, and Enter picks one.
-    expect(names.at(-1)).toBe('Input sv:transcript of Narrative');
-    expect(names.indexOf('Input sv:transcript of Dictionary')).toBeLessThan(names.length - 1);
-    await user.keyboard('{Enter}');
-    expect(onPickTarget).toHaveBeenCalledWith('narr', { input: 'in-n' });
-  });
-
-  it('offers a setting port from the settings it is given', async () => {
-    const onPickTarget = vi.fn();
-    render(
-      <Harness
-        onPickTarget={onPickTarget}
-        settings={{ narr: [{ name: 'lexicon_uri', label: 'lexicon uri' }] }}
-      />,
-    );
-    await userEvent.click(screen.getByRole('button', { name: 'Output transcript of Transcribe' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Setting lexicon uri of Narrative' }));
-    expect(onPickTarget).toHaveBeenCalledWith('narr', { setting: 'lexicon_uri' });
-  });
-
-  it('names the settings a link can fill until an output is picked', async () => {
-    render(<Harness settings={{ narr: [{ name: 'lexicon_uri', label: 'lexicon uri' }] }} />);
-    expect(screen.queryByRole('button', { name: 'Setting lexicon uri of Narrative' })).toBeNull();
-    expect(screen.getByTestId('run-map-settings-note-m:narr')).toHaveTextContent(
-      'A link can fill lexicon uri. Pick an output to link one.',
-    );
-    await userEvent.click(screen.getByRole('button', { name: 'Output transcript of Transcribe' }));
-    expect(screen.getByRole('button', { name: 'Setting lexicon uri of Narrative' })).toBeEnabled();
-    expect(screen.queryByTestId('run-map-settings-note-m:narr')).toBeNull();
-  });
-
-  it('removes a link from its edge label and a node with its own control', async () => {
-    const onRemoveLink = vi.fn();
-    const onRemoveNode = vi.fn();
-    render(<Harness onRemoveLink={onRemoveLink} onRemoveNode={onRemoveNode} />);
-    await userEvent.click(
-      await screen.findByRole('button', {
-        name: 'Remove link transcript from Transcribe to Dictionary',
+  it('says what each input has: needs a source (amber), a dataset, optional, an offer', async () => {
+    const build = renderMap({
+      build: controls({
+        datasetInputs: new Set([chosenKey('dict', 'in-t')]),
       }),
+    });
+    const audio = screen.getByTestId('run-map-need-n1-in-in-audio');
+    expect(screen.getByTestId('run-map-line-n1-in-in-audio')).toHaveTextContent('Needs a source');
+    expect(audio.querySelector('[data-dot]')).toHaveAttribute('data-dot', 'needs');
+    // The lexicon is optional: never amber.
+    expect(screen.getByTestId('run-map-line-n2-in-in-lex')).toHaveTextContent(
+      "Optional: uses the flow's default when empty",
     );
-    expect(onRemoveLink).toHaveBeenCalledWith(0);
-    await userEvent.click(screen.getByRole('button', { name: 'Remove Dictionary from run' }));
-    expect(onRemoveNode).toHaveBeenCalledWith('n2');
-  });
-
-  it('disables removing the last node with the reason', () => {
-    render(
-      <Harness
-        g={{ nodes: [{ key: 'n1', model_id: 'trans', kind: 'flow' }], links: [], edits: [] }}
-      />,
-    );
-    expect(screen.getByRole('button', { name: 'Remove Transcribe from run' })).toBeDisabled();
-    expect(screen.getByTestId('run-map-remove-reason-n1')).toHaveTextContent(
-      'a graph needs at least one model',
-    );
-    expect(screen.getByTestId('run-map-status-n1')).toHaveTextContent('runs on its own');
-  });
-
-  it('draws a suggestion that is accepted with a click', async () => {
-    const onAccept = vi.fn();
-    render(<Harness onAccept={onAccept} />);
-    await userEvent.click(
-      await screen.findByRole('button', {
-        name: 'Add suggested link transcript from Transcribe to Narrative',
+    expect(
+      screen.getByTestId('run-map-need-n2-in-in-lex').querySelector('[data-dot]'),
+    ).toHaveAttribute('data-dot', 'open');
+    expect(
+      within(screen.getByTestId('run-map-need-n2-in-in-lex')).getByRole('option', {
+        name: "Leave empty (the flow's default)",
       }),
-    );
-    expect(onAccept).toHaveBeenCalledWith('n1:0>m:narr:in-n');
+    ).toBeInTheDocument();
+    expect(build.onChooseSource).not.toHaveBeenCalled();
   });
 
-  it('locks every control while a save is in flight', () => {
-    render(<Harness locked />);
-    expect(screen.getByRole('button', { name: 'Add Narrative to run' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Output transcript of Transcribe' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Remove Dictionary from run' })).toBeDisabled();
+  it('shows "You pick the files on Inputs" for an input sent to the Inputs step', () => {
+    renderMap({
+      build: controls({ datasetInputs: new Set([chosenKey('trans', 'in-audio')]) }),
+    });
+    expect(screen.getByTestId('run-map-line-n1-in-in-audio')).toHaveTextContent(
+      'You pick the files on Inputs',
+    );
+    expect(screen.getByRole('combobox', { name: /in-audio of Transcribe/ })).toHaveValue('dataset');
   });
 
-  it('draws the Outcome marker as not a link, and says when no node in the run reaches it', () => {
-    const { unmount } = render(<Harness outcome="sv:transcript" />);
-    expect(screen.getByTestId('run-map-outcome')).toHaveTextContent(
-      'would satisfy the outcome (not a link)',
-    );
-    expect(screen.queryByTestId('run-map-outcome-unreached')).not.toBeInTheDocument();
-    unmount();
-    render(<Harness outcome="sv:nothing" />);
-    expect(screen.getByTestId('run-map-outcome-unreached')).toHaveTextContent(
-      'No model in this run produces it.',
+  it('marks a link made automatically, with Undo', async () => {
+    const build = renderMap({ build: controls({ autoIndexes: new Set([0]) }) });
+    const line = screen.getByTestId('run-map-line-n2-in-in-t');
+    expect(line).toHaveTextContent('Linked automatically');
+    await userEvent.click(within(line).getByRole('button', { name: /Undo/ }));
+    expect(build.onUndoAuto).toHaveBeenCalledWith(expect.objectContaining({ index: 0 }));
+  });
+
+  it('offers a link with "Link from X?" and a Link button', async () => {
+    const offer = {
+      from: { modelId: 'trans', output: 0 },
+      to: { modelId: 'narr', input: 'in-n' },
+      uri: 'sv:transcript',
+      label: 'transcript',
+      fromName: 'Transcribe',
+      toName: 'Narrative',
+      inputLabel: 'in-n',
+    } satisfies OfferedLink;
+    const build = renderMap({
+      g: null,
+      list: [trans, narr],
+      build: controls({ offers: [offer] }),
+    });
+    const line = screen.getByTestId('run-map-line-m:narr-in-in-n');
+    expect(line).toHaveTextContent('Link from Transcribe?');
+    await userEvent.click(within(line).getByRole('button', { name: /Link in-n of Narrative/ }));
+    expect(build.onAcceptOffer).toHaveBeenCalledWith(offer);
+  });
+
+  it('says "2 outputs fit: choose one" for an input with two producers', () => {
+    const trans2 = { ...trans, id: 'trans2', name: 'Transcribe two' };
+    renderMap({ g: null, list: [trans, trans2, narr] });
+    expect(screen.getByTestId('run-map-line-m:narr-in-in-n')).toHaveTextContent(
+      '2 outputs fit: choose one',
     );
   });
 
-  it('shows a graph node whose model left the thread as a missing model', () => {
-    render(
-      <Harness
-        g={{ ...graph, nodes: [...graph.nodes, { key: 'n3', model_id: 'gone', kind: 'flow' }] }}
-      />,
-    );
-    expect(screen.getByTestId('run-map-node-n3')).toHaveTextContent('Missing model');
-    expect(screen.getByTestId('run-map-node-n3')).toHaveTextContent(
-      'This model is not part of the thread.',
+  it('keeps settings behind a disclosure, and a linked setting always shows', async () => {
+    const settings = { dict: [{ name: 'lexicon_uri', label: 'lexicon uri' }] };
+    const build = renderMap({ settings });
+    const toggle = screen.getByRole('button', { name: /Settings a link can fill \(1\)/ });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('run-map-need-n2-setting-lexicon_uri')).toBeNull();
+    await userEvent.click(toggle);
+    expect(build.onToggleSettings).toHaveBeenCalledWith('dict');
+  });
+
+  it('draws the setting rows once the disclosure is open', () => {
+    renderMap({
+      settings: { dict: [{ name: 'lexicon_uri', label: 'lexicon uri' }] },
+      open: new Set(['dict']),
+      build: controls({ openSettings: new Set(['dict']) }),
+    });
+    const row = screen.getByTestId('run-map-need-n2-setting-lexicon_uri');
+    expect(row).toHaveTextContent('lexicon uri');
+    expect(row).toHaveTextContent('· setting');
+    expect(screen.getByTestId('run-map-line-n2-setting-lexicon_uri')).toHaveTextContent(
+      "Uses the flow's default",
     );
   });
-});
 
-describe('RunMapDetails', () => {
-  it('lists a model node’s inputs, outputs and formats', () => {
-    const view = buildRunMapView({
-      graph,
-      models: [
-        {
-          ...trans,
-          description: 'Speech to text',
-          outputContracts: [{ id: 'sv:transcript', label: 'transcript', format: 'json' }],
-        },
+  it('shows a linked setting without opening the disclosure', () => {
+    const linked: ThreadGraph = {
+      ...graph,
+      links: [
+        ...graph.links,
+        { from: { node: 'n1', output: 0 }, to: { node: 'n2', setting: 'lexicon_uri' } },
       ],
-    });
-    render(<RunMapDetails node={view.nodes[0]!} />);
-    const details = screen.getByTestId('run-map-details');
-    expect(details).toHaveTextContent('Speech to text');
-    expect(details).toHaveTextContent('sv:audio');
-    expect(details).toHaveTextContent('transcript · json');
+    };
+    renderMap({ g: linked, settings: { dict: [{ name: 'lexicon_uri', label: 'lexicon uri' }] } });
+    expect(screen.getByTestId('run-map-need-n2-setting-lexicon_uri')).toBeInTheDocument();
   });
 
-  it('explains a missing model', () => {
-    const view = buildRunMapView({ graph, models: [] });
-    render(<RunMapDetails node={view.nodes[0]!} />);
-    expect(screen.getByTestId('run-map-details')).toHaveTextContent('not part of the thread');
-  });
-});
-
-describe('RunMap controls and flags', () => {
-  const drawn = (over: Partial<Parameters<typeof buildRunMapView>[0]> = {}) =>
-    buildRunMapView({
-      graph: {
-        ...graph,
-        nodes: [...graph.nodes, { key: 'n3', model_id: 'gone', kind: 'flow' }],
-      },
-      models: [trans, dict, narr],
-      ...over,
-    });
-
-  function renderMap(view: ReturnType<typeof drawn>, onRemoveMissing = vi.fn()) {
-    render(
-      <RunMap
-        view={view}
-        pending={null}
-        locked={false}
-        selectedId={null}
-        onPickOutput={vi.fn()}
-        onPickTarget={vi.fn()}
-        onAdd={vi.fn()}
-        onRemoveNode={vi.fn()}
-        onRemoveLink={vi.fn()}
-        onAcceptSuggestion={vi.fn()}
-        onSelect={vi.fn()}
-        onRemoveMissing={onRemoveMissing}
-        onCancel={vi.fn()}
-      />,
-    );
-    return onRemoveMissing;
-  }
-
-  it('draws Add to run and Remove from run as labelled buttons', () => {
-    renderMap(drawn());
-    const add = screen.getByRole('button', { name: 'Add Narrative to run' });
-    expect(add).toHaveTextContent('Add to run');
-    expect(screen.getByRole('button', { name: 'Remove Dictionary from run' })).toHaveTextContent(
-      'Remove from run',
+  it('gives a plain model fixed text and no menu, and its other outputs a reason', () => {
+    const fed: ThreadGraph = {
+      nodes: [
+        { key: 'n1', model_id: 'plain', kind: 'model' },
+        { key: 'n2', model_id: 'narr', kind: 'flow' },
+      ],
+      links: [{ from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-n' } }],
+      edits: [],
+    };
+    renderMap({ g: fed, list: [plain, narr] });
+    const node = screen.getByTestId('run-map-node-n1');
+    expect(node).toHaveTextContent('From a dataset (pick it on Inputs)');
+    expect(within(node).queryByRole('combobox')).toBeNull();
+    expect(screen.getByTestId('run-map-make-n1-1')).toHaveTextContent(
+      'a plain model feeds the run from one output',
     );
   });
 
-  it('offers one Remove missing models button that names the missing models', async () => {
-    const onRemoveMissing = renderMap(drawn({ catalog: { gone: { name: 'Old model' } } }));
-    expect(screen.getByTestId('run-map-missing')).toHaveTextContent('Old model');
+  it('removes a model from its × button, and says why it cannot when blocked', async () => {
+    const build = renderMap();
+    await userEvent.click(screen.getByRole('button', { name: 'Remove Dictionary from the run' }));
+    expect(build.onRemoveNode).toHaveBeenCalledWith(expect.objectContaining({ modelId: 'dict' }));
+  });
+
+  it('does not remove while blocked', async () => {
+    const build = renderMap({ build: controls({ removeReason: () => 'A run is in progress.' }) });
+    const button = screen.getByRole('button', { name: 'Remove Dictionary from the run' });
+    expect(button).toHaveAttribute('aria-disabled', 'true');
+    await userEvent.click(button);
+    expect(build.onRemoveNode).not.toHaveBeenCalled();
+  });
+
+  it('locks the menus while a save is in flight', () => {
+    renderMap({ locked: true });
+    expect(screen.getByRole('combobox', { name: /in-t of Dictionary/ })).toBeDisabled();
+  });
+
+  it('opens the side panel from the name, and draws a model the graph lacks as not in it', () => {
+    renderMap();
+    expect(screen.getByRole('button', { name: 'Dictionary: details' })).toHaveTextContent(
+      'Dictionary',
+    );
+    const node = screen.getByTestId('run-map-node-m:narr');
+    expect(node).toHaveAttribute('data-in-run', 'false');
+    expect(node).toHaveTextContent('Not in the run graph yet');
+    expect(screen.queryByText('Add to run')).toBeNull();
+  });
+
+  it('says in the outcome strip which model makes the outcome, or that none does', () => {
+    renderMap({ outcome: 'sv:transcript' });
+    expect(screen.getByTestId('run-map-outcome')).toHaveTextContent('Desired outcome transcript');
+    expect(screen.getByTestId('run-map-outcome')).toHaveTextContent('Transcribe makes it');
+    expect(screen.getByTestId('run-map-make-n1-0')).toHaveTextContent('Outcome');
+  });
+
+  it('says no model makes the outcome yet', () => {
+    renderMap({ outcome: 'sv:nothing' });
+    expect(screen.getByTestId('run-map-outcome-unreached')).toHaveTextContent(
+      'No model on the map makes it yet',
+    );
+  });
+
+  it('shows an empty map as an invitation', () => {
+    renderMap({ g: null, list: [] });
+    expect(screen.getByTestId('run-map-empty')).toHaveTextContent(
+      'Add a model from the list to start.',
+    );
+    expect(screen.queryByTestId('run-map-canvas')).toBeNull();
+  });
+
+  it('shows a graph node whose model left the thread, and one Remove missing models button', async () => {
+    const onRemoveMissing = vi.fn();
+    renderMap({
+      g: { ...graph, nodes: [...graph.nodes, { key: 'n3', model_id: 'gone', kind: 'flow' }] },
+      onRemoveMissing,
+      catalog: { gone: { name: 'Old model' } },
+    });
+    expect(screen.getByTestId('run-map-node-n3')).toHaveTextContent('Missing model');
     expect(screen.getByTestId('run-map-node-n3')).toHaveTextContent('Old model');
+    expect(screen.getByTestId('run-map-missing')).toHaveTextContent('Old model');
     await userEvent.click(screen.getByRole('button', { name: 'Remove missing models' }));
     expect(onRemoveMissing).toHaveBeenCalledTimes(1);
   });
 
   it('shows a Retired badge on a retired configuration', () => {
-    renderMap(drawn({ models: [{ ...trans, retired: true }, dict, narr] }));
+    renderMap({ list: [{ ...trans, retired: true }, dict, narr] });
     expect(screen.getByTestId('run-map-retired-n1')).toHaveTextContent('Retired');
     expect(screen.queryByTestId('run-map-retired-n2')).not.toBeInTheDocument();
+  });
+});
+
+describe('RunMapMonitor', () => {
+  it('renders the map read-only: no select, no button but the names, no connectable handle', () => {
+    const view = buildRunMapView({ graph, models: [trans, dict] });
+    const { container } = render(
+      <RunMapMonitor
+        view={view}
+        runs={{
+          n1: { state: 'completed', word: 'Completed' },
+          n2: { state: 'running', word: 'Running', detail: '1 of 2 steps' },
+        }}
+        selectedId={null}
+        onSelect={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.getByTestId('run-map-run-n2')).toHaveTextContent('Running');
+    expect(screen.getByTestId('run-map-node-n2')).toHaveTextContent('1 of 2 steps');
+    expect(screen.getByTestId('run-map-need-n2-in-in-t')).toHaveTextContent('← Transcribe');
+    expect(
+      screen
+        .getAllByRole('button')
+        .map((button) => button.getAttribute('data-testid'))
+        .filter(Boolean),
+    ).toEqual(['run-map-select-n1', 'run-map-select-n2']);
+    expect(container.querySelectorAll('.react-flow__handle').length).toBeGreaterThan(0);
+    expect(container.querySelectorAll('.react-flow__handle.connectable')).toHaveLength(0);
   });
 });

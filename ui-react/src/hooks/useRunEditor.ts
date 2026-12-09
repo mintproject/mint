@@ -78,6 +78,11 @@ export interface UseRunEditorArgs {
   refetchExecution?: () => Promise<ExecutionData | undefined>;
   /** The thread refetch; runs once after the last write of an action. */
   onUpdated: () => void;
+  /**
+   * What a refused or failed graph save says. It gets the names of the body's nodes by key, so a
+   * refusal can name its model. Without it, a known graph code or the error's own message.
+   */
+  describeError?: (error: unknown, nodeNames: Record<string, string>) => Problem;
 }
 
 export interface EditResult {
@@ -130,6 +135,11 @@ export interface RunEditor {
   undoAuto: (link: ThreadGraphLink) => Promise<EditResult>;
   /** One PUT adding every model the graph can take. */
   repair: () => Promise<EditResult>;
+  /**
+   * One save of whatever `build` makes from the latest snapshot (a reuse choice, an edit taken
+   * off, the missing nodes removed). `build` returns null when there is nothing to write.
+   */
+  apply: (build: (snap: ThreadGraph | null) => Change | null) => Promise<EditResult>;
   /** Read the graph again. */
   refresh: () => Promise<void>;
 }
@@ -139,7 +149,7 @@ type Saved = { ok: true; skipped: boolean } | { ok: false; problem: Problem };
 const isStale = (error: unknown) =>
   error instanceof EnsembleManagerError && error.code === 'GRAPH_STALE';
 
-function problemOf(error: unknown): Problem {
+function plainProblem(error: unknown): Problem {
   return (
     graphCodeMessage(error) ?? {
       title: 'The graph could not be saved',
@@ -255,6 +265,17 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
    */
   async function save(build: (snap: ThreadGraph | null) => Change | null): Promise<Saved> {
     const { api, threadId } = argsRef.current;
+    const problemOf = (error: unknown, body?: { nodes: ThreadGraph['nodes'] }): Problem => {
+      const describe = argsRef.current.describeError;
+      if (!describe) return plainProblem(error);
+      const names = Object.fromEntries(
+        (body?.nodes ?? graphRef.current?.nodes ?? []).map((node) => [
+          node.key,
+          argsRef.current.rows.find((row) => row.id === node.model_id)?.name ?? node.key,
+        ]),
+      );
+      return describe(error, names);
+    };
     let snap = graphRef.current;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const change = build(snap);
@@ -265,7 +286,9 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
         applySnapshot(saved.graph, saved.gaps ?? []);
         return { ok: true, skipped: false };
       } catch (error) {
-        if (!isStale(error) || attempt === 1) return { ok: false, problem: problemOf(error) };
+        if (!isStale(error) || attempt === 1) {
+          return { ok: false, problem: problemOf(error, change.body) };
+        }
         try {
           snap = (await getThreadGraph(api, threadId)).graph ?? null;
         } catch (readError) {
@@ -611,6 +634,15 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
       { ok: false, busy: true },
     );
 
+  const apply = (build: (snap: ThreadGraph | null) => Change | null) =>
+    locked<EditResult>(
+      async () => {
+        const saved = await save(build);
+        return saved.ok ? { ok: true } : { ok: false, problem: saved.problem };
+      },
+      { ok: false, busy: true },
+    );
+
   const offers = useMemo(
     () => offeredLinks(graph, args.rows, { chosen: args.execution.chosen }),
     [graph, args.rows, args.execution.chosen],
@@ -633,6 +665,7 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
     setSource,
     undoAuto,
     repair,
+    apply,
     refresh,
   };
 }

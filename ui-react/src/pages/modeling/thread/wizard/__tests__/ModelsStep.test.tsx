@@ -831,13 +831,10 @@ describe('ModelsStep', () => {
       expect(await screen.findByTestId('run-map-node-n1')).toHaveAttribute('data-in-run', 'true');
       expect(screen.getByTestId('run-map-node-n2')).toHaveAttribute('data-in-run', 'true');
       expect(screen.getAllByTestId(/^run-map-node-/)).toHaveLength(2);
-      expect(screen.getByTestId('run-map-summary')).toHaveTextContent(
-        'This run: 2 models, 0 links.',
-      );
-      expect(screen.getByTestId('run-map-summary')).not.toHaveTextContent('not in this run');
+      expect(screen.queryByTestId('run-map-repair')).not.toBeInTheDocument();
     });
 
-    it('adds nothing when the thread has no models and no graph', async () => {
+    it('shows the empty map when the thread has no models and no graph', async () => {
       server.use(
         http.get('http://em.test/v1/threads/t1/graph', () => HttpResponse.json({ graph: null })),
       );
@@ -851,7 +848,9 @@ describe('ModelsStep', () => {
         { apolloMocks: treeMocks },
       );
       await screen.findByText('PIHM Flood A');
-      expect(screen.queryByTestId('thread-graph')).not.toBeInTheDocument();
+      expect(await screen.findByTestId('run-map-empty')).toHaveTextContent(
+        'Add a model from the list to start.',
+      );
     });
 
     it('opens a node’s contracts on click and hints at the adapter stages to the outcome', async () => {
@@ -885,11 +884,12 @@ describe('ModelsStep', () => {
       expect(screen.getByTestId('run-map-outcome')).toBeInTheDocument();
       await userEvent.click(screen.getByTestId('run-map-select-m:modflow-cbc'));
       const details = screen.getByTestId('run-map-details');
-      expect(details).toHaveTextContent('Inputs');
+      expect(details).toHaveTextContent('Needs');
+      await userEvent.click(screen.getByRole('button', { name: 'Show variable ids' }));
       expect(details).toHaveTextContent('MODFLOW 6 CBC output');
     });
 
-    it('cannot add a flow with a pausing step, and says why', async () => {
+    it('shows a flow with a pausing step as outside the run graph, with the reason', async () => {
       server.use(
         http.get('http://em.test/v1/threads/t1/graph', () =>
           HttpResponse.json({
@@ -936,10 +936,10 @@ describe('ModelsStep', () => {
         />,
         { apolloMocks: [pausingTree, emptyAdapterMock] },
       );
-      expect(await screen.findByRole('button', { name: 'Add Formulation to run' })).toBeDisabled();
-      expect(screen.getByTestId('run-map-add-reason-m:flowP')).toHaveTextContent(
-        'pauses for review; not allowed in a graph',
+      expect(await screen.findByTestId('run-map-ineligible-flowP')).toHaveTextContent(
+        'Formulation: pauses for review; a run graph cannot take it',
       );
+      expect(screen.queryByRole('button', { name: 'Add Formulation to run' })).toBeNull();
     });
 
     describe('deselecting a model on a saved graph', () => {

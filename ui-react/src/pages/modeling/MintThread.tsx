@@ -589,6 +589,18 @@ export function MintThread({
     return () => stopPolling();
   }, [runsInFlight, startPolling, stopPolling]);
 
+  // The Build the run step reads the execution data fresh before Remove counts what it would lose.
+  const refetchRunEditorData = useCallback(async () => {
+    const result = await refetchExecution();
+    const fresh = threadExecutionFromGQL(result.data?.thread_by_pk);
+    if (!fresh) return undefined;
+    return {
+      summary: fresh.execution_summary,
+      ensembles: fresh.model_ensembles,
+      runActive: hasUnfinishedRuns(fresh.execution_summary) || activeGraphRunId !== undefined,
+    };
+  }, [activeGraphRunId, refetchExecution]);
+
   const handleThreadUpdated = useCallback(async () => {
     await Promise.all([refetch(), refetchExecution(), loadAdapterPlans()]);
   }, [loadAdapterPlans, refetch, refetchExecution]);
@@ -1381,6 +1393,13 @@ export function MintThread({
             onBack={goBack}
             onEditIndicator={() => setCurrentSection('framing')}
             regionGeometry={regionGeometry}
+            execution={{
+              summary: execData.execution_summary,
+              ensembles: execData.model_ensembles,
+              persistedData: execData.data,
+              runActive: runsInFlight || activeGraphRunId !== undefined,
+            }}
+            refetchExecution={refetchRunEditorData}
           />
         );
       case 'datasets':

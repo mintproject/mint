@@ -611,4 +611,38 @@ describe('useRunEditor', () => {
       expect(result.current.status?.text).toBe('2 models were added to the run graph.');
     });
   });
+
+  describe('apply and describeError', () => {
+    it('saves what the builder makes from the snapshot, behind the lock, and skips a null body', async () => {
+      get.mockResolvedValue({ graph: graphOf([flow('n1', trans)]) });
+      const { result } = setup([trans]);
+      await loaded(result);
+      await act(async () => {
+        await result.current.apply(() => null);
+      });
+      expect(put).not.toHaveBeenCalled();
+      await act(async () => {
+        await result.current.apply((snap) =>
+          snap ? { body: { nodes: snap.nodes, links: [], edits: [], base_updated_at: T1 } } : null,
+        );
+      });
+      expect(put).toHaveBeenCalledTimes(1);
+    });
+
+    it('words a refused save through describeError, with the node names of the body', async () => {
+      get.mockResolvedValue({ graph: graphOf([flow('n1', trans)]) });
+      put.mockRejectedValueOnce(refusal());
+      const describeError = vi.fn(() => ({ title: 'Refused', lines: ['by the adapter'] }));
+      const { result } = setup([trans], { describeError });
+      await loaded(result);
+      let outcome: Awaited<ReturnType<typeof result.current.apply>> | undefined;
+      await act(async () => {
+        outcome = await result.current.apply((snap) =>
+          snap ? { body: { nodes: snap.nodes, links: [], edits: [] } } : null,
+        );
+      });
+      expect(outcome).toMatchObject({ ok: false, problem: { title: 'Refused' } });
+      expect(describeError).toHaveBeenCalledWith(expect.anything(), { n1: 'Transcribe' });
+    });
+  });
 });

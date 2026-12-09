@@ -1,302 +1,75 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 
-import { renderWithProviders, screen, waitFor } from '@/test/utils/render';
+import { renderWithProviders, screen, waitFor, within } from '@/test/utils/render';
 import { server } from '@/test/msw/server';
 import { setMintConfig } from '@/test/utils/mint-config';
 import { stripNodePrefix } from '@/lib/thread-graph';
+import { RUN_ACTIVE_REASON, useRunEditor, type ExecutionData } from '@/hooks/useRunEditor';
+import { chosenKey } from '@/lib/run-map';
+import { saveProblemFor } from '../graphRun';
 import { ThreadGraphSection, type GraphModelRow } from '../ThreadGraphSection';
 
 const flowSettingsMock = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
 vi.mock('@/hooks/useFlowSettings', () => ({ useFlowSettings: () => flowSettingsMock.value }));
+const { mutate } = vi.hoisted(() => ({ mutate: vi.fn() }));
+vi.mock('@/graphql/generated/modeling', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/graphql/generated/modeling')>()),
+  useSetThreadModelsMutation: () => [mutate],
+}));
 
 const EM = 'http://em.test/v1';
 const GRAPH_URL = `${EM}/threads/t1/graph`;
 
-const rows: GraphModelRow[] = [
-  { id: 'flowA', name: 'Ingest flow', isFlow: true, outputLabels: ['clean transcript'] },
-  { id: 'flowB', name: 'Summarise flow', isFlow: true, outputLabels: [] },
-];
-
-const graph = {
-  nodes: [
-    { key: '1', model_id: 'flowA' },
-    { key: '2', model_id: 'flowB' },
-  ],
-  links: [{ from: { node: '1', output: 0 }, to: { node: '2', input: 'in-1' } }],
-  updated_by: 'testuser',
-  updated_at: '2026-12-03T00:00:00Z',
-};
-
-const plan = {
-  plan_id: 'p1',
-  plan_hash: 'h',
-  adapter_plan_id: 'a1',
-  graph_digest: 'digest-1',
-  nodes: [
-    {
-      key: '1',
-      model_id: 'flowA',
-      name: 'Ingest flow',
-      settings: { defaults: { n1__top_n: 5 }, links: [] },
-    },
-    {
-      key: '2',
-      model_id: 'flowB',
-      name: 'Summarise flow',
-      settings: { defaults: { n2__tone: 'plain' }, links: [] },
-    },
-  ],
-  parameters: [],
-};
-
-function serveGraph(value: unknown) {
-  server.use(http.get(GRAPH_URL, () => HttpResponse.json({ graph: value })));
-}
-
-function renderSection(overrides: { rows?: GraphModelRow[] } = {}) {
-  return renderWithProviders(<ThreadGraphSection threadId="t1" rows={overrides.rows ?? rows} />);
-}
-
-describe('ThreadGraphSection', () => {
-  beforeEach(() => setMintConfig({ ENSEMBLE_MANAGER_API: EM }));
-  afterEach(() => {
-    delete (window as { __MINT_CONFIG__?: unknown }).__MINT_CONFIG__;
-  });
-
-  it('draws one node per snapshot node and one labelled link', async () => {
-    serveGraph(graph);
-    renderSection();
-    expect(await screen.findByTestId('thread-graph')).toBeInTheDocument();
-    expect(screen.getByText('Ingest flow')).toBeInTheDocument();
-    expect(screen.getByText('Summarise flow')).toBeInTheDocument();
-    expect(screen.getAllByText('Flow')).toHaveLength(2);
-    expect(screen.getByTestId('thread-graph-links')).toHaveTextContent('1 → 2: clean transcript');
-  });
-
-  it('labels a link by output number and input when the row names no output', async () => {
-    serveGraph({
-      ...graph,
-      links: [{ from: { node: '2', output: 0 }, to: { node: '1', input: 'in-9' } }],
-    });
-    renderSection();
-    expect(await screen.findByTestId('thread-graph-links')).toHaveTextContent(
-      '2 → 1: output 1 → in-9',
-    );
-  });
-
-  it('renders nothing when the thread has no graph and no models', async () => {
-    let asked = false;
-    server.use(
-      http.get(GRAPH_URL, () => {
-        asked = true;
-        return HttpResponse.json({ graph: null });
-      }),
-    );
-    renderSection({ rows: [] });
-    await waitFor(() => expect(asked).toBe(true));
-    expect(screen.queryByTestId('thread-graph')).not.toBeInTheDocument();
-  });
-
-  it('shows a missing model', async () => {
-    serveGraph(graph);
-    renderSection({ rows: rows.slice(0, 1) });
-    expect(await screen.findByTestId('thread-graph-missing')).toBeInTheDocument();
-    expect(screen.getByText('Missing model')).toBeInTheDocument();
-  });
-});
-
-describe('ThreadGraphSection with a model node', () => {
-  beforeEach(() => setMintConfig({ ENSEMBLE_MANAGER_API: EM }));
-  afterEach(() => {
-    delete (window as { __MINT_CONFIG__?: unknown }).__MINT_CONFIG__;
-  });
-
-  const modelRows: GraphModelRow[] = [
-    { id: 'mod1', name: 'Flow model', isFlow: false, outputLabels: ['head raster'] },
-    { id: 'flowB', name: 'Summarise flow', isFlow: true, outputLabels: [] },
-  ];
-  const modelGraph = {
-    nodes: [
-      { key: 'm', model_id: 'mod1', kind: 'model' },
-      { key: '2', model_id: 'flowB', kind: 'flow' },
-    ],
-    links: [{ from: { node: 'm', output: 0 }, to: { node: '2', input: 'in-1' } }],
-  };
-
-  it('badges the model and labels its link', async () => {
-    serveGraph(modelGraph);
-    renderSection({ rows: modelRows });
-    expect(await screen.findByTestId('thread-graph-model-badge-m')).toHaveTextContent('Model');
-    expect(screen.getAllByText('Flow')).toHaveLength(1);
-    expect(screen.getByTestId('thread-graph-links')).toHaveTextContent('m → 2: head raster');
-  });
-});
-
-const editGraph = {
-  nodes: [
-    { key: '1', model_id: 'flowA' },
-    { key: '2', model_id: 'flowB', reuse_policy: 'if_identical' },
-  ],
-  links: [
-    { from: { node: '1', output: 0 }, to: { node: '2', setting: 'lexicon_uri' } },
-    { from: { node: '1', output: 1 }, to: { node: '2', input: 'in-1' } },
-  ],
-  edits: [
-    {
-      node: '1',
-      output: 0,
-      output_id: 'lexicon',
-      url: 'https://ckan.example.org/dataset/ds-1/resource/r1/download/x.json',
-      dataset_id: 'ds-1',
-      resource_id: 'r1',
-      recorded_by: 'alice',
-      recorded_at: '2026-12-03T00:00:00Z',
-    },
-  ],
-  updated_by: 'alice',
-  updated_at: '2026-12-03T10:00:00Z',
-};
-
-describe('ThreadGraphSection: edits, setting links and reuse (Phase 2b)', () => {
-  beforeEach(() => setMintConfig({ ENSEMBLE_MANAGER_API: EM }));
-  afterEach(() => {
-    delete (window as { __MINT_CONFIG__?: unknown }).__MINT_CONFIG__;
-  });
-
-  it('shows an edit on its link and a setting target, and Remove saves the graph without it', async () => {
-    serveGraph(editGraph);
-    const put = vi.fn();
-    server.use(
-      http.put(GRAPH_URL, async ({ request }) => {
-        put(await request.json());
-        return HttpResponse.json({ graph: { ...editGraph, edits: [] } });
-      }),
-    );
-    const user = userEvent.setup();
-    renderSection();
-    const links = await screen.findByTestId('thread-graph-links');
-    expect(links).toHaveTextContent('1 → 2 (setting lexicon_uri): clean transcript');
-    expect(links).toHaveTextContent('1 → 2: output 2 → in-1');
-    expect(screen.getByTestId('thread-graph-edit-1-0')).toHaveTextContent(
-      'reads ds-1, recorded by alice',
-    );
-    expect(screen.queryByTestId('thread-graph-edit-1-1')).not.toBeInTheDocument();
-
-    await user.click(screen.getByTestId('thread-graph-edit-remove-1-0'));
-    await waitFor(() => expect(put).toHaveBeenCalled());
-    expect(put.mock.calls[0]![0]).toEqual({
-      nodes: editGraph.nodes,
-      links: editGraph.links,
-      edits: [],
-      base_updated_at: '2026-12-03T10:00:00Z',
-    });
-  });
-
-  it('says the graph changed when the save is stale', async () => {
-    serveGraph(editGraph);
-    server.use(
-      http.put(GRAPH_URL, () =>
-        HttpResponse.json({ code: 'GRAPH_STALE', message: 'x' }, { status: 409 }),
-      ),
-    );
-    const user = userEvent.setup();
-    renderSection();
-    await user.click(await screen.findByTestId('thread-graph-edit-remove-1-0'));
-    const problem = await screen.findByTestId('thread-graph-problem');
-    expect(problem).toHaveTextContent('The graph changed elsewhere');
-    expect(problem).toHaveTextContent('reloaded');
-  });
-
-  it('offers the three reuse choices, saves the choice, and clears it for Default', async () => {
-    serveGraph(editGraph);
-    const put = vi.fn();
-    server.use(
-      http.put(GRAPH_URL, async ({ request }) => {
-        put(await request.json());
-        return HttpResponse.json({ graph: editGraph });
-      }),
-    );
-    const user = userEvent.setup();
-    renderSection();
-    const first = await screen.findByTestId('thread-graph-reuse-1');
-    expect(Array.from((first as HTMLSelectElement).options).map((option) => option.text)).toEqual([
-      'Default',
-      'Reuse if identical',
-      'Always rerun',
-    ]);
-    expect(screen.getByTestId('thread-graph-reuse-2')).toHaveValue('if_identical');
-
-    await user.selectOptions(first, 'always_rerun');
-    await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
-    expect(put.mock.calls[0]![0].nodes).toEqual([
-      { key: '1', model_id: 'flowA', reuse_policy: 'always_rerun' },
-      editGraph.nodes[1],
-    ]);
-
-    await user.selectOptions(screen.getByTestId('thread-graph-reuse-2'), '');
-    await waitFor(() => expect(put).toHaveBeenCalledTimes(2));
-    expect(put.mock.calls[1]![0].nodes[1]).toEqual({ key: '2', model_id: 'flowB' });
-  });
-});
-
-describe('stripNodePrefix', () => {
-  it('removes only the node prefix', () => {
-    expect(stripNodePrefix('n1__top_n', '1')).toBe('top_n');
-    expect(stripNodePrefix('n2__top_n', '1')).toBe('n2__top_n');
-  });
-});
-
-const need = (id: string, sv: string) => ({
+const need = (id: string, sv: string, optional = false) => ({
   id,
   name: id,
   varIds: [sv],
-  varLabels: [sv],
-  optional: false,
+  varLabels: [id],
+  optional,
 });
 
-const mapRows: GraphModelRow[] = [
-  {
-    id: 'flowA',
-    name: 'Transcribe',
-    isFlow: true,
-    outputLabels: ['clean transcript'],
-    outputVarIds: [['sv:transcript']],
-    needs: [need('in-audio', 'sv:audio')],
-  },
-  {
-    id: 'flowB',
-    name: 'Dictionary',
-    isFlow: true,
-    outputLabels: ['dictionary'],
-    needs: [need('in-1', 'sv:transcript')],
-  },
-  {
-    id: 'flowC',
-    name: 'Narrative',
-    isFlow: true,
-    outputLabels: [],
-    needs: [need('in-c', 'sv:transcript')],
-  },
-  {
-    id: 'flowP',
-    name: 'Formulation',
-    isFlow: true,
-    pauses: true,
-    outputLabels: [],
-    needs: [need('in-p', 'sv:transcript')],
-  },
-  {
-    id: 'mod1',
-    name: 'Plain one',
-    isFlow: false,
-    outputLabels: ['first', 'second'],
-    outputVarIds: [['sv:first'], ['sv:second']],
-    outputContracts: [{ id: 'sv:first', label: 'first', format: null }],
-  },
-  { id: 'mod2', name: 'Plain two', isFlow: false, outputLabels: ['only'] },
-];
+const flowA: GraphModelRow = {
+  id: 'flowA',
+  name: 'Transcribe',
+  isFlow: true,
+  outputLabels: ['clean transcript'],
+  outputVarIds: [['sv:transcript']],
+  needs: [need('in-audio', 'sv:audio')],
+};
+const flowB: GraphModelRow = {
+  id: 'flowB',
+  name: 'Dictionary',
+  isFlow: true,
+  outputLabels: ['dictionary'],
+  outputVarIds: [['sv:dictionary']],
+  needs: [need('in-1', 'sv:transcript'), need('in-lex', 'sv:lexicon', true)],
+};
+const flowC: GraphModelRow = {
+  id: 'flowC',
+  name: 'Narrative',
+  isFlow: true,
+  outputLabels: [],
+  needs: [need('in-c', 'sv:transcript')],
+};
+const flowP: GraphModelRow = {
+  id: 'flowP',
+  name: 'Formulation',
+  isFlow: true,
+  pauses: true,
+  outputLabels: [],
+  needs: [need('in-p', 'sv:other')],
+};
+const flowT: GraphModelRow = {
+  id: 'flowT',
+  name: 'Transcribe two',
+  isFlow: true,
+  outputLabels: ['other transcript'],
+  outputVarIds: [['sv:transcript']],
+  needs: [],
+};
 
 const aToB = {
   nodes: [
@@ -309,416 +82,263 @@ const aToB = {
   updated_at: '2026-12-03T10:00:00Z',
 };
 
-/** A graph body as the PUT carries it. */
 interface PutBody extends Record<string, unknown> {
   nodes: Array<{ key: string }>;
-  links: Array<unknown>;
+  links: Array<{ from: { node: string; output: number }; to: Record<string, string> }>;
+  edits?: unknown[];
   base_updated_at?: string;
 }
 
-function putRecorder(respond: (body: PutBody) => Response | Promise<Response>) {
-  const bodies: Array<PutBody> = [];
+function serveGraph(value: unknown) {
+  server.use(http.get(GRAPH_URL, () => HttpResponse.json({ graph: value })));
+}
+
+function putRecorder(respond: (body: PutBody, call: number) => Response | Promise<Response>) {
+  const bodies: PutBody[] = [];
   server.use(
     http.put(GRAPH_URL, async ({ request }) => {
       const body = (await request.json()) as PutBody;
       bodies.push(body);
-      return respond(body);
+      return respond(body, bodies.length);
     }),
   );
   return bodies;
 }
 
-const saveAs = (body: PutBody, stamp = '2026-12-03T11:00:00Z') =>
-  HttpResponse.json({ graph: { ...body, updated_at: stamp, updated_by: 'testuser' } });
+let stamp = 0;
+const saveAs = (body: PutBody) => {
+  stamp += 1;
+  return HttpResponse.json({
+    graph: { ...body, updated_at: `2026-12-04T00:00:0${stamp}Z`, updated_by: 'testuser' },
+  });
+};
 
-describe('ThreadGraphSection: the Run map (Phase 3)', () => {
-  beforeEach(() => setMintConfig({ ENSEMBLE_MANAGER_API: EM }));
-  afterEach(() => {
-    flowSettingsMock.value = {};
-    delete (window as { __MINT_CONFIG__?: unknown }).__MINT_CONFIG__;
+interface HostProps {
+  rows: GraphModelRow[];
+  /** A model the host's Add button puts on the sub-task. */
+  addable?: GraphModelRow;
+  canEdit?: boolean;
+  removeReason?: string | null;
+  chosen?: Set<string>;
+  execution?: ExecutionData;
+  outcome?: string | null;
+  catalog?: Record<string, { name: string }>;
+  refetchExecution?: () => Promise<ExecutionData | undefined>;
+}
+
+/** The section with a real editor: what ModelsStep builds, with the thread refetch faked. */
+function Host({ rows, addable, canEdit, removeReason, chosen, execution, ...rest }: HostProps) {
+  const [list, setList] = useState(rows);
+  const editor = useRunEditor({
+    api: EM,
+    threadId: 't1',
+    userid: 'testuser',
+    threadModels: list.map((row) => ({
+      id: `row-${row.id}`,
+      modelcatalog_configuration_id: row.id,
+    })),
+    rows: list,
+    execution: { ...execution, chosen: chosen ?? new Set() },
+    refetchExecution: rest.refetchExecution,
+    onUpdated: () =>
+      setList((current) =>
+        addable && !current.includes(addable) ? [...current, addable] : current,
+      ),
+    describeError: saveProblemFor,
+  });
+  return (
+    <>
+      {addable && (
+        <button type="button" data-testid="host-add" onClick={() => void editor.add(addable)}>
+          host add
+        </button>
+      )}
+      <ThreadGraphSection
+        editor={editor}
+        rows={list}
+        canEdit={canEdit}
+        removeReason={removeReason}
+        chosen={chosen}
+        outcome={rest.outcome}
+        outcomeLabel={rest.outcome ? 'the outcome' : null}
+        catalog={rest.catalog}
+      />
+    </>
+  );
+}
+
+const render = (props: HostProps) => renderWithProviders(<Host {...props} />);
+
+beforeEach(() => {
+  stamp = 0;
+  mutate.mockReset();
+  mutate.mockResolvedValue({ data: { insert_thread_model: { returning: [{ id: 'row-new' }] } } });
+  setMintConfig({ ENSEMBLE_MANAGER_API: EM });
+});
+afterEach(() => {
+  flowSettingsMock.value = {};
+  delete (window as { __MINT_CONFIG__?: unknown }).__MINT_CONFIG__;
+});
+
+describe('ThreadGraphSection: the map', () => {
+  it('draws one card per saved node, with no link list and no pending banner', async () => {
+    serveGraph(aToB);
+    render({ rows: [flowA, flowB] });
+    expect(await screen.findByTestId('run-map-node-n1')).toHaveTextContent('Transcribe');
+    expect(screen.getByTestId('run-map-node-n2')).toHaveTextContent('Dictionary');
+    expect(screen.getAllByText('Flow')).toHaveLength(2);
+    expect(screen.queryByTestId('thread-graph-links')).toBeNull();
+    expect(screen.queryByTestId('thread-graph-reuse')).toBeNull();
+    expect(screen.queryByTestId('run-map-pending')).toBeNull();
+    expect(
+      screen.getByRole('combobox', { name: 'Where in-1 of Dictionary comes from' }),
+    ).toHaveValue('n1#0');
   });
 
-  const render = (
-    extra: Parameters<typeof ThreadGraphSection>[0] extends infer P ? Partial<P> : never = {},
-  ) => renderWithProviders(<ThreadGraphSection threadId="t1" rows={mapRows} {...extra} />);
-
-  it('puts every thread model in the run before any graph is saved, and writes nothing on open', async () => {
+  it('shows the empty map invitation when the sub-task has no models', async () => {
     serveGraph(null);
-    const puts = putRecorder((body) => saveAs(body));
-    render();
-    expect(await screen.findByTestId('run-map-node-n1')).toHaveAttribute('data-in-run', 'true');
-    expect(screen.getAllByTestId(/^run-map-node-/)).toHaveLength(6);
-    expect(screen.getByTestId('run-map-summary')).toHaveTextContent('This run: 6 models, 0 links.');
-    expect(screen.getByTestId('run-map-summary')).not.toHaveTextContent('not in this run');
-    expect(screen.getByTestId('run-map-summary')).toHaveTextContent(
-      'A graph run cannot take Formulation, Plain two',
+    render({ rows: [] });
+    expect(await screen.findByTestId('run-map-empty')).toHaveTextContent(
+      'Add a model from the list to start.',
     );
-    expect(screen.getByTestId('run-graph-reason')).toBeInTheDocument();
-    expect(screen.getByTestId('run-map-legend')).toHaveTextContent('dashed = suggestion');
-    expect(screen.queryByText(/Links are set through the API/)).not.toBeInTheDocument();
-    expect(puts).toHaveLength(0);
+  });
+
+  it('hides a node left behind by the last removal while no model is left', async () => {
+    serveGraph(aToB);
+    render({ rows: [] });
+    expect(await screen.findByTestId('run-map-empty')).toBeInTheDocument();
+    expect(screen.queryByTestId('run-map-node-n1')).toBeNull();
+  });
+
+  it('shows the outcome strip', async () => {
+    serveGraph(aToB);
+    render({ rows: [flowA, flowB], outcome: 'sv:transcript' });
+    expect(await screen.findByTestId('run-map-outcome')).toHaveTextContent('Transcribe makes it');
   });
 
   it('names a missing node from the catalog and removes missing models in one save', async () => {
-    serveGraph({
-      ...aToB,
-      nodes: [...aToB.nodes, { key: 'n3', model_id: 'gone', kind: 'flow' }],
-    });
+    serveGraph({ ...aToB, nodes: [...aToB.nodes, { key: 'n3', model_id: 'gone', kind: 'flow' }] });
     const puts = putRecorder((body) => saveAs(body));
     const user = userEvent.setup();
-    render({ catalog: { gone: { name: 'Old model' } } });
+    render({ rows: [flowA, flowB], catalog: { gone: { name: 'Old model' } } });
     expect(await screen.findByTestId('run-map-missing')).toHaveTextContent('Old model');
+    expect(screen.getByTestId('thread-graph-missing')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Remove missing models' }));
     await waitFor(() => expect(puts).toHaveLength(1));
-    expect(puts[0]!.nodes.map((n: { key: string }) => n.key)).toEqual(['n1', 'n2']);
+    expect(puts[0]!.nodes.map((n) => n.key)).toEqual(['n1', 'n2']);
     expect(puts[0]!.base_updated_at).toBe('2026-12-03T10:00:00Z');
   });
+});
 
-  it('says a node with no links runs on its own, and a pausing flow cannot be added', async () => {
-    serveGraph({ ...aToB, nodes: [aToB.nodes[0]], links: [] });
-    render();
-    expect(await screen.findByTestId('run-map-status-n1')).toHaveTextContent('runs on its own');
-    expect(screen.getByRole('button', { name: 'Add Formulation to run' })).toBeDisabled();
-    expect(screen.getByTestId('run-map-add-reason-m:flowP')).toHaveTextContent(
-      'pauses for review; not allowed in a graph',
-    );
-  });
-
-  it('saves the full set with the first removal, and uses the response as the new snapshot', async () => {
-    let reads = 0;
-    server.use(
-      http.get(GRAPH_URL, () => {
-        reads += 1;
-        return HttpResponse.json({ graph: null });
-      }),
-    );
-    const puts = putRecorder((body) => saveAs(body));
-    const user = userEvent.setup();
-    render();
-    await user.click(await screen.findByRole('button', { name: 'Remove Narrative from run' }));
-    await waitFor(() => expect(puts).toHaveLength(1));
-    expect(puts[0]).toEqual({
-      nodes: [
-        { key: 'n1', model_id: 'flowA', kind: 'flow' },
-        { key: 'n2', model_id: 'flowB', kind: 'flow' },
-        { key: 'n5', model_id: 'mod1', kind: 'model' },
-      ],
-      links: [],
-      edits: [],
-    });
-    expect(await screen.findByTestId('run-map-summary')).toHaveTextContent(
-      'This run: 3 models, 0 links.',
-    );
-    expect(reads).toBe(1);
-  });
-
-  it('sends base_updated_at on the first edit when an empty snapshot exists', async () => {
-    serveGraph({ nodes: [], links: [], edits: [], updated_at: '2026-12-03T09:00:00Z' });
-    const puts = putRecorder((body) => saveAs(body));
-    const user = userEvent.setup();
-    render();
-    await user.click(await screen.findByRole('button', { name: 'Remove Narrative from run' }));
-    await waitFor(() => expect(puts).toHaveLength(1));
-    expect(puts[0]!.base_updated_at).toBe('2026-12-03T09:00:00Z');
-    expect(puts[0]!.nodes).toHaveLength(3);
-  });
-
-  it('keeps the map as it was and says so when the first save fails', async () => {
-    serveGraph(null);
-    const puts = putRecorder(() =>
-      HttpResponse.json({ code: 'GRAPH_MODEL_ONE_OUTPUT', message: 'x' }, { status: 422 }),
-    );
-    const user = userEvent.setup();
-    render();
-    await user.click(await screen.findByRole('button', { name: 'Remove Narrative from run' }));
-    const problem = await screen.findByTestId('thread-graph-problem');
-    expect(problem).toHaveTextContent('Nothing was saved; the map is as it was.');
-    expect(puts).toHaveLength(1);
-    expect(screen.getByTestId('run-map-summary')).toHaveTextContent('This run: 6 models, 0 links.');
-  });
-
-  it('shows the stale message on a conflicting first edit, then reloads', async () => {
-    let reads = 0;
-    server.use(
-      http.get(GRAPH_URL, () => {
-        reads += 1;
-        return HttpResponse.json({ graph: null });
-      }),
-    );
-    putRecorder(() => HttpResponse.json({ code: 'GRAPH_STALE', message: 'x' }, { status: 409 }));
-    const user = userEvent.setup();
-    render();
-    await user.click(await screen.findByRole('button', { name: 'Remove Narrative from run' }));
-    expect(await screen.findByTestId('thread-graph-problem')).toHaveTextContent(
-      'The graph changed elsewhere',
-    );
-    await waitFor(() => expect(reads).toBe(2));
-    expect(screen.getByTestId('run-map-summary')).toHaveTextContent('This run: 6 models, 0 links.');
-  });
-
-  it('links an output to an input by two clicks, saving every accepted model with the link', async () => {
+describe('ThreadGraphSection: links', () => {
+  it('offers a link with no saved graph, writes nothing on open, and Link saves the graph with the first-link note', async () => {
     serveGraph(null);
     const puts = putRecorder((body) => saveAs(body));
     const user = userEvent.setup();
-    render();
-    await user.click(
-      await screen.findByRole('button', { name: 'Output clean transcript of Transcribe' }),
-    );
-    expect(screen.getByTestId('run-map-pending')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Input sv:transcript of Dictionary' }));
+    render({ rows: [flowA, flowC] });
+    const line = await screen.findByTestId('run-map-line-n2-in-in-c');
+    expect(line).toHaveTextContent('Link from Transcribe?');
+    expect(puts).toHaveLength(0);
+    await user.click(within(line).getByRole('button', { name: /Link in-c of Narrative/ }));
     await waitFor(() => expect(puts).toHaveLength(1));
-    expect(puts[0]).toEqual({
-      nodes: [
-        { key: 'n1', model_id: 'flowA', kind: 'flow' },
-        { key: 'n2', model_id: 'flowB', kind: 'flow' },
-        { key: 'n3', model_id: 'flowC', kind: 'flow' },
-        { key: 'n5', model_id: 'mod1', kind: 'model' },
-      ],
-      links: [{ from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-1' } }],
-      edits: [],
-    });
-    expect(await screen.findByTestId('run-map-summary')).toHaveTextContent(
-      'This run: 4 models, 1 link.',
+    expect(puts[0]!.links).toEqual([
+      { from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-c' } },
+    ]);
+    expect(await screen.findByTestId('run-map-first-link-note')).toHaveTextContent(
+      'These models will now run together as one graph.',
     );
-    expect(screen.getByTestId('run-map-summary')).toHaveTextContent('2 selected models are not');
+    expect(screen.getByTestId('run-map-status-line')).toHaveTextContent(
+      'in-c now comes from Transcribe',
+    );
   });
 
-  it('links from the keyboard: Tab to a port, Enter to pick, Escape to cancel', async () => {
-    serveGraph(null);
-    const puts = putRecorder((body) => saveAs(body));
-    const user = userEvent.setup();
-    render();
-    const output = await screen.findByRole('button', {
-      name: 'Output clean transcript of Transcribe',
-    });
-    output.focus();
-    await user.keyboard('{Enter}');
-    expect(screen.getByTestId('run-map-pending')).toBeInTheDocument();
-    await user.keyboard('{Escape}');
-    expect(screen.queryByTestId('run-map-pending')).not.toBeInTheDocument();
-    await user.keyboard('{Enter}');
-    expect(screen.getByTestId('run-map-pending')).toBeInTheDocument();
-    for (let i = 0; i < 60; i += 1) {
-      await user.tab();
-      if (document.activeElement?.getAttribute('aria-label') === 'Input in-1 of Dictionary') break;
-      if (
-        document.activeElement?.getAttribute('aria-label') === 'Input sv:transcript of Dictionary'
-      )
-        break;
-    }
-    expect(document.activeElement).toHaveAttribute(
-      'aria-label',
-      'Input sv:transcript of Dictionary',
-    );
-    await user.keyboard('{Enter}');
-    await waitFor(() => expect(puts).toHaveLength(1));
-    expect(puts[0]!.links).toHaveLength(1);
-  });
-
-  it('refuses a second link into an input without saving', async () => {
+  it('marks a link made when a model is added as linked automatically, and Undo takes it off', async () => {
     serveGraph(aToB);
     const puts = putRecorder((body) => saveAs(body));
     const user = userEvent.setup();
-    render();
-    await user.click(
-      await screen.findByRole('button', { name: 'Output clean transcript of Transcribe' }),
+    render({ rows: [flowA, flowB], addable: flowC });
+    await screen.findByTestId('run-map-node-n1');
+    await user.click(screen.getByTestId('host-add'));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.links).toHaveLength(2);
+    const line = await screen.findByTestId('run-map-line-n3-in-in-c');
+    expect(line).toHaveTextContent('Linked automatically');
+    expect(screen.getByTestId('run-map-status-line')).toHaveTextContent(
+      'Narrative was added: its in-c input linked itself to Transcribe.',
     );
-    await user.click(screen.getByRole('button', { name: 'Input sv:transcript of Dictionary' }));
-    expect(await screen.findByTestId('thread-graph-problem')).toHaveTextContent(
-      'remove the existing link first',
+    await user.click(within(line).getByRole('button', { name: /Undo/ }));
+    await waitFor(() => expect(puts).toHaveLength(2));
+    expect(puts[1]!.links).toHaveLength(1);
+    await waitFor(() =>
+      expect(screen.getByTestId('run-map-line-n3-in-in-c')).toHaveTextContent('Needs a source'),
     );
+  });
+
+  it('replaces a link from the From menu, names the old source, and Undo restores it', async () => {
+    serveGraph({
+      ...aToB,
+      nodes: [...aToB.nodes, { key: 'n3', model_id: 'flowT', kind: 'flow' }],
+    });
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB, flowT] });
+    const menu = await screen.findByRole('combobox', {
+      name: 'Where in-1 of Dictionary comes from',
+    });
+    await user.selectOptions(menu, 'n3#0');
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.links).toEqual([
+      { from: { node: 'n3', output: 0 }, to: { node: 'n2', input: 'in-1' } },
+    ]);
+    const status = await screen.findByTestId('run-map-status-line');
+    expect(status).toHaveTextContent('in-1 now comes from Transcribe two instead of Transcribe');
+    await user.click(screen.getByTestId('run-map-status-undo'));
+    await waitFor(() => expect(puts).toHaveLength(2));
+    expect(puts[1]!.links[0]!.from.node).toBe('n1');
+  });
+
+  it('removes the link when the dataset entry is chosen, and the line says so', async () => {
+    serveGraph(aToB);
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB] });
+    await user.selectOptions(
+      await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' }),
+      'dataset',
+    );
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.links).toEqual([]);
+    await waitFor(() =>
+      expect(screen.getByTestId('run-map-line-n2-in-in-1')).toHaveTextContent(
+        'You pick the files on Inputs',
+      ),
+    );
+    expect(screen.getByTestId('run-map-status-line')).toHaveTextContent(
+      'in-1 will use a dataset you pick on Inputs',
+    );
+  });
+
+  it('leaves an optional input empty without a PUT when nothing is linked, shown as optional', async () => {
+    serveGraph(aToB);
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB] });
+    const line = await screen.findByTestId('run-map-line-n2-in-in-lex');
+    expect(line).toHaveTextContent("Optional: uses the flow's default when empty");
+    expect(
+      screen.getByTestId('run-map-need-n2-in-in-lex').querySelector('[data-dot]'),
+    ).toHaveAttribute('data-dot', 'open');
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Where in-lex of Dictionary comes from' }),
+      'empty',
+    );
+    await waitFor(() => expect(line).toHaveTextContent("Uses the flow's default"));
     expect(puts).toHaveLength(0);
   });
 
-  it('saves a suggestion as a link when it is clicked', async () => {
+  it('keeps the linkable settings behind a disclosure, and a link into one fills it', async () => {
     serveGraph(aToB);
     const puts = putRecorder((body) => saveAs(body));
-    const user = userEvent.setup();
-    render();
-    await user.click(
-      await screen.findByRole('button', {
-        name: 'Add suggested link clean transcript from Transcribe to Narrative',
-      }),
-    );
-    await waitFor(() => expect(puts).toHaveLength(1));
-    expect(puts[0]!.nodes).toHaveLength(3);
-    expect(puts[0]!.links[1]).toEqual({
-      from: { node: 'n1', output: 0 },
-      to: { node: 'n3', input: 'in-c' },
-    });
-    expect(puts[0]!.base_updated_at).toBe('2026-12-03T10:00:00Z');
-  });
-
-  it('removes a link from its edge, dropping the edit nothing else reads, and never a node', async () => {
-    const edit = {
-      node: 'n1',
-      output: 0,
-      output_id: 'o',
-      url: 'https://ckan.example.org/dataset/d/resource/r/download/x.json',
-      dataset_id: 'd',
-      resource_id: 'r',
-    };
-    serveGraph({ ...aToB, edits: [edit] });
-    const puts = putRecorder((body) => saveAs(body));
-    const user = userEvent.setup();
-    render();
-    await user.click(
-      await screen.findByRole('button', {
-        name: 'Remove link clean transcript from Transcribe to Dictionary',
-      }),
-    );
-    await waitFor(() => expect(puts).toHaveLength(1));
-    expect(puts[0]).toMatchObject({
-      links: [],
-      edits: [],
-      base_updated_at: '2026-12-03T10:00:00Z',
-    });
-    expect(puts[0]!.nodes).toHaveLength(2);
-  });
-
-  it('removes a node with its links, and keeps the last node', async () => {
-    serveGraph(aToB);
-    const puts = putRecorder((body) => saveAs(body));
-    const user = userEvent.setup();
-    render();
-    await user.click(await screen.findByRole('button', { name: 'Remove Dictionary from run' }));
-    await waitFor(() => expect(puts).toHaveLength(1));
-    expect(puts[0]).toMatchObject({
-      nodes: [{ key: 'n1', model_id: 'flowA', kind: 'flow' }],
-      links: [],
-      edits: [],
-    });
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Remove Transcribe from run' })).toBeDisabled(),
-    );
-    expect(screen.getByTestId('run-map-remove-reason-n1')).toHaveTextContent(
-      'a graph needs at least one model',
-    );
-  });
-
-  it('does not hand out the key of a node removed in this session', async () => {
-    serveGraph(aToB);
-    const puts = putRecorder((body) => saveAs(body));
-    const user = userEvent.setup();
-    render();
-    await user.click(await screen.findByRole('button', { name: 'Remove Dictionary from run' }));
-    await waitFor(() => expect(puts).toHaveLength(1));
-    await user.click(await screen.findByRole('button', { name: 'Add Narrative to run' }));
-    await waitFor(() => expect(puts).toHaveLength(2));
-    expect(puts[1]!.nodes.map((n: { key: string }) => n.key)).toEqual(['n1', 'n3']);
-  });
-
-  it('leaves the map as saved when the server refuses, and says why', async () => {
-    serveGraph(aToB);
-    putRecorder(() =>
-      HttpResponse.json({ code: 'GRAPH_MODEL_ONE_OUTPUT', message: 'x' }, { status: 422 }),
-    );
-    const user = userEvent.setup();
-    render();
-    await user.click(await screen.findByRole('button', { name: 'Add Narrative to run' }));
-    expect(await screen.findByTestId('thread-graph-problem')).toHaveTextContent(
-      'A model feeds on one output',
-    );
-    expect(screen.getByTestId('run-map-summary')).toHaveTextContent('This run: 2 models, 1 link.');
-    expect(screen.getByTestId('run-map-node-m:flowC')).toHaveAttribute('data-in-run', 'false');
-  });
-
-  it("names the model and the adapter's reason when the graph does not check out", async () => {
-    serveGraph(aToB);
-    putRecorder((body) => {
-      const added = (body as { nodes: { key: string }[] }).nodes.at(-1)!.key;
-      return HttpResponse.json(
-        {
-          code: 'GRAPH_DOES_NOT_CHECK_OUT',
-          message: 'SVO adapter returned 422 GRAPH_DOES_NOT_CHECK_OUT',
-          details: {
-            code: 'GRAPH_DOES_NOT_CHECK_OUT',
-            problems: [{ code: 'FLOW_INPUT_NOT_BOUND', message: 'unbound', node: added }],
-          },
-        },
-        { status: 422 },
-      );
-    });
-    const user = userEvent.setup();
-    render();
-    await user.click(await screen.findByRole('button', { name: 'Add Narrative to run' }));
-    const problem = await screen.findByTestId('thread-graph-problem');
-    expect(problem).toHaveTextContent('The graph could not be saved');
-    expect(problem).toHaveTextContent('Narrative: an input has no source');
-    expect(screen.getByTestId('run-map-node-m:flowC')).toHaveAttribute('data-in-run', 'false');
-  });
-
-  it('saves one change at a time, each on the latest base time', async () => {
-    serveGraph(aToB);
-    let release: () => void = () => {};
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let first = true;
-    const puts = putRecorder(async (body) => {
-      if (first) {
-        first = false;
-        await gate;
-        return saveAs(body, '2026-12-03T12:00:00Z');
-      }
-      return saveAs(body, '2026-12-03T13:00:00Z');
-    });
-    const user = userEvent.setup();
-    render();
-    await user.click(await screen.findByRole('button', { name: 'Add Narrative to run' }));
-    await waitFor(() => expect(puts).toHaveLength(1));
-    expect(screen.getByRole('button', { name: 'Remove Dictionary from run' })).toBeDisabled();
-    expect(
-      screen.getByRole('button', { name: 'Output clean transcript of Transcribe' }),
-    ).toBeDisabled();
-    release();
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Remove Dictionary from run' })).toBeEnabled(),
-    );
-    await user.click(screen.getByRole('button', { name: 'Remove Dictionary from run' }));
-    await waitFor(() => expect(puts).toHaveLength(2));
-    expect(puts[0]!.base_updated_at).toBe('2026-12-03T10:00:00Z');
-    expect(puts[1]!.base_updated_at).toBe('2026-12-03T12:00:00Z');
-  });
-
-  it('reloads the graph on GRAPH_STALE and does not replay the change', async () => {
-    let reads = 0;
-    server.use(
-      http.get(GRAPH_URL, () => {
-        reads += 1;
-        return HttpResponse.json({
-          graph: reads === 1 ? aToB : { ...aToB, nodes: [aToB.nodes[0]], links: [] },
-        });
-      }),
-    );
-    const puts = putRecorder(() =>
-      HttpResponse.json({ code: 'GRAPH_STALE', message: 'x' }, { status: 409 }),
-    );
-    const user = userEvent.setup();
-    render();
-    await user.click(await screen.findByRole('button', { name: 'Add Narrative to run' }));
-    expect(await screen.findByTestId('thread-graph-problem')).toHaveTextContent(
-      'The graph changed elsewhere',
-    );
-    await waitFor(() => expect(reads).toBe(2));
-    await waitFor(() =>
-      expect(screen.getByTestId('run-map-summary')).toHaveTextContent(
-        'This run: 1 model, 0 links.',
-      ),
-    );
-    expect(puts).toHaveLength(1);
-    expect(screen.getByTestId('run-map-node-m:flowC')).toHaveAttribute('data-in-run', 'false');
-  });
-
-  it('offers setting ports from the flow settings, before any plan', async () => {
-    serveGraph(aToB);
-    let planned = false;
-    server.use(
-      http.post(`${GRAPH_URL}/plan`, () => {
-        planned = true;
-        return HttpResponse.json(plan);
-      }),
-    );
     const setting = (name: string, over: Record<string, unknown> = {}) => ({
       name,
       parameter_id: `p-${name}`,
@@ -732,79 +352,286 @@ describe('ThreadGraphSection: the Run map (Phase 3)', () => {
           setting('lexicon_uri'),
           setting('top_n', { type: 'integer' }),
           setting('locked', { fixed: true }),
-          setting('hidden_one', { visibility: 'hidden' }),
-          setting('start_date'),
         ],
-        thread_bound: ['start_date'],
+        thread_bound: [],
       },
     };
-    render();
-    expect(
-      await screen.findByText('A link can fill lexicon uri. Pick an output to link one.'),
-    ).toBeInTheDocument();
-    await userEvent.click(
-      screen.getByRole('button', { name: 'Output clean transcript of Transcribe' }),
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB] });
+    const toggle = await screen.findByRole('button', { name: /Settings a link can fill \(1\)/ });
+    expect(screen.queryByTestId('run-map-need-n2-setting-lexicon_uri')).toBeNull();
+    await user.click(toggle);
+    expect(screen.getByTestId('run-map-need-n2-setting-lexicon_uri')).toHaveTextContent(
+      '· setting',
     );
-    expect(
-      await screen.findByRole('button', { name: 'Setting lexicon uri of Dictionary' }),
-    ).toBeInTheDocument();
-    for (const name of [/top n/, /locked/, /hidden one/, /start date/]) {
-      expect(screen.queryByRole('button', { name: name })).not.toBeInTheDocument();
-    }
-    expect(planned).toBe(false);
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Where lexicon uri of Dictionary comes from' }),
+      'n1#0',
+    );
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.links).toContainEqual({
+      from: { node: 'n1', output: 0 },
+      to: { node: 'n2', setting: 'lexicon_uri' },
+    });
   });
 
-  it('opens a node’s details on click, including a missing model', async () => {
+  it('shows the adapter reason as a problem when the graph does not check out', async () => {
+    serveGraph(aToB);
+    putRecorder(() =>
+      HttpResponse.json(
+        {
+          code: 'GRAPH_NODE_INVALID',
+          message: 'refused',
+          problems: [{ code: 'x', message: 'bad thing', node: 'n2' }],
+        },
+        { status: 422 },
+      ),
+    );
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB, flowT] });
+    await user.selectOptions(
+      await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' }),
+      'dataset',
+    );
+    expect(await screen.findByTestId('thread-graph-problem')).toBeInTheDocument();
+  });
+
+  it('retries a stale save once on the fresh graph (the hook handles GRAPH_STALE)', async () => {
+    serveGraph(aToB);
+    let reads = 0;
+    server.use(
+      http.get(GRAPH_URL, () => {
+        reads += 1;
+        return HttpResponse.json({
+          graph: { ...aToB, updated_at: reads > 1 ? '2026-12-03T12:00:00Z' : aToB.updated_at },
+        });
+      }),
+    );
+    const puts = putRecorder((body, call) =>
+      call === 1
+        ? HttpResponse.json({ code: 'GRAPH_STALE', message: 'x' }, { status: 409 })
+        : saveAs(body),
+    );
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB] });
+    await user.selectOptions(
+      await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' }),
+      'dataset',
+    );
+    await waitFor(() => expect(puts).toHaveLength(2));
+    expect(puts[1]!.base_updated_at).toBe('2026-12-03T12:00:00Z');
+    expect(screen.queryByTestId('thread-graph-problem')).toBeNull();
+  });
+});
+
+describe('ThreadGraphSection: the repair banner', () => {
+  it('names models outside the graph, writes nothing on open, and one PUT adds them', async () => {
+    serveGraph(aToB);
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB, flowC, flowP] });
+    const banner = await screen.findByTestId('run-map-repair');
+    expect(banner).toHaveTextContent('2 models on this sub-task are not in the run graph.');
+    expect(screen.getByTestId('run-map-node-m:flowC')).toHaveTextContent(
+      'Not in the run graph yet',
+    );
+    expect(puts).toHaveLength(0);
+    expect(screen.getByTestId('run-map-ineligible-flowP')).toHaveTextContent(
+      'Formulation: pauses for review; a run graph cannot take it',
+    );
+    await user.click(screen.getByRole('button', { name: 'Add them to the run' }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.nodes.map((n) => n.key)).toEqual(['n1', 'n2', 'n3']);
+    expect(await screen.findByTestId('run-map-status-line')).toHaveTextContent(
+      '1 model was added to the run graph.',
+    );
+  });
+
+  it('removes an ineligible model through the editor', async () => {
+    serveGraph(aToB);
+    putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB, flowP] });
+    await screen.findByTestId('run-map-repair');
+    expect(screen.queryByRole('button', { name: 'Add them to the run' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Remove Formulation from this sub-task' }));
+    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    expect(mutate.mock.calls[0]![0].variables.removedIds).toEqual(['row-flowP']);
+  });
+});
+
+describe('ThreadGraphSection: Remove', () => {
+  it('confirms with what would be lost, then removes: the graph first, then the row', async () => {
+    serveGraph(aToB);
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB] });
+    await user.click(await screen.findByRole('button', { name: 'Remove Dictionary from the run' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('Remove Dictionary?');
+    expect(dialog).toHaveTextContent('1 link goes with it.');
+    expect(puts).toHaveLength(0);
+    await user.click(within(dialog).getByRole('button', { name: 'Remove' }));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.nodes.map((n) => n.key)).toEqual(['n1']);
+    await waitFor(() => expect(mutate).toHaveBeenCalled());
+    expect(mutate.mock.calls[0]![0].variables.removedIds).toEqual(['row-flowB']);
+  });
+
+  it('disables Remove with the reason while a run is moving', async () => {
+    serveGraph(aToB);
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB], removeReason: RUN_ACTIVE_REASON });
+    const button = await screen.findByRole('button', { name: 'Remove Dictionary from the run' });
+    expect(button).toHaveAttribute('aria-disabled', 'true');
+    await user.click(button);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(puts).toHaveLength(0);
+    expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it('locks every control when the user may not edit', async () => {
+    serveGraph(aToB);
+    render({ rows: [flowA, flowB], canEdit: false });
+    expect(
+      await screen.findByRole('combobox', { name: 'Where in-1 of Dictionary comes from' }),
+    ).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Remove Dictionary from the run' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+  });
+});
+
+const editGraph = {
+  nodes: [
+    { key: 'n1', model_id: 'flowA', kind: 'flow' },
+    { key: 'n2', model_id: 'flowB', kind: 'flow', reuse_policy: 'if_identical' },
+  ],
+  links: [{ from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-1' } }],
+  edits: [
+    {
+      node: 'n1',
+      output: 0,
+      output_id: 'transcript',
+      url: 'https://ckan.example.org/dataset/ds-1/resource/r1/download/x.json',
+      dataset_id: 'ds-1',
+      resource_id: 'r1',
+      recorded_by: 'alice',
+      recorded_at: '2026-12-03T00:00:00Z',
+    },
+  ],
+  updated_by: 'alice',
+  updated_at: '2026-12-03T10:00:00Z',
+};
+
+describe('ThreadGraphSection: the side panel', () => {
+  it('opens beside the map from a name, saying needs and makes in words', async () => {
+    serveGraph(aToB);
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB], outcome: 'sv:dictionary' });
+    expect(screen.queryByTestId('run-map-details')).toBeNull();
+    await user.click(await screen.findByTestId('run-map-select-n1'));
+    const panel = screen.getByTestId('run-map-details');
+    expect(panel).toHaveTextContent('Transcribe');
+    expect(within(panel).getByTestId('run-map-panel-needs')).toHaveTextContent('No source yet');
+    expect(within(panel).getByTestId('run-map-panel-makes')).toHaveTextContent('Feeds Dictionary');
+    await user.click(screen.getByTestId('run-map-select-n2'));
+    const second = screen.getByTestId('run-map-details');
+    expect(within(second).getByTestId('run-map-panel-needs')).toHaveTextContent(
+      'From Transcribe · clean transcript',
+    );
+    expect(within(second).getByTestId('run-map-panel-needs')).toHaveTextContent(
+      "Optional: uses the flow's default when empty",
+    );
+    expect(within(second).getByTestId('run-map-panel-makes')).toHaveTextContent(
+      'The desired outcome',
+    );
+  });
+
+  it('says a make not used by another model yet, and hides ids until asked', async () => {
+    serveGraph({ ...aToB, links: [] });
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB] });
+    await user.click(await screen.findByTestId('run-map-select-n1'));
+    expect(screen.getByTestId('run-map-panel-makes')).toHaveTextContent(
+      'Not used by another model yet',
+    );
+    expect(screen.queryByTestId('run-map-panel-ids')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Show variable ids' }));
+    expect(screen.getByTestId('run-map-panel-ids')).toHaveTextContent('sv:audio');
+  });
+
+  it('offers the three reuse choices, saves the choice, and clears it for Default', async () => {
+    serveGraph(editGraph);
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB] });
+    await user.click(await screen.findByTestId('run-map-select-n2'));
+    const reuse = screen.getByTestId('thread-graph-reuse-n2');
+    expect(Array.from((reuse as HTMLSelectElement).options).map((option) => option.text)).toEqual([
+      'Default',
+      'Reuse if identical',
+      'Always rerun',
+    ]);
+    expect(reuse).toHaveValue('if_identical');
+    await user.selectOptions(reuse, 'always_rerun');
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.nodes[1]).toMatchObject({ key: 'n2', reuse_policy: 'always_rerun' });
+    await user.selectOptions(screen.getByTestId('thread-graph-reuse-n2'), '');
+    await waitFor(() => expect(puts).toHaveLength(2));
+    expect(puts[1]!.nodes[1]).toEqual({ key: 'n2', model_id: 'flowB', kind: 'flow' });
+  });
+
+  it('shows an edit recorded on an output, and Remove saves the graph without it', async () => {
+    serveGraph(editGraph);
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB] });
+    await user.click(await screen.findByTestId('run-map-select-n1'));
+    expect(screen.getByTestId('thread-graph-edit-n1-0')).toHaveTextContent(
+      'Reads ds-1, recorded by alice',
+    );
+    await user.click(screen.getByTestId('thread-graph-edit-remove-n1-0'));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.edits).toEqual([]);
+    expect(puts[0]!.links).toHaveLength(1);
+  });
+
+  it('removes a model from the panel under the same rules as the ×', async () => {
+    serveGraph({ ...aToB, links: [] });
+    const puts = putRecorder((body) => saveAs(body));
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB] });
+    await user.click(await screen.findByTestId('run-map-select-n2'));
+    await user.click(screen.getByTestId('run-map-panel-remove'));
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]!.nodes.map((n) => n.key)).toEqual(['n1']);
+  });
+
+  it('explains a missing model', async () => {
     serveGraph({ ...aToB, nodes: [...aToB.nodes, { key: 'n3', model_id: 'gone', kind: 'flow' }] });
     const user = userEvent.setup();
-    render();
-    await user.click(await screen.findByTestId('run-map-select-n1'));
-    expect(screen.getByTestId('run-map-details')).toHaveTextContent('sv:audio');
-    await user.click(screen.getByTestId('run-map-select-n3'));
+    render({ rows: [flowA, flowB] });
+    await user.click(await screen.findByTestId('run-map-select-n3'));
     expect(screen.getByTestId('run-map-details')).toHaveTextContent('not part of the thread');
   });
 
-  it('marks the outcome as not a link, says when nothing in the run reaches it, and hints at conversions', async () => {
-    serveGraph(aToB);
-    render({
-      outcome: 'sv:first',
-      outcomeLabel: 'first thing',
-      transforms: [
-        {
-          id: 't1',
-          name: 'render report',
-          contracts: [
-            { role: 'input', standard_variable_uri: 'sv:first' },
-            { role: 'output', standard_variable_uri: 'sv:goal' },
-          ],
-        },
-      ],
-    });
-    expect(await screen.findByTestId('run-map-outcome')).toHaveTextContent(
-      'would satisfy the outcome (not a link)',
+  it('counts a dataset chosen on the Inputs step as the source in words', async () => {
+    serveGraph({ ...aToB, links: [] });
+    const user = userEvent.setup();
+    render({ rows: [flowA, flowB], chosen: new Set([chosenKey('flowA', 'in-audio')]) });
+    await user.click(await screen.findByTestId('run-map-select-n1'));
+    expect(screen.getByTestId('run-map-panel-needs')).toHaveTextContent(
+      'A dataset you pick on Inputs',
     );
-    expect(screen.getByTestId('run-map-outcome-unreached')).toBeInTheDocument();
-    expect(screen.queryByTestId('run-map-hint-m:mod1')).not.toBeInTheDocument();
   });
+});
 
-  it('names adapter stages on a model outside the run as a hint, not a box', async () => {
-    serveGraph(aToB);
-    render({
-      outcome: 'sv:goal',
-      transforms: [
-        {
-          id: 't1',
-          name: 'render report',
-          contracts: [
-            { role: 'input', standard_variable_uri: 'sv:first' },
-            { role: 'output', standard_variable_uri: 'sv:goal' },
-          ],
-        },
-      ],
-    });
-    expect(await screen.findByTestId('run-map-hint-m:mod1')).toHaveTextContent(
-      'not part of this run: can reach the outcome through render report',
-    );
-    expect(screen.getAllByTestId(/^run-map-node-/)).toHaveLength(6);
+describe('stripNodePrefix', () => {
+  it('removes only the node prefix', () => {
+    expect(stripNodePrefix('n1__top_n', '1')).toBe('top_n');
+    expect(stripNodePrefix('n2__top_n', '1')).toBe('n2__top_n');
   });
 });
