@@ -3,7 +3,7 @@
  * `isValidConnection` and `onConnect`, and the reason of a refused drop. Kept out of `RunMap.tsx`
  * so that file exports only components.
  */
-import type { Connection, Edge, FinalConnectionState } from '@xyflow/react';
+import type { Connection, Edge, FinalConnectionState, NodeChange } from '@xyflow/react';
 
 import { connectionToLink, type RunMapView } from '@/lib/run-map';
 import type { RunMapBuildControls } from './RunMap';
@@ -50,4 +50,18 @@ export function connectionHandlers(view: RunMapView, build: RunMapBuildControls)
       build.onRefuseLink('refusal' in result ? result.refusal : GENERIC_REFUSAL);
     },
   };
+}
+
+/** Where the person has slid cards to, by node id. Only for looking: never saved. */
+export type MovedCards = Readonly<Record<string, { x: number; y: number }>>;
+
+/** The positions a drag reports, laid over the ones already moved. */
+export function applyCardMoves(moved: MovedCards, changes: readonly NodeChange[]): MovedCards {
+  let next: Record<string, { x: number; y: number }> | null = null;
+  for (const change of changes) {
+    if (change.type !== 'position' || !change.position) continue;
+    next ??= { ...moved };
+    next[change.id] = { x: change.position.x, y: change.position.y };
+  }
+  return next ?? moved;
 }

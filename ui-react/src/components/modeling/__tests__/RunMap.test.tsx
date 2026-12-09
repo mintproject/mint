@@ -269,6 +269,11 @@ describe('RunMap (Build)', () => {
     );
   });
 
+  it('offers Rearrange only once a card has been slid aside', () => {
+    renderMap();
+    expect(screen.getByTestId('run-map-rearrange')).toBeDisabled();
+  });
+
   it('says on each card how many rows need the person, and Ready when none do', () => {
     renderMap();
     // Transcribe's audio has no source; Dictionary's transcript is linked and its lexicon is optional.
@@ -569,7 +574,8 @@ describe('RunMapMonitor', () => {
         .getAllByRole('button')
         .map((button) => button.getAttribute('data-testid'))
         .filter(Boolean),
-    ).toEqual(['run-map-select-n1', 'run-map-select-n2']);
+      // Rearrange only moves cards back for looking; it changes nothing.
+    ).toEqual(['run-map-select-n1', 'run-map-select-n2', 'run-map-rearrange']);
     expect(container.querySelectorAll('.react-flow__handle').length).toBeGreaterThan(0);
     expect(container.querySelectorAll('.react-flow__handle.connectable')).toHaveLength(0);
   });

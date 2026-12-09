@@ -17,6 +17,7 @@ import {
   Controls,
   Handle,
   MarkerType,
+  Panel,
   Position,
   ReactFlow,
   useConnection,
@@ -32,6 +33,7 @@ import {
   ChevronDown,
   ChevronRight,
   Info,
+  LayoutGrid,
   Lightbulb,
   Target,
   X,
@@ -41,6 +43,7 @@ import {
   useContext,
   useEffect,
   useRef,
+  useState,
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
@@ -78,7 +81,7 @@ import {
 } from '@/lib/run-map';
 import { cn } from '@/lib/utils';
 import { humanizeVariable } from '@/lib/variable-names';
-import { asConnection, connectionHandlers } from './runMapConnect';
+import { applyCardMoves, asConnection, connectionHandlers, type MovedCards } from './runMapConnect';
 
 /** How one node of a graph run is doing, for the map drawn in Monitor. */
 export interface RunMapNodeRun {
@@ -997,6 +1000,30 @@ function FitOnChange({
   return null;
 }
 
+/** Puts every slid card back where the layout has it, and fits the view. */
+function RearrangeButton({ moved, onReset }: { moved: boolean; onReset: () => void }) {
+  const { fitView } = useReactFlow();
+  return (
+    <Panel position="top-right">
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="gap-1 bg-background"
+        disabled={!moved}
+        onClick={() => {
+          onReset();
+          requestAnimationFrame(() => void fitView(FIT_OPTIONS));
+        }}
+        data-testid="run-map-rearrange"
+      >
+        <LayoutGrid className="h-4 w-4" aria-hidden="true" />
+        Rearrange
+      </Button>
+    </Panel>
+  );
+}
+
 export function RunMap(
   props: RunMapContext & {
     /** Fill the height the parent gives instead of sizing from the layout (Build workspace). */
@@ -1012,24 +1039,28 @@ export function RunMap(
   const { view, outcomeLabel, notice, onCancel, onRemoveMissing, locked, monitor, build, fill } =
     props;
   const canvasRef = useRef<HTMLDivElement>(null);
+  // Cards the person slid aside to see what is underneath. Rearrange puts them back.
+  const [moved, setMoved] = useState<MovedCards>({});
   const nodeIds = view.nodes
     .map((node) => node.id)
     .sort()
     .join('|');
   const missingNames = view.nodes.filter((node) => node.missing).map((node) => node.name);
   const nodeType = monitor ? 'runMapMonitor' : 'runMapBuild';
+  const interactive = import.meta.env.MODE !== 'test';
 
   const flowNodes: Node[] = view.nodes.map((node) => ({
     id: node.id,
     type: nodeType,
-    position: { x: node.x, y: node.y },
+    position: moved[node.id] ?? { x: node.x, y: node.y },
     data: { node },
     width: RUN_MAP_NODE_WIDTH,
     height: node.height,
     initialWidth: RUN_MAP_NODE_WIDTH,
     initialHeight: node.height,
     handles: handlesFor(node),
-    draggable: false,
+    // Sliding a card is for looking. The test DOM cannot run the drag (it has no window on events).
+    draggable: interactive,
     // A node that is not selectable has pointer events switched off, and its controls must work.
     selectable: true,
     connectable: Boolean(build) && !locked,
@@ -1058,7 +1089,6 @@ export function RunMap(
     focusable: false,
   }));
 
-  const interactive = import.meta.env.MODE !== 'test';
   // Connecting is on for a writable Build map only; Monitor and a locked map stay inert.
   const connectable = Boolean(build) && !locked && !monitor;
   const handlers = build && connectable ? connectionHandlers(view, build) : null;
@@ -1115,7 +1145,8 @@ export function RunMap(
             fitView
             minZoom={0.1}
             fitViewOptions={{ padding: 0.1, minZoom: 0.1, maxZoom: 1 }}
-            nodesDraggable={false}
+            nodesDraggable={interactive}
+            onNodesChange={(changes) => setMoved((current) => applyCardMoves(current, changes))}
             nodesConnectable={connectable}
             isValidConnection={handlers?.isValidConnection}
             onConnect={handlers?.onConnect}
@@ -1133,13 +1164,14 @@ export function RunMap(
             <Background variant={BackgroundVariant.Dots} gap={16} size={1.2} color="#cbd5e1" />
             <Controls showInteractive={false} position="bottom-left" />
             <FitOnChange nodeIds={nodeIds} containerRef={canvasRef} />
+            <RearrangeButton moved={Object.keys(moved).length > 0} onReset={() => setMoved({})} />
           </ReactFlow>
         </div>
       )}
       {build && view.nodes.length >= 2 && (
         <p className="mt-2 shrink-0 text-xs text-muted-foreground" data-testid="run-map-drag-hint">
           Filled dot = linked. Change a source with an input&apos;s From menu, or drag from an
-          output dot to an input dot.
+          output dot to an input dot. Drag a card to slide it aside; Rearrange puts them back.
         </p>
       )}
     </MapContext.Provider>
