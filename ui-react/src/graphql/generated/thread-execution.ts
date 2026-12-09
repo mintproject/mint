@@ -78,7 +78,11 @@ export type ThreadModelRow = {
     description?: string | null;
     usage_notes?: string | null;
     /** Non-null only when the configuration is a flow. */
-    flow?: { configuration_id: string; thread_bindings_json?: unknown } | null;
+    flow?: {
+      configuration_id: string;
+      thread_bindings_json?: unknown;
+      steps?: Array<{ pause_after?: boolean | null }>;
+    } | null;
     inputs: Array<{
       configuration_id?: string;
       input_id?: string;
@@ -221,6 +225,9 @@ export const GetThreadExecutionDocument = gql`
           flow {
             configuration_id
             thread_bindings_json
+            steps {
+              pause_after
+            }
           }
           inputs {
             configuration_id

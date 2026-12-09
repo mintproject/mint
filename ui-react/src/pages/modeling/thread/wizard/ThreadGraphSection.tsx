@@ -9,14 +9,14 @@
  */
 import { useMemo, useState } from 'react';
 
-import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { RunMap, RunMapLegend } from '@/components/modeling/RunMap';
 import { RunMapPanel } from '@/components/modeling/RunMapPanel';
+import { useRemoveModel } from '@/components/modeling/useRemoveModel';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Tooltip } from '@/components/ui/tooltip';
 import { useFlowSettings } from '@/hooks/useFlowSettings';
-import type { RunEditor, RemoveResult, EditResult } from '@/hooks/useRunEditor';
+import type { RunEditor, EditResult } from '@/hooks/useRunEditor';
 import { getEnsembleManagerApiUrl } from '@/lib/config';
 import {
   type ThreadGraph,
@@ -57,12 +57,6 @@ function withReusePolicy(
   ) as unknown as ThreadGraphNode;
 }
 
-interface PendingRemove {
-  modelId: string;
-  name: string;
-  text: string;
-}
-
 export function ThreadGraphSection({
   editor,
   rows,
@@ -98,7 +92,6 @@ export function ThreadGraphSection({
   // What the user chose from a From menu this session, for the menu's shown entry.
   const [datasetPicks, setDatasetPicks] = useState<ReadonlySet<string>>(new Set());
   const [emptyPicks, setEmptyPicks] = useState<ReadonlySet<string>>(new Set());
-  const [confirm, setConfirm] = useState<PendingRemove | null>(null);
   const { graph, loaded, diff } = editor;
 
   const flowIds = useMemo(() => rows.filter((row) => row.isFlow).map((row) => row.id), [rows]);
@@ -127,6 +120,17 @@ export function ThreadGraphSection({
       }),
     [drawn, rows, portsByModel, transforms, outcome, openSettings, catalog],
   );
+
+  const { removeModel, dialog: removeDialog } = useRemoveModel(editor, {
+    onProblem: (next) => {
+      setProblem(next);
+      if (next === null) setNote(null);
+    },
+    onRemoved: (modelId) =>
+      setSelectedId((id) =>
+        view.nodes.find((node) => node.id === id)?.modelId === modelId ? null : id,
+      ),
+  });
 
   if (!api || !loaded) return null;
   const missing = view.nodes.filter((node) => node.missing);
@@ -173,34 +177,6 @@ export function ThreadGraphSection({
     setProblem(null);
     setNote(null);
     void editor.undoAuto(link).then(finish);
-  }
-
-  function handleRemoved(result: RemoveResult, modelId: string) {
-    switch (result.status) {
-      case 'removed':
-        setSelectedId((id) =>
-          view.nodes.find((node) => node.id === id)?.modelId === modelId ? null : id,
-        );
-        break;
-      case 'confirm':
-        setConfirm({ modelId, name: result.name, text: result.text });
-        break;
-      case 'blocked':
-        setProblem({ title: 'That model cannot be removed', lines: [result.reason] });
-        break;
-      case 'failed':
-        setProblem(result.problem);
-        break;
-      default:
-        break;
-    }
-  }
-
-  async function removeModel(modelId: string, confirmed = false) {
-    setProblem(null);
-    setNote(null);
-    const result = await editor.remove(modelId, confirmed ? { confirmed: true } : undefined);
-    handleRemoved(result, modelId);
   }
 
   function removeNode(node: RunMapNodeView) {
@@ -453,19 +429,7 @@ export function ThreadGraphSection({
           ))}
         </Alert>
       )}
-      <ConfirmDialog
-        open={confirm !== null}
-        onOpenChange={(open) => {
-          if (!open) setConfirm(null);
-        }}
-        title={`Remove ${confirm?.name ?? 'model'} from the run?`}
-        description={confirm?.text ?? ''}
-        confirmLabel="Remove"
-        variant="destructive"
-        onConfirm={() => {
-          if (confirm) void removeModel(confirm.modelId, true);
-        }}
-      />
+      {removeDialog}
     </section>
   );
 }

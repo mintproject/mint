@@ -124,6 +124,32 @@ describe('ReviewRunStep', () => {
     expect(planned).not.toHaveBeenCalled();
   });
 
+  it('says why a model off the graph is off it: the graph cannot take it, or not yet', async () => {
+    const flows = (extra: Record<string, ThreadModel>): ThreadExecutionData => ({
+      ...threadData,
+      models: {
+        a: { ...threadData.models.a!, isFlow: true },
+        b: { ...threadData.models.b!, isFlow: true },
+        ...extra,
+      },
+    });
+    const { unmount } = renderStep({
+      threadData: flows({
+        c: { ...model('c', 'Formulation', [['c-in']]), isFlow: true, pauses: true },
+        d: { ...model('d', 'Late flow', [['d-in']]), isFlow: true },
+      }),
+    });
+    const list = await screen.findByTestId('review-not-in-run');
+    expect(list).toHaveTextContent('Formulation: pauses for review; a run graph cannot take it');
+    expect(list).toHaveTextContent('Late flow: Not in the run graph yet');
+    unmount();
+
+    renderStep();
+    expect(await screen.findByTestId('review-not-in-run')).toHaveTextContent(
+      'Off map: a run graph takes one plain model',
+    );
+  });
+
   it('blocks Prepare run while an input has no data, and links to the step that fixes it', async () => {
     const onEdit = vi.fn();
     const user = userEvent.setup();

@@ -17,7 +17,7 @@ import { useFlowSettings } from '@/hooks/useFlowSettings';
 import { emptyUnlinkedSettings } from '@/lib/empty-settings';
 import type { ThreadGraph, UnifiedRunSnapshot } from '@/lib/ensemble-manager';
 import { settingTitle } from '@/lib/flow-settings';
-import { effectiveNodes } from '@/lib/run-map';
+import { effectiveNodes, runMapModelFromThreadModel, threadGraphDiff } from '@/lib/run-map';
 import { userParameters } from '@/lib/secret-parameters';
 import type { LinkedInputs } from '@/lib/thread-graph';
 import { slugFromUri } from '@/lib/uri';
@@ -162,6 +162,15 @@ export function ReviewRunStep({
   const hasGraph = Boolean(graph && graph.nodes.length > 0);
   const running = runningModelIds(graph, threadData);
   const offMap = hasGraph ? Object.keys(models).filter((id) => !running.includes(id)) : [];
+  // Why each model off the graph is off it (§2a): a reason the graph cannot take it, or not yet.
+  const offReasons = new Map<string, string>(
+    hasGraph
+      ? threadGraphDiff(
+          graph,
+          Object.values(models).map(runMapModelFromThreadModel),
+        ).ineligible.map(({ model, reason }) => [model.id, reason])
+      : [],
+  );
   const missingFromThread = hasGraph
     ? (graph?.nodes ?? []).filter((node) => !models[node.model_id])
     : [];
@@ -256,7 +265,9 @@ export function ReviewRunStep({
               <p className="text-muted-foreground">Not in this run:</p>
               <ul className="list-disc pl-5 text-muted-foreground">
                 {offMap.map((id) => (
-                  <li key={id}>{names[id]}</li>
+                  <li key={id}>
+                    {names[id]}: {offReasons.get(id) ?? 'Not in the run graph yet'}
+                  </li>
                 ))}
               </ul>
             </div>

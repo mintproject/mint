@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import type { MockedResponse } from '@apollo/client/testing';
 import userEvent from '@testing-library/user-event';
-import { renderWithProviders, screen, waitFor } from '@/test/utils/render';
+import { renderWithProviders, screen, waitFor, within } from '@/test/utils/render';
 import { server } from '@/test/msw/server';
 import { setMintConfig } from '@/test/utils/mint-config';
 import { clearFlowAvailabilityCache, fetchFlowAvailability } from '@/lib/flow-availability';
@@ -482,8 +482,8 @@ describe('ModelsStep', () => {
     expect(await screen.findByText('No models match your search.')).toBeInTheDocument();
   });
 
-  it('gates Continue on >=1 selected model', async () => {
-    renderWithProviders(
+  it('gates Continue on >=1 model in the run, and cards carry Add or Remove, never a checkbox', async () => {
+    const { unmount } = renderWithProviders(
       <ModelsStep
         thread={makeThread()}
         onUpdated={vi.fn()}
@@ -494,8 +494,36 @@ describe('ModelsStep', () => {
     );
     await screen.findByText('PIHM Flood A');
     expect(screen.getByTestId('step-continue')).toBeDisabled();
-    await userEvent.click(screen.getByLabelText(/select PIHM Flood A/i));
+    expect(screen.queryAllByRole('checkbox')).toHaveLength(0);
+    expect(screen.getByRole('button', { name: 'Add PIHM Flood A to the run' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: /^Remove PIHM Flood A/ })).toBeNull();
+    unmount();
+
+    renderWithProviders(
+      <ModelsStep
+        thread={makeThread({
+          thread_models: [
+            {
+              __typename: 'thread_model',
+              id: 'tm-a',
+              thread_id: 't1',
+              modelcatalog_configuration_id: 'cfgA',
+            },
+          ],
+        })}
+        onUpdated={vi.fn()}
+        onContinue={vi.fn()}
+        onBack={vi.fn()}
+      />,
+      { apolloMocks: treeMocks },
+    );
+    await screen.findByText('PIHM Flood A');
     await waitFor(() => expect(screen.getByTestId('step-continue')).toBeEnabled());
+    const card = screen.getByTestId('model-card-cfgA');
+    expect(card).toHaveTextContent('On the map, in the run');
+    expect(screen.getByRole('button', { name: 'Remove PIHM Flood A from the run' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'Add PIHM Flood A to the run' })).toBeNull();
+    expect(screen.getByText(/1 in the run/)).toBeInTheDocument();
   });
 
   // ── Saving the selection (monorepo#107) ────────────────────────────────────
@@ -548,7 +576,7 @@ describe('ModelsStep', () => {
       };
     }
 
-    it('writes nothing when the selection is unchanged', async () => {
+    it('Continue writes nothing and only moves on', async () => {
       const sent: Record<string, unknown>[] = [];
       const onContinue = vi.fn();
       renderWithProviders(
@@ -567,7 +595,7 @@ describe('ModelsStep', () => {
       expect(sent).toEqual([]);
     });
 
-    it('deletes only the deselected row and re-inserts nothing', async () => {
+    it('Remove deletes only that row and re-inserts nothing', async () => {
       const sent: Record<string, unknown>[] = [];
       renderWithProviders(
         <ModelsStep
@@ -579,15 +607,19 @@ describe('ModelsStep', () => {
         { apolloMocks: [treeMock, saveMock(sent)] },
       );
       await screen.findByText('Crop Model B');
-      await userEvent.click(screen.getByLabelText(/select Crop Model B/i));
-      await userEvent.click(screen.getByTestId('step-continue'));
+      await userEvent.click(
+        within(screen.getByTestId('model-card-cfgB')).getByRole('button', {
+          name: 'Remove Crop Model B from the run',
+        }),
+      );
 
       await waitFor(() => expect(sent).toHaveLength(1));
       expect(sent[0]).toMatchObject({ removedIds: ['tm-b'], models: [] });
     });
 
-    it('inserts only the newly selected row and deletes nothing', async () => {
+    it('Add inserts only the new row and deletes nothing', async () => {
       const sent: Record<string, unknown>[] = [];
+      const onUpdated = vi.fn();
       const thread = makeThread({
         thread_models: [
           {
@@ -599,22 +631,21 @@ describe('ModelsStep', () => {
         ],
       });
       renderWithProviders(
-        <ModelsStep thread={thread} onUpdated={vi.fn()} onContinue={vi.fn()} onBack={vi.fn()} />,
+        <ModelsStep thread={thread} onUpdated={onUpdated} onContinue={vi.fn()} onBack={vi.fn()} />,
         { apolloMocks: [treeMock, saveMock(sent)] },
       );
       await screen.findByText('Crop Model B');
-      await userEvent.click(screen.getByLabelText(/select Crop Model B/i));
-      await userEvent.click(screen.getByTestId('step-continue'));
+      await userEvent.click(screen.getByRole('button', { name: 'Add Crop Model B to the run' }));
 
       await waitFor(() => expect(sent).toHaveLength(1));
       expect(sent[0]).toMatchObject({
         removedIds: [],
         models: [{ thread_id: 't1', modelcatalog_configuration_id: 'cfgB' }],
       });
+      await waitFor(() => expect(onUpdated).toHaveBeenCalled());
     });
 
-    it('reports a rejected save instead of failing silently', async () => {
-      const onContinue = vi.fn();
+    it('reports a rejected Add instead of failing silently', async () => {
       const failing: MockedResponse = {
         request: { query: SetThreadModelsDocument },
         variableMatcher: () => true,
@@ -622,23 +653,24 @@ describe('ModelsStep', () => {
       };
       renderWithProviders(
         <ModelsStep
-          thread={threadWithModels()}
+          thread={makeThread()}
           onUpdated={vi.fn()}
-          onContinue={onContinue}
+          onContinue={vi.fn()}
           onBack={vi.fn()}
         />,
         { apolloMocks: [treeMock, failing] },
       );
       await screen.findByText('Crop Model B');
-      await userEvent.click(screen.getByLabelText(/select Crop Model B/i));
-      await userEvent.click(screen.getByTestId('step-continue'));
+      await userEvent.click(screen.getByRole('button', { name: 'Add Crop Model B to the run' }));
 
       await waitFor(() =>
         expect(toastSpy).toHaveBeenCalledWith(
-          expect.objectContaining({ title: 'Save failed', variant: 'destructive' }),
+          expect.objectContaining({
+            title: 'The model could not be added',
+            variant: 'destructive',
+          }),
         ),
       );
-      expect(onContinue).not.toHaveBeenCalled();
     });
   });
 
@@ -696,7 +728,7 @@ describe('ModelsStep', () => {
       delete (window as { __MINT_CONFIG__?: unknown }).__MINT_CONFIG__;
     });
 
-    it('greys an unavailable flow with the reason and does not let it be picked', async () => {
+    it('greys an unavailable flow with the reason and does not let it be added', async () => {
       const fetchMock = answer({
         flow_id: 'flowX',
         available: false,
@@ -707,8 +739,8 @@ describe('ModelsStep', () => {
       expect(
         await screen.findByText('A piece of this flow is not approved for your account.'),
       ).toBeInTheDocument();
-      expect(screen.getByLabelText(/select Dictionary flow/i)).toBeDisabled();
-      expect(screen.getByLabelText(/select PIHM Flood A/i)).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Add Dictionary flow to the run' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Add PIHM Flood A to the run' })).toBeEnabled();
       // One request, for the flow only, as the signed-in user.
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(fetchMock).toHaveBeenCalledWith(
@@ -732,13 +764,13 @@ describe('ModelsStep', () => {
       expect(await screen.findByText('A piece of this flow was deleted.')).toBeInTheDocument();
     });
 
-    it('leaves the flow pickable when the check fails', async () => {
+    it('leaves the flow addable when the check fails', async () => {
       const fetchMock = answer({}, false);
       vi.stubGlobal('fetch', fetchMock);
       render();
       await screen.findByText('Dictionary flow');
       await waitFor(() => expect(fetchMock).toHaveBeenCalled());
-      expect(screen.getByLabelText(/select Dictionary flow/i)).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Add Dictionary flow to the run' })).toBeEnabled();
       expect(screen.queryByTestId('flow-unavailable')).not.toBeInTheDocument();
     });
 
@@ -942,7 +974,7 @@ describe('ModelsStep', () => {
       expect(screen.queryByRole('button', { name: 'Add Formulation to run' })).toBeNull();
     });
 
-    describe('deselecting a model on a saved graph', () => {
+    describe('on a saved graph', () => {
       const savedGraph = {
         nodes: [
           { key: 'n1', model_id: 'cfgA', kind: 'flow' },
@@ -952,19 +984,35 @@ describe('ModelsStep', () => {
         edits: [],
         updated_at: '2026-12-03T10:00:00Z',
       };
+      const saveResult = (returning: unknown[] = []) => ({
+        data: {
+          delete_thread_model_execution_summary: { affected_rows: 0 },
+          delete_thread_model_execution: { affected_rows: 0 },
+          delete_thread_model_io: { affected_rows: 0 },
+          delete_thread_model_parameter: { affected_rows: 0 },
+          delete_thread_model: { affected_rows: 1 },
+          insert_thread_model: { returning },
+          insert_thread_provenance_one: { thread_id: 't1' },
+        },
+      });
 
-      function setup(order: string[], putStatus = 200) {
+      function setup(
+        order: string[],
+        options: {
+          graph?: unknown;
+          threadModels?: string[];
+          tree?: MockedResponse;
+          returning?: unknown[];
+        } = {},
+      ) {
         const puts: Record<string, unknown>[] = [];
+        const graph = 'graph' in options ? options.graph : savedGraph;
         server.use(
-          http.get('http://em.test/v1/threads/t1/graph', () =>
-            HttpResponse.json({ graph: savedGraph }),
-          ),
+          http.get('http://em.test/v1/threads/t1/graph', () => HttpResponse.json({ graph })),
           http.put('http://em.test/v1/threads/t1/graph', async ({ request }) => {
             puts.push((await request.json()) as Record<string, unknown>);
             order.push('graph');
-            return putStatus === 200
-              ? HttpResponse.json({ graph: savedGraph })
-              : HttpResponse.json({ code: 'GRAPH_STALE', message: 'x' }, { status: putStatus });
+            return HttpResponse.json({ graph: savedGraph });
           }),
         );
         const sent: Record<string, unknown>[] = [];
@@ -976,48 +1024,42 @@ describe('ModelsStep', () => {
             order.push('models');
             return true;
           },
-          result: {
-            data: {
-              delete_thread_model_execution_summary: { affected_rows: 0 },
-              delete_thread_model_execution: { affected_rows: 0 },
-              delete_thread_model_io: { affected_rows: 0 },
-              delete_thread_model_parameter: { affected_rows: 0 },
-              delete_thread_model: { affected_rows: 1 },
-              insert_thread_model: { returning: [] },
-              insert_thread_provenance_one: { thread_id: 't1' },
-            },
-          },
+          result: saveResult(options.returning),
         };
         const onContinue = vi.fn();
+        const ids = options.threadModels ?? ['cfgA', 'cfgB'];
         renderWithProviders(
           <ModelsStep
             thread={makeThread({
-              thread_models: [threadModel('tm-a', 'cfgA'), threadModel('tm-b', 'cfgB')],
+              thread_models: ids.map((id) => threadModel(`tm-${id}`, id)),
             })}
             onUpdated={vi.fn()}
             onContinue={onContinue}
             onBack={vi.fn()}
           />,
-          { apolloMocks: [treeMock, emptyAdapterMock, save] },
+          { apolloMocks: [options.tree ?? treeMock, emptyAdapterMock, save] },
         );
         return { puts, sent, onContinue };
       }
 
-      it('confirms, saves the pruned graph, then the thread models', async () => {
+      it('Remove confirms what goes, saves the graph without the node, then the thread models', async () => {
         const order: string[] = [];
-        const { puts, sent, onContinue } = setup(order);
+        const { puts, sent } = setup(order);
         await screen.findByTestId('run-map-node-n2');
-        await userEvent.click(screen.getByLabelText(/select Crop Model B/i));
-        await userEvent.click(screen.getByTestId('step-continue'));
+        await userEvent.click(
+          within(screen.getByTestId('model-card-cfgB')).getByRole('button', {
+            name: 'Remove Crop Model B from the run',
+          }),
+        );
 
-        const dialog = await screen.findByTestId('models-prune-confirm');
-        expect(dialog).toHaveTextContent('Crop Model B');
+        const dialog = await screen.findByRole('dialog');
+        expect(dialog).toHaveTextContent('Remove Crop Model B?');
         expect(dialog).toHaveTextContent('1 link goes with it');
         expect(puts).toHaveLength(0);
         expect(sent).toHaveLength(0);
 
-        await userEvent.click(screen.getByTestId('models-prune-confirm-action'));
-        await waitFor(() => expect(onContinue).toHaveBeenCalled());
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
+        await waitFor(() => expect(sent).toHaveLength(1));
         expect(order).toEqual(['graph', 'models']);
         expect(puts[0]).toEqual({
           nodes: [{ key: 'n1', model_id: 'cfgA', kind: 'flow' }],
@@ -1025,41 +1067,175 @@ describe('ModelsStep', () => {
           edits: [],
           base_updated_at: '2026-12-03T10:00:00Z',
         });
-        expect(sent[0]).toMatchObject({ removedIds: ['tm-b'] });
+        expect(sent[0]).toMatchObject({ removedIds: ['tm-cfgB'] });
       });
 
-      it('changes nothing when the confirmation is cancelled', async () => {
+      it('changes nothing when the Remove confirmation is cancelled', async () => {
         const order: string[] = [];
-        const { onContinue } = setup(order);
+        setup(order);
         await screen.findByTestId('run-map-node-n2');
-        await userEvent.click(screen.getByLabelText(/select Crop Model B/i));
-        await userEvent.click(screen.getByTestId('step-continue'));
-        await screen.findByTestId('models-prune-confirm');
-        await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+        await userEvent.click(
+          within(screen.getByTestId('model-card-cfgB')).getByRole('button', {
+            name: 'Remove Crop Model B from the run',
+          }),
+        );
+        await userEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
         expect(order).toEqual([]);
-        expect(onContinue).not.toHaveBeenCalled();
       });
 
-      it('leaves the selection unsaved when the graph save fails, and says why', async () => {
-        toastSpy.mockClear();
+      it('Add inserts the row, then puts the node into the graph', async () => {
         const order: string[] = [];
-        const { sent, onContinue } = setup(order, 409);
-        await screen.findByTestId('run-map-node-n2');
-        await userEvent.click(screen.getByLabelText(/select Crop Model B/i));
-        await userEvent.click(screen.getByTestId('step-continue'));
-        await userEvent.click(await screen.findByTestId('models-prune-confirm-action'));
+        const { puts, sent } = setup(order, {
+          threadModels: ['cfgA'],
+          returning: [{ id: 'tm-new' }],
+        });
+        await screen.findByTestId('run-map-node-n1');
+        await userEvent.click(screen.getByRole('button', { name: 'Add Crop Model B to the run' }));
+        await waitFor(() => expect(puts).toHaveLength(1));
+        expect(order).toEqual(['models', 'graph']);
+        expect(sent[0]).toMatchObject({
+          removedIds: [],
+          models: [{ modelcatalog_configuration_id: 'cfgB' }],
+        });
+      });
 
+      it('Continue writes nothing and shows no prune dialog, even with a node left behind', async () => {
+        const order: string[] = [];
+        const { onContinue } = setup(order, { threadModels: ['cfgA'] });
+        await screen.findByTestId('run-map-node-n1');
+        await userEvent.click(screen.getByTestId('step-continue'));
+        expect(onContinue).toHaveBeenCalled();
+        expect(order).toEqual([]);
+        expect(screen.queryByRole('dialog')).toBeNull();
+      });
+
+      it('shows a second plain model’s reason in place of its button', async () => {
+        const order: string[] = [];
+        setup(order, {
+          graph: { nodes: [{ key: 'n1', model_id: 'cfgA', kind: 'model' }], links: [] },
+          threadModels: ['cfgA'],
+        });
+        await screen.findByTestId('run-map-node-n1');
+        const card = screen.getByTestId('model-card-cfgB');
         await waitFor(() =>
-          expect(toastSpy).toHaveBeenCalledWith(
-            expect.objectContaining({
-              title: 'The Run map could not be updated',
-              description: expect.stringContaining('Someone else saved the Run map'),
-            }),
+          expect(within(card).getByTestId('model-card-reason')).toHaveTextContent(
+            'a run graph takes one plain model',
           ),
         );
-        expect(order).toEqual(['graph']);
-        expect(sent).toHaveLength(0);
-        expect(onContinue).not.toHaveBeenCalled();
+        expect(screen.queryByRole('button', { name: 'Add Crop Model B to the run' })).toBeNull();
+      });
+
+      it('keeps the Add button without a saved graph', async () => {
+        const order: string[] = [];
+        setup(order, { graph: null, threadModels: ['cfgA'] });
+        await screen.findByTestId('run-map-node-n1');
+        expect(screen.getByRole('button', { name: 'Add Crop Model B to the run' })).toBeEnabled();
+        expect(screen.queryByTestId('model-card-reason')).toBeNull();
+      });
+
+      it('shows a pausing flow’s reason in place of its button on a graph sub-task', async () => {
+        const flowOf = (id: string, steps: Array<{ pause_after: boolean }>) => ({
+          ...cfg(id, id === 'flowP' ? 'Formulation' : 'Transcribe', `sv-${id}`, id),
+          flow: {
+            __typename: 'modelcatalog_configuration_flow',
+            configuration_id: id,
+            thread_bindings_json: null,
+            steps,
+          },
+        });
+        const tree: MockedResponse = {
+          request: { query: GetModelTreeWithRegionsDocument },
+          result: {
+            data: {
+              modelcatalog_software: [
+                {
+                  id: 'sw1',
+                  label: 'Flows',
+                  versions: [
+                    {
+                      id: 'v1',
+                      label: '1',
+                      configurations: [
+                        flowOf('flowQ', [{ pause_after: false }]),
+                        flowOf('flowP', [{ pause_after: true }]),
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        };
+        const order: string[] = [];
+        setup(order, {
+          tree,
+          graph: { nodes: [{ key: 'n1', model_id: 'flowQ', kind: 'flow' }], links: [] },
+          threadModels: ['flowQ'],
+        });
+        await screen.findByTestId('run-map-node-n1');
+        const card = screen.getByTestId('model-card-flowP');
+        await waitFor(() =>
+          expect(within(card).getByTestId('model-card-reason')).toHaveTextContent(
+            'pauses for review; a run graph cannot take it',
+          ),
+        );
+        expect(screen.queryByRole('button', { name: 'Add Formulation to the run' })).toBeNull();
+      });
+    });
+
+    describe('fit lines', () => {
+      it('says how a model would fit the map, and when it makes the outcome', async () => {
+        const flowCfg = (id: string, label: string, out: string, inp: string) => ({
+          ...cfg(id, label, out, `${out} label`, undefined, inp, `${inp} label`),
+          flow: {
+            __typename: 'modelcatalog_configuration_flow',
+            configuration_id: id,
+            thread_bindings_json: null,
+            steps: [{ pause_after: false }],
+          },
+        });
+        const tree: MockedResponse = {
+          request: { query: GetModelTreeWithRegionsDocument },
+          result: {
+            data: {
+              modelcatalog_software: [
+                {
+                  id: 'sw1',
+                  label: 'Flows',
+                  versions: [
+                    {
+                      id: 'v1',
+                      label: '1',
+                      configurations: [
+                        flowCfg('prod', 'Producer', 'sv-x', 'sv-raw'),
+                        flowCfg('cons', 'Consumer', 'sv-final', 'sv-x'),
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        };
+        server.use(
+          http.get('http://em.test/v1/threads/t1/graph', () => HttpResponse.json({ graph: null })),
+        );
+        renderWithProviders(
+          <ModelsStep
+            thread={makeThread({
+              response_variable_id: 'sv-final',
+              thread_models: [threadModel('tm-prod', 'prod')],
+            })}
+            onUpdated={vi.fn()}
+            onContinue={vi.fn()}
+            onBack={vi.fn()}
+          />,
+          { apolloMocks: [tree, emptyAdapterMock] },
+        );
+        const card = await screen.findByTestId('model-card-cons');
+        expect(within(card).getByTestId('model-fit-line')).toHaveTextContent(
+          'Can take sv-x label from Producer',
+        );
       });
     });
   });

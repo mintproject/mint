@@ -1035,40 +1035,13 @@ export function removeConfirmText(name: string, loss: RemoveLoss): string | null
 
 // ---- Suggestions -----------------------------------------------------------------------
 
+/** A source and a target input that share a standard variable. */
 export interface Suggestion {
   from: LinkSource;
   to: { modelId: string; input: string };
   /** The standard variable both ends share. */
   uri: string;
   label: string;
-}
-
-/**
- * A suggestion where an output and another flow's input share a standard-variable URI (never a
- * format-only match, never a setting). None into a node that could not join, a plain model, or an
- * input that already has a link.
- */
-export function suggestions(
-  graph: ThreadGraph | null,
-  models: readonly RunMapModel[],
-): Suggestion[] {
-  const found: Suggestion[] = [];
-  for (const source of models) {
-    for (const out of outputPorts(source)) {
-      for (const target of models) {
-        if (target.id === source.id || !target.isFlow) continue;
-        for (const input of inputPorts(target)) {
-          const shared = sharedVariable(out, input);
-          if (!shared) continue;
-          const from = { modelId: source.id, output: out.index };
-          const to = { modelId: target.id, input: input.id };
-          if (linkRefusal(graph, models, from, to) !== null) continue;
-          found.push({ from, to, uri: shared, label: out.label });
-        }
-      }
-    }
-  }
-  return found;
 }
 
 // ---- Outcome and hints ------------------------------------------------------------------
@@ -1179,38 +1152,6 @@ export function editBase(
 
 const plural = (count: number, one: string, many: string) => (count === 1 ? one : many);
 
-/**
- * "This run: N models, M links." and, when some models are left out, how many. With no saved
- * graph it counts what Review & run sends. `leftOut` names the models editing the map will keep
- * out of a graph run (a pausing flow, a second plain model).
- */
-export function summaryText(
-  graph: ThreadGraph | null,
-  models: readonly RunMapModel[],
-): { run: string; notInRun: string | null; leftOut: string | null } {
-  const running = new Set(
-    effectiveNodes(graph, models)
-      .map((node) => node.model_id)
-      .filter((id) => models.some((model) => model.id === id)),
-  );
-  const nodes = running.size;
-  const links = graph?.links.length ?? 0;
-  const left = models.filter((model) => !running.has(model.id)).length;
-  const kept = editBase(graph, models).leftOut;
-  const names = kept.map((item) => models.find((model) => model.id === item.modelId)?.name);
-  return {
-    run: `This run: ${nodes} ${plural(nodes, 'model', 'models')}, ${links} ${plural(links, 'link', 'links')}.`,
-    notInRun:
-      left > 0
-        ? `${left} selected ${plural(left, 'model is', 'models are')} not in this run.`
-        : null,
-    leftOut:
-      kept.length > 0
-        ? `A graph run cannot take ${names.join(', ')}; editing the map leaves ${plural(kept.length, 'it', 'them')} out.`
-        : null,
-  };
-}
-
 // ---- Saving ----------------------------------------------------------------------------
 
 /** The body a PUT takes. `base_updated_at` is the snapshot's own time. */
@@ -1256,43 +1197,6 @@ export function addNodeBody(
   const used = (graph?.nodes ?? []).map((node) => node.key);
   const key = nextNodeKey(used, retired);
   return { body: graphBody(graph, { nodes: [...(graph?.nodes ?? []), newNode(model, key)] }) };
-}
-
-/** Add a link; an endpoint that is not in the run joins it in the same save. */
-export function addLinkBody(
-  graph: ThreadGraph | null,
-  models: readonly RunMapModel[],
-  from: LinkSource,
-  to: LinkTarget,
-  retired: ReadonlySet<string> = new Set(),
-): Change {
-  const refusal = linkRefusal(graph, models, from, to);
-  if (refusal) return { refusal };
-  const nodes = [...(graph?.nodes ?? [])];
-  const keyFor = (modelId: string): string => {
-    const found = nodes.find((node) => node.model_id === modelId);
-    if (found) return found.key;
-    const model = models.find((m) => m.id === modelId) as RunMapModel;
-    const key = nextNodeKey(
-      nodes.map((node) => node.key),
-      retired,
-    );
-    nodes.push(newNode(model, key));
-    return key;
-  };
-  const fromKey = keyFor(from.modelId);
-  const toKey = keyFor(to.modelId);
-  const link: ThreadGraphLink = {
-    from: { node: fromKey, output: from.output },
-    to: 'setting' in to ? { node: toKey, setting: to.setting } : { node: toKey, input: to.input },
-  };
-  return { body: graphBody(graph, { nodes, links: [...(graph?.links ?? []), link] }) };
-}
-
-/** Remove a link (never its nodes), and an edit on its source output when no other link reads it. */
-export function removeLinkBody(graph: ThreadGraph, index: number): GraphBody {
-  const links = graph.links.filter((_, at) => at !== index);
-  return graphBody(graph, { links, edits: readEdits(links, graph.edits ?? []) });
 }
 
 /** Remove a node with its links and the edits on its outputs; the last node stays. */
@@ -1347,19 +1251,6 @@ export function removeMissingBody(graph: ThreadGraph, models: readonly RunMapMod
   const base = editBase(null, models).graph;
   if (base.nodes.length === 0) return { refusal: LAST_NODE_REASON };
   return { body: graphBody(graph, { nodes: base.nodes, links: [], edits: [] }) };
-}
-
-/** Take a model off the run. With no saved graph, the body is the full set without it. */
-export function removeModelBody(
-  graph: ThreadGraph | null,
-  models: readonly RunMapModel[],
-  modelId: string,
-): Change {
-  const base = editBase(graph, models).graph;
-  const node = nodeFor(base, modelId);
-  if (node) return removeNodeBody(base, node.key);
-  if (base.nodes.length === 0) return { refusal: LAST_NODE_REASON };
-  return { body: graphBody(base) };
 }
 
 // ---- The drawn map ---------------------------------------------------------------------
@@ -1702,6 +1593,7 @@ export function runMapModelFromThreadModel(model: ThreadModel): RunMapModel {
     id: model.id,
     name: model.name ?? model.id,
     isFlow: Boolean(model.isFlow),
+    pauses: Boolean(model.pauses),
     outputLabels: outputs.map((output) => output.variableLabels?.[0] ?? output.name),
     outputVarIds: outputs.map((output) => output.variables ?? []),
     outputContracts: outputs.flatMap((output) => {

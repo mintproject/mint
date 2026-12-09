@@ -37,7 +37,6 @@ import {
   ONE_PLAIN_MODEL_REASON,
   PAUSES_REASON,
   SECOND_LINK_REASON,
-  addLinkBody,
   addNodeBody,
   adapterHint,
   buildRunMapView,
@@ -52,14 +51,10 @@ import {
   outcomeReach,
   outputPorts,
   pruneBody,
-  removeLinkBody,
   removeMissingBody,
-  removeModelBody,
   removeNodeBody,
   runMapModelFromThreadModel,
   settingPorts,
-  suggestions,
-  summaryText,
   type RunMapModel,
 } from '../run-map';
 
@@ -233,30 +228,6 @@ describe('adding a node', () => {
 describe('linking', () => {
   const from = { modelId: 'trans', output: 0 };
 
-  it('adds a link and the dimmed endpoint nodes in the same body', () => {
-    const change = addLinkBody(null, models, from, { modelId: 'dict', input: 'in-t' });
-    if (!('body' in change)) throw new Error('refused');
-    expect(change.body.nodes).toEqual([
-      { key: 'n1', model_id: 'trans', kind: 'flow' },
-      { key: 'n2', model_id: 'dict', kind: 'flow' },
-    ]);
-    expect(change.body.links).toEqual([
-      { from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-t' } },
-    ]);
-    expect(change.body.base_updated_at).toBeUndefined();
-  });
-
-  it('adds one node when the other end is already in the run, and links a setting', () => {
-    const graph = saved();
-    const change = addLinkBody(graph, models, from, { modelId: 'narr', setting: 'lexicon_uri' });
-    if (!('body' in change)) throw new Error('refused');
-    expect(change.body.nodes.map((n) => n.key)).toEqual(['n1', 'n2', 'n3']);
-    expect(change.body.links[1]).toEqual({
-      from: { node: 'n1', output: 0 },
-      to: { node: 'n3', setting: 'lexicon_uri' },
-    });
-  });
-
   it('refuses a second link into an input, and says to remove the existing one', () => {
     expect(
       linkRefusal(
@@ -324,31 +295,6 @@ describe('linking', () => {
   });
 });
 
-describe('suggestions', () => {
-  it('matches an output to another flow input by standard-variable URI only', () => {
-    const list = suggestions(saved(), models);
-    expect(list.map((s) => [s.from.modelId, s.to.modelId, s.to.input])).toEqual([
-      ['trans', 'narr', 'in-n'],
-    ]);
-    expect(list[0]?.uri).toBe('sv:transcript');
-  });
-
-  it('suggests nothing from a format-only match', () => {
-    const formatOnly: RunMapModel = {
-      ...dict,
-      needs: [{ id: 'in-t', name: 'in', varIds: [], varLabels: [], optional: false }],
-    };
-    expect(suggestions(null, [trans, formatOnly])).toEqual([]);
-  });
-
-  it('suggests nothing into a pausing flow, a plain model or a linked input', () => {
-    const list = suggestions(saved(), models);
-    expect(list.some((s) => s.to.modelId === 'pause')).toBe(false);
-    expect(list.some((s) => s.to.modelId === 'plainA')).toBe(false);
-    expect(list.some((s) => s.to.modelId === 'dict')).toBe(false);
-  });
-});
-
 describe('removing', () => {
   const edit = {
     node: 'n1',
@@ -358,29 +304,6 @@ describe('removing', () => {
     dataset_id: 'd',
     resource_id: 'r',
   };
-
-  it('drops the edit on a removed link when no other link reads that output', () => {
-    expect(removeLinkBody(saved({ edits: [edit] }), 0)).toMatchObject({
-      links: [],
-      edits: [],
-      nodes: saved().nodes,
-      base_updated_at: '2026-12-03T00:00:00Z',
-    });
-  });
-
-  it('keeps the edit when another link still reads the output', () => {
-    const graph = saved({
-      edits: [edit],
-      nodes: [...saved().nodes, { key: 'n3', model_id: 'narr', kind: 'flow' }],
-      links: [
-        ...saved().links,
-        { from: { node: 'n1', output: 0 }, to: { node: 'n3', input: 'in-n' } },
-      ],
-    });
-    const body = removeLinkBody(graph, 0);
-    expect(body.links).toHaveLength(1);
-    expect(body.edits).toEqual([edit]);
-  });
 
   it('removes a node with its links and the edits on its outputs, never another node', () => {
     const change = removeNodeBody(saved({ edits: [edit] }), 'n1');
@@ -397,33 +320,6 @@ describe('removing', () => {
 });
 
 describe('summary, outcome and hints', () => {
-  it('counts models and links in the run and the selected models left out', () => {
-    expect(summaryText(saved(), [trans, dict, narr])).toMatchObject({
-      run: 'This run: 2 models, 1 link.',
-      notInRun: '1 selected model is not in this run.',
-      leftOut: null,
-    });
-    expect(summaryText(saved(), [trans, dict]).notInRun).toBeNull();
-  });
-
-  it('counts every thread model while no graph is saved, as Review does', () => {
-    expect(summaryText(null, [trans, dict])).toEqual({
-      run: 'This run: 2 models, 0 links.',
-      notInRun: null,
-      leftOut: null,
-    });
-    const empty = { nodes: [], links: [] } as ThreadGraph;
-    expect(summaryText(empty, [trans, dict, narr]).run).toBe('This run: 3 models, 0 links.');
-  });
-
-  it('names the models a first edit will keep out of a graph run', () => {
-    const text = summaryText(null, [trans, pausing, plainA, plainB]);
-    expect(text.run).toBe('This run: 4 models, 0 links.');
-    expect(text.leftOut).toBe(
-      'A graph run cannot take Formulation, Plain B; editing the map leaves them out.',
-    );
-  });
-
   it('finds the outputs whose standard variable is the outcome', () => {
     expect(outcomeReach(saved(), models, 'sv:transcript')).toEqual([
       { modelId: 'trans', output: 0, inRun: true },
@@ -714,39 +610,6 @@ describe('the first edit saves the full set', () => {
       { modelId: 'pause', reason: PAUSES_REASON },
       { modelId: 'plainB', reason: ONE_PLAIN_MODEL_REASON },
     ]);
-  });
-
-  it('puts every accepted model, the link and base_updated_at in one body', () => {
-    const empty: ThreadGraph = { nodes: [], links: [], updated_at: '2026-12-03T00:00:00Z' };
-    const change = addLinkBody(
-      editBase(empty, models).graph,
-      models,
-      { modelId: 'trans', output: 0 },
-      { modelId: 'dict', input: 'in-t' },
-    );
-    expect(change).toMatchObject({
-      body: {
-        nodes: [
-          { key: 'n1', model_id: 'trans' },
-          { key: 'n2', model_id: 'dict' },
-          { key: 'n3', model_id: 'narr' },
-          { key: 'n5', model_id: 'plainA' },
-        ],
-        links: [{ from: { node: 'n1', output: 0 }, to: { node: 'n2', input: 'in-t' } }],
-        base_updated_at: '2026-12-03T00:00:00Z',
-      },
-    });
-  });
-
-  it('removing a model saves the rest; a refused model stays out', () => {
-    const change = removeModelBody(null, models, 'narr');
-    expect('body' in change && change.body.nodes.map((n) => n.model_id)).toEqual([
-      'trans',
-      'dict',
-      'plainA',
-    ]);
-    const outside = removeModelBody(null, models, 'pause');
-    expect('body' in outside && outside.body.nodes).toHaveLength(4);
   });
 });
 
