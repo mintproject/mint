@@ -289,6 +289,39 @@ describe("the update plan: inputs", () => {
     });
 });
 
+describe("what the update leaves to fill", () => {
+    it("does not list a setting the old version also had and the thread left empty", () => {
+        const plan = buildUpdatePlan(
+            update({
+                from: config("old", {
+                    settings: [setting("o_out", "output_uri", { default: null })]
+                }),
+                to: config("new", { settings: [setting("n_out", "output_uri", { default: null })] })
+            })
+        );
+        expect(plan.preview.needs).toEqual([]);
+    });
+
+    it("lists a new setting with no default", () => {
+        const plan = buildUpdatePlan(
+            update({
+                to: config("new", { settings: [setting("n_q", "question", { default: null })] })
+            })
+        );
+        expect(names(plan.preview.needs)).toEqual(["question:required"]);
+    });
+
+    it("still lists a required input that nothing fills", () => {
+        const plan = buildUpdatePlan(
+            update({
+                from: config("old", { inputs: [input("o_in", "Docs")] }),
+                to: config("new", { inputs: [input("n_in", "Docs")] })
+            })
+        );
+        expect(names(plan.preview.needs)).toEqual(["Docs:required"]);
+    });
+});
+
 describe("the update plan: graph", () => {
     const from = config("old", {
         inputs: [input("o_in", "Docs")],
@@ -356,6 +389,21 @@ describe("the update plan: graph", () => {
             from: { node: "b", output: 1 },
             to: { node: "a", setting: "top_n" }
         });
+    });
+
+    it("names a link into the model by its input or setting, and one out of it by its output", () => {
+        const plan = buildUpdatePlan(update({ from, to, graph: graph() }));
+        const kept = plan.preview.kept.filter((item) => item.kind === "link").map((i) => i.name);
+        expect(kept).toEqual(
+            expect.arrayContaining([
+                "b[0] -> a.Docs",
+                "b[1] -> a.top_n",
+                "a.Report -> b",
+                "a.Text -> b"
+            ])
+        );
+        const dropped = plan.preview.dropped.filter((item) => item.kind === "link");
+        expect(names(dropped)).toEqual(["a.Extra -> b:no_match", "b[0] -> a.o_gone:no_match"]);
     });
 
     it("moves the node to the new configuration and keeps its other fields", () => {
