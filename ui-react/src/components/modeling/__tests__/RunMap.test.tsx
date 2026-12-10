@@ -372,6 +372,23 @@ describe('RunMap (Build)', () => {
     expect(screen.getByTestId('run-map-retired-n1')).toHaveTextContent('Retired');
     expect(screen.queryByTestId('run-map-retired-n2')).not.toBeInTheDocument();
   });
+
+  it('shows Update beside the Retired badge only when the node has a target', async () => {
+    const onUpdateNode = vi.fn();
+    renderMap({
+      list: [{ ...trans, retired: true }, { ...dict, retired: true }, narr],
+      build: controls({
+        updateTarget: (node) =>
+          node.modelId === 'trans' ? { id: 'x/trans2', label: 'Trans v2' } : null,
+        onUpdateNode,
+      }),
+    });
+    expect(screen.queryByTestId('run-map-update-n2')).not.toBeInTheDocument();
+    const button = screen.getByTestId('run-map-update-n1');
+    expect(button).toHaveAttribute('title', 'Update to Trans v2');
+    await userEvent.click(button);
+    expect(onUpdateNode).toHaveBeenCalledWith(expect.objectContaining({ modelId: 'trans' }));
+  });
 });
 
 describe('RunMap (Build): dragging a link', () => {
