@@ -515,9 +515,6 @@ function matchOutputs(from: OutputShape[], to: OutputShape[]): Map<number, Outpu
     return matches;
 }
 
-const linkName = (link: GraphLink, target: string) =>
-    `${link.from.node}[${link.from.output}] -> ${link.to.node}.${target}`;
-
 /** What would carry over, what would not, and the rewritten rows and graph. Pure. */
 export function buildUpdatePlan(input: UpdateInput): UpdatePlan {
     const { from, to } = input;
@@ -660,20 +657,27 @@ export function buildUpdatePlan(input: UpdateInput): UpdatePlan {
         for (const link of links) {
             const next: GraphLink = { from: { ...link.from }, to: { ...link.to } };
             let reason: string | null = null;
-            let label = "";
+            // A link into this model names its input or setting; one out of it names its output.
+            const name =
+                link.to.node === node.key
+                    ? `${link.from.node}[${link.from.output}] -> ${node.key}.${
+                          link.to.input !== undefined
+                              ? inputLabel(link.to.input)
+                              : (link.to.setting as string)
+                      }`
+                    : `${node.key}.${outputLabel(link.from.output)} -> ${link.to.node}`;
             if (link.to.node === node.key) {
                 if (link.to.input !== undefined) {
-                    label = inputLabel(link.to.input);
                     const mapped = mappedInputs.get(link.to.input);
                     if (mapped) next.to.input = mapped;
                     else
                         reason =
                             (inputMatches.get(link.to.input) as InputMatch).reason ?? "no_match";
                 } else {
-                    label = link.to.setting as string;
-                    const same = newByName.get(label) ?? [];
-                    const old = oldByName.get(label) ?? [];
-                    if (same.length === 1 && old.length === 1) next.to.setting = label;
+                    const setting = link.to.setting as string;
+                    const same = newByName.get(setting) ?? [];
+                    const old = oldByName.get(setting) ?? [];
+                    if (same.length === 1 && old.length === 1) next.to.setting = setting;
                     else reason = same.length > 1 || old.length > 1 ? "tie" : "no_match";
                 }
             }
@@ -684,25 +688,13 @@ export function buildUpdatePlan(input: UpdateInput): UpdatePlan {
                     keptOutputs.add(link.from.output);
                 } else {
                     reason = "no_match";
-                    label = label || outputLabel(link.from.output);
                 }
             }
-            if (reason)
-                dropped.push({
-                    kind: "link",
-                    name: linkName(link, label || String(link.to.input ?? link.to.setting)),
-                    reason
-                });
+            if (reason) dropped.push({ kind: "link", name, reason });
             else {
                 newLinks.push(next);
                 if (link.to.node === node.key || link.from.node === node.key) {
-                    kept.push({
-                        kind: "link",
-                        name: linkName(
-                            link,
-                            String(link.to.input ? inputLabel(link.to.input) : link.to.setting)
-                        )
-                    });
+                    kept.push({ kind: "link", name });
                 }
             }
         }
@@ -765,8 +757,13 @@ export function buildUpdatePlan(input: UpdateInput): UpdatePlan {
             continue;
         needs.push({ kind: "input", name: target.label, reason: "required" });
     }
+    // A setting is only listed when it is new in this version. The catalog does not mark a
+    // setting optional, and one the old version also had and the thread left empty (an output
+    // folder, a lexicon to use instead of the built-in one) is not something the update leaves
+    // undone.
     for (const setting of to.settings) {
         if (
+            oldByName.has(setting.name) ||
             setting.default !== null ||
             setting.fixed !== null ||
             carried.has(setting.id) ||
