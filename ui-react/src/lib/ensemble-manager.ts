@@ -66,7 +66,21 @@ async function toEnsembleManagerError(resp: Response): Promise<EnsembleManagerEr
         parsed,
     )
     .catch(() => undefined);
-  const serverMessage = formatErrorValue(body?.message ?? body?.detail ?? body?.details);
+  const baseMessage = formatErrorValue(body?.message ?? body?.detail ?? body?.details);
+  // Validation errors carry the offending parameters as `details.fields`;
+  // name them so "parameters are missing" says which ones. Only after the
+  // server's own message: without one the details are the message already.
+  const fields = (body?.details as { fields?: unknown } | undefined)?.fields;
+  const fieldNames =
+    body?.message !== undefined && Array.isArray(fields)
+      ? fields
+          .map((field: { name?: unknown } | null) =>
+            typeof field?.name === 'string' ? field.name : '',
+          )
+          .filter(Boolean)
+      : [];
+  const serverMessage =
+    baseMessage && fieldNames.length ? `${baseMessage} (${fieldNames.join(', ')})` : baseMessage;
   const message = serverMessage
     ? `Ensemble manager returned ${resp.status}: ${serverMessage}`
     : `Ensemble manager returned ${resp.status}`;
