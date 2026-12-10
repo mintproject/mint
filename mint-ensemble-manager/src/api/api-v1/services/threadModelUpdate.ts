@@ -871,7 +871,10 @@ const refusal = (status: number, code: string, message: string) =>
     new UnifiedExecutionError(status, message, code);
 
 interface Prepared {
+    /** The bare token, for this file's own Hasura reads and the write. */
     token: string;
+    /** The whole `Bearer …` header, as the graph store and the graph check take it. */
+    authorization: string;
     row: ThreadModelRow;
     siblings: ThreadModelRow[];
     from: ConfigurationShape;
@@ -899,7 +902,7 @@ async function prepare(
     };
     const from = row.configuration_id ? await read(row.configuration_id) : null;
     if (!from) throw refusal(404, "THREAD_MODEL_NOT_FOUND", "This thread has no such model.");
-    return { token, row, siblings, from, graph: null, read };
+    return { token, authorization: `Bearer ${token}`, row, siblings, from, graph: null, read };
 }
 
 const plansFor = (
@@ -935,7 +938,7 @@ export async function previewUpdate(
     if (!targetId || alreadyHolds(prepared, targetId)) return { update: null };
     const to = await prepared.read(targetId);
     if (!to) return { update: null };
-    const graph = await deps.graphs.read(threadId, prepared.token);
+    const graph = await deps.graphs.read(threadId, prepared.authorization);
     const { plan, hash } = plansFor(prepared, to, graph);
     return { update: { ...plan.preview, plan_hash: hash } };
 }
@@ -1010,7 +1013,7 @@ export async function applyUpdate(
         );
     }
     // 5. The plan as it is now.
-    const base = await deps.graphs.read(threadId, prepared.token);
+    const base = await deps.graphs.read(threadId, prepared.authorization);
     const { plan, hash } = plansFor(prepared, to, base);
     if (hash !== body.plan_hash) {
         throw refusal(
@@ -1084,7 +1087,7 @@ export async function applyUpdate(
     let gaps: GraphGap[] = [];
     if (saved && saved.nodes?.length) {
         try {
-            gaps = await checkGraphGaps(graphDeps, threadId, saved, prepared.token);
+            gaps = await checkGraphGaps(graphDeps, threadId, saved, prepared.authorization);
         } catch (error) {
             console.error("Graph check after a model update failed:", error);
         }
