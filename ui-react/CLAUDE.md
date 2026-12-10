@@ -306,7 +306,7 @@ Coverage: `npm run test:coverage` — enforces 30% threshold on all four metrics
   page.
 - Database schema prefix: `modelcatalog_`. 4-level hierarchy: Software > SoftwareVersion > Configuration > Configuration (setup/child).
 - Junction tables use composite PKs — Apollo cache type policies are pre-configured in `apollo-client.ts`.
-- **Retired configurations.** A configuration whose `valid_until` date has passed is retired: pickers and recommendations leave it out, threads that already use it still show it, marked Retired. Set the date to retire a superseded registration; do not delete it (thread and execution links would be set to null). The rule is `isRetiredOn` in `src/lib/retired-configurations.ts`, the ids come from `useRetiredConfigurationIds`, and `withoutRetired` filters the model tree.
+- **Retired configurations.** A configuration whose `valid_until` date has passed is retired: pickers and recommendations leave it out, threads that already use it still show it, marked Retired. Set the date to retire a superseded registration; do not delete it (thread and execution links would be set to null). The rule is `isRetiredOn` in `src/lib/retired-configurations.ts`, the ids come from `useRetiredConfigurationIds`, and `withoutRetired` filters the model tree. Name the replacement in `replaced_by` when you retire one (or register the new flow with `replaces`): threads on the retired entry are then offered **Update**. Retiring without one makes the catalog API's PUT answer with a `warning` and a `threads_using` count.
 
 ## Routing
 
