@@ -77,7 +77,6 @@ export function useModelUpdates({
         threadId={threadId}
         threadModelId={threadModelId}
         fromLabel={nameOf(first)}
-        toId={target.id}
         position={queue.length > 1 ? `${queue.length - 1} more after this` : undefined}
         onClose={() => setQueue([])}
         onSkip={queue.length > 1 ? next : undefined}

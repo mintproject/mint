@@ -4,6 +4,7 @@
  * says which ones are not from the current version.
  */
 import { StatusBadge } from '@/components/ui/status-badge';
+import { Tooltip } from '@/components/ui/tooltip';
 
 export function EarlierVersionBadge({
   executionModelId,
@@ -16,8 +17,10 @@ export function EarlierVersionBadge({
 }) {
   if (!executionModelId || executionModelId === currentModelId) return null;
   return (
-    <StatusBadge tone="neutral" title={`Ran on ${executionModelId}`} data-testid="earlier-version">
-      Earlier version
-    </StatusBadge>
+    <Tooltip content={`Ran on ${executionModelId}`}>
+      <StatusBadge tone="neutral" data-testid="earlier-version">
+        Earlier version
+      </StatusBadge>
+    </Tooltip>
   );
 }

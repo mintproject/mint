@@ -10,7 +10,7 @@ describe('UpdateModelButton', () => {
     expect(screen.queryByRole('button')).not.toBeInTheDocument();
   });
 
-  it('names the target in its title and reports the click', async () => {
+  it('names the target and reports the click', async () => {
     const onClick = vi.fn();
     render(
       <UpdateModelButton
@@ -20,7 +20,6 @@ describe('UpdateModelButton', () => {
       />,
     );
     const button = screen.getByRole('button', { name: 'Update Flow v1 to Flow v2' });
-    expect(button).toHaveAttribute('title', 'Update to Flow v2');
     await userEvent.click(button);
     expect(onClick).toHaveBeenCalled();
   });
@@ -33,7 +32,7 @@ describe('UpdateModelButton', () => {
         onClick={() => {}}
       />,
     );
-    expect(screen.getByRole('button')).toHaveAttribute('title', 'Update to new-flow');
+    expect(screen.getByRole('button', { name: 'Update Flow v1 to new-flow' })).toBeInTheDocument();
   });
 });
 

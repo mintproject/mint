@@ -1,8 +1,9 @@
 /**
  * The Update button that sits beside a "Retired" badge. It shows only when the model's
- * replacement is reachable, and its title names it.
+ * replacement is reachable, and its tooltip names it.
  */
 import { Button } from '@/components/ui/button';
+import { Tooltip } from '@/components/ui/tooltip';
 import type { UpdateTarget } from '@/hooks/useRetiredConfigurationIds';
 import { slugFromUri } from '@/lib/uri';
 
@@ -23,23 +24,24 @@ export function UpdateModelButton({
   if (!target) return null;
   const to = target.label || slugFromUri(target.id);
   return (
-    <Button
-      type="button"
-      size="sm"
-      variant="outline"
-      className="nodrag nopan h-6 px-2 text-xs"
-      disabled={disabled}
-      title={`Update to ${to}`}
-      aria-label={`Update ${name} to ${to}`}
-      onClick={onClick}
-      onKeyDown={(event) => {
-        // Inside a map card: keep Enter and Space from reaching the canvas.
-        if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
-      }}
-      data-testid={testId}
-    >
-      Update
-    </Button>
+    <Tooltip content={`Update to ${to}`}>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="nodrag nopan h-6 px-2 text-xs"
+        disabled={disabled}
+        aria-label={`Update ${name} to ${to}`}
+        onClick={onClick}
+        onKeyDown={(event) => {
+          // Inside a map card: keep Enter and Space from reaching the canvas.
+          if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+        }}
+        data-testid={testId}
+      >
+        Update
+      </Button>
+    </Tooltip>
   );
 }
 

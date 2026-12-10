@@ -206,6 +206,16 @@ export function shapeFromRow(row: Row): ConfigurationShape {
         .sort((a, b) => Number(a.position ?? 0) - Number(b.position ?? 0));
     const labelOf = new Map(outputRows.map((output) => [output.id as string, text(output.label)]));
 
+    // A step is named by its piece's label, not its position: a new version that inserts or
+    // reorders steps keeps "render report:report" matching the same piece's output. Piece ids
+    // change with every revision, so they cannot be the key either.
+    const stepName = new Map<string, string>();
+    for (const step of rows(flow?.steps)) {
+        const piece = step.etl_process as Row | null | undefined;
+        const name = text(piece?.label) ?? text(step.etl_process_id);
+        if (step.position !== undefined && name) stepName.set(String(step.position), name);
+    }
+
     let outputs: OutputShape[];
     if (flow && Array.isArray(flow.outputs_json)) {
         outputs = (flow.outputs_json as unknown[]).map((entry, index) => {
@@ -215,7 +225,7 @@ export function shapeFromRow(row: Row): ConfigurationShape {
             delete rest.output_id;
             const key =
                 declared.step !== undefined && declared.output !== undefined
-                    ? `${String(declared.step)}:${String(declared.output)}`
+                    ? `${stepName.get(String(declared.step)) ?? String(declared.step)}:${String(declared.output)}`
                     : stableStringify(rest);
             return { index, id, label: (id && labelOf.get(id)) || key, key };
         });
@@ -474,6 +484,26 @@ function matchInputs(
 }
 
 /** Match old outputs to the target's by their step and piece output, when each is unique. */
+/**
+ * Renames in an order that is safe to run one after another: a rename onto an id that
+ * another rename still reads from runs after that one. A rename onto its own id needs no
+ * write and is left out. What is left in a cycle comes back as `cyclic`.
+ */
+export function orderMoves<T extends { from: string; to: string }>(
+    moves: T[]
+): { ordered: T[]; cyclic: T[] } {
+    const pending = moves.filter((move) => move.from !== move.to);
+    const ordered: T[] = [];
+    while (pending.length) {
+        const sources = new Set(pending.map((move) => move.from));
+        const ready = pending.filter((move) => !sources.has(move.to));
+        if (!ready.length) break;
+        ordered.push(...ready);
+        for (const move of ready) pending.splice(pending.indexOf(move), 1);
+    }
+    return { ordered, cyclic: pending };
+}
+
 function matchOutputs(from: OutputShape[], to: OutputShape[]): Map<number, OutputShape> {
     const matches = new Map<number, OutputShape>();
     for (const old of from) {
@@ -589,6 +619,34 @@ export function buildUpdatePlan(input: UpdateInput): UpdatePlan {
         if (!oldByName.has(setting.name) && setting.fixed === null) {
             defaulted.push({ kind: "setting", name: setting.name, reason: "new_setting" });
         }
+    }
+
+    // --- the order the renames run in ---
+    // The mutation renames rows one `where old id` at a time, so a rename onto an id that
+    // another rename still reads from must wait for it. A cycle cannot be ordered: those
+    // bindings are dropped and listed.
+    const removeItem = (list: Item[], kind: ItemKind, name: string) => {
+        const at = list.findIndex((item) => item.kind === kind && item.name === name);
+        if (at >= 0) list.splice(at, 1);
+    };
+    const ioOrder = orderMoves(io.move);
+    io.move = ioOrder.ordered;
+    for (const move of ioOrder.cyclic) {
+        const name = inputLabel(move.from);
+        io.drop.push(move.from);
+        mappedInputs.delete(move.from);
+        removeItem(kept, "input", name);
+        removeItem(check, "input", name);
+        dropped.push({ kind: "input", name, reason: "tie" });
+    }
+    const parameterOrder = orderMoves(parameters.move);
+    parameters.move = parameterOrder.ordered;
+    for (const move of parameterOrder.cyclic) {
+        const name = from.settings.find((setting) => setting.id === move.from)?.name ?? move.from;
+        parameters.drop.push({ id: move.from, value: move.value });
+        removeItem(kept, "setting", name);
+        if (!dropped.some((item) => item.kind === "setting" && item.name === name))
+            dropped.push({ kind: "setting", name, reason: "tie" });
     }
 
     // --- outputs, graph links and edits ---
@@ -1050,20 +1108,21 @@ export async function applyUpdate(
 // ---------------------------------------------------------------------------
 
 /**
- * The variables of `update_thread_model_version`. Every write carries the same guard: the
- * thread's graph is still the one the plan was made from (when the update rewrites it).
+ * The variables of `update_thread_model_version`. The graph is written first, and only while
+ * it is still the one the plan was made from and the model still holds the old version.
+ * Every later write requires the model to still hold the old version and, when the graph is
+ * rewritten, the graph to carry this write's own `updated_at`. So when the graph write
+ * matches no row, nothing else matches either; the model row is renamed last.
  */
 export function writeVariables(write: UpdateWrite): Record<string, unknown> {
     const { plan } = write;
-    const guard = write.graph
-        ? {
-              graph_json: write.graph.base.updated_at
-                  ? { _contains: { updated_at: write.graph.base.updated_at } }
-                  : { _eq: write.graph.base }
-          }
-        : null;
-    const threadGuard = guard ? { thread: guard } : {};
-    const underModel = { thread_model_id: { _eq: write.threadModelId }, thread_model: threadGuard };
+    const stamp = (updatedAt: string | undefined, whole: GraphSnapshot) =>
+        updatedAt ? { _contains: { updated_at: updatedAt } } : { _eq: whole };
+    const written = write.graph
+        ? { thread: { graph_json: stamp(write.graph.snapshot.updated_at, write.graph.snapshot) } }
+        : {};
+    const modelGuard = { modelcatalog_configuration_id: { _eq: write.from }, ...written };
+    const underModel = { thread_model_id: { _eq: write.threadModelId }, thread_model: modelGuard };
     const nothing = { thread_model_id: { _is_null: true } };
     return {
         dropIo: plan.io.drop.length
@@ -1102,11 +1161,7 @@ export function writeVariables(write: UpdateWrite): Record<string, unknown> {
             published_runs: 0,
             fetched_run_outputs: 0
         },
-        modelWhere: {
-            id: { _eq: write.threadModelId },
-            modelcatalog_configuration_id: { _eq: write.from },
-            ...threadGuard
-        },
+        modelWhere: { id: { _eq: write.threadModelId }, ...modelGuard },
         modelSet: {
             modelcatalog_configuration_id: write.to,
             ...(write.legacyModelId ? { model_id: write.to } : {})
@@ -1118,7 +1173,16 @@ export function writeVariables(write: UpdateWrite): Record<string, unknown> {
             notes: write.notes
         },
         withGraph: !!write.graph,
-        threadWhere: { id: { _eq: write.threadId }, ...(guard ?? {}) },
+        threadWhere: write.graph
+            ? {
+                  id: { _eq: write.threadId },
+                  graph_json: stamp(write.graph.base.updated_at, write.graph.base),
+                  thread_models: {
+                      id: { _eq: write.threadModelId },
+                      modelcatalog_configuration_id: { _eq: write.from }
+                  }
+              }
+            : { id: { _is_null: true } },
         graph: write.graph?.snapshot ?? null
     };
 }

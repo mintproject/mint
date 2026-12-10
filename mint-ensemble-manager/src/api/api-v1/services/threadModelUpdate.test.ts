@@ -16,6 +16,7 @@ import {
     ThreadModelUpdateStore,
     UpdateInput,
     UpdateWrite,
+    orderMoves,
     writeVariables
 } from "./threadModelUpdate";
 import { GraphDeps, GraphSnapshot, trustedEdits } from "./graphExecution";
@@ -569,6 +570,68 @@ describe("the successor chain", () => {
     });
 });
 
+describe("ordering renames", () => {
+    it("leaves out a rename onto its own id", () => {
+        expect(orderMoves([{ from: "a", to: "a" }])).toEqual({ ordered: [], cyclic: [] });
+    });
+
+    it("runs a rename onto an id another rename reads from after that one", () => {
+        const { ordered, cyclic } = orderMoves([
+            { from: "a", to: "b" },
+            { from: "b", to: "c" }
+        ]);
+        expect(ordered).toEqual([
+            { from: "b", to: "c" },
+            { from: "a", to: "b" }
+        ]);
+        expect(cyclic).toEqual([]);
+    });
+
+    it("hands back a cycle it cannot order", () => {
+        const { ordered, cyclic } = orderMoves([
+            { from: "a", to: "b" },
+            { from: "b", to: "a" },
+            { from: "c", to: "d" }
+        ]);
+        expect(ordered).toEqual([{ from: "c", to: "d" }]);
+        expect(cyclic).toHaveLength(2);
+    });
+});
+
+describe("matching outputs across versions", () => {
+    const flowRow = (id: string, steps: string[], outputStep: number) => ({
+        id,
+        label: id,
+        owner_username: "alice",
+        software_version: { software_id: "sw" },
+        inputs: [],
+        outputs: [{ output: { id: `${id}_output_1`, label: "report", position: 1 } }],
+        parameters: [],
+        flow: {
+            outputs_json: [{ step: outputStep, output: "report", output_id: `${id}_output_1` }],
+            steps: steps.map((label, index) => ({
+                position: index + 1,
+                etl_process_id: `${label}-${id}`,
+                etl_process: { id: `${label}-${id}`, label, runtime_json: {} }
+            }))
+        }
+    });
+
+    it("keys an output by its piece's label, so an inserted step does not move it", () => {
+        const before = shapeFromRow(flowRow("v1", ["Ingest", "Render report"], 2));
+        const after = shapeFromRow(flowRow("v2", ["Ingest", "Check", "Render report"], 3));
+        expect(before.outputs[0]?.key).toBe("Render report:report");
+        expect(after.outputs[0]?.key).toBe(before.outputs[0]?.key);
+    });
+
+    it("does not match the output of another piece that took the old step's place", () => {
+        const before = shapeFromRow(flowRow("v1", ["Ingest", "Render report"], 2));
+        const after = shapeFromRow(flowRow("v2", ["Ingest", "Check", "Render report"], 2));
+        expect(after.outputs[0]?.key).toBe("Check:report");
+        expect(after.outputs[0]?.key).not.toBe(before.outputs[0]?.key);
+    });
+});
+
 describe("reading a configuration row", () => {
     it("reads inputs, settings, outputs, pieces and thread bindings", () => {
         const shape = shapeFromRow({
@@ -1047,25 +1110,29 @@ describe("previewing and applying an update", () => {
         });
     });
 
-    it("guards every write on the graph's updated_at and the model's current configuration", async () => {
+    it("writes the graph first, and makes every later write wait on it and on the old version", async () => {
         await applyUpdate(deps, THREAD, TM, await body(), AUTH);
+        const write = applied[0] as UpdateWrite;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const vars = writeVariables(applied[0] as UpdateWrite) as Record<string, any>;
-        const guard = {
-            thread: { graph_json: { _contains: { updated_at: "2026-12-09T10:00:00.000Z" } } }
-        };
-        expect(vars.modelWhere).toMatchObject({
-            id: { _eq: TM },
-            modelcatalog_configuration_id: { _eq: "old" },
-            ...guard
-        });
-        expect(vars.ioUpdates[0].where.thread_model).toEqual(guard);
-        expect(vars.planWhere.thread_model).toEqual(guard);
+        const vars = writeVariables(write) as Record<string, any>;
+        const stamp = write.graph?.snapshot.updated_at as string;
+        expect(stamp).not.toBe("2026-12-09T10:00:00.000Z");
+        // The graph write: the graph the plan was made from, with the model on the old version.
         expect(vars.withGraph).toBe(true);
         expect(vars.threadWhere).toEqual({
             id: { _eq: THREAD },
-            graph_json: { _contains: { updated_at: "2026-12-09T10:00:00.000Z" } }
+            graph_json: { _contains: { updated_at: "2026-12-09T10:00:00.000Z" } },
+            thread_models: { id: { _eq: TM }, modelcatalog_configuration_id: { _eq: "old" } }
         });
+        // Every later write: the old version, and the graph this write just saved.
+        const guard = {
+            modelcatalog_configuration_id: { _eq: "old" },
+            thread: { graph_json: { _contains: { updated_at: stamp } } }
+        };
+        expect(vars.modelWhere).toEqual({ id: { _eq: TM }, ...guard });
+        expect(vars.ioUpdates[0].where.thread_model).toEqual(guard);
+        expect(vars.planWhere.thread_model).toEqual(guard);
+        expect(vars.summaryWhere.thread_model).toEqual(guard);
         expect(vars.event).toMatchObject({
             event: "UPDATE_MODEL",
             userid: "alice",

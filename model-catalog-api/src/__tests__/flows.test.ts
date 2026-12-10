@@ -417,15 +417,29 @@ describe('POST /flows with replaces', () => {
   it('retires and links the old configuration in the same mutation', async () => {
     adapterAnswers({ ok: true, problems: [], pieces: PIECES })
     catalogHas(oldRow())
+    mockMutate.mockResolvedValueOnce({ data: { update_modelcatalog_configuration_by_pk: { id: OLD } } })
     const reply = makeReply()
     await custom_flows_post(makeReq(body()), reply)
     expect(reply._status).toBe(201)
+    expect(reply._body.replaces_retired).toBe(true)
+    expect(reply._body.warning).toBeUndefined()
     expect(mockMutate).toHaveBeenCalledOnce()
     const { mutation, variables } = mockMutate.mock.calls[0][0]
     expect(mutation).toContain('update_modelcatalog_configuration_by_pk(pk_columns: {id: $old}, _set: $retire)')
     expect(variables.old).toBe(OLD)
     expect(variables.retire).toEqual({ valid_until: yesterdayUtc(), replaced_by: C })
     expect(reply._body.replaces).toBe(OLD)
+  })
+
+  it('says so when Hasura hid the old configuration from the update', async () => {
+    adapterAnswers({ ok: true, problems: [], pieces: PIECES })
+    catalogHas(oldRow())
+    mockMutate.mockResolvedValueOnce({ data: { update_modelcatalog_configuration_by_pk: null } })
+    const reply = makeReply()
+    await custom_flows_post(makeReq(body()), reply)
+    expect(reply._status).toBe(201)
+    expect(reply._body.replaces_retired).toBe(false)
+    expect(reply._body.warning).toMatch(/not retired/)
   })
 
   it('reads a setup old row through its parent configuration', async () => {

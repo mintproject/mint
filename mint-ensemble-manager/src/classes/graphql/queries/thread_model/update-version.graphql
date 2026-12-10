@@ -1,8 +1,9 @@
 # Moves one thread model to a newer version of its configuration, in one transaction.
-# Every write carries the same guard on the thread's graph (the graph's `updated_at` as
-# the caller read it), and the graph itself is written last: a graph saved in between
-# leaves every guarded write matching no row, and `thread_model` then reports 0 rows.
-# Rows are updated in place rather than deleted and inserted, so a guard can cover them.
+# The graph is written first, and only while it is the graph the plan was made from and the
+# model still holds the old version. Every later write requires the model to still hold the
+# old version and, when the graph was rewritten, the graph to carry this write's own
+# `updated_at`. A graph write that matches no row therefore leaves every other write
+# matching none, and `thread_model`, renamed last, reports 0 rows.
 mutation update_thread_model_version(
     $dropIo: thread_model_io_bool_exp!
     $dropParameters: thread_model_parameter_bool_exp!
@@ -18,6 +19,10 @@ mutation update_thread_model_version(
     $threadWhere: thread_bool_exp!
     $graph: jsonb
 ) {
+    saved_graph: update_thread(where: $threadWhere, _set: { graph_json: $graph })
+        @include(if: $withGraph) {
+        affected_rows
+    }
     dropped_io: delete_thread_model_io(where: $dropIo) {
         affected_rows
     }
@@ -41,9 +46,5 @@ mutation update_thread_model_version(
     }
     insert_thread_provenance_one(object: $event) {
         thread_id
-    }
-    saved_graph: update_thread(where: $threadWhere, _set: { graph_json: $graph })
-        @include(if: $withGraph) {
-        affected_rows
     }
 }

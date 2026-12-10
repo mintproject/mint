@@ -51,7 +51,6 @@ function renderDialog(over: Partial<React.ComponentProps<typeof UpdateModelDialo
       threadId="t1"
       threadModelId="tm1"
       fromLabel="Flow v1"
-      toId="new"
       onClose={onClose}
       onUpdated={onUpdated}
       {...over}
@@ -150,6 +149,19 @@ describe('UpdateModelDialog', () => {
     await waitFor(() => expect(onUpdated).toHaveBeenCalled());
     expect(post).toHaveBeenCalledWith('/v1', 't1', 'tm1', { to: 'new', plan_hash: 'h1' });
     expect(onUpdated.mock.calls[0]![0].attention).toBe(2);
+  });
+
+  it('moves to the version the server previewed', async () => {
+    const base = preview();
+    get.mockResolvedValue({
+      update: preview({ to: { ...base.to, id: 'server-target' }, check: [], new_secrets: [] }),
+    });
+    post.mockResolvedValue(done);
+    renderDialog();
+    await waitFor(() => expect(updateButton()).toBeEnabled());
+    await userEvent.click(updateButton());
+    await waitFor(() => expect(post).toHaveBeenCalled());
+    expect(post.mock.calls[0]![3]).toMatchObject({ to: 'server-target' });
   });
 
   it.each([

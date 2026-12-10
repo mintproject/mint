@@ -47,8 +47,6 @@ export interface UpdateModelDialogProps {
   threadModelId: string;
   /** The retired model's name, for the title while the preview loads. */
   fromLabel: string;
-  /** The configuration to move to: what the catalog chain ends at. */
-  toId: string;
   /** "2 of 3" while the banner steps through several models. */
   position?: string;
   onClose: () => void;
@@ -98,7 +96,6 @@ export function UpdateModelDialog({
   threadId,
   threadModelId,
   fromLabel,
-  toId,
   position,
   onClose,
   onSkip,
@@ -157,7 +154,8 @@ export function UpdateModelDialog({
     setProblem(null);
     try {
       const result = await postThreadModelUpdate(api, threadId, threadModelId, {
-        to: toId,
+        // The server's own target, so a stale catalog read here can never pick another one.
+        to: preview.to.id,
         plan_hash: preview.plan_hash,
         ...(needsConfirm ? { confirmed: true } : {}),
       });

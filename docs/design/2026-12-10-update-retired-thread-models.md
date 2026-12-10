@@ -277,20 +277,26 @@ user's go-ahead.
 
 ### Build deviations (2026-12-10)
 
-- **Bindings and settings are updated in place, not deleted and re-inserted.** A Hasura
-  mutation cannot abort on a write that matches no row. So every write carries the same
-  guard, the graph's `updated_at` as the caller read it, and the graph is written last. A
-  graph saved in between makes every guarded write match nothing. `thread_model` then
-  reports 0 rows, and the route answers 409 `PLAN_CHANGED`. Only dropped rows are deleted.
+- **Bindings and settings are renamed in place, not deleted and re-inserted.** A Hasura
+  mutation cannot abort on a write that matches no row. So the graph is written first, and
+  only while it is the graph the plan was made from and the model still holds the old
+  version. Every later write requires the model to still hold the old version and the graph
+  to carry this write's own `updated_at`. The model row is renamed last. A graph write that
+  matches no row leaves every other write matching none, and the route answers 409
+  `PLAN_CHANGED`. Only dropped rows are deleted. Renames run in an order that never renames
+  a row twice; a cycle of renames is dropped and listed.
 - **The provenance insert cannot be guarded.** On that race a stray `UPDATE_MODEL` row is
   written for an update that did not happen. Its notes name the from and to ids.
-- **Output matching.** Output ids are new in every version, so outputs match by their unique
-  `step:output` pair in `outputs_json`, and by label for plain models.
+- **Output matching.** Output ids, and piece ids, are new in every version. So outputs match
+  by the producing piece's label and the output name from `outputs_json`, and by label for
+  plain models. An inserted or reordered step does not move a match.
 - **Extra rules.** The thread model's current configuration must itself be retired. A
   thread that already holds the target gets no update.
 - **A failed check after the write** is logged and returns no gaps. The page's own graph
   read reports the gaps again.
-- **Catalog API.** The REST API does not expose `owner_username`, so the backfill script
+- **Catalog API.** `POST /flows` with `replaces` answers `replaces_retired: false` and a
+  warning when Hasura's row filter hid the old configuration from the retire step; the new
+  flow is registered either way. The REST API does not expose `owner_username`, so the backfill script
   checks software through the API and leaves the owner rule to the PUT permission and the
   trigger. The generic PUT ignores nulls, so clearing a `replaced_by` link needs an admin
   GraphQL update.

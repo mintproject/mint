@@ -385,7 +385,7 @@ describe('RunMap (Build)', () => {
     });
     expect(screen.queryByTestId('run-map-update-n2')).not.toBeInTheDocument();
     const button = screen.getByTestId('run-map-update-n1');
-    expect(button).toHaveAttribute('title', 'Update to Trans v2');
+    expect(button).toHaveAccessibleName(expect.stringContaining('to Trans v2'));
     await userEvent.click(button);
     expect(onUpdateNode).toHaveBeenCalledWith(expect.objectContaining({ modelId: 'trans' }));
   });

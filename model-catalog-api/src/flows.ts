@@ -608,7 +608,7 @@ export async function custom_flows_post(req: any, reply: any): Promise<void> {
             versions: { data: [{ ...versionRow, configurations: { data: [rows.configuration] } }] },
           }
 
-    await getWriteClient(authorization).mutate({
+    const written = await getWriteClient(authorization).mutate({
       mutation: gql`${registrationMutation(softwareExists, Boolean(version), Boolean(replaces))}`,
       variables: {
         parent,
@@ -618,11 +618,18 @@ export async function custom_flows_post(req: any, reply: any): Promise<void> {
           : {}),
       },
     })
+    // Hasura answers null, not an error, when its row filter hid the old configuration from
+    // the update. The new flow is in by then, so say plainly that the old one was not retired.
+    const retired = replaces ? Boolean((written as any)?.data?.update_modelcatalog_configuration_by_pk) : undefined
+    if (replaces && !retired) req.log?.warn?.({ replaces }, 'Flow registered, but the configuration it replaces was not retired')
     reply.code(201).send({
       software_id: plan.softwareId,
       version_id: plan.versionId,
       configuration_id: plan.configurationId,
-      ...(replaces ? { replaces } : {}),
+      ...(replaces ? { replaces, replaces_retired: retired } : {}),
+      ...(replaces && !retired
+        ? { warning: 'The flow is registered, but the configuration it replaces was not retired or linked to it' }
+        : {}),
       inputs: plan.inputIds,
       settings: rows.parameterIds,
     })
