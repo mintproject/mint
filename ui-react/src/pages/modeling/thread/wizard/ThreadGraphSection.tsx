@@ -70,6 +70,7 @@ export function ThreadGraphSection({
   outcomeLabel = null,
   catalog = {},
   chosen = new Set<string>(),
+  chosenDatasets,
   removeReason = null,
   settingValues,
   updates,
@@ -87,6 +88,8 @@ export function ThreadGraphSection({
   catalog?: Record<string, { name: string; retired?: boolean }>;
   /** `chosenKey(model, input)` of each input with a dataset chosen on the Inputs step. */
   chosen?: ReadonlySet<string>;
+  /** The dataset id each of those inputs reads, by the same key. */
+  chosenDatasets?: ReadonlyMap<string, string>;
   /** Why Remove is unavailable (a run is moving), or null. */
   removeReason?: string | null;
   /** The thread's saved values by model, as each model ensemble binds them by parameter id. */
@@ -316,6 +319,7 @@ export function ThreadGraphSection({
     offers: editor.offers.offers,
     autoIndexes,
     datasetInputs,
+    ...(chosenDatasets ? { datasetIds: chosenDatasets } : {}),
     emptyInputs: emptyPicks,
     onChooseSource: (node, target, option) => void chooseSource(node, target, option),
     onConnectLink: (link) => void connectLink(link),

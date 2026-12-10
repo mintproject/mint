@@ -15,6 +15,7 @@ export const GetModelDescriptionsDocument = gql`
     modelcatalog_configuration(where: { id: { _in: $ids } }) {
       id
       description
+      usage_notes
       inputs {
         configuration_id
         input_id
@@ -44,6 +45,7 @@ export interface ModelDescriptionsData {
   modelcatalog_configuration: Array<{
     id: string;
     description?: string | null;
+    usage_notes?: string | null;
     inputs?: Array<{ input?: SpecDescription | null }> | null;
     outputs?: Array<{ output?: SpecDescription | null }> | null;
   }>;
@@ -54,6 +56,8 @@ export type DescribedRow = ModelRow & {
   outputIds?: string[];
   needs: Array<ModelRow['needs'][number] & { description?: string | null }>;
   outputDescriptions?: (string | null | undefined)[];
+  /** How to read what the model makes, in its author's words. */
+  usageNotes?: string;
 };
 
 const clean = (text: string | null | undefined) => text?.trim() || undefined;
@@ -78,6 +82,7 @@ export function withDescriptions<T extends DescribedRow>(
     return {
       ...row,
       description: clean(row.description) ?? clean(cfg.description) ?? null,
+      ...(clean(cfg.usage_notes) ? { usageNotes: clean(cfg.usage_notes) } : {}),
       needs: row.needs.map((need) => ({ ...need, description: specs.get(need.id) })),
       outputDescriptions: (row.outputIds ?? []).map((id) => specs.get(id)),
     };

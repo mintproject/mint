@@ -1,5 +1,8 @@
-import type { ReactNode } from 'react';
+import { useContext, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { Button } from '@/components/ui/button';
+
+import { StepHeaderSlot } from './stepHeaderSlot';
 
 interface StepShellProps {
   title: string;
@@ -26,12 +29,16 @@ export function StepShell({
   onContinue,
   onBack,
 }: StepShellProps) {
+  const slot = useContext(StepHeaderSlot);
+  const heading = (
+    <>
+      <h2 className="text-lg font-semibold">{title}</h2>
+      {description && <p className="mt-1 text-sm text-muted-foreground">{description}</p>}
+    </>
+  );
   return (
     <div className="flex min-h-full flex-col" data-testid="step-shell">
-      <div className="mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        {description && <p className="mt-1 text-sm text-gray-600">{description}</p>}
-      </div>
+      {slot ? createPortal(heading, slot) : <div className="mb-4">{heading}</div>}
 
       <div className="flex-1">{children}</div>
 

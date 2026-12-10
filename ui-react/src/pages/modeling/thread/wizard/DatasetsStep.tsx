@@ -41,6 +41,17 @@ import { UploadFiles } from './UploadFiles';
 import type { UploadedDataset } from '@/lib/ckan-upload';
 import { FilteredByBanner } from './FilteredByBanner';
 import { isLinkedInput, type LinkedInputs } from '@/lib/thread-graph';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import {
+  groupByMember,
+  membersDiffer,
+  nameList,
+  otherMemberNames,
+  sharedInputGroups,
+  sharedInputKey,
+  type SharedInputGroup,
+} from '@/lib/shared-inputs';
 
 interface RequestedRange {
   start: Date;
@@ -766,6 +777,43 @@ function InputPicker({
 const NO_LINKED_INPUTS: LinkedInputs = {};
 
 /** An input another model's output feeds in the saved graph: nothing to assign here. */
+/** An input of a shared group that follows the group's first card: no picker of its own. */
+function SharedFollowerCard({
+  inputName,
+  leadName,
+  datasetName,
+  disabled,
+  onSeparate,
+  testId,
+}: {
+  inputName: string;
+  leadName: string;
+  datasetName: string | null;
+  disabled: boolean;
+  onSeparate: () => void;
+  testId: string;
+}) {
+  return (
+    <li className="rounded border border-info/40 bg-info/10 p-3" data-testid={testId}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium text-foreground">{inputName}</span>
+        <Button
+          type="button"
+          variant="link"
+          className="h-auto p-0 text-xs"
+          disabled={disabled}
+          onClick={onSeparate}
+        >
+          Pick separately
+        </Button>
+      </div>
+      <p className="mt-1 text-xs text-foreground">
+        Same dataset as {leadName}: {datasetName ?? 'not chosen yet, pick it there'}.
+      </p>
+    </li>
+  );
+}
+
 function LinkedInputCard({
   inputName,
   source,
@@ -844,7 +892,28 @@ export function DatasetsStep({
 
   const modelIds = Object.keys(models);
 
-  const assignmentFor = useCallback(
+  // Inputs on different models that take the same variable and no link feeds: one dataset for
+  // all of them unless the person picks separately, or their datasets already differ.
+  const sharedGroups = useMemo(
+    () =>
+      sharedInputGroups(
+        Object.entries(models).flatMap(([modelId, model]) =>
+          sortModelInputs(model.input_files).map((input) => ({
+            modelId,
+            modelName: model.name ?? modelId,
+            inputId: input.id,
+            inputName: input.name,
+            variableIds: input.variableIds ?? [],
+            linked: isLinkedInput(linkedInputs, modelId, input.id),
+          })),
+        ),
+      ),
+    [models, linkedInputs],
+  );
+  const groupOf = useMemo(() => groupByMember(sharedGroups), [sharedGroups]);
+  const [separateGroups, setSeparateGroups] = useState<ReadonlySet<string>>(new Set());
+  /** The input's own assignment: what this session chose, else what the database holds. */
+  const ownAssignment = useCallback(
     (modelId: string, inputId: string): Assignment | null => {
       // A linked input reads another model's output; a dataset bound before the link is ignored.
       if (isLinkedInput(linkedInputs, modelId, inputId)) return null;
@@ -854,6 +923,60 @@ export function DatasetsStep({
     },
     [overrides, persisted, linkedInputs],
   );
+
+  /**
+   * What the input reads. A member of a shared group with no dataset of its own reads the
+   * group's: the first member's that has one.
+   */
+  const assignmentFor = useCallback(
+    (modelId: string, inputId: string): Assignment | null => {
+      const own = ownAssignment(modelId, inputId);
+      if (own) return own;
+      const group = groupOf.get(sharedInputKey(modelId, inputId));
+      if (!group || separateGroups.has(group.variableId)) return null;
+      for (const member of group.members) {
+        const theirs = ownAssignment(member.modelId, member.inputId);
+        if (theirs) return theirs;
+      }
+      return null;
+    },
+    [ownAssignment, groupOf, separateGroups],
+  );
+
+  const datasetIdFor = (modelId: string, inputId: string) =>
+    ownAssignment(modelId, inputId)?.datasetId;
+  const isShared = (group: SharedInputGroup | undefined): group is SharedInputGroup =>
+    Boolean(group) &&
+    !separateGroups.has(group!.variableId) &&
+    !membersDiffer(group!, datasetIdFor);
+  /** The inputs an assignment goes to: every member of a shared group, else the one input. */
+  const assignTargets = (modelId: string, inputId: string) => {
+    const group = groupOf.get(sharedInputKey(modelId, inputId));
+    return isShared(group)
+      ? group.members.map((member) => ({ modelId: member.modelId, inputId: member.inputId }))
+      : [{ modelId, inputId }];
+  };
+  function setShared(group: SharedInputGroup, shared: boolean) {
+    setSeparateGroups((current) => {
+      const next = new Set(current);
+      if (shared) next.delete(group.variableId);
+      else next.add(group.variableId);
+      return next;
+    });
+    if (!shared) return;
+    // Joining: every member takes the first member's dataset that has one.
+    const first = group.members
+      .map((member) => ownAssignment(member.modelId, member.inputId))
+      .find((assignment): assignment is Assignment => Boolean(assignment));
+    if (!first) return;
+    setOverrides((prev) => {
+      const next = { ...prev };
+      for (const member of group.members) {
+        next[member.modelId] = { ...(next[member.modelId] ?? {}), [member.inputId]: first };
+      }
+      return next;
+    });
+  }
 
   const reportKnownDatasetMetadata = useCallback((dataset: DataCatalogDataset) => {
     setKnownDatasetMetadata((previous) =>
@@ -981,9 +1104,23 @@ export function DatasetsStep({
     datasetId: string | null,
     dataset?: DataCatalogDataset,
   ) {
+    const targets = assignTargets(modelId, inputId);
     // The files chosen for the old dataset do not carry over to a new one.
-    setCollectionPicks(({ [inputCardKey(modelId, inputId)]: _dropped, ...rest }) => rest);
+    setCollectionPicks((prev) => {
+      const next = { ...prev };
+      for (const target of targets) delete next[inputCardKey(target.modelId, target.inputId)];
+      return next;
+    });
     setOverrides((prev) => {
+      let next = prev;
+      for (const target of targets) next = assignOne(next, target.modelId, target.inputId);
+      return next;
+    });
+    function assignOne(
+      prev: Record<string, Record<string, Assignment | null>>,
+      modelId: string,
+      inputId: string,
+    ) {
       const bucket = { ...(prev[modelId] ?? {}) };
       bucket[inputId] =
         datasetId && dataset
@@ -995,23 +1132,31 @@ export function DatasetsStep({
             }
           : null;
       return { ...prev, [modelId]: bucket };
-    });
+    }
   }
 
   /** Bind an input to the catalog dataset just made from the user's files. */
   function assignUpload(modelId: string, inputId: string, upload: UploadedDataset) {
-    setCollectionPicks(({ [inputCardKey(modelId, inputId)]: _dropped, ...rest }) => rest);
-    setOverrides((prev) => ({
-      ...prev,
-      [modelId]: {
-        ...(prev[modelId] ?? {}),
-        [inputId]: {
-          datasetId: upload.datasetId,
-          datasetName: upload.datasetName,
-          resources: upload.resources,
-        },
-      },
-    }));
+    const targets = assignTargets(modelId, inputId);
+    setCollectionPicks((prev) => {
+      const next = { ...prev };
+      for (const target of targets) delete next[inputCardKey(target.modelId, target.inputId)];
+      return next;
+    });
+    setOverrides((prev) => {
+      const next = { ...prev };
+      for (const target of targets) {
+        next[target.modelId] = {
+          ...(next[target.modelId] ?? {}),
+          [target.inputId]: {
+            datasetId: upload.datasetId,
+            datasetName: upload.datasetName,
+            resources: upload.resources,
+          },
+        };
+      }
+      return next;
+    });
   }
 
   async function handleContinue() {
@@ -1042,8 +1187,12 @@ export function DatasetsStep({
           // picked dataset does not, and the catalog only narrows resources to
           // the input's variables on demand.
           const isCollection = Boolean(model.collectionInputs?.includes(input.id));
+          // A shared input follows the files chosen on its group's first card.
+          const sharedGroup = groupOf.get(sharedInputKey(modelId, input.id));
+          const lead = isShared(sharedGroup) ? sharedGroup.members[0] : undefined;
           const picked = isCollection
-            ? collectionPicks[inputCardKey(modelId, input.id)]
+            ? (collectionPicks[inputCardKey(modelId, input.id)] ??
+              (lead ? collectionPicks[inputCardKey(lead.modelId, lead.inputId)] : undefined))
             : undefined;
           const all =
             picked ??
@@ -1167,7 +1316,7 @@ export function DatasetsStep({
   return (
     <StepShell
       title="Inputs"
-      description="Assign a dataset to every input, per model. Each model's assignments are independent."
+      description="Assign a dataset to every input. Inputs on different models that take the same variable share one dataset, unless you pick separately."
       canContinue={allAssigned && !saving && perm.write}
       continueHint={continueHint}
       continueLabel={saving ? 'Saving…' : 'Continue'}
@@ -1232,6 +1381,23 @@ export function DatasetsStep({
                     );
                   }
                   const current = assignmentFor(modelId, input.id);
+                  const group = groupOf.get(sharedInputKey(modelId, input.id));
+                  const shared = isShared(group);
+                  const lead = group?.members[0];
+                  const isLead = lead?.modelId === modelId && lead.inputId === input.id;
+                  if (shared && lead && !isLead) {
+                    return (
+                      <SharedFollowerCard
+                        key={input.id}
+                        inputName={input.name}
+                        leadName={lead.modelName}
+                        datasetName={current?.datasetName ?? null}
+                        disabled={!perm.write}
+                        onSeparate={() => setShared(group, false)}
+                        testId={`shared-follower-${modelId}-${input.id}`}
+                      />
+                    );
+                  }
                   const cov = dateCoverage(requested, toPeriod(current?.timePeriod));
                   const key = inputCardKey(modelId, input.id);
                   const collapsed = collapsedInputs[key] ?? false;
@@ -1284,6 +1450,24 @@ export function DatasetsStep({
                           </button>
                         </span>
                       </div>
+                      {group && (isLead || !shared) && (
+                        <div
+                          className="mt-2 rounded border border-info/40 bg-info/10 px-2 py-1.5"
+                          data-testid={`shared-input-${modelId}-${input.id}`}
+                        >
+                          <Checkbox
+                            label={`Same dataset for all ${group.members.length}`}
+                            description={
+                              membersDiffer(group, datasetIdFor)
+                                ? `${nameList(otherMemberNames(group, modelId))} take the same input but read a different dataset. Tick to give them all ${current?.datasetName ?? 'one dataset'}.`
+                                : `${nameList(otherMemberNames(group, modelId))} take the same input. Pick it once here for all of them.`
+                            }
+                            checked={shared}
+                            disabled={!perm.write}
+                            onChange={(event) => setShared(group, event.target.checked)}
+                          />
+                        </div>
+                      )}
                       {isCollection && (
                         <div className="mt-1 text-xs text-purple-900">
                           <span className="rounded bg-purple-100 px-1.5 py-0.5 font-medium">

@@ -234,6 +234,55 @@ describe('RunMap (Build)', () => {
     expect(screen.getByTestId('run-map-readiness')).toHaveTextContent('1 to check');
   });
 
+  describe('inputs that take the same variable on unlinked models', () => {
+    const docsFlow = (id: string, name: string): RunMapModel => ({
+      id,
+      name,
+      isFlow: true,
+      outputLabels: [],
+      needs: [need(`${id}-docs`, 'sv:docs')],
+    });
+    const list = [docsFlow('draft', 'Formulation draft'), docsFlow('narr', 'Narrative')];
+
+    it('marks them shared, and ready once one of them has a dataset', () => {
+      renderMap({
+        g: null,
+        list,
+        build: controls({ datasetInputs: new Set([chosenKey('draft', 'draft-docs')]) }),
+      });
+      expect(screen.getByTestId('run-map-shared-m:narr-in-narr-docs')).toBeInTheDocument();
+      expect(row('m:narr-in-narr-docs')).toHaveAttribute('data-kind', 'ready');
+      expect(row('m:narr-in-narr-docs')).toHaveAccessibleName(/Same dataset as Formulation draft/);
+    });
+
+    it('asks to check them when they read different datasets', () => {
+      renderMap({
+        g: null,
+        list,
+        build: controls({
+          datasetInputs: new Set([
+            chosenKey('draft', 'draft-docs'),
+            chosenKey('narr', 'narr-docs'),
+          ]),
+          datasetIds: new Map([
+            [chosenKey('draft', 'draft-docs'), 'd1'],
+            [chosenKey('narr', 'narr-docs'), 'd2'],
+          ]),
+        }),
+      });
+      expect(row('m:draft-in-draft-docs')).toHaveAttribute('data-kind', 'check');
+      expect(row('m:draft-in-draft-docs')).toHaveAccessibleName(
+        /Reads a different dataset from Narrative/,
+      );
+    });
+
+    it('leaves an input a link feeds out of the group', () => {
+      renderMap();
+      // Dictionary's transcript comes from Transcribe; Narrative's does not, but it has no partner.
+      expect(screen.queryByTestId(/^run-map-shared-/)).toBeNull();
+    });
+  });
+
   it('offers Rearrange only once a card has been slid aside', () => {
     renderMap();
     expect(screen.getByTestId('run-map-rearrange')).toBeDisabled();

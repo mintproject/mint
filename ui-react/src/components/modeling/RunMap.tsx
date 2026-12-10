@@ -27,7 +27,7 @@ import {
   type NodeHandle,
   type NodeProps,
 } from '@xyflow/react';
-import { CheckCircle2, LayoutGrid, Target, X } from 'lucide-react';
+import { CheckCircle2, Layers, LayoutGrid, Target, X } from 'lucide-react';
 import {
   createContext,
   useContext,
@@ -74,6 +74,7 @@ import {
   NEED_KIND_WORD,
   needState,
   nodeNeedKinds,
+  sharedGroupOf,
   nodeNeedRows,
   optionalInput,
   type NeedKind,
@@ -123,6 +124,8 @@ export interface RunMapBuildControls {
   autoIndexes: ReadonlySet<number>;
   /** `chosenKey(model, input)` of inputs whose data is picked on the Inputs step. */
   datasetInputs: ReadonlySet<string>;
+  /** The dataset id each of those inputs reads, by `chosenKey(model, input)`, when known. */
+  datasetIds?: ReadonlyMap<string, string>;
   /** `chosenKey(model, input)` of optional inputs left empty on purpose. */
   emptyInputs: ReadonlySet<string>;
   onChooseSource: (node: RunMapNodeView, target: FromTarget, option: FromOption) => void;
@@ -223,6 +226,8 @@ function NeedRow({
     return accepts ? 'ring-2 ring-info ring-offset-1' : 'opacity-30';
   })();
   const showState = Boolean(build) && !monitor && !plain;
+  const shared =
+    showState && 'input' in target ? sharedGroupOf(map.view, node, target.input) : undefined;
   const style = NEED_KIND_STYLE[state.kind];
   const Icon = style.icon;
   const dot = plain || monitor ? (state.dot === 'filled' ? 'filled' : 'open') : state.dot;
@@ -280,6 +285,13 @@ function NeedRow({
           >
             <span className="min-w-0 flex-1 truncate font-medium text-foreground">{label}</span>
             {isSetting && <span className="shrink-0 text-muted-foreground">setting</span>}
+            {shared && (
+              <Layers
+                className="h-3.5 w-3.5 shrink-0 text-info-foreground"
+                aria-hidden="true"
+                data-testid={`run-map-shared-${node.id}-${testSuffix}`}
+              />
+            )}
             {showState && (
               <Icon className={cn('h-3.5 w-3.5 shrink-0', style.icon_)} aria-hidden="true" />
             )}

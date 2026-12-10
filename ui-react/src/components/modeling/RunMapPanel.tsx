@@ -26,6 +26,7 @@ import { ageText, reuseDefaultText } from '@/lib/thread-graph';
 import type { RunMapBuildControls } from './RunMap';
 import { nodeNeedRows, optionalInput, ATTENTION_KINDS } from './runMapNeeds';
 import { RunMapSource } from './RunMapSources';
+import { UsageNotes } from './UsageNotes';
 
 export interface RunMapPanelProps {
   node: RunMapNodeView;
@@ -59,6 +60,7 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 export function RunMapPanel(props: RunMapPanelProps) {
   const { node, view, graph, locked } = props;
   const [showIds, setShowIds] = useState(false);
+  const [showNotes, setShowNotes] = useState(false);
   const model = node.model;
   const graphNode = graph?.nodes.find((item) => item.key === node.key);
   const nameOf = (id: string) => view.nodes.find((item) => item.id === id)?.name ?? id;
@@ -152,6 +154,25 @@ export function RunMapPanel(props: RunMapPanelProps) {
           >
             {model.description || 'No description yet.'}
           </p>
+          {model.usageNotes && (
+            <div className="mt-1">
+              <Button
+                type="button"
+                variant="link"
+                className="h-auto p-0 text-xs"
+                aria-expanded={showNotes}
+                onClick={() => setShowNotes((value) => !value)}
+                data-testid="run-map-panel-notes-toggle"
+              >
+                {showNotes ? 'Hide how to read the results' : 'How to read the results'}
+              </Button>
+              {showNotes && (
+                <div className="mt-1 text-foreground">
+                  <UsageNotes text={model.usageNotes} />
+                </div>
+              )}
+            </div>
+          )}
         </Section>
       )}
 

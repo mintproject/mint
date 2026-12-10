@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AppShell } from '../AppShell';
@@ -95,5 +95,33 @@ describe('AppShell', () => {
       </MemoryRouter>,
     );
     expect(screen.queryByTestId('branding-strip')).not.toBeInTheDocument();
+  });
+
+  it('starts as the icon strip on a problem statement, and the menu button still opens it', async () => {
+    render(
+      <MemoryRouter initialEntries={['/modeling/problem-statement/ps1']}>
+        <AppShell>
+          <Link to="/models">away</Link>
+        </AppShell>
+      </MemoryRouter>,
+    );
+    const sidebar = screen.getByRole('complementary');
+    expect(sidebar).toHaveClass('w-14');
+    await userEvent.click(screen.getByRole('button', { name: /expand sidebar/i }));
+    expect(sidebar).toHaveClass('w-60');
+  });
+
+  it('keeps the choice made elsewhere when the person leaves the problem statement', async () => {
+    render(
+      <MemoryRouter initialEntries={['/modeling/thread/t1']}>
+        <AppShell>
+          <Link to="/models">away</Link>
+        </AppShell>
+      </MemoryRouter>,
+    );
+    const sidebar = screen.getByRole('complementary');
+    expect(sidebar).toHaveClass('w-14');
+    await userEvent.click(screen.getByRole('link', { name: 'away' }));
+    expect(sidebar).toHaveClass('w-60');
   });
 });

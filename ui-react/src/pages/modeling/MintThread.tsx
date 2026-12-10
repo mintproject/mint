@@ -95,6 +95,7 @@ import { GRAPH_RUN_KEY, findGraphRun, linkedInputs, type LinkedInputs } from '@/
 import { useThreadGraph } from '@/hooks/useThreadGraph';
 import type { RestartOptions } from './thread/RestartRun';
 import { MintResults } from './thread/MintResults';
+import { StepHeaderSlot } from './thread/wizard/stepHeaderSlot';
 import { WizardRail, type ThreadStepNav } from './thread/wizard/WizardRail';
 import { deriveStepStates } from './thread/wizard/deriveStepStates';
 import { WIZARD_STEPS, type WizardStepId } from './thread/wizard/types';
@@ -168,6 +169,7 @@ export function MintThread({
   const { user } = useAuth();
   const apollo = useApolloClient();
   const [maximized, setMaximized] = useState(false);
+  const [stepHeader, setStepHeader] = useState<HTMLDivElement | null>(null);
   const [currentSection, setCurrentSection] = useState<WizardStepId>('framing');
 
   // The saved graph decides which inputs take data: an input a link feeds reads
@@ -1588,7 +1590,9 @@ export function MintThread({
         maximized ? 'fixed inset-0 z-50 bg-white p-4' : 'h-full',
       )}
     >
-      <div className="mb-2 flex items-center justify-end">
+      <div className="mb-3 flex items-start gap-3">
+        {/* The current step's title and description are drawn here, beside the button. */}
+        <div ref={setStepHeader} className="min-w-0 flex-1" data-testid="step-header" />
         <button
           type="button"
           aria-label={maximized ? 'Restore size' : 'Maximize'}
@@ -1612,7 +1616,9 @@ export function MintThread({
             {stepNavigation}
           </aside>
         )}
-        <main className="min-w-0 flex-1 overflow-y-auto pr-1">{renderStep()}</main>
+        <main className="min-w-0 flex-1 overflow-y-auto pr-1">
+          <StepHeaderSlot.Provider value={stepHeader}>{renderStep()}</StepHeaderSlot.Provider>
+        </main>
       </div>
       <FlowSettingsDialog
         gate={flowAcceptance?.gate ?? null}

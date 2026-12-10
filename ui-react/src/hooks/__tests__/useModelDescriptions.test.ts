@@ -33,6 +33,7 @@ describe('withDescriptions', () => {
         {
           id: 'cfg-1',
           description: ' Compares a lexicon with the frames. ',
+          usage_notes: ' How to read it. ',
           inputs: [{ input: { id: 'in-lex', description: 'The lexicon to compare' } }],
           outputs: [
             { output: { id: 'out-scores', description: 'One score per frame' } },
@@ -42,6 +43,7 @@ describe('withDescriptions', () => {
       ],
     });
     expect(described!.description).toBe('Compares a lexicon with the frames.');
+    expect(described!.usageNotes).toBe('How to read it.');
     expect(described!.needs[0]!.description).toBe('The lexicon to compare');
     expect(described!.outputDescriptions).toEqual([undefined, 'One score per frame']);
   });

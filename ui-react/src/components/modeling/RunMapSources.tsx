@@ -21,7 +21,15 @@ import {
 } from '@/lib/run-map';
 import { cn } from '@/lib/utils';
 
-import { NEED_KIND_STYLE, NEED_KIND_WORD, needState, type NeedContext } from './runMapNeeds';
+import { nameList, otherMemberNames } from '@/lib/shared-inputs';
+
+import {
+  NEED_KIND_STYLE,
+  NEED_KIND_WORD,
+  needState,
+  sharedGroupOf,
+  type NeedContext,
+} from './runMapNeeds';
 
 export interface RunMapSourceProps {
   node: RunMapNodeView;
@@ -104,6 +112,7 @@ export function RunMapSource(props: RunMapSourceProps) {
   const isSetting = 'setting' in target;
   const id = isSetting ? `setting-${target.setting}` : `in-${target.input}`;
   const options = fromOptions(map.view, node.id, target).filter((item) => item.kind !== 'unset');
+  const shared = isSetting ? undefined : sharedGroupOf(map.view, node, target.input);
   const [picked, setPicked] = useState<string | null>(null);
   const [showOthers, setShowOthers] = useState(false);
   const choice = picked ?? state.value;
@@ -177,6 +186,15 @@ export function RunMapSource(props: RunMapSourceProps) {
               'No description yet.'
             )}
           </p>
+          {shared && (
+            <p
+              className="rounded border border-info/40 bg-info/10 px-2 py-1.5 text-xs text-foreground"
+              data-testid={`run-map-source-shared-${node.id}-${id}`}
+            >
+              {nameList(otherMemberNames(shared, node.modelId))} take the same input. When it comes
+              from a dataset, they read one dataset, picked once on Inputs.
+            </p>
+          )}
           <div
             className={cn(
               'rounded px-2 py-1.5 text-xs',
