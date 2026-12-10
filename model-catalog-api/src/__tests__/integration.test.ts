@@ -844,6 +844,82 @@ describe('a write that Hasura refuses is not reported as success', () => {
   })
 })
 
+describe('retiring a configuration that threads use, with no replacement named', () => {
+  const uri = 'https://w3id.org/okn/i/mint/CFG-OLD'
+  const putReq = (body: Record<string, unknown>) =>
+    makeReq({
+      params: { id: encodeURIComponent(uri) },
+      headers: { authorization: 'Bearer test' },
+      body: { type: ['https://w3id.org/okn/o/sdm#ModelConfiguration'], id: uri, ...body },
+    })
+  const written = () =>
+    mockMutate.mockResolvedValueOnce({ data: { update_modelcatalog_configuration_by_pk: { id: uri } } })
+  const use = (count: number, replaced_by: string | null = null) =>
+    mockQuery.mockResolvedValueOnce({
+      data: {
+        modelcatalog_configuration_by_pk: { replaced_by },
+        thread_model_aggregate: { aggregate: { count } },
+      },
+    })
+
+  beforeEach(() => { mockQuery.mockReset(); mockMutate.mockReset() })
+
+  it('succeeds and says how many threads are left without an update', async () => {
+    written()
+    use(2)
+    const reply = makeReply()
+    await (CatalogService as any).modelconfigurations_id_put(putReq({ validUntil: ['2026-12-09'] }), reply)
+    expect(reply._status).toBe(200)
+    expect(reply._body).toMatchObject({ id: uri, threads_using: 2 })
+    expect((reply._body as any).warning).toMatch(/2 threads still use it/)
+    expect(mockQuery.mock.calls[0][0].variables).toEqual({ id: uri })
+  })
+
+  it('says nothing when no thread uses it', async () => {
+    written()
+    use(0)
+    const reply = makeReply()
+    await (CatalogService as any).modelconfigurations_id_put(putReq({ validUntil: ['2026-12-09'] }), reply)
+    expect(reply._body).toEqual({ id: uri })
+  })
+
+  it('says nothing, and reads nothing, when the same request names the replacement', async () => {
+    written()
+    const reply = makeReply()
+    await (CatalogService as any).modelconfigurations_id_put(
+      putReq({ validUntil: ['2026-12-09'], replacedBy: ['https://w3id.org/okn/i/mint/CFG-NEW'] }),
+      reply,
+    )
+    expect(reply._body).toEqual({ id: uri })
+    expect(mockQuery).not.toHaveBeenCalled()
+  })
+
+  it('says nothing when the configuration was already linked to a replacement', async () => {
+    written()
+    use(3, 'https://w3id.org/okn/i/mint/CFG-NEW')
+    const reply = makeReply()
+    await (CatalogService as any).modelconfigurations_id_put(putReq({ validUntil: ['2026-12-09'] }), reply)
+    expect(reply._body).toEqual({ id: uri })
+  })
+
+  it('says nothing, and reads nothing, when the request does not retire it', async () => {
+    written()
+    const reply = makeReply()
+    await (CatalogService as any).modelconfigurations_id_put(putReq({ label: ['Renamed'] }), reply)
+    expect(reply._body).toEqual({ id: uri })
+    expect(mockQuery).not.toHaveBeenCalled()
+  })
+
+  it('still reports the write when the count cannot be read', async () => {
+    written()
+    mockQuery.mockRejectedValueOnce(new Error('down'))
+    const reply = makeReply()
+    await (CatalogService as any).modelconfigurations_id_put(putReq({ validUntil: ['2026-12-09'] }), reply)
+    expect(reply._status).toBe(200)
+    expect(reply._body).toEqual({ id: uri })
+  })
+})
+
 describe('a nested write that Hasura refuses is a 403, not a constraint error', () => {
   beforeEach(() => { mockQuery.mockReset(); mockMutate.mockReset() })
 

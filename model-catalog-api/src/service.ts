@@ -398,7 +398,8 @@ class CatalogServiceImpl {
       if (await this.replyIfNoRowWritten(result?.data, updateKey, resourceConfig.hasuraTable, fullId, reply)) {
         return
       }
-      reply.code(200).send({ id: fullId })
+      const warning = await this.retiredWithoutReplacement(resourceConfig.hasuraTable, tree.columns, fullId)
+      reply.code(200).send({ id: fullId, ...warning })
     } catch (err: any) {
       req.log.error({ err }, 'GraphQL update mutation failed')
       const msg = err?.message || ''
@@ -419,6 +420,47 @@ class CatalogServiceImpl {
         return
       }
       reply.code(500).send({ error: 'Internal server error', details: err?.message })
+    }
+  }
+
+  /**
+   * A configuration retired with no replacement named leaves the threads that use it with a
+   * Retired badge and no Update button. The write stands; the reply says how many threads
+   * that is, so whoever retired it can name a replacement. Only the count is read, and a
+   * failed read never fails the write.
+   */
+  private async retiredWithoutReplacement(
+    table: string,
+    columns: Record<string, unknown>,
+    id: string,
+  ): Promise<{ warning?: string; threads_using?: number }> {
+    if (table !== 'modelcatalog_configuration') return {}
+    if (columns.valid_until === undefined || columns.valid_until === null || columns.valid_until === '') return {}
+    if (columns.replaced_by) return {}
+    try {
+      const result = await readClient.query({
+        query: gql`
+          query RetiredConfigurationUse($id: String!) {
+            modelcatalog_configuration_by_pk(id: $id) { replaced_by }
+            thread_model_aggregate(where: { modelcatalog_configuration_id: { _eq: $id } }) {
+              aggregate { count }
+            }
+          }
+        `,
+        variables: { id },
+        fetchPolicy: 'no-cache',
+      })
+      const data = result?.data as any
+      if (data?.modelcatalog_configuration_by_pk?.replaced_by) return {}
+      const count = Number(data?.thread_model_aggregate?.aggregate?.count ?? 0)
+      if (!count) return {}
+      const threads = count === 1 ? '1 thread still uses it' : `${count} threads still use it`
+      return {
+        warning: `Retired with no replacement named: ${threads} and will not be offered an update. Set replacedBy to offer one.`,
+        threads_using: count,
+      }
+    } catch {
+      return {}
     }
   }
 

@@ -307,5 +307,8 @@ user's go-ahead.
 
 ## Open questions
 
-1. Should retiring a flow without `replaces` warn when threads still use it? Not part of this
-   build.
+None. Question 1 was answered on 2026-12-10, see below.
+
+- 2026-12-10: Retiring a configuration that threads still use, with no replacement named, now
+  answers the configuration PUT with a `warning` and a `threads_using` count. The write
+  stands. `POST /flows` with `replaces` always names one, so it never warns.
