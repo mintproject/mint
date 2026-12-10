@@ -185,6 +185,7 @@ describe('getById setup with nested data', () => {
           calibration_method: null,
           parameter_assignment_method: null,
           valid_until: null,
+          replaced_by: 'https://w3id.org/okn/i/mint/setup2',
           model_configuration_id: null,
           parent_configuration: { id: 'https://w3id.org/okn/i/mint/cfg1', label: 'Config 1' },
           author: { id: 'https://w3id.org/okn/i/mint/person1', label: 'Dr. Smith' },
@@ -210,6 +211,9 @@ describe('getById setup with nested data', () => {
     const setup = reply._body as any
     expect(setup.id).toBe('https://w3id.org/okn/i/mint/setup1')
     expect(setup.type).toEqual(['ModelConfigurationSetup'])
+
+    // replaced_by is exposed like valid_until: camelCase, array-wrapped scalar
+    expect(setup.replacedBy).toEqual(['https://w3id.org/okn/i/mint/setup2'])
 
     // Author is object_relationship -- array-wrapped in v1.8.0
     expect(Array.isArray(setup.author)).toBe(true)

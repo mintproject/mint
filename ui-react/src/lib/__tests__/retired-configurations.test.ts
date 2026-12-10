@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { isRetiredOn, withoutRetired } from '../retired-configurations';
+import { isRetiredOn, updateTargetFor, withoutRetired } from '../retired-configurations';
 
 describe('isRetiredOn', () => {
   const today = new Date(2026, 11, 8, 15, 30);
@@ -83,5 +83,41 @@ describe('withoutRetired', () => {
 
   it('returns the tree untouched when nothing is retired', () => {
     expect(withoutRetired(tree, new Set())).toBe(tree);
+  });
+});
+
+describe('updateTargetFor', () => {
+  const chain = (ids: string[]) =>
+    new Map(ids.slice(0, -1).map((id, i) => [id, ids[i + 1] as string]));
+
+  it('follows a chain to the first configuration that is not retired', () => {
+    expect(updateTargetFor('a', chain(['a', 'b', 'c']), new Set(['a', 'b']))).toBe('c');
+  });
+
+  it('stops at the first one that is not retired', () => {
+    expect(updateTargetFor('a', chain(['a', 'b', 'c']), new Set(['a']))).toBe('b');
+  });
+
+  it('is null for a loop', () => {
+    const loop = new Map([
+      ['a', 'b'],
+      ['b', 'a'],
+    ]);
+    expect(updateTargetFor('a', loop, new Set(['a', 'b']))).toBeNull();
+  });
+
+  it('follows 10 hops and gives up at 11', () => {
+    const ids = Array.from({ length: 12 }, (_, i) => `c${i}`);
+    const map = chain(ids);
+    expect(updateTargetFor('c0', map, new Set(ids.slice(0, 10)))).toBe('c10');
+    expect(updateTargetFor('c0', map, new Set(ids.slice(0, 11)))).toBeNull();
+  });
+
+  it('is null when the chain ends on a retired configuration', () => {
+    expect(updateTargetFor('a', chain(['a', 'b']), new Set(['a', 'b']))).toBeNull();
+  });
+
+  it('is null when there is no successor', () => {
+    expect(updateTargetFor('a', new Map(), new Set(['a']))).toBeNull();
   });
 });

@@ -27,6 +27,7 @@ import {
   type WorkflowCanvasPosition,
 } from '@/components/modeling/WorkflowCanvas';
 import { CollapsibleCard } from '@/components/common/CollapsibleCard';
+import { EarlierVersionBadge } from '@/components/modeling/EarlierVersionBadge';
 import { RunAnswerCard } from '@/components/modeling/runs/RunAnswerCard';
 import { RunFailureNotice } from '@/components/modeling/runs/RunFailureNotice';
 import { RunStageTimeline } from '@/components/modeling/runs/RunStageTimeline';
@@ -1240,6 +1241,10 @@ function RunsTable({
                 <tr key={execution.id} className="odd:bg-white even:bg-gray-50">
                   <td className="px-2 py-1">
                     <StatusBar status={execution.status} progress={execution.run_progress} />
+                    <EarlierVersionBadge
+                      executionModelId={execution.modelid}
+                      currentModelId={modelId}
+                    />
                   </td>
                   <td className="px-2 py-1 text-gray-500">
                     {toDateTimeString(execution.start_time)}
@@ -2017,6 +2022,10 @@ export function MintRuns({
                               <FolderOpen className="h-3 w-3" />
                               Files
                             </button>
+                            <EarlierVersionBadge
+                              executionModelId={latestExecution.modelid}
+                              currentModelId={mid}
+                            />
                           </div>
                         ) : grouped.loading ? (
                           <span className="inline-flex items-center gap-2 text-xs text-gray-500">

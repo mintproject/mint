@@ -35,6 +35,32 @@ export function isRetiredOn(validUntil: string | null | undefined, today = new D
   return parsed < startOfToday.getTime();
 }
 
+/** The most hops of `replaced_by` the walk follows; the server stops at the same count. */
+export const MAX_UPDATE_HOPS = 10;
+
+/**
+ * Where a retired configuration's `replaced_by` chain ends: the first configuration that is not
+ * retired. Null when `id` has no successor, the chain loops, runs past 10 hops, or ends on a
+ * retired configuration. `retiredIds` is the set `isRetiredOn` built. The server resolves the chain
+ * again before it writes, so this only decides what to offer.
+ */
+export function updateTargetFor(
+  id: string,
+  replacedBy: ReadonlyMap<string, string>,
+  retiredIds: ReadonlySet<string>,
+): string | null {
+  const seen = new Set<string>([id]);
+  let current = id;
+  for (let hop = 0; hop < MAX_UPDATE_HOPS; hop += 1) {
+    const next = replacedBy.get(current);
+    if (!next || seen.has(next)) return null;
+    if (!retiredIds.has(next)) return next;
+    seen.add(next);
+    current = next;
+  }
+  return null;
+}
+
 interface TreeSetup {
   id: string;
 }

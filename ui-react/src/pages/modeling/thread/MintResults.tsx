@@ -19,6 +19,7 @@ import {
   ThreadExecutionData,
 } from '@/graphql/generated/execution';
 import { CollapsibleCard } from '@/components/common/CollapsibleCard';
+import { EarlierVersionBadge } from '@/components/modeling/EarlierVersionBadge';
 import { StatusBadge } from '@/components/ui/status-badge';
 import { findGraphRun } from '@/lib/thread-graph';
 import { RunAnswerCard } from '@/components/modeling/runs/RunAnswerCard';
@@ -588,6 +589,13 @@ export function MintResults({
 
                 <RunAnswerCard result={run?.output_handoff?.result} label="Modeled spring flow" />
                 {run?.replacement && <EditedInputNote replacement={run.replacement} />}
+                {/* A run keeps the version it ran with: say so for any that is not the current one. */}
+                <EarlierVersionBadge
+                  executionModelId={
+                    executionsWithResults.find((e) => e.modelid && e.modelid !== mid)?.modelid
+                  }
+                  currentModelId={mid}
+                />
 
                 {isSingleRun ? (
                   <>

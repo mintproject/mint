@@ -6,7 +6,8 @@
  * owns the rules for whether a graph of pieces fits together, so this handler asks
  * it, with the caller's token, before writing anything. Every write is made with the
  * caller's token, so the catalog's ownership rules apply, and in one mutation, so a
- * refused registration leaves nothing behind.
+ * refused registration leaves nothing behind. A flow may name the configuration it
+ * replaces; that one is retired and linked to the new one in the same mutation.
  */
 import { randomUUID } from 'node:crypto'
 import { readClient, getWriteClient, gql } from './hasura/client.js'
@@ -483,9 +484,54 @@ const EXISTING = gql`
   }
 `
 
+const REPLACED = gql`
+  query FlowReplaced($id: String!) {
+    modelcatalog_configuration_by_pk(id: $id) {
+      id
+      owner_username
+      replaced_by
+      software_version { software_id }
+      parent_configuration { software_version { software_id } }
+    }
+  }
+`
+
+/** Yesterday's UTC date as YYYY-MM-DD: the day a replaced configuration stops being offered. */
+export function yesterdayUtc(now: number = Date.now()): string {
+  return new Date(now - 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+}
+
+/**
+ * The configuration a new flow replaces, checked before anything is written. It must
+ * exist, be the caller's, belong to the flow's software and not be replaced already.
+ * The database trigger holds the owner and software rules again for direct writes.
+ */
+async function checkReplaced(replaces: string, plan: FlowRegistration, username: string): Promise<void> {
+  if (replaces === plan.configurationId) {
+    throw new FlowError(400, 'FLOW_REQUEST_INVALID', 'replaces cannot name the flow being registered')
+  }
+  const old = ((await readClient.query({
+    query: REPLACED,
+    variables: { id: replaces },
+    fetchPolicy: 'no-cache',
+  })).data as Json)?.modelcatalog_configuration_by_pk
+  if (!old) throw new FlowError(400, 'FLOW_REPLACES_NOT_FOUND', 'replaces names a configuration that does not exist')
+  if (old.owner_username !== username) {
+    throw new FlowError(403, 'FLOW_REPLACES_NOT_OWNED', 'replaces names a configuration you do not own')
+  }
+  const software = old.software_version?.software_id ?? old.parent_configuration?.software_version?.software_id
+  if (software !== plan.softwareId) {
+    throw new FlowError(400, 'FLOW_REPLACES_OTHER_SOFTWARE', 'replaces names a configuration of a different software')
+  }
+  if (old.replaced_by) {
+    throw new FlowError(400, 'FLOW_REPLACES_ALREADY_REPLACED', 'replaces names a configuration that is already replaced')
+  }
+}
+
 /** The one mutation that writes a flow. Which parent rows it creates depends on
- *  which already exist; the configuration and the flow are always new. */
-export function registrationMutation(softwareExists: boolean, versionExists: boolean): string {
+ *  which already exist; the configuration and the flow are always new. With
+ *  `replaces`, the old configuration is retired and linked in the same transaction. */
+export function registrationMutation(softwareExists: boolean, versionExists: boolean, replaces = false): string {
   const parent = versionExists
     ? 'insert_modelcatalog_configuration_one(object: $parent) { id }'
     : softwareExists
@@ -497,9 +543,10 @@ export function registrationMutation(softwareExists: boolean, versionExists: boo
   // Two fields of one mutation run in one transaction: if the flow is refused,
   // the configuration and everything under it is rolled back too.
   return `
-    mutation RegisterFlow($parent: ${type}!, $flow: modelcatalog_configuration_flow_insert_input!) {
+    mutation RegisterFlow($parent: ${type}!, $flow: modelcatalog_configuration_flow_insert_input!${replaces ? ', $old: String!, $retire: modelcatalog_configuration_set_input!' : ''}) {
       ${parent}
-      insert_modelcatalog_configuration_flow_one(object: $flow) { configuration_id }
+      insert_modelcatalog_configuration_flow_one(object: $flow) { configuration_id }${replaces ? `
+      update_modelcatalog_configuration_by_pk(pk_columns: {id: $old}, _set: $retire) { id }` : ''}
     }
   `
 }
@@ -513,6 +560,8 @@ export async function custom_flows_post(req: any, reply: any): Promise<void> {
     }
     const body = object(req.body, 'body')
     const plan = planRegistration(body)
+    const replaces = fullId(body.replaces, 'replaces')
+    if (replaces) await checkReplaced(replaces, plan, username)
 
     const checked = await checkWithAdapter(plan.check, authorization)
     if (checked.ok !== true) {
@@ -559,14 +608,28 @@ export async function custom_flows_post(req: any, reply: any): Promise<void> {
             versions: { data: [{ ...versionRow, configurations: { data: [rows.configuration] } }] },
           }
 
-    await getWriteClient(authorization).mutate({
-      mutation: gql`${registrationMutation(softwareExists, Boolean(version))}`,
-      variables: { parent, flow: rows.flow },
+    const written = await getWriteClient(authorization).mutate({
+      mutation: gql`${registrationMutation(softwareExists, Boolean(version), Boolean(replaces))}`,
+      variables: {
+        parent,
+        flow: rows.flow,
+        ...(replaces
+          ? { old: replaces, retire: { valid_until: yesterdayUtc(), replaced_by: plan.configurationId } }
+          : {}),
+      },
     })
+    // Hasura answers null, not an error, when its row filter hid the old configuration from
+    // the update. The new flow is in by then, so say plainly that the old one was not retired.
+    const retired = replaces ? Boolean((written as any)?.data?.update_modelcatalog_configuration_by_pk) : undefined
+    if (replaces && !retired) req.log?.warn?.({ replaces }, 'Flow registered, but the configuration it replaces was not retired')
     reply.code(201).send({
       software_id: plan.softwareId,
       version_id: plan.versionId,
       configuration_id: plan.configurationId,
+      ...(replaces ? { replaces, replaces_retired: retired } : {}),
+      ...(replaces && !retired
+        ? { warning: 'The flow is registered, but the configuration it replaces was not retired or linked to it' }
+        : {}),
       inputs: plan.inputIds,
       settings: rows.parameterIds,
     })

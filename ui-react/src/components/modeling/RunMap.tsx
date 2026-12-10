@@ -41,7 +41,9 @@ import {
 import '@xyflow/react/dist/style.css';
 
 import { FlowBadge } from '@/components/common/FlowBadge';
+import { UpdateModelButton } from '@/components/modeling/UpdateModelButton';
 import { Button } from '@/components/ui/button';
+import type { UpdateTarget } from '@/hooks/useRetiredConfigurationIds';
 import { StatusBadge, type StatusTone } from '@/components/ui/status-badge';
 import { Tooltip } from '@/components/ui/tooltip';
 import {
@@ -133,6 +135,9 @@ export interface RunMapBuildControls {
   onRemoveNode: (node: RunMapNodeView) => void;
   /** Why a node cannot be removed right now, or null. */
   removeReason: (node: RunMapNodeView) => string | null;
+  /** Where a retired node's update leads, or null. Absent: no Update button is drawn. */
+  updateTarget?: (node: RunMapNodeView) => UpdateTarget | null;
+  onUpdateNode?: (node: RunMapNodeView) => void;
 }
 
 interface RunMapContext {
@@ -382,6 +387,15 @@ function NodeHeader({ node, children }: { node: RunMapNodeView; children?: React
           <StatusBadge tone="warning" data-testid={`run-map-retired-${node.id}`}>
             Retired
           </StatusBadge>
+        )}
+        {node.retired && map.build?.updateTarget && map.build.onUpdateNode && (
+          <UpdateModelButton
+            name={node.name}
+            target={map.build.updateTarget(node)}
+            disabled={map.locked}
+            onClick={() => map.build?.onUpdateNode?.(node)}
+            testId={`run-map-update-${node.id}`}
+          />
         )}
         {children}
       </div>

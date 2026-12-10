@@ -100,7 +100,7 @@ export function makeEmptyActivityMock(userid: string): MockedResponse {
  * test only passes its own rows (with this same document) to retire something.
  */
 export function makeRetiredConfigurationsMock(
-  rows: Array<{ id: string; valid_until: string }> = [],
+  rows: Array<{ id: string; valid_until: string; replaced_by?: string | null }> = [],
 ): MockedResponse {
   return {
     ...makeQueryMock(
@@ -109,6 +109,7 @@ export function makeRetiredConfigurationsMock(
       {
         modelcatalog_configuration: rows.map((row) => ({
           __typename: 'modelcatalog_configuration',
+          replaced_by: null,
           ...row,
         })),
       },

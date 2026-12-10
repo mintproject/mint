@@ -8019,6 +8019,14 @@ paths:
                 configuration:
                   type: object
                   description: The flow itself. `label` is required.
+                replaces:
+                  type: string
+                  description: >-
+                    The configuration this flow replaces, as a full id or the short id after
+                    the catalog prefix. In the same write, the old configuration is retired
+                    (`validUntil` set to yesterday, UTC) and its `replacedBy` set to the new
+                    one. The old configuration must exist, be owned by the caller, belong to
+                    this flow's software, and not already be replaced.
                 inputs:
                   type: array
                   maxItems: 64
@@ -8102,7 +8110,9 @@ paths:
         "401":
           description: Missing or invalid bearer token.
         "403":
-          description: The caller may not add to that model, or cannot see one of the pieces.
+          description: >-
+            The caller may not add to that model, or cannot see one of the pieces, or does not
+            own the configuration named by `replaces`.
         "409":
           description: A configuration with that id already exists.
         "422":
@@ -11837,6 +11847,15 @@ components:
             type: string
           nullable: true
           type: array
+        replacedBy:
+          description:
+            "Id of the configuration that replaces this one once it is retired
+            (validUntil). It must have the same owner and belong to the same
+            software. A thread that uses this configuration can be moved to it."
+          items:
+            type: string
+          nullable: true
+          type: array
         hasEquation:
           description: Equations used in the model
           items:
@@ -13135,6 +13154,15 @@ components:
       properties:
         hasDownloadInstructions:
           description: Description not available
+          items:
+            type: string
+          nullable: true
+          type: array
+        replacedBy:
+          description:
+            "Id of the configuration that replaces this one once it is retired
+            (validUntil). It must have the same owner and belong to the same
+            software. A thread that uses this configuration can be moved to it."
           items:
             type: string
           nullable: true

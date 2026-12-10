@@ -41,6 +41,7 @@ import {
   type RunMapModel,
 } from '@/lib/run-map';
 import { graphCodeMessage } from '@/lib/thread-graph';
+import { updatedStatusText, type AppliedUpdate } from '@/lib/thread-model-update';
 import type { ExistingThreadModel } from '@/lib/thread-models';
 
 /** What the Remove reason says while a run on the sub-task is moving. */
@@ -147,6 +148,8 @@ export interface RunEditor {
   apply: (build: (snap: ThreadGraph | null) => Change | null) => Promise<EditResult>;
   /** Read the graph again. */
   refresh: () => Promise<void>;
+  /** A thread model was updated to a newer version: take its graph, reload the models, say so. */
+  afterUpdate: (applied: AppliedUpdate) => void;
 }
 
 type Saved = { ok: true; skipped: boolean } | { ok: false; problem: Problem };
@@ -751,6 +754,14 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
       { ok: false, busy: true },
     );
 
+  // The update route wrote the graph itself: its answer replaces the snapshot, with no PUT.
+  const afterUpdate = (applied: AppliedUpdate) => {
+    if (applied.result.graph) applySnapshot(applied.result.graph, applied.result.gaps);
+    else void refresh();
+    setStatus({ text: updatedStatusText(applied) });
+    argsRef.current.onUpdated();
+  };
+
   const offers = useMemo(
     () =>
       offeredLinks(graph, args.rows, {
@@ -783,5 +794,6 @@ export function useRunEditor(args: UseRunEditorArgs): RunEditor {
     repair,
     apply,
     refresh,
+    afterUpdate,
   };
 }
