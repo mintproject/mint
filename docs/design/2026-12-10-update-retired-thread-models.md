@@ -1,6 +1,6 @@
 # Update a retired model on a thread
 
-Status: Approved 2026-12-10 (revision 2, after architect, skeptic and security review)
+Status: Implemented 2026-12-10 on feat/update-retired-models (approved revision 2; build deviations under Decisions)
 Date: 2026-12-10
 
 ## Problem
@@ -60,9 +60,9 @@ New nullable column `modelcatalog_configuration.replaced_by` (text, self-FK to
 Rules for a valid successor, enforced by the catalog API on every write, and checked again by
 the ensemble manager when it resolves a chain:
 
-- The successor has the same owner as the retired configuration, or the person setting the
-  link is a catalog admin.
-- The successor belongs to the same software as the retired configuration.
+- The successor has the same owner (`owner_username`) as the retired configuration.
+- The successor belongs to the same software as the retired configuration (a setup's software
+  is its parent configuration's).
 - A database trigger enforces both rules as well, so a direct GraphQL write cannot skip them.
 
 How it gets set:
@@ -271,6 +271,33 @@ user's go-ahead.
 - 2026-12-10: The successor must share the owner (or be linked by an admin) and the software
   (security).
 - 2026-12-10: The user approved the spec and chose to reset the execution summary on update.
+- 2026-12-10 (build): No admin exception to the same-owner rule. The ensemble manager cannot
+  tell who set a link, so an exception would make its re-check meaningless. Admins can still
+  fix links with the admin secret.
+
+### Build deviations (2026-12-10)
+
+- **Bindings and settings are updated in place, not deleted and re-inserted.** A Hasura
+  mutation cannot abort on a write that matches no row. So every write carries the same
+  guard, the graph's `updated_at` as the caller read it, and the graph is written last. A
+  graph saved in between makes every guarded write match nothing. `thread_model` then
+  reports 0 rows, and the route answers 409 `PLAN_CHANGED`. Only dropped rows are deleted.
+- **The provenance insert cannot be guarded.** On that race a stray `UPDATE_MODEL` row is
+  written for an update that did not happen. Its notes name the from and to ids.
+- **Output matching.** Output ids are new in every version, so outputs match by their unique
+  `step:output` pair in `outputs_json`, and by label for plain models.
+- **Extra rules.** The thread model's current configuration must itself be retired. A
+  thread that already holds the target gets no update.
+- **A failed check after the write** is logged and returns no gaps. The page's own graph
+  read reports the gaps again.
+- **Catalog API.** The REST API does not expose `owner_username`, so the backfill script
+  checks software through the API and leaves the owner rule to the PUT permission and the
+  trigger. The generic PUT ignores nulls, so clearing a `replaced_by` link needs an admin
+  GraphQL update.
+- **UI.** Runs and Results group executions under the thread model's current name. An
+  "Earlier version" badge now marks an execution whose configuration differs from the
+  model's current one. Executions record the thread model's configuration id, so current
+  runs never show it.
 
 ## Open questions
 
