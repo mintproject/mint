@@ -150,7 +150,7 @@ export function allowedErrorDetails(details: unknown): Record<string, unknown> |
     return keepDetails(details, false);
 }
 
-function sendError(res: Response, error: unknown) {
+export function sendError(res: Response, error: unknown) {
     if (error instanceof UnifiedExecutionError) {
         return res.status(error.statusCode).json({
             message: error.message,

@@ -375,7 +375,7 @@ export function signStamp(threadId: string, edit: GraphEdit): string {
  * `recorded_by`/`recorded_at` too when the signature is missing or does not verify (the
  * edit then has no recorder: foreign, so the runner must accept it).
  */
-function trustedEdits(threadId: string, edits: GraphEdit[]): GraphEdit[] {
+export function trustedEdits(threadId: string, edits: GraphEdit[]): GraphEdit[] {
     return edits.map((edit) => {
         const { recorded_sig: sig, ...rest } = edit;
         const expected = isString(sig) ? Buffer.from(signStamp(threadId, edit), "hex") : null;
@@ -533,7 +533,7 @@ export function readGraphBody(body: unknown): {
  * snapshot (same node, output, output id, file) keeps its saved stamps; a new or changed one
  * is stamped from the caller. Whatever stamps the client sent are ignored.
  */
-function stampEdits(
+export function stampEdits(
     threadId: string,
     edits: GraphEdit[],
     previous: GraphEdit[],
@@ -876,6 +876,38 @@ export async function saveGraph(
         graph: { ...snapshot, edits: trustedEdits(threadId, edits) },
         gaps: readGaps(checked)
     };
+}
+
+/**
+ * Check a saved graph with the adapter's plan that inserts nothing, and return its gaps.
+ * The graph is not written. Used after something else rewrote the graph (a model's update).
+ */
+export async function checkGraphGaps(
+    deps: GraphDeps,
+    threadId: string,
+    snapshot: Pick<GraphSnapshot, "nodes" | "links" | "edits">,
+    authorization: string
+): Promise<GraphGap[]> {
+    const read = await readNodes(deps, threadId, snapshot.nodes, authorization, "read");
+    checkModelNode(read, snapshot.links);
+    const bound = await bindNodes(deps, read, snapshot.links, authorization, true);
+    const edits = Array.isArray(snapshot.edits) ? snapshot.edits : [];
+    const checked = await deps.adapterRequest(
+        "/plans/graph",
+        {
+            asUser: true,
+            method: "POST",
+            body: {
+                thread_id: threadId,
+                check_only: true,
+                nodes: bound.map((entry) => entry.request),
+                links: snapshot.links,
+                ...(edits.length ? { edits: await adapterEdits(deps, threadId, edits) } : {})
+            }
+        },
+        authorization
+    );
+    return readGaps(checked);
 }
 
 /** A required flow input with neither a link nor a dataset: the graph saves, and does not run yet. */
@@ -1282,7 +1314,7 @@ export async function planGraph(
  * step, so two submits at the same moment can both pass. A partial unique index on the
  * open runs of a thread is the follow-up that closes that.
  */
-async function openRun(
+export async function openRun(
     deps: GraphDeps,
     threadId: string,
     modelIds: string[],

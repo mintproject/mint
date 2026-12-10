@@ -30,4 +30,10 @@ describe("OpenAPI spec built from the route comments", () => {
         expect(paths["/admin/run-group/members/{username}"]?.delete).toBeDefined();
         expect(paths["/admin/run-group/admins"]?.post).toBeDefined();
     });
+
+    it("documents the model update routes, so the request validator lets them through", () => {
+        const update = buildSpec().paths?.["/threads/{id}/models/{thread_model_id}/update"];
+        expect(update?.get).toBeDefined();
+        expect(update?.post).toBeDefined();
+    });
 });

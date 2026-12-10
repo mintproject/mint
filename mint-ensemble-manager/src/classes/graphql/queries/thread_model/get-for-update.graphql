@@ -1,0 +1,18 @@
+# Every model of a thread with what an update to a newer version carries over.
+# Read with the caller's own token: Hasura returns only what the caller may read.
+query get_thread_models_for_update($threadId: String!) {
+    thread_model(where: { thread_id: { _eq: $threadId } }) {
+        id
+        thread_id
+        model_id
+        modelcatalog_configuration_id
+        data_bindings {
+            model_io_id
+            dataslice_id
+        }
+        parameter_bindings {
+            model_parameter_id
+            parameter_value
+        }
+    }
+}

@@ -1,0 +1,49 @@
+# Moves one thread model to a newer version of its configuration, in one transaction.
+# Every write carries the same guard on the thread's graph (the graph's `updated_at` as
+# the caller read it), and the graph itself is written last: a graph saved in between
+# leaves every guarded write matching no row, and `thread_model` then reports 0 rows.
+# Rows are updated in place rather than deleted and inserted, so a guard can cover them.
+mutation update_thread_model_version(
+    $dropIo: thread_model_io_bool_exp!
+    $dropParameters: thread_model_parameter_bool_exp!
+    $ioUpdates: [thread_model_io_updates!]!
+    $parameterUpdates: [thread_model_parameter_updates!]!
+    $planWhere: thread_adapter_plan_bool_exp!
+    $summaryWhere: thread_model_execution_summary_bool_exp!
+    $summarySet: thread_model_execution_summary_set_input!
+    $modelWhere: thread_model_bool_exp!
+    $modelSet: thread_model_set_input!
+    $event: thread_provenance_insert_input!
+    $withGraph: Boolean!
+    $threadWhere: thread_bool_exp!
+    $graph: jsonb
+) {
+    dropped_io: delete_thread_model_io(where: $dropIo) {
+        affected_rows
+    }
+    dropped_parameters: delete_thread_model_parameter(where: $dropParameters) {
+        affected_rows
+    }
+    moved_io: update_thread_model_io_many(updates: $ioUpdates) {
+        affected_rows
+    }
+    moved_parameters: update_thread_model_parameter_many(updates: $parameterUpdates) {
+        affected_rows
+    }
+    dropped_plans: delete_thread_adapter_plan(where: $planWhere) {
+        affected_rows
+    }
+    reset_summary: update_thread_model_execution_summary(where: $summaryWhere, _set: $summarySet) {
+        affected_rows
+    }
+    moved_model: update_thread_model(where: $modelWhere, _set: $modelSet) {
+        affected_rows
+    }
+    insert_thread_provenance_one(object: $event) {
+        thread_id
+    }
+    saved_graph: update_thread(where: $threadWhere, _set: { graph_json: $graph })
+        @include(if: $withGraph) {
+        affected_rows
+    }
+}
