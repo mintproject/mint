@@ -759,6 +759,11 @@ describe("previewing and applying an update", () => {
     });
 
     let configs: Record<string, ConfigurationShape>;
+    // The real graph store reads the whole `Bearer …` header, as saveGraph hands it over.
+    const readGraph = async (_threadId: string, authorization: string) => {
+        if (!authorization.startsWith("Bearer ")) throw new Error("Invalid authorization header");
+        return graph;
+    };
     let rowsInThread: ThreadModelRow[];
     let graph: GraphSnapshot | null;
     let applied: UpdateWrite[];
@@ -834,11 +839,11 @@ describe("previewing and applying an update", () => {
                 }),
                 modelContext: async () => ({ caller: "alice", outputs: [] })
             },
-            graphs: { read: async () => graph, write: async () => undefined }
+            graphs: { read: readGraph, write: async () => undefined }
         } as unknown as GraphDeps;
         deps = {
             store,
-            graphs: { read: async () => graph, write: async () => undefined },
+            graphs: { read: readGraph, write: async () => undefined },
             access: async (_thread, _auth, access) => {
                 accessCalls.push(access);
                 if (accessError) throw accessError;
