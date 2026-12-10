@@ -101,6 +101,17 @@ describe('toHasuraInput - softwareversions resource (modelcatalog_software_versi
 // tables (modelcatalog_model_configuration, modelcatalog_software_version, etc.)
 // lack this column and must NOT receive a type field in INSERT inputs.
 
+describe('toHasuraInput - configurations carry replacedBy like validUntil', () => {
+  it.each(['modelconfigurations', 'modelconfigurationsetups'])('keeps replacedBy on %s', (resource) => {
+    const config = getResourceConfig(resource)!;
+    const result = toHasuraInput(
+      { validUntil: ['2026-12-09'], replacedBy: ['https://w3id.org/okn/i/mint/next'] },
+      config,
+    );
+    expect(result).toEqual({ valid_until: '2026-12-09', replaced_by: 'https://w3id.org/okn/i/mint/next' });
+  });
+});
+
 describe('default type assignment via resourceConfig.typeUri', () => {
   it('resourceConfig for models has typeUri = https://w3id.org/okn/o/sdm#Model', () => {
     const config = getResourceConfig('models')!;

@@ -16,6 +16,7 @@ import {
   planRegistration,
   buildRows,
   registrationMutation,
+  yesterdayUtc,
   usernameFromBearer,
   toPgTextArray,
   FlowError,
@@ -284,6 +285,11 @@ describe('the catalog rows for a flow', () => {
 })
 
 describe('one mutation, whatever already exists', () => {
+  it('adds the retirement of the replaced configuration only when asked', () => {
+    expect(registrationMutation(true, true)).not.toContain('$old')
+    expect(registrationMutation(true, true, true)).toContain('update_modelcatalog_configuration_by_pk')
+  })
+
   it('creates the family, the version or only the configuration', () => {
     expect(registrationMutation(false, false)).toContain('insert_modelcatalog_software_one(object: $parent)')
     expect(registrationMutation(true, false)).toContain('insert_modelcatalog_software_version_one(object: $parent)')
@@ -386,6 +392,87 @@ describe('POST /flows', () => {
     await custom_flows_post(makeReq({ ...BODY(), software: { id: 'sw' }, version: { id: 'ver' } }), reply)
     expect(reply._status).toBe(400)
     expect(mockMutate).not.toHaveBeenCalled()
+  })
+})
+
+describe('POST /flows with replaces', () => {
+  const OLD = 'https://w3id.org/okn/i/mint/dictionary_v1'
+  const SOFTWARE = 'https://w3id.org/okn/i/mint/sw'
+  const oldRow = (over: Record<string, unknown> = {}) => ({
+    id: OLD, owner_username: 'alice', replaced_by: null,
+    software_version: { software_id: SOFTWARE }, parent_configuration: null, ...over,
+  })
+  const body = () => ({ ...BODY(), software: { id: 'sw' }, version: { id: 'ver' }, replaces: 'dictionary_v1' })
+  function catalogHas(old: unknown) {
+    mockQuery.mockImplementation(async ({ variables }: any) => ({
+      data: variables.id !== undefined
+        ? { modelcatalog_configuration_by_pk: old }
+        : {
+            modelcatalog_software_by_pk: { id: SOFTWARE },
+            modelcatalog_software_version_by_pk: { id: 'https://w3id.org/okn/i/mint/ver', software_id: SOFTWARE },
+          },
+    }))
+  }
+
+  it('retires and links the old configuration in the same mutation', async () => {
+    adapterAnswers({ ok: true, problems: [], pieces: PIECES })
+    catalogHas(oldRow())
+    const reply = makeReply()
+    await custom_flows_post(makeReq(body()), reply)
+    expect(reply._status).toBe(201)
+    expect(mockMutate).toHaveBeenCalledOnce()
+    const { mutation, variables } = mockMutate.mock.calls[0][0]
+    expect(mutation).toContain('update_modelcatalog_configuration_by_pk(pk_columns: {id: $old}, _set: $retire)')
+    expect(variables.old).toBe(OLD)
+    expect(variables.retire).toEqual({ valid_until: yesterdayUtc(), replaced_by: C })
+    expect(reply._body.replaces).toBe(OLD)
+  })
+
+  it('reads a setup old row through its parent configuration', async () => {
+    adapterAnswers({ ok: true, problems: [], pieces: PIECES })
+    catalogHas(oldRow({ software_version: null, parent_configuration: { software_version: { software_id: SOFTWARE } } }))
+    const reply = makeReply()
+    await custom_flows_post(makeReq(body()), reply)
+    expect(reply._status).toBe(201)
+  })
+
+  it.each([
+    ['does not exist', null, 400, 'FLOW_REPLACES_NOT_FOUND'],
+    ['is owned by someone else', oldRow({ owner_username: 'bob' }), 403, 'FLOW_REPLACES_NOT_OWNED'],
+    ['has no owner', oldRow({ owner_username: null }), 403, 'FLOW_REPLACES_NOT_OWNED'],
+    ['belongs to another software', oldRow({ software_version: { software_id: 'other' } }), 400, 'FLOW_REPLACES_OTHER_SOFTWARE'],
+    ['is already replaced', oldRow({ replaced_by: 'x' }), 400, 'FLOW_REPLACES_ALREADY_REPLACED'],
+  ])('writes nothing when the replaced configuration %s', async (_why, old, status, code) => {
+    const fetchMock = adapterAnswers({ ok: true, problems: [], pieces: PIECES })
+    catalogHas(old)
+    const reply = makeReply()
+    await custom_flows_post(makeReq(body()), reply)
+    expect([reply._status, reply._body.code]).toEqual([status, code])
+    expect(mockMutate).not.toHaveBeenCalled()
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('refuses a flow that replaces itself', async () => {
+    adapterAnswers({ ok: true, problems: [], pieces: PIECES })
+    catalogHas(oldRow())
+    const reply = makeReply()
+    await custom_flows_post(makeReq({ ...body(), replaces: C }), reply)
+    expect(reply._status).toBe(400)
+    expect(mockMutate).not.toHaveBeenCalled()
+  })
+
+  it('does not touch another configuration when replaces is absent', async () => {
+    adapterAnswers({ ok: true, problems: [], pieces: PIECES })
+    const reply = makeReply()
+    await custom_flows_post(makeReq(BODY()), reply)
+    const { mutation, variables } = mockMutate.mock.calls[0][0]
+    expect(mutation).not.toContain('update_modelcatalog_configuration_by_pk')
+    expect(variables.old).toBeUndefined()
+  })
+
+  it('takes yesterday as a UTC date', () => {
+    expect(yesterdayUtc(Date.UTC(2026, 11, 10, 0, 30))).toBe('2026-12-09')
+    expect(yesterdayUtc(Date.UTC(2026, 0, 1, 23, 59))).toBe('2025-12-31')
   })
 })
 
