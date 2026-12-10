@@ -849,6 +849,17 @@ def test_the_per_run_rate_limit_applies(bound):
     assert response.status_code == 429 and response.json()["detail"]["code"] == "RUN_CREDENTIALS_RATE_LIMITED"
 
 
+def test_the_rate_limit_grows_with_the_steps_bound_so_every_step_of_a_graph_run_is_served():
+    steps = [{"step": n} for n in range(1, 17)]
+    assert main_module._step_fetch_limit({"bound_secrets": {"steps": steps}}) == 32
+    assert main_module._step_fetch_limit({"bound_secrets": {"steps": steps[:2]}}) == main_module._CREDENTIALS_RATE_LIMIT
+    assert main_module._step_fetch_limit({"bound_secrets": None}) == main_module._CREDENTIALS_RATE_LIMIT
+    now = time.time()
+    # A 16-step run: all 16 fetches pass where the flat limit refused the 11th; the bucket still ends.
+    assert all(main_module._step_fetch_rate_ok("alice", "graph", now + n * 0.01, 32) for n in range(32))
+    assert not main_module._step_fetch_rate_ok("alice", "graph", now + 1, 32)
+
+
 def test_the_fetch_route_needs_its_configuration(bound, monkeypatch):
     monkeypatch.setattr(settings, "step_secret_key", "")
     response = fetch(bound["run"], bound["credential"])

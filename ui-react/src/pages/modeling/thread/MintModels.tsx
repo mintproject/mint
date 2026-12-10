@@ -24,6 +24,10 @@ import { threadAccess } from '@/lib/modeling/thread-access';
 import { useAuth } from '@/lib/auth/useAuth';
 import { diffThreadModels } from '@/lib/thread-models';
 import { useRetiredConfigurationIds } from '@/hooks/useRetiredConfigurationIds';
+import { useModelUpdates } from '@/hooks/useModelUpdates';
+import { UpdateModelButton, UpdatesBanner } from '@/components/modeling/UpdateModelButton';
+import { getEnsembleManagerApiUrl } from '@/lib/config';
+import { updatedStatusText } from '@/lib/thread-model-update';
 import { withoutRetired } from '@/lib/retired-configurations';
 import { StatusBadge } from '@/components/ui/status-badge';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
@@ -281,6 +285,21 @@ export function MintModels({ thread, onContinue, onThreadUpdated }: MintModelsPr
     [data, retiredIds, threadConfigurationIds],
   );
 
+  // ── Update a retired model to its newer version ────────────────────────────
+
+  const [updateNote, setUpdateNote] = useState<string | null>(null);
+  const updates = useModelUpdates({
+    api: getEnsembleManagerApiUrl(),
+    threadId: thread.id,
+    threadModels: thread.thread_models ?? [],
+    nameOf: (configurationId) =>
+      allRows.find((r) => r.id === configurationId)?.name ?? configurationId,
+    onUpdated: (applied) => {
+      setUpdateNote(updatedStatusText(applied));
+      onThreadUpdated?.();
+    },
+  });
+
   // ── Filter rows ─────────────────────────────────────────────────────────────
 
   const localFilteredRows = useMemo(() => {
@@ -398,6 +417,13 @@ export function MintModels({ thread, onContinue, onThreadUpdated }: MintModelsPr
           The following models have been selected for this sub-task.
         </p>
 
+        {perm.write && <UpdatesBanner count={updates.updatable.length} onReview={updates.review} />}
+        {updateNote && (
+          <p className="text-sm text-foreground" role="status" data-testid="models-update-note">
+            {updateNote}
+          </p>
+        )}
+
         <div className="clt">
           <h3 className="mb-2 text-sm font-semibold">
             Selected Models
@@ -424,6 +450,16 @@ export function MintModels({ thread, onContinue, onThreadUpdated }: MintModelsPr
                       Retired
                     </StatusBadge>
                   )}
+                  {row?.retired && perm.write && (
+                    <span className="ml-2">
+                      <UpdateModelButton
+                        name={row.name}
+                        target={updates.targetFor(cfgId)}
+                        onClick={() => updates.open(cfgId)}
+                        testId={`models-update-${cfgId}`}
+                      />
+                    </span>
+                  )}
                 </li>
               );
             })}
@@ -442,6 +478,7 @@ export function MintModels({ thread, onContinue, onThreadUpdated }: MintModelsPr
             Continue
           </Button>
         </div>
+        {perm.write && updates.dialog}
       </div>
     );
   }

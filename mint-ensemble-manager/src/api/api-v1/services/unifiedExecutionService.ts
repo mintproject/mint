@@ -42,6 +42,13 @@ import {
     submitGraph,
     ThreadGraphStore
 } from "./graphExecution";
+import { requireThreadAccess } from "./threadAccess";
+import {
+    applyUpdate,
+    previewUpdate,
+    ThreadModelUpdateStore,
+    UpdateBody
+} from "./threadModelUpdate";
 
 export type UnifiedExecutor = "ensemble_manager" | "svo_adapter";
 
@@ -1022,6 +1029,7 @@ export function createUnifiedExecutionService(
         store?: UnifiedExecutionStore;
         flows?: FlowThreadService;
         graphs?: ThreadGraphStore;
+        modelUpdates?: ThreadModelUpdateStore;
     } = {}
 ) {
     const store = dependencies.store || createHasuraUnifiedExecutionStore();
@@ -1056,6 +1064,30 @@ export function createUnifiedExecutionService(
                           authorization
                       )
                 : undefined
+        };
+    };
+
+    // Moving a thread's retired model to the version that replaced it.
+    const updateDeps = () => {
+        if (!dependencies.modelUpdates || !dependencies.graphs) {
+            throw new UnifiedExecutionError(
+                503,
+                "this service is not set up to update models",
+                "MODEL_UPDATES_UNAVAILABLE"
+            );
+        }
+        return {
+            store: dependencies.modelUpdates,
+            graphs: dependencies.graphs,
+            access: async (
+                threadId: string,
+                authorization: string | undefined,
+                access: "read" | "write"
+            ) => {
+                const { caller } = await requireThreadAccess(threadId, authorization, access);
+                return { caller };
+            },
+            graphDeps
         };
     };
 
@@ -2657,6 +2689,25 @@ export function createUnifiedExecutionService(
         /** Save the thread's graph after the adapter has checked its links. */
         async saveThreadGraph(threadId: string, body: unknown, authorization?: string) {
             return saveGraph(graphDeps(), threadId, body, authorization);
+        },
+
+        /** What moving a thread's model to the version that replaced it would change. Writes nothing. */
+        async previewThreadModelUpdate(
+            threadId: string,
+            threadModelId: string,
+            authorization?: string
+        ) {
+            return previewUpdate(updateDeps(), threadId, threadModelId, authorization);
+        },
+
+        /** Move a thread's model to the version that replaced it. */
+        async updateThreadModel(
+            threadId: string,
+            threadModelId: string,
+            body: UpdateBody,
+            authorization?: string
+        ) {
+            return applyUpdate(updateDeps(), threadId, threadModelId, body, authorization);
         },
 
         /** Plan the thread's saved graph as one pipeline. */

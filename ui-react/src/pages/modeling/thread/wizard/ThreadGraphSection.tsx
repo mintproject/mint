@@ -11,11 +11,13 @@ import { useMemo, useState } from 'react';
 
 import { RunMap, RunMapLegend, type RunMapBuildControls } from '@/components/modeling/RunMap';
 import { RunMapPanel } from '@/components/modeling/RunMapPanel';
+import { UpdatesBanner } from '@/components/modeling/UpdateModelButton';
 import { useRemoveModel } from '@/components/modeling/useRemoveModel';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Tooltip } from '@/components/ui/tooltip';
 import { useFlowSettings } from '@/hooks/useFlowSettings';
+import type { ModelUpdates } from '@/hooks/useModelUpdates';
 import type { RunEditor, EditResult } from '@/hooks/useRunEditor';
 import { getEnsembleManagerApiUrl } from '@/lib/config';
 import {
@@ -71,6 +73,7 @@ export function ThreadGraphSection({
   chosenDatasets,
   removeReason = null,
   settingValues,
+  updates,
 }: {
   editor: RunEditor;
   rows: GraphModelRow[];
@@ -91,6 +94,8 @@ export function ThreadGraphSection({
   removeReason?: string | null;
   /** The thread's saved values by model, as each model ensemble binds them by parameter id. */
   settingValues?: Record<string, { bindings?: Record<string, readonly string[]> } | undefined>;
+  /** Models with a newer version, and the dialog that updates one. Absent: no Update controls. */
+  updates?: ModelUpdates;
 }) {
   const api = getEnsembleManagerApiUrl();
   const [problem, setProblem] = useState<Problem | null>(null);
@@ -323,6 +328,13 @@ export function ThreadGraphSection({
     onAcceptOffer: (offer) => void acceptOffer(offer),
     onRemoveNode: removeNode,
     removeReason: nodeRemoveReason,
+    ...(updates && canEdit
+      ? {
+          updateTarget: (node: RunMapNodeView) =>
+            node.missing ? null : updates.targetFor(node.modelId),
+          onUpdateNode: (node: RunMapNodeView) => updates.open(node.modelId),
+        }
+      : {}),
   };
 
   return (
@@ -337,6 +349,13 @@ export function ThreadGraphSection({
           with the input&apos;s From menu. You start the run on Review &amp; run.
         </p>
       </div>
+      {updates && canEdit && (
+        <UpdatesBanner
+          count={updates.updatable.length}
+          disabled={locked}
+          onReview={updates.review}
+        />
+      )}
       {outside > 0 && (
         <Alert variant="warning" className="mb-2" data-testid="run-map-repair">
           <p>

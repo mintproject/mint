@@ -18,7 +18,9 @@ import { useAuth } from '@/lib/auth/useAuth';
 import { collectionInputsFromFlow } from '@/lib/thread-execution';
 import { slugFromUri } from '@/lib/uri';
 import type { ModelRow } from '@/lib/model-map';
-import { useRetiredConfigurationIds } from '@/hooks/useRetiredConfigurationIds';
+import { useRetiredConfigurationIds, type UpdateTarget } from '@/hooks/useRetiredConfigurationIds';
+import { useModelUpdates } from '@/hooks/useModelUpdates';
+import { UpdateModelButton } from '@/components/modeling/UpdateModelButton';
 import { withoutRetired } from '@/lib/retired-configurations';
 import { Button } from '@/components/ui/button';
 import { StatusBadge } from '@/components/ui/status-badge';
@@ -290,6 +292,8 @@ function ModelCard({
   onRemove,
   outcomeMatch,
   outcomeLabel,
+  updateTarget = null,
+  onUpdate,
 }: {
   row: ModelRow;
   /** The model is on the sub-task, so it is on the map and in the run. */
@@ -309,6 +313,9 @@ function ModelCard({
   /** How the row reaches the chosen outcome, when one is chosen. */
   outcomeMatch?: OutcomeMatch | null;
   outcomeLabel?: string | null;
+  /** Where the update of a retired model on the sub-task leads. */
+  updateTarget?: UpdateTarget | null;
+  onUpdate?: () => void;
 }) {
   // Asked only for a flow, and only once per flow per session. An unanswered or
   // failed check leaves the card addable: plan and submit still refuse correctly.
@@ -338,6 +345,15 @@ function ModelCard({
           {row.name}
           {row.isFlow && <FlowBadge />}
           {row.retired && <StatusBadge tone="warning">Retired</StatusBadge>}
+          {row.retired && onUpdate && (
+            <UpdateModelButton
+              name={row.name}
+              target={updateTarget}
+              disabled={busy || !canEdit}
+              onClick={onUpdate}
+              testId={`model-update-${row.id}`}
+            />
+          )}
         </div>
         {fit && (
           <div className="text-xs font-medium text-foreground" data-testid="model-fit-line">
@@ -550,6 +566,14 @@ export function ModelsStep({
     }
   };
   const { removeModel, dialog: removeDialog } = useRemoveModel(editor, { onProblem: report });
+  const updates = useModelUpdates({
+    api: getEnsembleManagerApiUrl(),
+    threadId: thread.id,
+    threadModels: thread.thread_models ?? [],
+    nameOf: (configurationId) =>
+      threadRows.find((row) => row.id === configurationId)?.name ?? configurationId,
+    onUpdated: editor.afterUpdate,
+  });
   async function addModel(row: ModelRow) {
     const result = await editor.add(row);
     if (!result.ok && !result.busy) report(result.problem ?? null);
@@ -956,6 +980,8 @@ export function ModelsStep({
                     onRemove={(item) => void removeModel(item.id)}
                     outcomeMatch={outcomeMatchById.get(row.id) ?? null}
                     outcomeLabel={indicatorName}
+                    updateTarget={updates.targetFor(row.id)}
+                    onUpdate={() => updates.open(row.id)}
                   />
                 ))
               )}
@@ -987,11 +1013,13 @@ export function ModelsStep({
               canEdit={perm.write}
               catalog={catalog}
               settingValues={execution?.ensembles}
+              updates={updates}
             />
           )}
         </div>
       </div>
       {removeDialog}
+      {perm.write && updates.dialog}
     </StepShell>
   );
 }

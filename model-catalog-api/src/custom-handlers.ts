@@ -68,7 +68,7 @@ const SETUP_FIELDS = `
   id label description
   has_component_location has_implementation_script_location has_software_image
   tapis_app_id tapis_app_version has_region
-  author_id calibration_interval calibration_method parameter_assignment_method valid_until
+  author_id calibration_interval calibration_method parameter_assignment_method valid_until replaced_by
   model_configuration_id
   author { id label }
   parent_configuration {

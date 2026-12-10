@@ -66,7 +66,21 @@ async function toEnsembleManagerError(resp: Response): Promise<EnsembleManagerEr
         parsed,
     )
     .catch(() => undefined);
-  const serverMessage = formatErrorValue(body?.message ?? body?.detail ?? body?.details);
+  const baseMessage = formatErrorValue(body?.message ?? body?.detail ?? body?.details);
+  // Validation errors carry the offending parameters as `details.fields`;
+  // name them so "parameters are missing" says which ones. Only after the
+  // server's own message: without one the details are the message already.
+  const fields = (body?.details as { fields?: unknown } | undefined)?.fields;
+  const fieldNames =
+    body?.message !== undefined && Array.isArray(fields)
+      ? fields
+          .map((field: { name?: unknown } | null) =>
+            typeof field?.name === 'string' ? field.name : '',
+          )
+          .filter(Boolean)
+      : [];
+  const serverMessage =
+    baseMessage && fieldNames.length ? `${baseMessage} (${fieldNames.join(', ')})` : baseMessage;
   const message = serverMessage
     ? `Ensemble manager returned ${resp.status}: ${serverMessage}`
     : `Ensemble manager returned ${resp.status}`;
@@ -837,6 +851,88 @@ export function putThreadGraph(
   },
 ): Promise<{ graph: ThreadGraph; gaps?: ThreadGraphGap[] }> {
   return unifiedRequest(ensembleManagerApi, threadGraphPath(threadId), 'PUT', body);
+}
+
+/** One thing an update keeps, changes or asks about. */
+export interface ThreadModelUpdateItem {
+  kind: 'input' | 'setting' | 'link' | 'edit' | 'output';
+  name: string;
+  to_name?: string;
+  reason?: string;
+}
+
+/** What moving a thread model to its replacement would do. Nothing is written to get it. */
+export interface ThreadModelUpdatePreview {
+  from: { id: string; label: string };
+  to: { id: string; label: string; owner: string; pieces: Array<{ id: string; label: string }> };
+  kept: ThreadModelUpdateItem[];
+  /** Matched, but worth a look: `matched_by_variable` or `type_changed`. */
+  check: ThreadModelUpdateItem[];
+  /** Left behind: `no_match` or `tie`. */
+  dropped: ThreadModelUpdateItem[];
+  /** Reset to the new version's default: `value_rejected` or `new_setting`. */
+  defaulted: ThreadModelUpdateItem[];
+  /** Required by the new version and filled by nothing yet: `required`. */
+  needs: ThreadModelUpdateItem[];
+  new_secrets: Array<{ name: string; label?: string }>;
+  plan_hash: string;
+}
+
+export interface ThreadModelUpdateResult {
+  thread_model_id: string;
+  from: { id: string; label: string };
+  to: { id: string; label: string };
+  graph: ThreadGraph | null;
+  gaps: ThreadGraphGap[];
+}
+
+/** The server's codes for a refused update. */
+export type ThreadModelUpdateErrorCode =
+  | 'THREAD_MODEL_NOT_FOUND'
+  | 'UPDATE_TARGET_FORBIDDEN'
+  | 'UPDATE_TARGET_CHANGED'
+  | 'THREAD_RUN_ACTIVE'
+  | 'PLAN_CHANGED'
+  | 'CONFIRMATION_REQUIRED';
+
+function threadModelUpdatePath(threadId: string, threadModelId: string): string {
+  return `/threads/${encodeURIComponent(threadId)}/models/${encodeURIComponent(threadModelId)}/update`;
+}
+
+/** What an update would do, or `{update: null}` when the model has no readable replacement. */
+export function getThreadModelUpdate(
+  ensembleManagerApi: string,
+  threadId: string,
+  threadModelId: string,
+  signal?: AbortSignal,
+): Promise<{ update: ThreadModelUpdatePreview | null }> {
+  return unifiedRequest(
+    ensembleManagerApi,
+    threadModelUpdatePath(threadId, threadModelId),
+    'GET',
+    undefined,
+    signal,
+  );
+}
+
+/**
+ * Move a thread model to `to`. `plan_hash` is the one the preview gave: the server answers
+ * `409 PLAN_CHANGED` when the thread changed since. `confirmed` answers a preview that listed
+ * items to check or new saved credentials; without it the server may answer
+ * `409 CONFIRMATION_REQUIRED`.
+ */
+export function postThreadModelUpdate(
+  ensembleManagerApi: string,
+  threadId: string,
+  threadModelId: string,
+  body: { to: string; plan_hash: string; confirmed?: boolean },
+): Promise<ThreadModelUpdateResult> {
+  return unifiedRequest(
+    ensembleManagerApi,
+    threadModelUpdatePath(threadId, threadModelId),
+    'POST',
+    body,
+  );
 }
 
 /** Plan the whole graph as one run; the plan lists what each node asks the user to accept. */

@@ -4638,6 +4638,7 @@
       - calibration_method
       - parameter_assignment_method
       - valid_until
+      - replaced_by
       - author_id
       filter: {}
   - role: user
@@ -4661,6 +4662,7 @@
       - calibration_method
       - parameter_assignment_method
       - valid_until
+      - replaced_by
       - author_id
       - owner_username
       filter: {}
@@ -4683,6 +4685,7 @@
       - calibration_method
       - parameter_assignment_method
       - valid_until
+      - replaced_by
       - author_id
       # Updatable so that an admin can reassign a configuration; the check stops an
       # owner giving one away.

@@ -236,6 +236,67 @@ describe('ensemble-manager', () => {
           'Ensemble manager returned 422: {"app_input":"mf6-nam","model_inputs":["simulation archive"]}',
       });
     });
+
+    it('names the parameters a validation error lists, so the message says which are missing', async () => {
+      (globalThis.fetch as unknown as Mock).mockResolvedValue({
+        ok: false,
+        status: 422,
+        json: () =>
+          Promise.resolve({
+            code: 'PARAMETER_VALIDATION_FAILED',
+            message: 'required adapter parameters are missing',
+            details: {
+              fields: [
+                { step: 'adapter-1', name: 'start_date', reason: 'required' },
+                { step: 'adapter-1', name: 'end_date', reason: 'required' },
+              ],
+            },
+          }),
+      });
+
+      await expect(
+        submitExecutionPlan('http://ensemble/v1', { plan_id: 'svo_plan' }),
+      ).rejects.toMatchObject({
+        status: 422,
+        code: 'PARAMETER_VALIDATION_FAILED',
+        message:
+          'Ensemble manager returned 422: required adapter parameters are missing (start_date, end_date)',
+        details: { fields: [{ name: 'start_date' }, { name: 'end_date' }] },
+      });
+    });
+
+    it('leaves the message alone when details carry no named fields', async () => {
+      (globalThis.fetch as unknown as Mock).mockResolvedValue({
+        ok: false,
+        status: 422,
+        json: () =>
+          Promise.resolve({
+            code: 'PARAMETER_VALIDATION_FAILED',
+            message: 'required adapter parameters are missing',
+            details: { fields: [{ step: 'adapter-1' }, 'start_date', null] },
+          }),
+      });
+
+      await expect(
+        submitExecutionPlan('http://ensemble/v1', { plan_id: 'svo_plan' }),
+      ).rejects.toMatchObject({
+        message: 'Ensemble manager returned 422: required adapter parameters are missing',
+      });
+    });
+
+    it('does not repeat the names when the details are the message', async () => {
+      (globalThis.fetch as unknown as Mock).mockResolvedValue({
+        ok: false,
+        status: 422,
+        json: () => Promise.resolve({ details: { fields: [{ name: 'start_date' }] } }),
+      });
+
+      await expect(
+        submitExecutionPlan('http://ensemble/v1', { plan_id: 'svo_plan' }),
+      ).rejects.toMatchObject({
+        message: 'Ensemble manager returned 422: {"fields":[{"name":"start_date"}]}',
+      });
+    });
   });
 
   describe('publishResults', () => {

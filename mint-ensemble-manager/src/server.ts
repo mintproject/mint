@@ -57,6 +57,8 @@ import { modelBindingsRouter } from "./api/api-v1/paths/modelBindings";
 import executionsFlowService from "@/api/api-v1/services/executionsFlowService";
 import { createHasuraThreadGraphStore } from "@/api/api-v1/services/threadGraphStore";
 import threadGraphRouter from "@/api/api-v1/paths/threads/graph";
+import threadUpdateRouter from "@/api/api-v1/paths/threads/update";
+import { createHasuraThreadModelUpdateStore } from "@/api/api-v1/services/threadModelUpdateStore";
 import { createUnifiedExecutionService } from "@/api/api-v1/services/unifiedExecutionService";
 import runHistoryService from "@/api/api-v1/services/runHistoryService";
 import * as OpenApiValidator from "express-openapi-validator";
@@ -141,10 +143,12 @@ const unifiedExecutionService = createUnifiedExecutionService(
     {
         store: unifiedExecutionStore,
         flows: executionsFlowService,
-        graphs: createHasuraThreadGraphStore()
+        graphs: createHasuraThreadGraphStore(),
+        modelUpdates: createHasuraThreadModelUpdateStore()
     }
 );
 app.use(`/${version}/threads`, threadGraphRouter(unifiedExecutionService));
+app.use(`/${version}/threads`, threadUpdateRouter(unifiedExecutionService));
 app.use(
     `/${version}/plans`,
     unifiedExecutionRouter(
