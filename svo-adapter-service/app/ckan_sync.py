@@ -5,9 +5,20 @@ Queries CKAN's package_search API, finds resources that have a
 This mirrors how the existing MINT UI discovers datasets — CKAN resources
 tagged with mint_standard_variables are the canonical source of truth.
 
-The mapping tables here (STDVAR_TO_SVO, CKAN_FORMAT_TO_ADAPTER) are the
-bridge between CKAN's short variable-name convention and the svo-adapter's
-full SVO URI + format-string contract system.
+Variable names are resolved to SVO URIs in this order:
+
+1. STDVAR_TO_SVO, the hand-kept table below. It wins when it has the name, so
+   names whose table entry differs from the catalog keep resolving as before
+   (a warning names each such difference).
+2. The model catalog's standard variables, matched by label. The whole catalog
+   is read once per sync, so a variable registered in the catalog is picked up
+   without a code change.
+
+If the catalog cannot be read, the sync uses the table alone, warns, and keeps
+existing data objects it would otherwise delete, so a catalog outage cannot
+remove objects whose variables only the catalog knows.
+
+CKAN_FORMAT_TO_ADAPTER maps CKAN format strings to the adapter's formats.
 """
 from __future__ import annotations
 
@@ -187,17 +198,81 @@ def _resource_metadata(resource: dict[str, Any]) -> dict[str, Any]:
     return meta
 
 
+# Every catalog standard variable, for resolving CKAN names the table lacks.
+_CATALOG_STANDARD_VARIABLES = """
+query CatalogStandardVariables {
+  modelcatalog_standard_variable { id label }
+}
+"""
+
+
+async def _catalog_variables(hasura_client: Any, warnings: list[str]) -> dict[str, str] | None:
+    """Read every catalog standard variable as {lowercase label: SVO URI}.
+
+    Returns None when the catalog cannot be read. A label used by more than one
+    variable is left out, with a warning, because it cannot be resolved safely.
+    """
+    try:
+        data = await hasura_client.execute(_CATALOG_STANDARD_VARIABLES, {})
+    except Exception as exc:  # noqa: BLE001
+        warnings.append(
+            f"could not read catalog standard variables ({exc}); "
+            "using STDVAR_TO_SVO only and keeping existing data objects"
+        )
+        return None
+    by_label: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    for row in data.get("modelcatalog_standard_variable") or []:
+        label = (row.get("label") or "").strip().lower()
+        uri = row.get("id") or ""
+        if not label or not uri:
+            continue
+        if label in by_label and by_label[label] != uri:
+            ambiguous.add(label)
+        by_label[label] = uri
+    for label in sorted(ambiguous):
+        del by_label[label]
+        warnings.append(
+            f"catalog label {label!r} is used by more than one standard variable — "
+            "not resolved from the catalog"
+        )
+    return by_label
+
+
+def _resolve_variable(
+    name: str,
+    catalog: dict[str, str] | None,
+    warnings: list[str],
+) -> str | None:
+    """Resolve a CKAN variable name to an SVO URI: table first, then catalog."""
+    key = name.lower()
+    table_uri = STDVAR_TO_SVO.get(key)
+    catalog_uri = (catalog or {}).get(key)
+    if table_uri:
+        if catalog_uri and catalog_uri != table_uri:
+            message = (
+                f"{name!r}: STDVAR_TO_SVO gives {table_uri} but the catalog has "
+                f"{catalog_uri} — using STDVAR_TO_SVO"
+            )
+            if message not in warnings:
+                warnings.append(message)
+        return table_uri
+    return catalog_uri
+
+
 def _resource_to_data_object(
     resource: dict[str, Any],
     warnings: list[str],
     *,
     pkg_name: str = "",
     pkg_title: str = "",
+    catalog: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Map a single CKAN resource dict to an adapter_data_object insert dict.
 
     Returns None if the resource should be skipped (no mint_standard_variables,
-    no URL, or all variables are unmapped).
+    no URL, or all variables are unmapped). `catalog` is the label map from
+    _catalog_variables; without it only STDVAR_TO_SVO is used.
 
     source_catalog is stored as "ckan:{pkg_name}" so /datasets/find can group
     resources by package and return one dataset entry per CKAN package.
@@ -218,7 +293,7 @@ def _resource_to_data_object(
 
     variables = []
     for sv in stdvars:
-        svo_uri = STDVAR_TO_SVO.get(sv.lower())
+        svo_uri = _resolve_variable(sv, catalog, warnings)
         if svo_uri:
             variable: dict[str, Any] = {"standard_variable_uri": svo_uri, "local_name": sv}
             if resource.get("spatial_type"):
@@ -235,7 +310,7 @@ def _resource_to_data_object(
         else:
             warnings.append(
                 f"resource {resource_id}: mint_standard_variables value {sv!r} "
-                "has no SVO URI mapping — variable skipped. Add it to STDVAR_TO_SVO."
+                "is not a catalog standard variable or in STDVAR_TO_SVO — variable skipped."
             )
 
     if not variables:
@@ -358,7 +433,7 @@ async def sync_ckan_to_adapter(
 
     Only resources with a non-empty `mint_standard_variables` field are
     considered. Each resource becomes one data object; its variables list
-    is built from the mapped SVO URIs.
+    is built from the SVO URIs resolved by STDVAR_TO_SVO and the catalog.
     """
     url = (ckan_url or settings.ckan_url).rstrip("/")
     token = ckan_token or settings.ckan_token
@@ -369,6 +444,8 @@ async def sync_ckan_to_adapter(
     log.info("ckan_sync: fetching resources from %s (org=%s)", url, org or "*")
     resources = await _fetch_all_resources(url, token, org)
     log.info("ckan_sync: found %d total resources", len(resources))
+
+    catalog = await _catalog_variables(hasura_client, warnings)
 
     candidate_ids = [
         f"ckan-{resource['id']}"
@@ -388,11 +465,14 @@ async def sync_ckan_to_adapter(
             resource, warnings,
             pkg_name=resource.get("_pkg_name", ""),
             pkg_title=resource.get("_pkg_title", ""),
+            catalog=catalog,
         )
         if obj is None:
             result.skipped += 1
             object_id = f"ckan-{resource.get('id', '')}"
-            if object_id in existing_ids:
+            # Without the catalog a resource can look unmapped only because the
+            # catalog was unreachable, so its existing object is kept.
+            if object_id in existing_ids and catalog is not None:
                 if dry_run:
                     log.info("ckan_sync [DRY_RUN] would delete stale object: %s", object_id)
                     result.deleted += 1
