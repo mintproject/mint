@@ -553,6 +553,33 @@ def test_the_dataset_chain_search_does_not_spend_the_answers_own_budget():
     assert all([p["piece"] for p in o["pieces"]] == ["a"] for o in offers)
 
 
+def test_each_input_of_a_maker_gets_its_own_dataset_chain_search():
+    # One input's search used to spend the whole allowance, so the inputs after it were
+    # offered nothing even when one converter would feed them (the dislocation maker on dev).
+    from app.models import DataObjectContract
+
+    pieces = {
+        **_chain_pieces(),
+        "b": {"id": "b", "label": "b", "contracts": [
+            {"role": "input", "position": 1, "standard_variable_uri": V + "z", "format": "parquet"},
+            {"role": "output", "position": 1, "standard_variable_uri": V + "z", "format": "csv"}]},
+        "m": {"id": "m", "label": "m", "contracts": [
+            {"role": "input", "position": 1, "standard_variable_uri": V + "x", "format": "csv"},
+            {"role": "input", "position": 2, "standard_variable_uri": V + "z", "format": "csv"},
+            {"role": "output", "position": 1, "standard_variable_uri": V + "y", "format": "csv"}]},
+    }
+    z = {"data_object_id": "z0", "label": "z0", "format": "parquet", "resource_uri": "https://example.org/z0",
+         "contracts": [DataObjectContract(standard_variable_uri=V + "z", format="parquet",
+                                          resource_uri="https://example.org/z0")]}
+    # 6 data objects x 2 converters: each input's first round of the search takes 12 tries.
+    body = flow_propose.propose(_provider_flow(), pieces, {"contract": {"standard_variable_uri": V + "y"}},
+                                datasets=[*_datasets(5), z], max_expansions=12)
+    first, second = body["produces"][0]["inputs"]
+    assert [o["data_object_id"] for o in first["providers"]["dataset_chains"]] == ["d0", "d1", "d2", "d3", "d4"]
+    assert [(o["data_object_id"], [p["piece"] for p in o["pieces"]])
+            for o in second["providers"]["dataset_chains"]] == [("z0", ["b"])]
+
+
 def test_another_users_private_data_object_is_never_offered_through_a_chain(monkeypatch):
     _blocks_pieces()
     mine = data_object("mine", "blocks", "parquet")
