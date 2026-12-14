@@ -445,7 +445,7 @@ def reachable_variables(
     return list(reached.values())
 
 
-_JOB_HINTS = ("app_version", "stage", "env_from_args", "file_inputs", "app_args", "max_minutes_arg")
+_JOB_HINTS = ("app_version", "stage", "env_from_args", "file_inputs", "app_args", "max_minutes_arg", "constants")
 
 
 def _carry_job_hints(step: dict[str, Any], spec: dict[str, Any]) -> None:
