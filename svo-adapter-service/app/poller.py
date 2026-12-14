@@ -3,7 +3,8 @@ rows and updates their status (and provenance) in the adapter schema.
 
 Started as an asyncio task at application startup (see main.lifespan) whenever
 SVO_ADAPTER_POLL_INTERVAL_SECONDS > 0 and demo mode is off. Two independent
-halves run each tick: Tapis status polling (needs SVO_ADAPTER_TAPIS_TOKEN) and
+halves run each tick: Tapis status polling (needs SVO_ADAPTER_TAPIS_TOKEN, or the
+token keeper, which holds each flow run's own token) and
 the staleness sweep (needs SVO_ADAPTER_RUN_SIGNAL_SECRETS; see run_state.py).
 
 Design:
@@ -542,13 +543,36 @@ async def reconcile_open_runs(h, runs: list[dict[str, Any]], token: str) -> list
     return closed
 
 
-async def poll_once(token: str) -> list[dict[str, Any]]:
+async def _run_owner_token(h, run_id: str) -> str | None:
+    """The live token the token keeper holds for a run, or None.
+
+    The keeper stores the submitter's token for a run whose flow has app steps, so the
+    steps can renew it. With no service token, the poller reads the run's status with it:
+    the same person's run, read with the token that run already uses.
+    """
+    if not run_tokens.keeper_configured():
+        return None
+    try:
+        row = (await h.execute(GET_RUN_TOKEN_STATE, {"id": run_id})).get("adapter_workflow_run_by_pk") or {}
+        if not row.get("run_token_enc"):
+            return None
+        return run_tokens.decrypt_run_token(run_id, row["run_token_enc"])
+    except Exception as exc:  # noqa: BLE001 — a run whose token cannot be read is left as it is
+        log.debug("poller: no keeper token for run %s: %s", run_id[:12], type(exc).__name__)
+        return None
+
+
+async def poll_once(token: str | None) -> list[dict[str, Any]]:
     """Single poll pass.
 
     Fetches all active runs, checks each against Tapis, and writes status
     updates for any that have reached a terminal state.
     Returns a list of {run_id, tapis_status, adapter_status} dicts (one per
     transition made this pass).
+
+    Each run is read with the service token when there is one, else with the
+    token the keeper holds for that run (_run_owner_token); a run with neither
+    is skipped.
     """
     from .hasura import get_client  # noqa: PLC0415 — deferred to avoid import cycle
 
@@ -575,7 +599,10 @@ async def poll_once(token: str) -> list[dict[str, Any]]:
         if run["id"] in graph_ids:
             plan = (await h.execute(_GET_PLAN, {"id": run.get("workflow_plan_id")})).get("adapter_workflow_plan_by_pk")
             graph_plan = (plan or {}).get("plan_json") or None
-        update = await reconcile_run(h, run, token, graph_plan=graph_plan)
+        read_with = token or await _run_owner_token(h, run["id"])
+        if not read_with:
+            continue
+        update = await reconcile_run(h, run, read_with, graph_plan=graph_plan)
         if update:
             updates.append(update)
 
@@ -822,24 +849,26 @@ async def run_poller() -> None:
     """Long-running asyncio task started by main.lifespan.
 
     Every settings.poll_interval_seconds: poll Tapis for active runs when a
-    service token is configured, and sweep armed runs for staleness when run
+    service token is configured, or else with each run's keeper-held token when
+    the token keeper is configured, and sweep armed runs for staleness when run
     signals are configured. Either half can be absent; the loop still runs.
     """
     from . import run_state  # noqa: PLC0415
 
     token = settings.tapis_token
+    tapis_poll = bool(token) or run_tokens.keeper_configured()
     interval = settings.poll_interval_seconds
     sweep_enabled = run_state.signals_configured() and settings.stall_after_seconds > 0
     keeper_sweep_enabled = run_tokens.keeper_configured() and settings.run_token_keeper_sweep_enabled
     log.info(
         "poller: started (interval=%ds, tapis_poll=%s, stall_sweep=%s, token_keeper_sweep=%s)",
-        interval, "on" if token else "off", "on" if sweep_enabled else "off",
+        interval, ("on" if token else "on, with each run's own token") if tapis_poll else "off", "on" if sweep_enabled else "off",
         "on" if keeper_sweep_enabled else "off",
     )
     while True:
-        if token:
+        if tapis_poll:
             try:
-                updates = await poll_once(token)
+                updates = await poll_once(token or None)
                 if updates:
                     log.info(
                         "poller: %d run(s) transitioned: %s",

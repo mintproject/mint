@@ -1519,3 +1519,65 @@ def test_the_plan_records_the_pieces_it_resolved_to_and_the_hash_covers_them(mon
     b = [{**a[0], "app_version": "0.2.2"}]
     assert main_module._flow_row_sha256(row, a) != main_module._flow_row_sha256(row, b)
     assert main_module._flow_row_sha256(row, a) == main_module._flow_row_sha256(row, [dict(a[0])])
+
+
+# --- planning copies a flow's pieces from the catalog into the registry first --------
+
+def _refresh(monkeypatch, catalog, sync):
+    import asyncio
+
+    from app import mint_sync
+
+    seen = {}
+
+    async def catalog_pieces(h, ids):
+        seen["ids"] = list(ids)
+        if isinstance(catalog, Exception):
+            raise catalog
+        return catalog
+
+    monkeypatch.setattr(settings, "demo_mode", False)
+    monkeypatch.setattr(main_module, "_catalog_pieces", catalog_pieces)
+    monkeypatch.setattr(main_module, "get_client", lambda bearer=None: ("admin", bearer))
+    monkeypatch.setattr(mint_sync, "sync_one_etl_process", sync)
+    flow = {"steps": [{"position": 2, "etl_process_id": "p-b"}, {"position": 1, "etl_process_id": "p-a"},
+                      {"position": 3, "etl_process_id": None}]}
+    return asyncio.run(main_module._refresh_flow_pieces(object(), flow)), seen
+
+
+def test_planning_copies_each_piece_the_caller_can_see_into_the_registry(monkeypatch):
+    written = []
+
+    async def sync(client, process):
+        written.append((client, process["id"]))
+        return {"id": process["id"]}
+
+    copied, seen = _refresh(monkeypatch, {"p-a": {"id": "p-a"}, "p-b": {"id": "p-b"}}, sync)
+    assert seen["ids"] == ["p-a", "p-b", None]  # read with the caller's token, in step order
+    assert sorted(copied) == ["p-a", "p-b"]
+    assert all(client == ("admin", None) for client, _ in written)  # written with the adapter's own client
+
+
+def test_a_piece_that_cannot_be_copied_does_not_stop_planning(monkeypatch):
+    async def sync(client, process):
+        if process["id"] == "p-a":
+            raise RuntimeError("collision")
+        return None if process["id"] == "p-c" else {"id": process["id"]}
+
+    copied, _ = _refresh(monkeypatch, {"p-a": {"id": "p-a"}, "p-b": {"id": "p-b"}, "p-c": {"id": "p-c"}}, sync)
+    assert copied == ["p-b"]
+
+
+def test_an_unreadable_catalog_leaves_the_registry_as_it_is(monkeypatch):
+    async def sync(client, process):
+        raise AssertionError("nothing should be written")
+
+    copied, _ = _refresh(monkeypatch, RuntimeError("catalog down"), sync)
+    assert copied == []
+
+
+def test_in_demo_mode_nothing_is_copied(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(settings, "demo_mode", True)
+    assert asyncio.run(main_module._refresh_flow_pieces(object(), {"steps": [{"etl_process_id": "p"}]})) == []

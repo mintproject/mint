@@ -444,3 +444,44 @@ def test_a_graph_step_skipped_for_its_upstream_still_sets_a_token(monkeypatch):
         run(monkeypatch, _Tapis(), spec={**SPEC, "outcome": True, "upstream": ["UPSTREAM_0"]},
             inputs={**INPUTS, "UPSTREAM_0": "error"}, outputs=outputs)
     assert outputs == {"outcome": "skipped_upstream", "token": "tok"}
+
+
+class _Refusing(_Tapis):
+    """Refuses the job request with HTTP 400 and the error body Tapis sends."""
+
+    def __init__(self, body: bytes):
+        super().__init__()
+        self.body = body
+
+    def __call__(self, request, timeout=None):
+        if request.full_url.endswith("/v3/jobs/submit"):
+            raise urllib.error.HTTPError(request.full_url, 400, "bad request", {}, io.BytesIO(self.body))
+        return super().__call__(request, timeout)
+
+
+def test_a_refused_job_request_says_what_tapis_found_wrong(monkeypatch, capsys):
+    body = json.dumps({"status": "error", "message": "JOBS_MISSING_ARG Argument pre_ground is missing",
+                       "result": None}).encode()
+    with pytest.raises(SystemExit):
+        run(monkeypatch, _Refusing(body))
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report["code"] == "APP_PIECE_REQUEST_FAILED"
+    assert report["message"] == "Tapis answered HTTP 400: JOBS_MISSING_ARG Argument pre_ground is missing"
+
+
+@pytest.mark.parametrize("body", [b"", b"not json", b"[]", json.dumps({"message": None}).encode()])
+def test_a_refusal_with_no_readable_reason_still_names_the_status(monkeypatch, capsys, body):
+    with pytest.raises(SystemExit):
+        run(monkeypatch, _Refusing(body))
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report["message"] == "Tapis answered HTTP 400"
+
+
+def test_a_token_in_the_refusal_reason_is_cut_out(monkeypatch, capsys):
+    jwt = "eyJhbGciOiJSUzI1NiJ9." + "a" * 40 + "." + "b" * 40
+    body = json.dumps({"message": "bad token " + jwt + " given"}).encode()
+    with pytest.raises(SystemExit):
+        run(monkeypatch, _Refusing(body))
+    out = capsys.readouterr().out
+    assert jwt not in out
+    assert json.loads(out.strip().splitlines()[-1])["message"] == "Tapis answered HTTP 400: bad token given"
