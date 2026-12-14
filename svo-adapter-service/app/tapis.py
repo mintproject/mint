@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .config import settings
-from .etl_contract import normalize_env_from_args
+from .etl_contract import normalize_constants, normalize_env_from_args
 from .run_tokens import RUN_TOKEN_FETCH_CODE, run_token_ttl
 from . import step_secrets
 from .stored_source import allowed_args, outcome_script, runnable_code
@@ -174,6 +174,28 @@ def publish_params() -> dict[str, dict[str, Any]]:
 
 def plan_publishes(steps: list[dict[str, Any]]) -> bool:
     return any(str(s.get("transform_type") or "").lower() == PUBLISH_STEP_TYPE for s in steps)
+
+
+# The geo_toolkit built-in step (design 2026-12-12-geospatial-toolkit.md): one call to the
+# toolkit actor, whose output goes to a folder of the run's staging folder on the exec system.
+GEO_TOOLKIT_STEP_TYPE = "geo_toolkit"
+
+
+def plan_uses_run_folder(steps: list[dict[str, Any]]) -> bool:
+    """Whether a plan has a step that writes into the run's own staging folder, so that the
+    submit must name one (flow_staging_uri) even when the plan is no flow."""
+    return any(str(s.get("transform_type") or "").lower() == GEO_TOOLKIT_STEP_TYPE for s in steps)
+
+
+def geo_toolkit_wait_seconds(constants: dict[str, str]) -> int:
+    """How long a geo_toolkit step waits for the actor: its WAIT_SECONDS constant, held to the
+    configured ceiling (which is also the default)."""
+    ceiling = max(settings.geo_toolkit_wait_ceiling_seconds, 1)
+    try:
+        wanted = int(constants.get("WAIT_SECONDS") or ceiling)
+    except ValueError:
+        raise ValueError("WAIT_SECONDS must be a whole number of seconds")
+    return max(1, min(wanted, ceiling))
 
 
 # Staging of input-side ETL results (design 2026-11-05-aoi-etl-piece.md, section 3).
@@ -842,6 +864,32 @@ def input_stage_arg_names(input_steps: list[dict[str, Any]] | None) -> set[str]:
 
 
 # Server-injected, secret-bearing standard params an input step may never bind.
+def _wire_geo_toolkit(task: dict[str, Any], inputs: dict[str, Any], params: dict[str, dict[str, Any]],
+                      task_id: str, constants: dict[str, str]) -> None:
+    """What a geo_toolkit task is given beyond its registration: where in the run's staging
+    folder to write, the toolkit actor, the wait and a time limit to match. The actor, the
+    Tapis address and the staging folder come from the adapter, never from a caller's args:
+    the caller's token goes to that address."""
+    wait = geo_toolkit_wait_seconds(constants)
+    poll = max(settings.geo_toolkit_poll_seconds, 1)
+    inputs.pop("WAIT_SECONDS", None)
+    literal = lambda value: {"type": "string", "value": str(value)}  # noqa: E731
+    inputs.setdefault("TAPIS_TOKEN", {"type": "string", "value_from": {"args": "tapis_token"}})
+    inputs["TAPIS_BASE_URL"] = literal(settings.tapis_base_url)
+    if settings.geo_toolkit_actor_id:
+        inputs["GEO_ACTOR_ID"] = literal(settings.geo_toolkit_actor_id)
+    inputs["OUTPUT_FOLDER"] = {"type": "string", "value_from": {"args": "flow_staging_uri"}}
+    inputs["OUTPUT_STEP"] = literal(task_id)
+    inputs["ACTOR_POLL_SECONDS"] = literal(poll)
+    inputs["ACTOR_POLL_COUNT"] = literal(-(-wait // poll))
+    params.setdefault("flow_staging_uri", {
+        "type": "string", "default": "", "required": False,
+        "description": "The run's staging folder; filled in at submit"})
+    task["output"].setdefault("details", {"type": "string"})
+    task["execution_profile"] = {
+        "max_retries": 0, "max_exec_time": wait + max(settings.geo_toolkit_exec_margin_seconds, 0)}
+
+
 def _function_code(step: dict[str, Any], inputs: dict[str, Any]) -> str:
     """Code for a hosted function task: the step's stored source (with a call to
     its entrypoint appended when it defines one), else the built-in transform.
@@ -1654,10 +1702,12 @@ def generate_tapis_workflow(
                 for env in taken_away:
                     inputs.pop(env, None)
                 inputs.update(linked)
-            elif (transform_type == "unit_convert" or s.get("python_source")) and source_task_id:
+            elif (transform_type in ("unit_convert", GEO_TOOLKIT_STEP_TYPE)
+                  or s.get("python_source")) and source_task_id:
                 # Stored code keeps any SOURCE_URI it bound and also receives the
-                # preceding function's result.
-                if not s.get("python_source"):
+                # preceding function's result. So does a geo_toolkit step, which reads
+                # SOURCE_RESULT first (the location the earlier step filed).
+                if transform_type == "unit_convert" and not s.get("python_source"):
                     inputs.pop("SOURCE_URI", None)
                 inputs["SOURCE_RESULT"] = {
                     "type": "string",
@@ -1695,6 +1745,15 @@ def generate_tapis_workflow(
                 step_secrets.step_inputs_check(s, inputs, env_map)
                 inputs.update(step_secrets.fixed_inputs(int(s["step"])))
                 params.update(step_secrets.fixed_params(int(s["step"])))
+            if not s.get("python_source"):
+                # Fixed values a registered built-in step carries (runtime.constants).
+                constants = normalize_constants(s.get("constants"))
+                clash = sorted(set(constants) & set(inputs))
+                if clash:
+                    raise ValueError(f"constants may not replace task inputs: {', '.join(clash)}")
+                inputs.update({name: {"type": "string", "value": value} for name, value in constants.items()})
+                if str(transform_type or "").lower() == GEO_TOOLKIT_STEP_TYPE:
+                    _wire_geo_toolkit(task, inputs, params, task_id, constants)
             if s.get("node_key"):
                 # The outcome of each task this one waits for (see upstream_inputs).
                 inputs.update(upstream_inputs(dependency_ids))

@@ -331,6 +331,15 @@ class Settings(BaseSettings):
     # Tapis Abaco actor ID for the dso-geo GDAL/MODFLOW actor (mcp-suite/servers/geo).
     # Register with mcp-suite/servers/geo/register-actor.sh; set via SVO_ADAPTER_GEO_ACTOR_ID.
     geo_actor_id: str = ""
+    # The geo_toolkit built-in step (design: docs/design/2026-12-12-geospatial-toolkit.md).
+    # It calls the toolkit actor with the same helper the DFC steps use, but the actor
+    # works on whole files, so the step may wait longer. A step's own WAIT_SECONDS constant
+    # is held to the ceiling; its task is given the wait plus a margin as its time limit.
+    # The toolkit has its own actor (not geo_actor_id's): SVO_ADAPTER_GEO_TOOLKIT_ACTOR_ID.
+    geo_toolkit_actor_id: str = ""
+    geo_toolkit_wait_ceiling_seconds: int = 1800
+    geo_toolkit_poll_seconds: int = 10
+    geo_toolkit_exec_margin_seconds: int = 300
 
     # Default spatial layers surfaced to the local ETL UI so users can pick from
     # known monorepo-backed references without pasting raw URLs.

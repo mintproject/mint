@@ -127,6 +127,7 @@ from .etl_contract import (
     accepted_aliases,
     canonical_key,
     normalize_args,
+    normalize_constants,
     normalize_env_from_args,
     public_definitions,
 )
@@ -1045,7 +1046,7 @@ _SPEC_COLUMNS = frozenset({
 })
 _SPEC_TAPIS_HINTS = (
     "app_version", "tapis_app_version", "tapis_function_id", "stage",
-    "env_from_args", "file_inputs", "secrets", "sends_data_to",
+    "env_from_args", "file_inputs", "secrets", "sends_data_to", "constants",
 )
 
 def _default_spatial_layers() -> list[dict[str, Any]]:
@@ -1102,6 +1103,11 @@ def _spec_insert_obj(spec: dict[str, Any]) -> dict[str, Any]:
     hints = {k: spec.pop(k) for k in _SPEC_TAPIS_HINTS if spec.get(k) is not None}
     if "env_from_args" in hints:
         hints["env_from_args"] = normalize_env_from_args(hints.get("env_from_args"))
+    if "constants" in hints:
+        try:
+            hints["constants"] = normalize_constants(hints["constants"])
+        except ValueError as exc:
+            raise HTTPException(422, detail={"code": "INVALID_CONSTANTS", "message": str(exc)})
     if "tapis_app_version" in hints and "app_version" not in hints:
         hints["app_version"] = hints["tapis_app_version"]
     if hints:
@@ -5724,6 +5730,8 @@ def _validate_plan_args(
     # when a particular deferred plan does not consume them directly.
     allowed.update(accepted_aliases(tapis.STANDARD_PARAMS))
     allowed.add("tapis_token")
+    if tapis.plan_uses_run_folder(plan_json.get("steps") or []):
+        allowed.add("flow_staging_uri")  # set by the submit, never by the caller
     if tapis.plan_publishes(plan_json.get("steps") or []):
         # A publish step's arguments are bound by the adapter itself
         # (_bind_publish_args) and declared on the generated pipeline even when
@@ -6511,7 +6519,9 @@ async def submit_workflow(
     flow_staging: str | None = None
     # A graph always has a run folder: each node's outputs go in a folder of its own in it.
     needs_run_folder = ((plan_json_now.get("flow") or {}).get("collections") or pause is not None
-                        or isinstance(graph_record, dict))
+                        or isinstance(graph_record, dict)
+                        # A geo_toolkit step files its output in the run's folder, flow or not.
+                        or tapis.plan_uses_run_folder(plan_json_now.get("steps") or []))
     if needs_run_folder and not body.dry_run:
         flow_staging = await _resolve_flow_staging(token, run_id)
         service_args["flow_staging_uri"] = flow_staging

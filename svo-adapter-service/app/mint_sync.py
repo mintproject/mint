@@ -409,7 +409,7 @@ def etl_process_to_spec_row(
         "mint_etl_process_id": process_id,
         "contracts": {"data": normalized_contracts},
     }
-    for key in ("stage", "env_from_args", "file_inputs"):
+    for key in ("stage", "env_from_args", "file_inputs", "constants"):
         if runtime.get(key) is not None:
             row[key] = runtime[key]
     return row
