@@ -76,6 +76,17 @@ def _expired_or_due():
     return bool(_exp) and int(_exp) - time.time() <= 300
 
 
+def _tapis_reason(error):
+    # Why Tapis refused, from the "message" of its error body, so a refused job request
+    # says what was wrong with it. Anything shaped like a token is cut out.
+    try:
+        _text = str((json.loads(error.read().decode(errors="replace")) or {}).get("message") or "")
+    except Exception:
+        return ""
+    _text = " ".join(word for word in _text.split() if not (word.count(".") >= 2 and len(word) > 40))
+    return (": " + _text[:400]) if _text else ""
+
+
 class _Transient(Exception):
     pass
 
@@ -103,7 +114,7 @@ def _request(path, method="GET", payload=None, renew=True):
         if error.code >= 500 or error.code in (408, 429):
             _note({"method": method, "path": path, "status": error.code})
             raise _Transient()
-        _die("APP_PIECE_REQUEST_FAILED", "Tapis answered HTTP %s" % error.code, path=path)
+        _die("APP_PIECE_REQUEST_FAILED", "Tapis answered HTTP %s%s" % (error.code, _tapis_reason(error)), path=path)
     except (_ue.URLError, OSError, ValueError) as error:
         _note({"method": method, "path": path, "status": "transport_error", "error": type(error).__name__})
         raise _Transient()

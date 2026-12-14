@@ -3825,6 +3825,37 @@ async def _plan_flow_node(
     return _PlannedFlow(plan_json, checked, rows, pausing, used, gathers, region_input, bound, list(unbound))
 
 
+async def _refresh_flow_pieces(h: Any, flow: dict[str, Any]) -> list[str]:
+    """Put the catalog's current version of each piece a flow names into the adapter's
+    registry, before the flow is planned from it.
+
+    The planner reads the registry, which the full catalog sync fills; a piece written to
+    the catalog by any other route than this service (a script, another service) is missing
+    or out of date there until that sync runs. Each piece is read from the catalog with the
+    caller's token, so only pieces the caller may see are copied, and written as the sync
+    writes it (sync_one_etl_process). Best effort: a piece that cannot be copied is left as
+    it is, and planning reports it the way it did before. Returns the ids copied.
+    """
+    if settings.demo_mode:
+        return []
+    from .mint_sync import sync_one_etl_process  # noqa: PLC0415
+
+    try:
+        pieces = await _catalog_pieces(h, [step.get("etl_process_id") for step in _flow_steps(flow)])
+    except Exception as error:  # noqa: BLE001
+        log.warning("flow pieces could not be read from the catalog: %s", safe_error_message(error, limit=200))
+        return []
+    admin = get_client(None)
+    copied = []
+    for piece_id, process in pieces.items():
+        try:
+            if await sync_one_etl_process(admin, process):
+                copied.append(piece_id)
+        except Exception as error:  # noqa: BLE001
+            log.warning("piece %s not copied to the registry: %s", piece_id, safe_error_message(error, limit=200))
+    return copied
+
+
 @app.post("/plans/flow", tags=["Core: Planning"])
 async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(None)):
     """Plan a flow stored on a model configuration, with a data object for each
@@ -3841,6 +3872,7 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
         raise HTTPException(422, detail={
             "code": "FLOW_NOT_FOUND", "flow_id": body.flow_id,
             "message": "no such flow: the configuration does not exist or is not a flow"})
+    await _refresh_flow_pieces(h, flow)
     registry, by_id = await _registry_and_visible_by_id(h, caller)
     planned = await _plan_flow_node(h, bearer, caller, body, flow, registry, by_id)
     plan_json, rows, used = planned.plan_json, planned.rows, planned.used

@@ -494,7 +494,7 @@ query GetFlow($id: String!) {
 GET_FLOW_PIECES = """
 query GetFlowPieces($ids: [String!]!) {
   modelcatalog_etl_process(where: {id: {_in: $ids}}) {
-    id label version owner_username visibility runtime_kind runtime_json
+    id label description version owner_username visibility runtime_kind runtime_json
     contracts(order_by: [{role: asc}, {position: asc}]) {
       role position standard_variable_uri unit format dimensionality
       spatial_type crs_requirement temporal_resolution schema_requirement_json
