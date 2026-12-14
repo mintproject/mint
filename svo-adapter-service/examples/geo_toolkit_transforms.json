@@ -1,0 +1,96 @@
+{
+  "_comment": "Geospatial toolkit steps (docs/design 2026-12-12-geospatial-toolkit). Each runs one toolkit operation on the dso-geo-toolkit actor; OPERATION and its settings are fixed constants.",
+  "transform_specs": [
+    {
+      "id": "ts-geo-toolkit-cut-census-blocks",
+      "name": "geo-toolkit-cut-census-blocks",
+      "version": "1.0.0",
+      "description": "Cut Census block outlines (with any count columns) to the study area. Geo Actor toolkit cut_to_area; GeoJSON out.",
+      "transform_type": "geo_toolkit",
+      "method": "tapis_function",
+      "env_from_args": {
+        "SOURCE_URI": "source_uri",
+        "TAPIS_TOKEN": "tapis_token",
+        "STUDY_AREA": "study_area"
+      },
+      "constants": {
+        "OPERATION": "cut_to_area",
+        "INPUT_ROLES": "[\"source\"]",
+        "OUTPUT_FORMAT": "geojson"
+      },
+      "contracts": [
+        {
+          "role": "input",
+          "standard_variable_uri": "https://w3id.org/okn/i/mint/census_block__boundary",
+          "format": "parquet"
+        },
+        {
+          "role": "output",
+          "standard_variable_uri": "https://w3id.org/okn/i/mint/census_block__boundary",
+          "format": "geojson"
+        }
+      ]
+    },
+    {
+      "id": "ts-geo-toolkit-cut-block-group-shares",
+      "name": "geo-toolkit-cut-block-group-shares",
+      "version": "1.0.0",
+      "description": "Cut Census block groups with pblackbg and phispbg to the study area; CSV for the IN-CORE dislocation model.",
+      "transform_type": "geo_toolkit",
+      "method": "tapis_function",
+      "env_from_args": {
+        "SOURCE_URI": "source_uri",
+        "TAPIS_TOKEN": "tapis_token",
+        "STUDY_AREA": "study_area"
+      },
+      "constants": {
+        "OPERATION": "cut_to_area",
+        "INPUT_ROLES": "[\"source\"]",
+        "OUTPUT_FORMAT": "csv"
+      },
+      "contracts": [
+        {
+          "role": "input",
+          "standard_variable_uri": "https://w3id.org/okn/i/mint/census_block_group__demographic_shares",
+          "format": "parquet"
+        },
+        {
+          "role": "output",
+          "standard_variable_uri": "https://w3id.org/okn/i/mint/census_block_group__demographic_shares",
+          "format": "csv"
+        }
+      ]
+    },
+    {
+      "id": "ts-geo-toolkit-expand-housing-units",
+      "name": "geo-toolkit-expand-housing-units",
+      "version": "1.0.0",
+      "description": "One row per home from 2020 Census block counts (H12 owner/renter by household size, H5 vacancy); IN-CORE housing-unit inventory CSV. Method: geospatial toolkit spec section 11.",
+      "transform_type": "geo_toolkit",
+      "method": "tapis_function",
+      "env_from_args": {
+        "SOURCE_URI": "source_uri",
+        "TAPIS_TOKEN": "tapis_token",
+        "STUDY_AREA": "study_area"
+      },
+      "constants": {
+        "OPERATION": "expand_counts",
+        "INPUT_ROLES": "[\"source\"]",
+        "OUTPUT_FORMAT": "csv",
+        "PARAMS_JSON": "{\"key_field\":\"GEOID20\",\"key_output\":\"blockid\",\"key_length\":15,\"fields\":[\"ownershp\",\"vacancy\",\"numprec\"],\"cells\":[{\"column\":\"H12_003N\",\"values\":[1,0,1]},{\"column\":\"H12_004N\",\"values\":[1,0,2]},{\"column\":\"H12_005N\",\"values\":[1,0,3]},{\"column\":\"H12_006N\",\"values\":[1,0,4]},{\"column\":\"H12_007N\",\"values\":[1,0,5]},{\"column\":\"H12_008N\",\"values\":[1,0,6]},{\"column\":\"H12_009N\",\"values\":[1,0,7]},{\"column\":\"H12_011N\",\"values\":[2,0,1]},{\"column\":\"H12_012N\",\"values\":[2,0,2]},{\"column\":\"H12_013N\",\"values\":[2,0,3]},{\"column\":\"H12_014N\",\"values\":[2,0,4]},{\"column\":\"H12_015N\",\"values\":[2,0,5]},{\"column\":\"H12_016N\",\"values\":[2,0,6]},{\"column\":\"H12_017N\",\"values\":[2,0,7]},{\"column\":\"H5_002N\",\"values\":[null,1,0]},{\"column\":\"H5_003N\",\"values\":[null,2,0]},{\"column\":\"H5_004N\",\"values\":[null,3,0]},{\"column\":\"H5_005N\",\"values\":[null,4,0]},{\"column\":\"H5_006N\",\"values\":[null,5,0]},{\"column\":\"H5_007N\",\"values\":[null,6,0]},{\"column\":\"H5_008N\",\"values\":[null,7,0]}],\"id_field\":\"huid\",\"id_separator\":\"H\",\"key_prefixes\":[{\"name\":\"bgid\",\"length\":12}]}"
+      },
+      "contracts": [
+        {
+          "role": "input",
+          "standard_variable_uri": "https://w3id.org/okn/i/mint/census_block__boundary",
+          "format": "geojson"
+        },
+        {
+          "role": "output",
+          "standard_variable_uri": "https://w3id.org/okn/i/mint/housing_unit__inventory",
+          "format": "csv"
+        }
+      ]
+    }
+  ]
+}
