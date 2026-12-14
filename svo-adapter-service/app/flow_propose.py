@@ -26,7 +26,11 @@ by something that is not a piece: a model configuration that declares an output
 fitting it ("run model X first") or a data object the caller may use whose contract
 fits it ("use dataset Y as a flow input"). Each unmet need carries
 ``providers: {"models": [...], "datasets": [...]}``, found with the same ``_fits``
-rule and bounded the same way. Providers are suggestions only: a model is not a flow
+rule and bounded the same way. A data object that does not fit as stored may still
+fit after converter pieces: those come back in ``dataset_chains``, each data object
+with the shortest chain of single-input pieces that carries it to a fit ("use dataset
+Y, converted by A then B"). That search has its own budget, so it never cuts the
+answer's own chains. Providers are suggestions only: a model is not a flow
 step today, so a provider never makes a need ``met`` or a piece ``complete``. The
 candidates are given by the caller, who has already limited them to what the user
 may see; this module reads nothing.
@@ -73,7 +77,7 @@ class _Budget:
         return True
 
 
-_NO_PROVIDERS = {"models": [], "datasets": []}
+_NO_PROVIDERS = {"models": [], "datasets": [], "dataset_chains": []}
 
 
 def humanize_variable(uri: str | None) -> str:
@@ -176,6 +180,9 @@ class _Context:
         self.datasets = _candidates(datasets, "data_object_id")
         self.approvals = approvals
         self.budget = budget
+        # The dataset-chain search (providers) spends its own budget of the same size.
+        self.dataset_budget = _Budget(budget.left)
+        self._dataset_sources: list[Source] | None = None
         self.max_chain = max_chain
         self.max_results = max_results
         self.warnings: dict[tuple[str, int], dict[str, Any]] = {}
@@ -183,6 +190,17 @@ class _Context:
         # planner._apply_transform), in a stable order.
         self.singles = [piece for _, piece in sorted(pieces.items())
                         if len(flow_graph.piece_inputs(piece)) == 1 and flow_graph.piece_outputs(piece)]
+
+    def dataset_sources(self) -> list[Source]:
+        """Each data object's contracts that some converter piece accepts: only these
+        can start a chain. Worked out once per request; checking acceptance spends
+        no budget, so a large catalog does not use up the search on data no piece takes."""
+        if self._dataset_sources is None:
+            self._dataset_sources = [
+                ({"kind": "dataset", "data_object_id": dataset["data_object_id"]}, have)
+                for dataset in self.datasets for have in dataset.get("contracts") or []
+                if any(_transform_accepts(piece, have) for piece in self.singles)]
+        return self._dataset_sources
 
     def label(self, piece_id: str) -> str | None:
         piece = self.pieces.get(piece_id) or {}
@@ -228,7 +246,22 @@ def _providers(ctx: _Context, contract: dict[str, Any]) -> dict[str, list[dict[s
             datasets.append({"data_object_id": dataset["data_object_id"], "label": dataset.get("label"),
                              "name": dataset_name(dataset), "url": dataset.get("resource_uri"),
                              "format": dataset.get("format")})
-    return {"models": ctx.trim(models), "datasets": ctx.trim(datasets)}
+    exact = {dataset["data_object_id"] for dataset in datasets}
+    by_id = {dataset["data_object_id"]: dataset for dataset in ctx.datasets}
+    sources = [source for source in ctx.dataset_sources() if source[0]["data_object_id"] not in exact]
+    dataset_chains = []
+    seen: set[str] = set()
+    for chain in _chains(ctx, sources, contract, budget=ctx.dataset_budget) if sources else []:
+        object_id = chain["from"]["data_object_id"]
+        if object_id in seen:  # the shortest chain for each data object, once
+            continue
+        seen.add(object_id)
+        dataset = by_id[object_id]
+        dataset_chains.append({"data_object_id": object_id, "label": dataset.get("label"),
+                               "name": dataset_name(dataset), "url": dataset.get("resource_uri"),
+                               "format": dataset.get("format"), "pieces": chain["pieces"],
+                               "length": chain["length"], "lossy": chain["lossy"]})
+    return {"models": ctx.trim(models), "datasets": ctx.trim(datasets), "dataset_chains": dataset_chains}
 
 
 def _direct(ctx: _Context, sources: list[Source], piece_id: str, position: int,
@@ -241,12 +274,15 @@ def _direct(ctx: _Context, sources: list[Source], piece_id: str, position: int,
     return ctx.trim(found)
 
 
-def _chains(ctx: _Context, sources: list[Source], contract: dict[str, Any]) -> list[dict[str, Any]]:
+def _chains(ctx: _Context, sources: list[Source], contract: dict[str, Any],
+            budget: _Budget | None = None) -> list[dict[str, Any]]:
     """The shortest chains of single-input pieces that carry one of ``sources`` to
     a fit for ``contract``. Breadth first, so every chain of the first length that
     has any is found, and none longer. Reuses ``planner._transform_accepts`` and
     ``_apply_transform`` for each step; ``find_path`` itself returns one chain and
-    cannot be given a budget, so the loop is here."""
+    cannot be given a budget, so the loop is here. ``budget`` defaults to the
+    request's own."""
+    budget = budget or ctx.budget
     target = _contract_from_registry(contract)
     found: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     seen: set[tuple] = set()
@@ -259,7 +295,7 @@ def _chains(ctx: _Context, sources: list[Source], contract: dict[str, Any]) -> l
             for piece in ctx.singles:
                 if piece["id"] in used:
                     continue
-                if not ctx.budget.take():
+                if not budget.take():
                     ctx.cut = True
                     break
                 if not _transform_accepts(piece, state):
@@ -271,9 +307,9 @@ def _chains(ctx: _Context, sources: list[Source], contract: dict[str, Any]) -> l
                 elif depth < ctx.max_chain and _state_key(reached) not in seen:
                     seen.add(_state_key(reached))
                     grown.append((reached, longer, ref))
-            if ctx.budget.exhausted:
+            if budget.exhausted:
                 break
-        if found or ctx.budget.exhausted:
+        if found or budget.exhausted:
             break
         frontier = grown
 
