@@ -323,6 +323,9 @@ class TransformSpecIn(BaseModel):
     metadata: dict[str, Any] | None = None
     env_from_args: dict[str, str] | None = None
     file_inputs: list[dict[str, Any]] | None = None
+    # Fixed task inputs of a registered built-in step (e.g. geo_toolkit's OPERATION);
+    # checked by etl_contract.normalize_constants in _spec_insert_obj (422 if invalid).
+    constants: dict[str, Any] | None = None
     # Secrets the piece asks the runner for, and a plain statement of where it sends
     # data (validated where a plan reads them; see app/step_secrets.py).
     secrets: list[dict[str, Any]] | None = None
