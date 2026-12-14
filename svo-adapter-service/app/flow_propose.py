@@ -180,8 +180,10 @@ class _Context:
         self.datasets = _candidates(datasets, "data_object_id")
         self.approvals = approvals
         self.budget = budget
-        # The dataset-chain search (providers) spends its own budget of the same size.
-        self.dataset_budget = _Budget(budget.left)
+        # The dataset-chain search (providers) spends its own budget of the same size, afresh for
+        # each input it is asked about: one input's search cannot use up another's (a piece that
+        # produces a wanted result asks for the providers of every one of its inputs).
+        self.dataset_budget_size = budget.left
         self._dataset_sources: list[Source] | None = None
         self.max_chain = max_chain
         self.max_results = max_results
@@ -251,7 +253,8 @@ def _providers(ctx: _Context, contract: dict[str, Any]) -> dict[str, list[dict[s
     sources = [source for source in ctx.dataset_sources() if source[0]["data_object_id"] not in exact]
     dataset_chains = []
     seen: set[str] = set()
-    for chain in _chains(ctx, sources, contract, budget=ctx.dataset_budget) if sources else []:
+    budget = _Budget(ctx.dataset_budget_size)
+    for chain in _chains(ctx, sources, contract, budget=budget) if sources else []:
         object_id = chain["from"]["data_object_id"]
         if object_id in seen:  # the shortest chain for each data object, once
             continue
