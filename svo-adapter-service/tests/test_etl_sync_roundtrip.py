@@ -52,7 +52,7 @@ def test_every_hosted_piece_keeps_its_plan_step_through_the_catalog():
     for spec in specs:
         direct = build_plan_json([spec])["steps"][0]
         synced = build_plan_json([_round_trip(spec)])["steps"][0]
-        for key in ("transform_type", "stage", "env_from_args", "file_inputs"):
+        for key in ("transform_type", "stage", "env_from_args", "file_inputs", "constants"):
             assert synced.get(key) == direct.get(key), (spec.get("id"), key)
         assert (synced.get("parameters_schema_json") or {}).get("properties") == \
             (direct.get("parameters_schema_json") or {}).get("properties"), spec.get("id")
@@ -108,3 +108,12 @@ def test_resync_replaces_contracts_in_the_same_request_as_the_upsert():
     assert query.index("delete_adapter_transform_contract") < query.index("insert_adapter_transform_spec_one")
     assert variables["ids"] == ["ts-aoi-from-boundary"]
     assert variables["obj"]["contracts"]
+
+
+def test_a_geo_toolkit_step_keeps_its_constants_through_the_catalog():
+    specs = [spec for _, spec in register.manifests(EXAMPLES) if spec.get("transform_type") == "geo_toolkit"]
+    assert len(specs) == 3
+    for spec in specs:
+        row = _round_trip(spec)
+        assert row["transform_type"] == "geo_toolkit" and row["id"] == spec["id"]
+        assert row["constants"] == spec["constants"] and row["constants"]["OPERATION"]

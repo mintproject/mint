@@ -308,7 +308,7 @@ def test_a_provider_does_not_make_the_need_met(monkeypatch):
 def test_a_met_need_has_no_providers(pieces, monkeypatch):
     with_models(monkeypatch, _budget_spec("m", [], [("clean", "csv")]))
     body = propose(ingested(pieces), {"contract": {"standard_variable_uri": V + "counts", "format": "parquet"}}).json()
-    assert body["produces"][0]["inputs"][0]["providers"] == {"models": [], "datasets": []}
+    assert body["produces"][0]["inputs"][0]["providers"] == {"models": [], "datasets": [], "dataset_chains": []}
 
 
 def test_a_dataset_provider_appears_for_an_unmet_step_input():
@@ -449,3 +449,138 @@ def test_an_output_with_no_label_and_no_variable_has_no_output_label(monkeypatch
              "mint_model_config_id": "https://example.org/configs/x",
              "contracts": [{"role": "output", "format": "cbc-mf6"}]}
     assert flow_propose._output_label(model["contracts"][0]) is None
+
+
+# --- dataset chains: a data object that fits once converted ----------------------
+
+def _blocks_pieces():
+    """The census shape: blocks are stored as parquet; the maker wants geojson blocks and
+    a csv inventory that is built from geojson blocks."""
+    return {
+        "cut": register("cut", [("blocks", "parquet")], [("blocks", "geojson")]),
+        "expand": register("expand", [("blocks", "geojson")], [("inventory", "csv")]),
+        "maker": register("maker", [("blocks", "geojson"), ("inventory", "csv")], [("dislocation", "csv")]),
+    }
+
+
+def _needs(body):
+    return {need["variable"].rsplit("/", 1)[-1]: need for need in body["produces"][0]["inputs"]}
+
+
+def test_a_data_object_one_converter_away_is_offered_with_its_chain():
+    pieces = _blocks_pieces()
+    blocks = data_object("census-blocks", "blocks", "parquet")
+    body = client.post("/flows/propose", headers=AUTH, json={
+        "purpose": {"contract": {"standard_variable_uri": V + "dislocation"}}}).json()
+    need = _needs(body)["blocks"]
+    assert need["met"] is False and need["providers"]["datasets"] == []
+    [offer] = need["providers"]["dataset_chains"]
+    assert offer["data_object_id"] == blocks and offer["name"] == "census-blocks" and offer["format"] == "parquet"
+    assert [p["piece"] for p in offer["pieces"]] == [pieces["cut"]] and offer["length"] == 1
+
+
+def test_a_data_object_two_converters_away_is_offered_with_the_whole_chain():
+    pieces = _blocks_pieces()
+    blocks = data_object("census-blocks", "blocks", "parquet")
+    body = client.post("/flows/propose", headers=AUTH, json={
+        "purpose": {"contract": {"standard_variable_uri": V + "dislocation"}}}).json()
+    [offer] = _needs(body)["inventory"]["providers"]["dataset_chains"]
+    assert offer["data_object_id"] == blocks
+    assert [p["piece"] for p in offer["pieces"]] == [pieces["cut"], pieces["expand"]] and offer["length"] == 2
+
+
+def test_an_exact_data_object_is_not_also_offered_as_a_chain():
+    _blocks_pieces()
+    stored = data_object("blocks-geojson", "blocks", "geojson")
+    data_object("blocks-parquet", "blocks", "parquet")
+    body = client.post("/flows/propose", headers=AUTH, json={
+        "purpose": {"contract": {"standard_variable_uri": V + "dislocation"}}}).json()
+    providers = _needs(body)["blocks"]["providers"]
+    assert [d["data_object_id"] for d in providers["datasets"]] == [stored]
+    assert [d["name"] for d in providers["dataset_chains"]] == ["blocks-parquet"]
+
+
+def test_no_fit_and_no_chain_is_an_empty_list():
+    _blocks_pieces()
+    data_object("unrelated", "rainfall", "parquet")
+    body = client.post("/flows/propose", headers=AUTH, json={
+        "purpose": {"contract": {"standard_variable_uri": V + "dislocation"}}}).json()
+    assert _needs(body)["blocks"]["providers"]["dataset_chains"] == []
+    assert body["cut"] is False
+
+
+def test_a_dataset_chain_is_offered_for_an_unmet_step_input():
+    pieces = _blocks_pieces()
+    data_object("census-blocks", "blocks", "parquet")
+    body = client.post("/flows/propose", headers=AUTH, json={
+        "steps": [step(1, pieces["maker"])], "purpose": {"step": 1, "input": 1}}).json()
+    assert body["chains"] == []
+    assert [p["piece"] for p in body["providers"]["dataset_chains"][0]["pieces"]] == [pieces["cut"]]
+
+
+def _chain_pieces():
+    return {
+        "a": {"id": "a", "label": "a", "contracts": [
+            {"role": "input", "position": 1, "standard_variable_uri": V + "x", "format": "parquet"},
+            {"role": "output", "position": 1, "standard_variable_uri": V + "x", "format": "csv"}]},
+        "m": {"id": "m", "label": "m", "contracts": [
+            {"role": "input", "position": 1, "standard_variable_uri": V + "x", "format": "csv"},
+            {"role": "output", "position": 1, "standard_variable_uri": V + "y", "format": "csv"}]},
+    }
+
+
+def _datasets(n):
+    from app.models import DataObjectContract
+    return [{"data_object_id": f"d{i}", "label": f"d{i}", "format": "parquet",
+             "resource_uri": f"https://example.org/d{i}",
+             "contracts": [DataObjectContract(standard_variable_uri=V + "x", format="parquet",
+                                              resource_uri=f"https://example.org/d{i}")]} for i in range(n)]
+
+
+def test_the_dataset_chain_search_stops_at_its_budget_and_says_so():
+    body = flow_propose.propose(_provider_flow(), _chain_pieces(),
+                                {"contract": {"standard_variable_uri": V + "y"}},
+                                datasets=_datasets(5), max_expansions=2)
+    need = body["produces"][0]["inputs"][0]
+    assert len(need["providers"]["dataset_chains"]) <= 2 and body["cut"] is True
+
+
+def test_the_dataset_chain_search_does_not_spend_the_answers_own_budget():
+    whole = flow_propose.propose(_provider_flow(), _chain_pieces(),
+                                 {"contract": {"standard_variable_uri": V + "y"}}, datasets=_datasets(3))
+    offers = whole["produces"][0]["inputs"][0]["providers"]["dataset_chains"]
+    assert [o["data_object_id"] for o in offers] == ["d0", "d1", "d2"] and whole["cut"] is False
+    assert all([p["piece"] for p in o["pieces"]] == ["a"] for o in offers)
+
+
+def test_another_users_private_data_object_is_never_offered_through_a_chain(monkeypatch):
+    _blocks_pieces()
+    mine = data_object("mine", "blocks", "parquet")
+    theirs = data_object("theirs", "blocks", "parquet")
+    real = main_module.get_client
+
+    class Proxy:
+        def __init__(self, inner):
+            self._inner = inner
+            self._bearer = getattr(inner, "_bearer", None)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        async def execute(self, query, variables=None):
+            data = await self._inner.execute(query, variables)
+            if query is main_module.LIST_DATA_OBJECTS_QUERY:
+                owners = {mine: "me", theirs: "someone-else"}
+                data = {"adapter_data_object": [
+                    {**row, "owner_username": owners.get(row["id"]), "shared": False}
+                    for row in data["adapter_data_object"]]}
+            return data
+
+    async def caller(h):
+        return "me"
+    monkeypatch.setattr(main_module, "get_client", lambda *a, **k: Proxy(real(*a, **k)))
+    monkeypatch.setattr(main_module, "_data_object_caller", caller)
+    body = client.post("/flows/propose", headers=AUTH, json={
+        "purpose": {"contract": {"standard_variable_uri": V + "dislocation"}}}).json()
+    ids = [d["data_object_id"] for d in _needs(body)["blocks"]["providers"]["dataset_chains"]]
+    assert ids == [mine] and "theirs" not in str(body) and "someone-else" not in str(body)
