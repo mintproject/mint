@@ -24,7 +24,7 @@ from typing import Any
 
 from .config import settings
 from . import step_secrets
-from .etl_contract import mint_label_mapping
+from .etl_contract import mint_label_mapping, normalize_constants
 from .planner import normalize_format
 
 log = logging.getLogger(__name__)
@@ -409,9 +409,23 @@ def etl_process_to_spec_row(
         "mint_etl_process_id": process_id,
         "contracts": {"data": normalized_contracts},
     }
-    for key in ("stage", "env_from_args", "file_inputs", "constants"):
+    for key in ("stage", "env_from_args", "file_inputs"):
         if runtime.get(key) is not None:
             row[key] = runtime[key]
+    if runtime.get("constants") is not None:
+        # adapter.transform_spec has no constants column: like POST /transform-specs,
+        # keep them under parameters_schema_json.tapis, where app_approval.job_hint
+        # reads them. Invalid ones are not synced: the piece then cannot be planned,
+        # rather than running without its OPERATION.
+        try:
+            constants = normalize_constants(runtime["constants"])
+        except ValueError as error:
+            warnings.append(f"{process_id}: {error} — skipped.")
+            return None
+        if constants:
+            tapis = dict(row["parameters_schema_json"].get("tapis") or {})
+            tapis["constants"] = constants
+            row["parameters_schema_json"]["tapis"] = tapis
     return row
 
 

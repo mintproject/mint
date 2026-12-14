@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 from app.hasura import DELETE_SPEC_CONTRACTS_MUTATION, REPLACE_ETL_TRANSFORM_SPEC_MUTATION  # noqa: E402
 from app.mint_sync import etl_process_to_spec_row, sync_mint_to_adapter  # noqa: E402
 from app.planner import build_plan_json  # noqa: E402
+from app import app_approval  # noqa: E402
 
 _SCRIPT = ROOT / "scripts" / "register_existing_etl_pieces.py"
 _spec = importlib.util.spec_from_file_location("register_existing_etl_pieces", _SCRIPT)
@@ -116,4 +117,14 @@ def test_a_geo_toolkit_step_keeps_its_constants_through_the_catalog():
     for spec in specs:
         row = _round_trip(spec)
         assert row["transform_type"] == "geo_toolkit" and row["id"] == spec["id"]
-        assert row["constants"] == spec["constants"] and row["constants"]["OPERATION"]
+        # Stored where the table has room (no constants column) and read back by job_hint.
+        assert "constants" not in row
+        assert app_approval.job_hint(row, "constants") == spec["constants"]
+        assert build_plan_json([row])["steps"][0]["constants"]["OPERATION"] == spec["constants"]["OPERATION"]
+
+
+def test_invalid_constants_are_not_synced():
+    spec = next(s for _, s in register.manifests(EXAMPLES) if s.get("transform_type") == "geo_toolkit")
+    obj = register.to_object({**spec, "constants": {"lower-case": "x"}})
+    warnings: list[str] = []
+    assert etl_process_to_spec_row(_as_catalog_row(obj), warnings) is None and warnings
