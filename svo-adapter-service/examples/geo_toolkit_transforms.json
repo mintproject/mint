@@ -8,6 +8,17 @@
       "description": "Cut Census block outlines (with any count columns) to the study area. Geo Actor toolkit cut_to_area; GeoJSON out.",
       "transform_type": "geo_toolkit",
       "method": "tapis_function",
+      "parameters_schema_json": {
+        "properties": {
+          "study_area": {
+            "type": "object",
+            "description": "The area to cut to, in longitude/latitude (EPSG:4326). Either {\"kind\": \"bbox\", \"bbox\": [xmin, ymin, xmax, ymax]} or {\"kind\": \"geojson\", \"geometry\": <Polygon or MultiPolygon>}. Read it from the extent of the data the flow starts from; at most 160,000 km2."
+          }
+        },
+        "required": [
+          "study_area"
+        ]
+      },
       "env_from_args": {
         "SOURCE_URI": "source_uri",
         "TAPIS_TOKEN": "tapis_token",
@@ -38,6 +49,17 @@
       "description": "Cut Census block groups with pblackbg and phispbg to the study area; CSV for the IN-CORE dislocation model.",
       "transform_type": "geo_toolkit",
       "method": "tapis_function",
+      "parameters_schema_json": {
+        "properties": {
+          "study_area": {
+            "type": "object",
+            "description": "The area to cut to, in longitude/latitude (EPSG:4326). Either {\"kind\": \"bbox\", \"bbox\": [xmin, ymin, xmax, ymax]} or {\"kind\": \"geojson\", \"geometry\": <Polygon or MultiPolygon>}. Read it from the extent of the data the flow starts from; at most 160,000 km2."
+          }
+        },
+        "required": [
+          "study_area"
+        ]
+      },
       "env_from_args": {
         "SOURCE_URI": "source_uri",
         "TAPIS_TOKEN": "tapis_token",
@@ -68,6 +90,17 @@
       "description": "One row per home from 2020 Census block counts (H12 owner/renter by household size, H5 vacancy); IN-CORE housing-unit inventory CSV. Method: geospatial toolkit spec section 11.",
       "transform_type": "geo_toolkit",
       "method": "tapis_function",
+      "parameters_schema_json": {
+        "properties": {
+          "study_area": {
+            "type": "object",
+            "description": "The area to cut to, in longitude/latitude (EPSG:4326). Either {\"kind\": \"bbox\", \"bbox\": [xmin, ymin, xmax, ymax]} or {\"kind\": \"geojson\", \"geometry\": <Polygon or MultiPolygon>}. Read it from the extent of the data the flow starts from; at most 160,000 km2."
+          }
+        },
+        "required": [
+          "study_area"
+        ]
+      },
       "env_from_args": {
         "SOURCE_URI": "source_uri",
         "TAPIS_TOKEN": "tapis_token",

@@ -186,3 +186,20 @@ def test_bound_deferred_workflow_requires_matching_execution_id_metadata():
         "ue-parent-1",
         {"execution_id": "ue-parent-1"},
     )
+
+
+def test_object_parameters_accept_json_objects_and_refuse_anything_else():
+    plan = {"parameters": [{"name": "study_area", "type": "object", "required": True}]}
+    area = {"kind": "bbox", "bbox": [-105.25, 39.9, -105.1, 40.0]}
+    compact = '{"kind":"bbox","bbox":[-105.25,39.9,-105.1,40.0]}'
+
+    # Both an object and text holding one travel on as compact JSON text.
+    assert _validate_plan_args(plan, {"study_area": area}, "token")["study_area"]["value"] == compact
+    as_text = _validate_plan_args(plan, {"study_area": " " + compact}, "token")
+    assert as_text["study_area"]["value"] == compact
+
+    for wrong in ("-105.25,39.9,-105.1,40.0", "[1, 2, 3, 4]", 5, ["bbox"]):
+        with pytest.raises(Exception) as refused:
+            _validate_plan_args(plan, {"study_area": wrong}, "token")
+        assert refused.value.status_code == 422
+        assert refused.value.detail["parameters"]["study_area"] == "must be a JSON object"

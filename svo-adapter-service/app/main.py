@@ -5824,6 +5824,19 @@ def _validate_plan_args(
                 errors[name] = f"must be {expected}"
         elif expected == "boolean" and not isinstance(value, bool):
             errors[name] = "must be boolean"
+        elif expected == "object":
+            # Task inputs reach the step as environment variables, so an object
+            # travels as compact JSON text; refuse anything that is not one.
+            parsed = value
+            if isinstance(value, str):
+                try:
+                    parsed = json.loads(value)
+                except ValueError:
+                    parsed = None
+            if isinstance(parsed, dict):
+                normalized[canonical_name] = {**normalized[canonical_name], "value": json.dumps(parsed, separators=(",", ":"))}
+            else:
+                errors[name] = "must be a JSON object"
 
         allowed_values = definition.get("allowed_values")
         if allowed_values and value not in allowed_values:
