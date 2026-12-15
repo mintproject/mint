@@ -63,7 +63,7 @@ class ProposeError(ValueError):
 
 
 class _Budget:
-    """How many pieces the request may still try against a state."""
+    """How many pieces that take a state the request may still apply to it."""
 
     def __init__(self, expansions: int) -> None:
         self.left = expansions
@@ -298,11 +298,14 @@ def _chains(ctx: _Context, sources: list[Source], contract: dict[str, Any],
             for piece in ctx.singles:
                 if piece["id"] in used:
                     continue
+                # Only a piece that takes the state is a try: checking acceptance is cheap,
+                # and charging for every refusal used the budget up on a large catalog
+                # (131 converters times 75 dataset contracts) before the first round ended.
+                if not _transform_accepts(piece, state):
+                    continue
                 if not budget.take():
                     ctx.cut = True
                     break
-                if not _transform_accepts(piece, state):
-                    continue
                 reached = _apply_transform(piece, state)
                 longer = chain + [piece]
                 if _fits(reached, target):
