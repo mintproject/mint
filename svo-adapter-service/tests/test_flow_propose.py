@@ -553,6 +553,23 @@ def test_the_dataset_chain_search_does_not_spend_the_answers_own_budget():
     assert all([p["piece"] for p in o["pieces"]] == ["a"] for o in offers)
 
 
+def test_converters_that_do_not_take_the_data_are_not_charged_to_the_search():
+    # The dev catalog has 131 converters and 75 dataset contracts: charging every converter
+    # that refuses a dataset used the budget up in the first round, so the Census inputs
+    # of the dislocation maker were offered nothing and the answer said cut.
+    others = {f"0u{n}": {"id": f"0u{n}", "label": f"0u{n}", "contracts": [
+        {"role": "input", "position": 1, "standard_variable_uri": V + "other", "format": "parquet"},
+        {"role": "output", "position": 1, "standard_variable_uri": V + "other", "format": "csv"}]}
+        for n in range(10)}
+    body = flow_propose.propose(_provider_flow(), {**others, **_chain_pieces()},
+                                {"contract": {"standard_variable_uri": V + "y"}},
+                                datasets=_datasets(1), max_expansions=2)
+    need = body["produces"][0]["inputs"][0]
+    assert [(o["data_object_id"], [p["piece"] for p in o["pieces"]])
+            for o in need["providers"]["dataset_chains"]] == [("d0", ["a"])]
+    assert body["cut"] is False
+
+
 def test_each_input_of_a_maker_gets_its_own_dataset_chain_search():
     # One input's search used to spend the whole allowance, so the inputs after it were
     # offered nothing even when one converter would feed them (the dislocation maker on dev).
