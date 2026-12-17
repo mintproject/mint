@@ -147,10 +147,16 @@ step of a stored flow, without planning it. It needs a signed-in caller, reads t
 the registry as `POST /plans/flow` does, and never plans or stores anything:
 
 ```json
-{"flow_id": "...", "available": false,
+{"flow_id": "...", "available": false, "retired": false, "replaced_by": null,
  "steps": [{"position": 1, "runnable": true, "reason": null},
            {"position": 2, "runnable": false, "reason": "not_approved"}]}
 ```
+
+`retired` is true when the catalog has retired the flow: its `valid_until` date has passed
+(a blank value, or one that does not start with a date, is not retired). `replaced_by` is
+then the configuration its owner named as the successor, or null. A retired flow is still
+available and can still be planned, because a thread that already uses one keeps it; the
+two fields are there so a caller choosing a flow afresh can pick the successor instead.
 
 `reason` is `piece_missing` (the piece was deleted, or is another user's private piece;
 nothing else about it is reported), `not_approved` (a stored-code piece an admin has not
@@ -187,7 +193,9 @@ limits (`FLOW_SETTING_CONFLICT`).
 
 **`POST /plans/flow`** plans a stored flow: `{"flow_id": "<configuration id>", "inputs":
 {"<flow input id>": "<data object id>"}}`. The response is a plan like any other, to
-submit with `/workflows/submit`.
+submit with `/workflows/submit`. It also carries `retired` and `replaced_by`, as
+`/flows/{id}/availability` does: planning a retired flow is allowed, and says so. Neither
+is written into `plan_json` or counted in the flow's row hash.
 
 - Each flow input becomes a managed argument filled in from its data object: `source_uri`
   for the first input the steps read, `source_uri_2`, `source_uri_3` for the rest.

@@ -17,6 +17,7 @@
 import { readClient, gql } from './hasura/client.js';
 import { transformRow, transformList } from './mappers/response.js';
 import { getResourceConfig } from './mappers/resource-registry.js';
+import { NOT_RETIRED_WHERE, todayUtc } from './retired.js';
 import { Apps } from '@tapis/tapis-typescript';
 import {
   custom_regions_import_access_get,
@@ -385,8 +386,8 @@ async function custom_modelconfigurationsetups_variable_get(
   const { username: _username, label } = req.query || {};
 
   const queryStr = `
-    query CustomSetupsVariable {
-      modelcatalog_configuration(limit: 500 offset: 0) {
+    query CustomSetupsVariable($today: String!) {
+      modelcatalog_configuration(where: { ${NOT_RETIRED_WHERE} }, limit: 500 offset: 0) {
         id label description
         parent_configuration { id label }
         inputs { input { id label } }
@@ -400,6 +401,8 @@ async function custom_modelconfigurationsetups_variable_get(
       query: gql`
         ${queryStr}
       `,
+      // Retired configurations are left out, as in the plain lists (service.ts).
+      variables: { today: todayUtc() },
     });
     const data = result.data as Record<string, unknown>;
     let rows = (data['modelcatalog_configuration'] ?? []) as Record<

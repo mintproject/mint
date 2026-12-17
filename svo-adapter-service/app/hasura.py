@@ -479,7 +479,7 @@ query GetModelOutputs($id: String!) {
 GET_FLOW = """
 query GetFlow($id: String!) {
   modelcatalog_configuration_by_pk(id: $id) {
-    id label
+    id label valid_until replaced_by
     parameters { parameter { id label } }
     inputs { input_id is_optional }
     flow {

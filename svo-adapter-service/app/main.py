@@ -2775,6 +2775,9 @@ async def _load_flow(h: Any, configuration_id: str) -> dict[str, Any] | None:
     return {
         "configuration_id": row["id"],
         "label": row.get("label"),
+        # Read for the retired note only: neither is in the row hash (_flow_row_sha256).
+        "valid_until": row.get("valid_until"),
+        "replaced_by": row.get("replaced_by"),
         "parameters": [{"id": p["parameter"]["id"]} for p in row.get("parameters") or [] if p.get("parameter")],
         # The flow's inputs, each marked when its author made it optional.
         "inputs": [{"id": item["input_id"], "optional": item.get("is_optional") is True}
@@ -3028,6 +3031,24 @@ def _resolved_pieces(rows: list[dict[str, Any]], specs: list[dict[str, Any] | No
         }
         resolved.append({key: value for key, value in item.items() if value is not None})
     return resolved
+
+
+_DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def _retired_note(flow: dict[str, Any], today: str | None = None) -> dict[str, Any]:
+    """Whether the catalog has retired this flow, and what replaced it.
+
+    A configuration is retired by setting ``valid_until`` to a date; it is retired from the
+    day after (UTC, the day the catalog API counts from when it retires a flow). A blank
+    value, or one that does not start with a date, is not retired. A retired flow is still
+    planned: a thread that already uses one keeps it
+    (docs/design/2026-12-10-update-retired-thread-models.md). The note only says so.
+    """
+    value = str(flow.get("valid_until") or "")  # as stored: the catalog's own filters do not trim
+    today = today or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    retired = bool(_DATE_PREFIX.match(value)) and value[:10] < today
+    return {"retired": retired, "replaced_by": (flow.get("replaced_by") or None) if retired else None}
 
 
 def _flow_row_sha256(flow: dict[str, Any], pieces: list[dict[str, Any]] | None = None) -> str:
@@ -3366,7 +3387,8 @@ async def flow_availability(configuration_id: str, authorization: str | None = H
             "runnable": reason is None,
             "reason": reason,
         })
-    return {"flow_id": configuration_id, "available": all(step["runnable"] for step in steps), "steps": steps}
+    return {"flow_id": configuration_id, "available": all(step["runnable"] for step in steps), "steps": steps,
+            **_retired_note(flow)}
 
 
 @app.get("/flows/{configuration_id:path}/settings", tags=["Core: Planning"])
@@ -3894,7 +3916,8 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
         "payload_json": {"plan_id": created["id"], "steps": len(rows), "flow_id": flow["configuration_id"],
                          "flow_row_sha256": plan_json["flow"]["row_sha256"]},
     }})
-    return {"status": "transform_required", "plan_id": created["id"], "plan_json": plan_json}
+    return {"status": "transform_required", "plan_id": created["id"], "plan_json": plan_json,
+            **_retired_note(flow)}
 
 
 def _graph_problem(code: str, message: str, *, node: str | None = None, link: int | None = None,

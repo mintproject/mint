@@ -378,8 +378,32 @@ def test_a_flow_whose_pieces_the_caller_may_run_is_available(pieces, monkeypatch
     stored_flow(pieces, monkeypatch)
     response = availability()
     assert response.status_code == 200, response.text
-    assert response.json() == {"flow_id": "cfg-1", "available": True, "steps": [
+    assert response.json() == {"flow_id": "cfg-1", "available": True, "retired": False, "replaced_by": None, "steps": [
         {"position": position, "runnable": True, "reason": None} for position in (1, 2, 3)]}
+
+
+@pytest.mark.parametrize("valid_until, retired", [
+    (None, False), ("", False), ("someday", False),  # blank or unreadable never retires
+    (" 2026-12-09", False),                          # compared as stored, as the catalog's filters do
+    ("2999-01-01", False), ("2026-12-16", False),    # a later day, and the day itself
+    ("2026-12-15", True), ("2026-12-09T00:00:00Z", True),
+])
+def test_a_flow_is_retired_from_the_day_after_its_valid_until_date(valid_until, retired):
+    note = main_module._retired_note({"valid_until": valid_until, "replaced_by": "cfg-2"}, today="2026-12-16")
+    assert note == {"retired": retired, "replaced_by": "cfg-2" if retired else None}
+
+
+def test_a_retired_flow_is_still_available_and_planned_and_says_what_replaced_it(pieces, monkeypatch):
+    flow = stored_flow(pieces, monkeypatch, valid_until="2026-12-09", replaced_by="cfg-2")
+    body = availability().json()
+    assert (body["available"], body["retired"], body["replaced_by"]) == (True, True, "cfg-2")
+    planned = plan()
+    assert planned.status_code == 200, planned.text
+    assert (planned.json()["retired"], planned.json()["replaced_by"]) == (True, "cfg-2")
+    assert "valid_until" not in json.dumps(planned.json()["plan_json"])
+    # Retiring a flow changes nothing a plan is checked against.
+    current = {key: value for key, value in flow.items() if key not in ("valid_until", "replaced_by")}
+    assert main_module._flow_row_sha256(flow) == main_module._flow_row_sha256(current)
 
 
 def test_a_deleted_piece_is_reported_as_missing(pieces, monkeypatch):
@@ -435,8 +459,8 @@ def test_the_callers_own_unapproved_piece_is_runnable(monkeypatch):
     as_registry(monkeypatch, stored={"owner_username": "alice", "visibility": "private"})
     stored_flow({}, monkeypatch, outputs=[], steps=[
         {"position": 1, "etl_process_id": piece, "settings": {}, "wires": []}])
-    assert availability().json() == {"flow_id": "cfg-1", "available": True, "steps": [
-        {"position": 1, "runnable": True, "reason": None}]}
+    assert availability().json() == {"flow_id": "cfg-1", "available": True, "retired": False, "replaced_by": None,
+                                     "steps": [{"position": 1, "runnable": True, "reason": None}]}
 
 
 def test_availability_of_an_unknown_or_non_flow_configuration_is_flow_not_found(pieces, monkeypatch):

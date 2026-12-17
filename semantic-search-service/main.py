@@ -354,9 +354,14 @@ def search(
     variable_id: list[str] | None = Query(default=None),
     output_variable_id: list[str] | None = Query(default=None),
     role: Literal["input", "output"] | None = Query(default=None),
+    include_retired: bool = Query(default=False),
 ):
-    """Search one catalog target with deterministic relationship filters."""
+    """Search one catalog target with deterministic relationship filters.
+
+    Retired model configurations (see RETIRED_SQL) are left out unless include_retired is true.
+    """
     filters = SearchFilters(
+        include_retired=include_retired,
         region_ids=region_id or [],
         category_ids=category_id or [],
         variable_ids=variable_id or [],
@@ -386,9 +391,12 @@ class SearchFilters(BaseModel):
     variable_ids: list[str] = Field(default_factory=list)
     output_variable_ids: list[str] = Field(default_factory=list)
     role: Literal["input", "output"] | None = None
+    # Not a relationship filter: it widens the search to retired configurations.
+    include_retired: bool = False
 
     def as_response(self):
         return {
+            "include_retired": self.include_retired,
             "region_ids": self.region_ids,
             "category_ids": self.category_ids,
             "variable_ids": self.variable_ids,
@@ -429,7 +437,20 @@ def vector_literal(query: str) -> str:
     return "[" + ",".join(str(value) for value in vector) + "]"
 
 
-CONFIGURATION_FILTER_SQL = """
+# A configuration (a model or a flow) is retired by setting valid_until to a date; it is
+# retired from the day after. This is the rule ui-react/src/lib/retired-configurations.ts
+# uses, with two differences: a value that does not start with YYYY-MM-DD is never retired
+# here, and the day is the UTC day (the day the catalog API counts from when it retires a
+# flow). A missing, blank or unreadable value never hides an entry: COALESCE turns the NULL
+# that a missing valid_until gives into "not retired", so NOT (...) keeps the row.
+RETIRED_SQL = """COALESCE(
+        c.valid_until ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+        AND left(c.valid_until, 10) < to_char((now() AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'),
+        false
+      )"""
+
+CONFIGURATION_FILTER_SQL = f"""
+      AND (%s::boolean OR NOT {RETIRED_SQL})
       AND (
         cardinality(%s::text[]) = 0
         OR EXISTS (
@@ -496,6 +517,7 @@ CONFIGURATION_FILTER_SQL = """
 
 def configuration_filter_parameters(filters: SearchFilters):
     return (
+        filters.include_retired,
         filters.region_ids,
         filters.region_ids,
         filters.region_ids,
@@ -800,7 +822,8 @@ def search_configurations(conn, query: str, limit: int, filters: SearchFilters):
                fallback_region.label AS fallback_region_label,
           (0.7 * (1 - (c.embedding <=> %s::vector)) +
            0.3 * ts_rank(to_tsvector('english', coalesce(c.semantic_text, '')),
-                         plainto_tsquery('english', %s))) AS score
+                         plainto_tsquery('english', %s))) AS score,
+               c.valid_until, c.replaced_by, {RETIRED_SQL} AS retired
         FROM modelcatalog_configuration c
         LEFT JOIN modelcatalog_software_version v ON v.id = c.software_version_id
         LEFT JOIN modelcatalog_region fallback_region ON fallback_region.id = c.has_region
@@ -914,6 +937,9 @@ def search_configurations(conn, query: str, limit: int, filters: SearchFilters):
             "description": row[2],
             "parent_id": row[3],
             "software_version": {"id": row[4], "label": row[5]} if row[4] else None,
+            "retired": bool(row[11]),
+            "valid_until": row[9],
+            "replaced_by": row[10],
             "score": float(row[8] or 0),
             "ranking_source": "0.7 embedding + 0.3 english_text_search",
             "standard_variables": variables.get(row[0], []),

@@ -18,6 +18,7 @@ const NOT_PERMITTED =
   'Not permitted: only the owner or an admin can change this resource, and an owner cannot ' +
   "delete a resource that holds other users' resources"
 import { getFieldSelection } from './hasura/field-maps.js'
+import { NOT_RETIRED_WHERE, todayUtc } from './retired.js'
 import { customHandlers } from './custom-handlers.js'
 
 const ID_PREFIX = 'https://w3id.org/okn/i/mint/'
@@ -149,6 +150,7 @@ class CatalogServiceImpl {
       label,
       label_contains,
       enable_ckan,
+      include_retired,
       page = 1,
       per_page = 25,
     } = req.query || {}
@@ -172,6 +174,15 @@ class CatalogServiceImpl {
       variables['labelContains'] = `%${escapeLikeWildcards(String(label_contains))}%`
     }
 
+    // Retired configurations are left out of a list unless asked for. Get-by-id is not
+    // filtered: an old run or a saved thread still finds the configuration it used.
+    const leaveRetiredOut =
+      resourceConfig.hasuraTable === 'modelcatalog_configuration' && !isTruthyFlag(include_retired)
+    if (leaveRetiredOut) {
+      whereConditions.push(NOT_RETIRED_WHERE)
+      variables['today'] = todayUtc()
+    }
+
     // Software subtype filter
     const typeFilter = getSoftwareTypeFilter(resource)
     if (typeFilter) {
@@ -193,6 +204,7 @@ class CatalogServiceImpl {
     let varDecls = '$limit: Int!, $offset: Int!'
     if (label) varDecls += ', $label: String!'
     if (label_contains) varDecls += ', $labelContains: String!'
+    if (leaveRetiredOut) varDecls += ', $today: String!'
     if (typeFilter) {
       varDecls += Array.isArray(typeFilter) ? ', $typeFilter: [String!]!' : ', $typeFilter: String!'
     }

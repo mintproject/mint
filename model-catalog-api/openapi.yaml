@@ -231,6 +231,17 @@ paths:
           schema:
             type: string
           style: form
+        - description: >-
+            Include retired configurations (those whose valid_until date has
+            passed). They are left out by default.
+          explode: true
+          in: query
+          name: include_retired
+          required: false
+          schema:
+            default: false
+            type: boolean
+          style: form
         - description: Page number
           explode: true
           in: query
@@ -7136,6 +7147,17 @@ paths:
           schema:
             type: string
           style: form
+        - description: >-
+            Include retired configurations (those whose valid_until date has
+            passed). They are left out by default.
+          explode: true
+          in: query
+          name: include_retired
+          required: false
+          schema:
+            default: false
+            type: boolean
+          style: form
         - description: Page number
           explode: true
           in: query
@@ -7329,6 +7351,17 @@ paths:
           required: false
           schema:
             type: string
+          style: form
+        - description: >-
+            Include retired configurations (those whose valid_until date has
+            passed). They are left out by default.
+          explode: true
+          in: query
+          name: include_retired
+          required: false
+          schema:
+            default: false
+            type: boolean
           style: form
         - description: Page number
           explode: true

@@ -53,10 +53,49 @@ class SemanticSearchContractTests(unittest.TestCase):
                 "category_ids": ["category-1"],
                 "variable_ids": ["variable-1"],
                 "output_variable_ids": ["output-1"],
+                "include_retired": False,
                 "role": "output",
             },
         )
-        self.assertEqual(len(main.configuration_filter_parameters(filters)), 11)
+        parameters = main.configuration_filter_parameters(filters)
+        self.assertEqual(len(parameters), 12)
+        self.assertEqual(main.CONFIGURATION_FILTER_SQL.count("%s"), len(parameters))
+        self.assertIs(parameters[0], False)
+
+    def test_retired_configurations_are_left_out_unless_asked_for(self):
+        # The first condition of the shared filter: the option, or not retired.
+        first = main.CONFIGURATION_FILTER_SQL.split("AND", 2)[1]
+        self.assertIn("%s::boolean OR NOT", first)
+        self.assertIn("c.valid_until", main.RETIRED_SQL)
+        # A missing valid_until makes the comparison NULL; without COALESCE, NOT NULL would
+        # drop every configuration that was never retired.
+        self.assertTrue(main.RETIRED_SQL.startswith("COALESCE("))
+        self.assertIn("false", main.RETIRED_SQL)
+        self.assertIn("AT TIME ZONE 'UTC'", main.RETIRED_SQL)
+        asked = main.SearchFilters(include_retired=True)
+        self.assertIs(main.configuration_filter_parameters(asked)[0], True)
+        self.assertTrue(asked.as_response()["include_retired"])
+        # Widening the search is not a relationship filter: it must not narrow the variables.
+        self.assertFalse(asked.has_relationship_filters())
+
+    def test_a_retired_result_says_so_and_names_its_replacement(self):
+        connection = FakeConnection(
+            [("old", "Flow", "A flow", None, "version-1", "v1", None, None, 0.9, "2026-12-09", "new", True)],
+            [],
+            [],
+            [],
+        )
+
+        with patch.object(main, "vector_literal", return_value="[0,0]"):
+            results = main.search_configurations(
+                connection, "flow", 10, main.SearchFilters(include_retired=True)
+            )
+
+        self.assertEqual(
+            (results[0]["retired"], results[0]["valid_until"], results[0]["replaced_by"]),
+            (True, "2026-12-09", "new"),
+        )
+        self.assertIs(connection.queries[0][1][2], True)
 
     def test_role_only_filter_is_a_relationship_constraint(self):
         connection = FakeConnection([])
@@ -72,7 +111,7 @@ class SemanticSearchContractTests(unittest.TestCase):
         self.assertEqual(results, [])
         self.assertIn("role_links", connection.queries[0][0])
         self.assertIn("CAST(%s AS text) IS NULL", connection.queries[0][0])
-        self.assertEqual(connection.queries[0][1][9:11], ("output", "output"))
+        self.assertEqual(connection.queries[0][1][10:12], ("output", "output"))
 
     def test_region_filter_accepts_legacy_and_catalog_identifiers(self):
         connection = FakeConnection(
@@ -161,10 +200,8 @@ class SemanticSearchContractTests(unittest.TestCase):
 
     def test_model_configuration_search_returns_inverse_context(self):
         connection = FakeConnection(
-            [
-                [("config-1", "Wildfire model", "A fire model", None, "version-1", "v1", None, None, 0.91)],
-            ],
-            [("config-1", "svo-1", "burn severity", "output", "category-1", "Fire", "region-1", "California")],
+            [("config-1", "Wildfire model", "A fire model", None, "version-1", "v1", None, None, 0.91, None, None, False)],
+            [("config-1", "svo-1", "burn severity", "output")],
             [("config-1", "category-1", "Fire")],
             [("config-1", "region-1", "California")],
         )
@@ -178,6 +215,7 @@ class SemanticSearchContractTests(unittest.TestCase):
             )
 
         self.assertEqual(results[0]["id"], "config-1")
+        self.assertIs(results[0]["retired"], False)
         self.assertEqual(results[0]["standard_variables"][0]["role"], "output")
         self.assertEqual(results[0]["categories"][0]["label"], "Fire")
         self.assertEqual(results[0]["regions"][0]["label"], "California")
