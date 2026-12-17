@@ -76,6 +76,10 @@ export interface UnifiedRequestBody {
     run_name?: string;
     recreate?: boolean;
     dry_run?: boolean;
+    /** For a plan made from a flow: use the settings the flow's author chose for pieces that run with the
+     *  caller's token. The adapter refuses such a plan (FLOW_SETTINGS_NOT_ACCEPTED) until this is true or the
+     *  caller sends its own values. */
+    accept_flow_settings?: boolean;
     max_minutes?: unknown;
     queue?: unknown;
     publish?: unknown;
@@ -2973,6 +2977,8 @@ export function createUnifiedExecutionService(
                             run_name: body.run_name,
                             recreate: body.recreate,
                             dry_run: body.dry_run,
+                            // A flow plan's author settings are accepted here, as the thread-flow path does.
+                            accept_flow_settings: body.accept_flow_settings === true,
                             execution_id: body.execution_id,
                             idempotency_key: body.idempotency_key
                         },

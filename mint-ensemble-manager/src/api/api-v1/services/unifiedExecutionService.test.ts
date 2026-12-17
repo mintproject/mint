@@ -510,6 +510,40 @@ describe("unifiedExecutionService", () => {
         });
     });
 
+    it("forwards the acceptance of a flow's author settings to the adapter, and only when given", async () => {
+        // The adapter refuses a plan made from a flow (FLOW_SETTINGS_NOT_ACCEPTED) until the caller accepts the
+        // author's settings. A caller submitting by plan id alone sends that acceptance here; it must reach the
+        // adapter as the thread-flow path already sends it.
+        (global.fetch as jest.Mock).mockResolvedValue({
+            ok: true,
+            json: async () => ({ run_id: "adapter-run-2", status: "running" })
+        });
+        const service = createUnifiedExecutionService(legacy);
+
+        await service.submit(
+            { plan_id: "svo_flow-plan-1", accept_flow_settings: true, idempotency_key: "key-1" },
+            "Bearer user-token"
+        );
+        expect(JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body)).toMatchObject({
+            plan_id: "flow-plan-1",
+            accept_flow_settings: true,
+            idempotency_key: "key-1"
+        });
+
+        await service.submit(
+            { plan_id: "svo_flow-plan-1", accept_flow_settings: "yes" as unknown as boolean }, // not a true
+            "Bearer user-token"
+        );
+        expect(
+            JSON.parse((global.fetch as jest.Mock).mock.calls[1][1].body).accept_flow_settings
+        ).toBe(false);
+
+        await service.submit({ plan_id: "svo_flow-plan-1" }, "Bearer user-token");
+        expect(
+            JSON.parse((global.fetch as jest.Mock).mock.calls[2][1].body).accept_flow_settings
+        ).toBe(false);
+    });
+
     it("reconciles adapter output before dispatching the downstream model", async () => {
         legacy.tapis.submitExecution.mockResolvedValue({ submittedExecutions: ["model-run-1"] });
         (global.fetch as jest.Mock)
