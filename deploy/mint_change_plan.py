@@ -41,7 +41,7 @@ CONTROL_ONLY_PREFIXES = (".github/", "deploy/")
 # The services whose deploy step syncs settings from the registration script's pod specs
 # (deploy-mint-dev-pods.yml runs those steps only for restarted services).
 DEPLOYMENT_CONFIG_SERVICES = {
-    "deploy/tapis/register_mint_stack.py": ("ensemble", "semantic_search"),
+    "deploy/tapis/register_mint_stack.py": ("ensemble", "svo", "semantic_search"),
 }
 SHARED_FILES = {
     "compose.yaml",

@@ -125,6 +125,14 @@ class StorageTests(unittest.TestCase):
             "zXBG65KNWDylm",
         )
 
+    def test_svo_allows_flow_collections_from_ls6_unless_told_otherwise(self):
+        with patch.dict(os.environ, {}, clear=True):
+            svo = deploy.build_specs("mintproject", "develop", "https://portals.tapis.io")["svo"]
+        self.assertEqual(svo["environment_variables"]["SVO_ADAPTER_FLOW_COLLECTION_TAPIS_SYSTEMS"], "ls6")
+        with patch.dict(os.environ, {"SVO_ADAPTER_FLOW_COLLECTION_TAPIS_SYSTEMS": "ls6,frontera"}, clear=True):
+            svo = deploy.build_specs("mintproject", "develop", "https://portals.tapis.io")["svo"]
+        self.assertEqual(svo["environment_variables"]["SVO_ADAPTER_FLOW_COLLECTION_TAPIS_SYSTEMS"], "ls6,frontera")
+
     def test_graphql_tapis_route_does_not_submit_cors_settings(self):
         graphql = deploy.build_specs("mintproject", "develop", "https://portals.tapis.io")["graphql"]
         self.assertEqual(
@@ -1173,6 +1181,36 @@ class SvoRuntimeSyncTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             deploy.sync_svo_runtime(t, spec)
         t.pods.update_pod.assert_not_called()
+
+    def test_sync_carries_the_allowed_collection_systems_to_the_live_pod(self):
+        spec = {
+            "pod_id": deploy.PODS["svo"],
+            "environment_variables": {
+                "SVO_ADAPTER_GEO_ACTOR_ID": "z8LGLpm7lVqrK",
+                "SVO_ADAPTER_FLOW_COLLECTION_TAPIS_SYSTEMS": "ls6",
+            },
+        }
+        running = {
+            "image": "ghcr.io/mintproject/svo-adapter:develop",
+            "status_container": {"start_time": "old-start"},
+            "environment_variables": {"KEEP_ME": "yes", "SVO_ADAPTER_GEO_ACTOR_ID": "z8LGLpm7lVqrK"},
+        }
+        applied = {
+            "environment_variables": {
+                "KEEP_ME": "yes",
+                "SVO_ADAPTER_GEO_ACTOR_ID": "z8LGLpm7lVqrK",
+                "SVO_ADAPTER_FLOW_COLLECTION_TAPIS_SYSTEMS": "ls6",
+            },
+        }
+        t = Mock()
+        t.pods.get_pod.side_effect = [running, applied]
+        rc = deploy.sync_svo_runtime(t, spec, restart=False)
+        self.assertEqual(rc, 0)
+        t.pods.update_pod.assert_called_once_with(
+            pod_id=deploy.PODS["svo"],
+            image=running["image"],
+            environment_variables=applied["environment_variables"],
+        )
 
     def test_sync_manages_run_signal_wiring_when_the_spec_declares_it(self):
         # An empty secret is applied too: that is how the feature is switched off

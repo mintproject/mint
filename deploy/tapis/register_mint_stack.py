@@ -403,6 +403,12 @@ def build_specs(
                 "SVO_ADAPTER_CKAN_URL": _env("SVO_ADAPTER_CKAN_URL", "https://ckan.tacc.utexas.edu"),
                 "SVO_ADAPTER_STAC_API_URL": _env("SVO_ADAPTER_STAC_API_URL", "https://stacapi.pods.portals.tapis.io/api/v1"),
                 "SVO_ADAPTER_GEO_ACTOR_ID": _env("SVO_ADAPTER_GEO_ACTOR_ID", ""),
+                # The Tapis systems a flow collection may read files from
+                # (svo-adapter-service/app/config.py, flow_collection_tapis_systems;
+                # empty = none). The dev stack runs on ls6, so a collection may
+                # name files a user placed there; the gather step reads them with
+                # the run's own token. Set the variable to "" to allow none.
+                "SVO_ADAPTER_FLOW_COLLECTION_TAPIS_SYSTEMS": _env("SVO_ADAPTER_FLOW_COLLECTION_TAPIS_SYSTEMS", "ls6"),
                 # Browser origins that may call the adapter directly: the dev web
                 # app only. Without this no origin is allowed.
                 "SVO_ADAPTER_CORS_ORIGINS": _env("SVO_ADAPTER_CORS_ORIGINS", urls["ui"]),
@@ -1184,6 +1190,7 @@ def sync_svo_runtime(t: Any, spec: dict[str, Any], *, restart: bool = True) -> i
         "SVO_ADAPTER_REGISTRY_USER_SCOPED",
         "SVO_ADAPTER_STORED_SOURCE_ENABLED",
         "SVO_ADAPTER_CKAN_SYNC_ORG",
+        "SVO_ADAPTER_FLOW_COLLECTION_TAPIS_SYSTEMS",
     ):
         if key in spec_env:
             managed[key] = _field(spec_env, key, "")
