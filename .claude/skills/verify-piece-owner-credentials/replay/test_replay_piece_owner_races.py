@@ -1,8 +1,8 @@
 """Replay of the TLC bug paths in ../model/PieceOwnerCredential.tla against the real code.
 
-Each test asserts the promise. Each fails while the finding is open, because the step's
-fetch answers 409 SECRET_REMOVED. When a fix lands, these tests pass, and the model's
-"code" variant must change with the fix (see ../SKILL.md).
+Each test asserts the promise: the step gets the token its run bound, or the submit is
+refused (409 PIECE_OWNER_CREDENTIAL_CHANGED) before Tapis gets the run. A test fails when
+the step's fetch answers 409 SECRET_REMOVED, the harm of findings F1 and F2 (../SKILL.md).
 
 The owner's change is injected inside the submit, after piece_secrets.resolve returns
 and before INSERT_RUN: the window that the model's Resolve and InsertRun actions leave
@@ -43,12 +43,19 @@ def _between_resolve_and_insert(monkeypatch, owner_change):
     monkeypatch.setattr(piece_secrets, "resolve", resolve_then_owner_acts)
 
 
-def _submit_and_fetch(plan_id, captured):
+def _gets_bound_token_or_never_starts(plan_id, captured):
     response = submit(plan_id)  # model: InsertRun (run row, status submitting)
+    if response.status_code == 409:
+        assert response.json()["detail"]["code"] == "PIECE_OWNER_CREDENTIAL_CHANGED", response.text
+        assert captured["submits"] == []
+        assert not [r for r in STORE.run.values() if r.get("status") in ("submitting", "running")]
+        return
     assert response.status_code == 200, response.text
     run_id = response.json()["run_id"]
     credential = captured["submits"][0]["args"]["step_secret_token_1"]["value"]
-    return fetch(run_id, credential)  # model: FetchLive, FetchOld
+    served = fetch(run_id, credential)  # model: FetchLive, FetchOld
+    assert served.status_code == 200, served.text
+    assert served.json() == {"inputs": {"SSM_GITHUB_TOKEN": TOKEN}}
 
 
 def test_replace_keeps_bound_version(monkeypatch, captured, github):
@@ -68,9 +75,7 @@ def test_replace_keeps_bound_version(monkeypatch, captured, github):
         await secrets_store.purge_superseded(h)  # the PUT route calls it, as does the poller
     _between_resolve_and_insert(monkeypatch, replace_and_purge)
 
-    served = _submit_and_fetch(plan_id, captured)
-    assert served.status_code == 200, served.text  # today: 409 SECRET_REMOVED
-    assert served.json() == {"inputs": {"SSM_GITHUB_TOKEN": TOKEN}}
+    _gets_bound_token_or_never_starts(plan_id, captured)
 
 
 def test_delete_waits_for_runs(monkeypatch, captured, github):
@@ -78,19 +83,14 @@ def test_delete_waits_for_runs(monkeypatch, captured, github):
     owner_flow(monkeypatch)
     assert put_owner().status_code == 200
     plan_id = plan().json()["plan_id"]
-    deleted = {}
 
     async def plain_delete(h):
         row = next(iter(STORE.secret.values()))
         if not await secrets_store.active_run_rows_bound(h, row["id"]):  # the route's check
             await secrets_store.FernetSecretStore(h).delete(row, actor="bob")
-            deleted["yes"] = True
     _between_resolve_and_insert(monkeypatch, plain_delete)
 
-    served = _submit_and_fetch(plan_id, captured)
-    # The promise: either the delete is refused, or the run never starts bound to it.
-    assert not (deleted and served.status_code == 409
-                and served.json()["detail"]["code"] == "SECRET_REMOVED"), served.text
+    _gets_bound_token_or_never_starts(plan_id, captured)
 
 
 @pytest.mark.parametrize("replaced", [False, True], ids=["live_version", "retained_version"])
