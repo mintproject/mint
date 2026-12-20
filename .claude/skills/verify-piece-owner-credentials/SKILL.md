@@ -77,7 +77,7 @@ still fail on it. `replay.sh` runs both paths, and the order that only part 2 ca
 
 ## Coverage
 
-Sync commit: `e51971bac43d3ce884b0cd56a89bc8269bfc958a` (2026-12-17). At this commit the
+Sync commit: `67424a8ccb118b8cc78afb0cbac981da14155128` (2026-12-20). At this commit the
 model describes the code below. Paths are in `svo-adapter-service/app/`.
 
 | Model action | Code |
