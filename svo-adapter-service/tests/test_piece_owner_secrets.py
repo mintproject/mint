@@ -323,6 +323,30 @@ def test_the_old_version_is_purged_only_after_its_last_bound_run_ends(running):
     assert not STORE.secret_version
 
 
+def test_a_submit_whose_bound_version_is_gone_when_its_run_row_is_written_never_reaches_tapis(
+        monkeypatch, captured, github):
+    # The owner deletes the credential after the submit bound it and before the run row
+    # existed to keep it: the run fails before Tapis gets it, never at the step's fetch.
+    from app.hasura import get_client
+    owner_flow(monkeypatch)
+    put_owner()
+    plan_id = plan().json()["plan_id"]
+    resolve = piece_secrets.resolve
+
+    async def resolve_then_owner_deletes(*args, **kwargs):
+        bound = await resolve(*args, **kwargs)
+        assert await secrets_store.FernetSecretStore(get_client(None)).delete_unbound(
+            next(iter(STORE.secret.values())), actor="bob")
+        return bound
+    monkeypatch.setattr(piece_secrets, "resolve", resolve_then_owner_deletes)
+    refused = submit(plan_id)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "PIECE_OWNER_CREDENTIAL_CHANGED" and refused.json()["detail"]["step"] == 1
+    assert captured["submits"] == []
+    [run] = STORE.run.values()
+    assert run["status"] == "failed" and "plan again" in run["error_message"]
+
+
 def test_a_replacement_with_no_run_bound_purges_the_old_version_at_once(github):
     put_owner()
     put_owner(token=TOKEN.replace("SENTINEL", "ROTATED00"))

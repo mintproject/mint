@@ -4,3 +4,14 @@
 - function:
     name: find_regions_containing_point_fuzzy
     schema: public
+# Admin only, like adapter.secret: neither function has a permission for any role.
+- function:
+    name: delete_unbound_secret
+    schema: adapter
+  configuration:
+    exposed_as: mutation
+- function:
+    name: purge_superseded_secret_versions
+    schema: adapter
+  configuration:
+    exposed_as: mutation

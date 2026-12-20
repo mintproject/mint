@@ -662,15 +662,29 @@ query GetSecretVersion($id: uuid!, $version: Int!) {
 }
 """
 
-LIST_SECRET_VERSIONS = """
-query ListSecretVersions($limit: Int!) {
-  adapter_secret_version(limit: $limit) { secret_id version superseded_at }
+# Whether a run can still read the version it bound: the live row is at that version,
+# or its retained copy is kept. Read once, right after the run row is written.
+SECRET_VERSION_KEPT = """
+query SecretVersionKept($id: uuid!, $version: Int!) {
+  adapter_secret_by_pk(id: $id) { version }
+  adapter_secret_version_by_pk(secret_id: $id, version: $version) { version }
 }
 """
 
-DELETE_SECRET_VERSION = """
-mutation DeleteSecretVersion($id: uuid!, $version: Int!) {
-  delete_adapter_secret_version_by_pk(secret_id: $id, version: $version) { secret_id }
+# The purge and the plain delete each check for bound runs (as ACTIVE_RUNS_BOUND does)
+# and delete in one call: SQL functions that lock adapter.workflow_run first (migration
+# 1771300000057), so a run row written meanwhile is either seen or waits for the delete.
+# The purge keeps a version that is still live.
+PURGE_SUPERSEDED_SECRET_VERSIONS = """
+mutation PurgeSupersededSecretVersions {
+  adapter_purge_superseded_secret_versions { secret_id version }
+}
+"""
+
+# No row back when an active run is bound to any version of the credential.
+DELETE_UNBOUND_SECRET = """
+mutation DeleteUnboundSecret($id: uuid!) {
+  adapter_delete_unbound_secret(args: {secret_id: $id}) { id }
 }
 """
 

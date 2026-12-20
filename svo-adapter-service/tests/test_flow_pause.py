@@ -1152,6 +1152,29 @@ def test_a_resume_still_fails_when_the_owner_deleted_the_credential(monkeypatch,
     assert len(tapis_stub["submits"]) == 1
 
 
+def test_a_resume_whose_bound_version_is_gone_when_its_run_row_is_written_never_reaches_tapis(
+        monkeypatch, tapis_stub):
+    from app import piece_secrets
+    from app import secrets as secrets_store
+    from app.hasura import get_client
+    put_owner_credential(monkeypatch)
+    _, run_id, _ = paused(monkeypatch, tapis_stub, score_secrets=OWNER_SECRET)
+    resolve = piece_secrets.resolve
+
+    async def resolve_then_owner_deletes(*args, **kwargs):
+        bound = await resolve(*args, **kwargs)
+        assert await secrets_store.FernetSecretStore(get_client(None)).delete_unbound(
+            next(iter(STORE.secret.values())), actor="bob")
+        return bound
+    monkeypatch.setattr(piece_secrets, "resolve", resolve_then_owner_deletes)
+    refused = resume(run_id)
+    assert refused.status_code == 409 and code_of(refused) == "PIECE_OWNER_CREDENTIAL_CHANGED", refused.text
+    assert len(tapis_stub["submits"]) == 1
+    [child] = [r for r in STORE.run.values() if r.get("parent_run_id") == run_id]
+    assert child["status"] == "failed"
+    assert poll(run_id)["flow"]["status"] == "awaiting_edit"
+
+
 def test_a_resume_still_fails_when_the_piece_was_approved_again_as_changed(monkeypatch, tapis_stub):
     put_owner_credential(monkeypatch)
     _, run_id, _ = paused(monkeypatch, tapis_stub, score_secrets=OWNER_SECRET)

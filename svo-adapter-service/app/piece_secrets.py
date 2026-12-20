@@ -195,6 +195,20 @@ async def resolve(store, steps: list[dict[str, Any]], registry: Iterable[dict[st
     return out
 
 
+async def check_still_readable(store, bound_steps: list[dict[str, Any]]) -> None:
+    """Refuse a run whose bound owner credential can no longer be read at its version.
+
+    Called right after the run row is written. Before it, nothing kept the version: the
+    owner's purge or delete could take it between ``resolve`` and the row. From the row
+    on, both keep it, so a version read here is still there when the step fetches it."""
+    for entry in bound_steps:
+        for item in entry["secrets"]:
+            if item.get("scope") == SCOPE_PIECE_OWNER and not await store.readable(item["id"], item["version"]):
+                raise _refuse(409, "PIECE_OWNER_CREDENTIAL_CHANGED",
+                              "the credential the piece owner provides changed while the run was "
+                              "submitted; plan again", step=entry["step"])
+
+
 def bound_item(declaration: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
     """One declaration's entry in a step's ``bound_secrets``."""
     return {"id": binding["id"], "version": binding["version"], "name": declaration["name"],

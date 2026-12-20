@@ -1551,7 +1551,8 @@ Rules:
   Refusals: 422 `PIECE_OWNER_CREDENTIAL_MISSING` (the owner has not provided it; the runner
   can do nothing), `PIECE_OWNER_CREDENTIAL_EXPIRED`, `PIECE_OWNER_PIECE_NOT_APPROVED`,
   `PIECE_OWNER_REPOSITORY_MISMATCH`; 409 `PIECE_OWNER_CREDENTIAL_CHANGED` (replaced or the piece
-  changed since the plan).
+  changed since the plan, or the owner replaced or deleted it while the submit ran: that run is
+  recorded as failed and never reaches Tapis).
 - At the step's fetch the same facts are checked again against the approval hash the plan
   recorded: 409 `PIECE_OWNER_APPROVAL_CHANGED`, `PIECE_OWNER_CREDENTIAL_CHANGED`,
   `PIECE_OWNER_REPOSITORY_MISMATCH`.
