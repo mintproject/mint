@@ -74,9 +74,13 @@ export const step = (action, from, to) => {
     case "PurgeList": return "the purge lists the kept copies";
     case "PurgeCheck": return to.purge === "deleting"
       ? "the purge finds no running run bound to it"
-      : "the purge checks a kept copy";
+      : to.retained.length < from.retained.length
+        ? "the purge finds no running run bound to a kept copy and deletes it"
+        : "the purge checks a kept copy";
     case "PurgeDelete": return "the purge deletes the kept copy";
-    case "DelCheck": return "Bob deletes the token; the check finds no running run";
+    case "DelCheck": return to.owner === "deleted"
+      ? "Bob deletes the token; no running run is bound, so the row and its copies go"
+      : "Bob deletes the token; the check finds no running run";
     case "DelRow": return "the adapter deletes the token row";
     case "DelVersions": return "the adapter deletes the kept copies";
     case "RevStart": return "Bob revokes the token";

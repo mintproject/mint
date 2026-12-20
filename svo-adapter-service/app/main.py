@@ -6672,6 +6672,13 @@ async def submit_workflow(
         run_obj["paused_after_step"] = pause
         run_obj["segment_json"] = {"args": segment_args}
     run = (await h.execute(INSERT_RUN, {"obj": run_obj}))["insert_adapter_workflow_run_one"]
+    if flow_bound and not body.dry_run:
+        try:
+            await piece_secrets.check_still_readable(secrets_store.FernetSecretStore(h), flow_bound)
+        except step_secrets.StepSecretError as refusal:
+            await h.execute(UPDATE_RUN, {"id": run["id"], "set": {
+                "status": "failed", "error_message": refusal.detail["message"]}})
+            raise
     for item in bound_secrets:
         await secrets_store.record_event(
             h, "bound", {"id": item["id"], "scope": secrets_store.SCOPE_MODEL_OWNER, "name": item["name"],
@@ -7929,20 +7936,20 @@ async def delete_piece_owner_secret(
     stopped = 0
     if revoke:
         stopped = len(await secrets_store.active_runs_bound(h, row["id"]))
+        await store.delete(row, actor=username, event="revoked")
     else:
         await _refuse_while_own_run(h, username, _bearer(authorization))
         bound = await secrets_store.active_run_rows_bound(h, row["id"])
         if bound:
             from . import poller  # noqa: PLC0415 — deferred, as in lifespan
             await poller.reconcile_open_runs(h, bound, _bearer(authorization))
-            bound = await secrets_store.active_run_rows_bound(h, row["id"])
-        if bound:
+        if not await store.delete_unbound(row, actor=username):
+            in_use = max(1, len(await secrets_store.active_runs_bound(h, row["id"])))
             raise HTTPException(409, detail={
-                "code": "PIECE_OWNER_CREDENTIAL_IN_USE", "active_runs": len(bound),
-                "message": f"{len(bound)} run(s) are using this credential; delete it when they have "
+                "code": "PIECE_OWNER_CREDENTIAL_IN_USE", "active_runs": in_use,
+                "message": f"{in_use} run(s) are using this credential; delete it when they have "
                            "finished, or revoke it to stop them using it now"},
                 headers=_NO_STORE)
-    await store.delete(row, actor=username, event="revoked" if revoke else "deleted")
     return JSONResponse(jsonable_encoder({
         **piece_secrets.summary(row), **({"revoked": True, "runs_cut_off": stopped} if revoke else {})}),
         headers=_NO_STORE)
@@ -8375,6 +8382,8 @@ async def _start_second_segment(
     if flow_bound:
         run_obj["bound_secrets"] = {"steps": flow_bound}
     child = (await h.execute(INSERT_RUN, {"obj": run_obj}))["insert_adapter_workflow_run_one"]
+    # A refusal fails the child: the caller releases the claim.
+    await piece_secrets.check_still_readable(secrets_store.FernetSecretStore(h), flow_bound)
     for entry in flow_bound:
         for item in entry["secrets"]:
             await secrets_store.record_event(

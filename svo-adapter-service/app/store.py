@@ -47,6 +47,16 @@ def reset_store() -> None:
     STORE.__init__()
 
 
+def _active_runs_bound(wanted: dict) -> list[dict]:
+    """jsonb @> for the one shape the adapter asks: {"steps": [{"secrets": [{id[, version]}]}]},
+    over the runs still submitting or running."""
+    def bound(run):
+        steps = (run.get("bound_secrets") or {}).get("steps") if isinstance(run.get("bound_secrets"), dict) else None
+        return any(all(item.get(k) == w for k, w in wanted.items())
+                   for step in steps or [] for item in step.get("secrets") or [])
+    return [r for r in STORE.run.values() if r.get("status") in ("submitting", "running") and bound(r)]
+
+
 def _insert(table: dict[str, dict], obj: dict, nested_key: str | None = None) -> dict:
     """Insert a row, expanding a Hasura-style nested {"data": [...]} child list."""
     row = dict(obj)
@@ -388,14 +398,30 @@ class InMemoryHasura:
     def _op_GetSecretVersion(self, v):
         return {"adapter_secret_version_by_pk": STORE.secret_version.get((v["id"], int(v["version"])))}
 
-    def _op_ListSecretVersions(self, v):
-        return {"adapter_secret_version": [
-            {k: r.get(k) for k in ("secret_id", "version", "superseded_at")}
-            for r in list(STORE.secret_version.values())[:v["limit"]]]}
+    def _op_SecretVersionKept(self, v):
+        row = STORE.secret.get(v["id"])
+        kept = STORE.secret_version.get((v["id"], int(v["version"])))
+        return {"adapter_secret_by_pk": {"version": row["version"]} if row else None,
+                "adapter_secret_version_by_pk": {"version": kept["version"]} if kept else None}
 
-    def _op_DeleteSecretVersion(self, v):
-        STORE.secret_version.pop((v["id"], int(v["version"])), None)
-        return {"delete_adapter_secret_version_by_pk": {"secret_id": v["id"]}}
+    # The SQL functions of migration 1771300000057 check and delete in one statement; so
+    # does each handler here, since nothing else runs while it does.
+    def _op_PurgeSupersededSecretVersions(self, v):
+        live = {(r["id"], int(r["version"])) for r in STORE.secret.values()}
+        purged = [key for key in STORE.secret_version
+                  if key not in live and not _active_runs_bound({"id": key[0], "version": key[1]})]
+        for key in purged:
+            del STORE.secret_version[key]
+        return {"adapter_purge_superseded_secret_versions": [
+            {"secret_id": secret_id, "version": version} for secret_id, version in purged]}
+
+    def _op_DeleteUnboundSecret(self, v):
+        if _active_runs_bound({"id": v["id"]}):
+            return {"adapter_delete_unbound_secret": []}
+        for key in [key for key in STORE.secret_version if key[0] == v["id"]]:
+            del STORE.secret_version[key]
+        row = STORE.secret.pop(v["id"], None)
+        return {"adapter_delete_unbound_secret": [{"id": row["id"]}] if row else []}
 
     def _op_DeleteSecretVersions(self, v):
         gone = [key for key in STORE.secret_version if key[0] == v["id"]]
@@ -404,16 +430,9 @@ class InMemoryHasura:
         return {"delete_adapter_secret_version": {"affected_rows": len(gone)}}
 
     def _op_ActiveRunsBound(self, v):
-        # jsonb @> for the one shape the adapter asks: {"steps": [{"secrets": [{id[, version]}]}]}.
-        wanted = v["contains"]["steps"][0]["secrets"][0]
-
-        def bound(run):
-            steps = (run.get("bound_secrets") or {}).get("steps") if isinstance(run.get("bound_secrets"), dict) else None
-            return any(all(item.get(k) == w for k, w in wanted.items())
-                       for step in steps or [] for item in step.get("secrets") or [])
         return {"adapter_workflow_run": [
-            {k: r.get(k) for k in ("id", "tapis_workflow_id", "tapis_run_id")} for r in STORE.run.values()
-            if r.get("status") in ("submitting", "running") and bound(r)][:v["limit"]]}
+            {k: r.get(k) for k in ("id", "tapis_workflow_id", "tapis_run_id")}
+            for r in _active_runs_bound(v["contains"]["steps"][0]["secrets"][0])][:v["limit"]]}
 
     def _op_ListSecretIssued(self, v):
         rows = [e for e in STORE.secret_event if e.get("secret_id") == v["id"] and e.get("event") == "issued"]

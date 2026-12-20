@@ -25,10 +25,11 @@ from typing import Any, Protocol
 
 from .config import settings
 from .hasura import (
-    ACTIVE_RUNS_BOUND, DELETE_SECRET, DELETE_SECRET_VERSION, DELETE_SECRET_VERSIONS, FIND_SECRET,
+    ACTIVE_RUNS_BOUND, DELETE_SECRET, DELETE_SECRET_VERSIONS, DELETE_UNBOUND_SECRET, FIND_SECRET,
     GET_SECRET, GET_SECRET_CONFIGURATION, GET_SECRET_VERSION, INSERT_SECRET, INSERT_SECRET_EVENT,
-    INSERT_SECRET_VERSION, LIST_OWNER_SECRETS, LIST_SECRET_ISSUED, LIST_SECRET_VERSIONS,
-    LIST_USER_SECRETS, TOUCH_SECRET, UPDATE_SECRET, USER_ACTIVE_RUN,
+    INSERT_SECRET_VERSION, LIST_OWNER_SECRETS, LIST_SECRET_ISSUED, LIST_USER_SECRETS,
+    PURGE_SUPERSEDED_SECRET_VERSIONS, SECRET_VERSION_KEPT, TOUCH_SECRET, UPDATE_SECRET,
+    USER_ACTIVE_RUN,
 )
 
 SCOPE_MODEL_OWNER = "model_owner"
@@ -296,12 +297,30 @@ class FernetSecretStore:
         register_values(fields.values())
         return _metadata(row), fields
 
+    async def readable(self, secret_id: str, version: int) -> bool:
+        """Whether ``get(secret_id, version)`` would find the version: the row exists and
+        is at it, or a retained copy of it is kept. Never decrypts."""
+        found = await self._h.execute(SECRET_VERSION_KEPT, {"id": secret_id, "version": int(version)})
+        live = found["adapter_secret_by_pk"]
+        return bool(live) and (int(live["version"]) == int(version)
+                               or found["adapter_secret_version_by_pk"] is not None)
+
     async def delete(self, row: dict[str, Any], *, actor: str, event: str = "deleted") -> None:
         """``event`` is ``deleted``, or ``revoked`` for an owner's emergency stop."""
         await self._h.execute(DELETE_SECRET, {"id": row["id"]})
         if row.get("scope") == SCOPE_PIECE_OWNER:
             await self._h.execute(DELETE_SECRET_VERSIONS, {"id": row["id"]})
         await record_event(self._h, event, row, actor=actor)
+
+    async def delete_unbound(self, row: dict[str, Any], *, actor: str) -> bool:
+        """Delete a piece_owner credential and its retained versions unless an active run
+        is bound to any version of it. The check and the delete are one call, so a run
+        cannot bind the credential between them. False when a run is bound."""
+        deleted = (await self._h.execute(DELETE_UNBOUND_SECRET, {"id": row["id"]}))[
+            "adapter_delete_unbound_secret"]
+        if deleted:
+            await record_event(self._h, "deleted", row, actor=actor)
+        return bool(deleted)
 
     async def touch(self, secret_id: str) -> None:
         await self._h.execute(TOUCH_SECRET, {
@@ -351,15 +370,11 @@ async def issued_events(hasura, secret_id: str, limit: int = 50) -> list[dict[st
 
 async def purge_superseded(hasura) -> int:
     """Delete each superseded version no active run is bound to any more. Returns the
-    number deleted. A version with a run still bound stays, whatever its age."""
-    rows = (await hasura.execute(LIST_SECRET_VERSIONS, {"limit": ACTIVE_RUN_LIMIT}))["adapter_secret_version"]
-    purged = 0
-    for row in rows:
-        if await active_runs_bound(hasura, row["secret_id"], row["version"]):
-            continue
-        await hasura.execute(DELETE_SECRET_VERSION, {"id": row["secret_id"], "version": row["version"]})
-        purged += 1
-    return purged
+    number deleted. A version with a run still bound stays, whatever its age, and so does
+    one that is still live. The check and the delete are one call, so a run cannot bind
+    a version between them."""
+    return len((await hasura.execute(PURGE_SUPERSEDED_SECRET_VERSIONS))[
+        "adapter_purge_superseded_secret_versions"])
 
 
 async def user_active_runs(hasura, username: str) -> list[dict[str, Any]]:

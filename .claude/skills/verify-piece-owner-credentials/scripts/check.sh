@@ -19,14 +19,14 @@ JAR_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.j
 JAR_SHA="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 IMAGE="eclipse-temurin:21-jre"
 
-# variant invariant expected. "fail" rows are open findings; see SKILL.md.
+# variant invariant expected. The "fail" rows are broken variants: they prove that the
+# check still catches the bug (see SKILL.md, "Closed findings").
 EXPECTED="
-code ReplaceKeepsBoundVersion fail
-code DeleteWaitsForRuns fail
+code ReplaceKeepsBoundVersion pass
+code DeleteWaitsForRuns pass
 code RevokeCutsOff pass
-fixed ReplaceKeepsBoundVersion pass
-fixed DeleteWaitsForRuns pass
-fixed RevokeCutsOff pass
+before_fix ReplaceKeepsBoundVersion fail
+before_fix DeleteWaitsForRuns fail
 revoke_skips_row RevokeCutsOff fail
 "
 

@@ -310,7 +310,7 @@ Follow-ups NOT done here:
 - **M5:** `rotate_all` to cover `adapter.secret_version` (retained versions) as well as live rows.
 - **L2:** anchor `repository_of_source` with `https://` and a left boundary, so a look-alike address inside other text cannot name a repository.
 - **L3:** warn at registration that the file lands in the catalog at the piece's visibility.
-- **QA-4:** the narrow race in which a purge runs between a version being retained and its replacement being written.
+- **QA-4:** the narrow race in which a purge runs between a version being retained and its replacement being written. Done 2026-12-20: the purge keeps a version that is still live (migration `1771300000057_piece_owner_atomic_purge`, findings F1 and F2 in `.claude/skills/verify-piece-owner-credentials/SKILL.md`).
 
 ### Implementation decisions and deviations (2026-12-08)
 
