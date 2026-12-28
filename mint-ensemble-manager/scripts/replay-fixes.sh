@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Replay past Ensemble Manager bugs against the generic gates.
+#
+# Each case undoes one past fix, together with the test written for that one bug, in a
+# scratch worktree. Then it runs `tsc --noEmit` and `npm test`. A gate that fails has caught
+# the bug. The question is: would the generic gates, without the test written after the
+# fact, have stopped this bug before it shipped?
+#
+# Usage: scripts/replay-fixes.sh [ref]     (default ref: HEAD)
+# Run it from mint-ensemble-manager/. It needs node_modules in place (npm ci).
+set -uo pipefail
+
+REF="${1:-HEAD}"
+EM_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(git -C "$EM_DIR" rev-parse --show-toplevel)"
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/em-replay.XXXXXX")"
+EM=mint-ensemble-manager
+SVC=$EM/src/api/api-v1/services
+PATHS=$EM/src/api/api-v1/paths
+
+# name | commits to undo, newest first | paths to undo (only these; gates stay as they are)
+CASES=(
+    "570 submit by plan id drops accept_flow_settings|e51971ba|$SVC/unifiedExecutionService.ts $SVC/unifiedExecutionService.test.ts"
+    "555 bare token where a Bearer header is expected|584bb25b|$SVC/threadModelUpdate.ts $SVC/threadModelUpdate.test.ts"
+    "adapter routes missing from the allowlist|3a6105f7 2025cbb4|$SVC/adapterAllowlist.ts $SVC/adapterFrontService.test.ts"
+    "graph submit sends a 202 its spec does not declare|ec69eacd|$PATHS/threads/graph.ts"
+    "graph routes send 403/404/422/502 undeclared|6b75a6c8|$PATHS/threads/graph.ts"
+    "a jsdoc block that is not YAML drops POST /regions|05576b3c|$PATHS/regions.ts"
+)
+
+cleanup() {
+    git -C "$ROOT" worktree remove --force "$SCRATCH/wt" >/dev/null 2>&1
+    rm -rf "$SCRATCH"
+}
+trap cleanup EXIT
+
+run_gates() {
+    (cd "$SCRATCH/wt/$EM" && npx tsc --noEmit >"$SCRATCH/gate.log" 2>&1 &&
+        ENSEMBLE_MANAGER_CONFIG_FILE=src/config/config.json npx jest --silent >>"$SCRATCH/gate.log" 2>&1)
+}
+
+git -C "$ROOT" worktree add --detach "$SCRATCH/wt" "$REF" >/dev/null 2>&1 || {
+    echo "cannot check out $REF" >&2
+    exit 2
+}
+ln -s "$EM_DIR/node_modules" "$SCRATCH/wt/$EM/node_modules"
+
+if ! run_gates; then
+    echo "INCONCLUSIVE: the gates fail on $REF with no bug put back" >&2
+    tail -30 "$SCRATCH/gate.log" >&2
+    exit 2
+fi
+
+caught=0
+total=0
+for entry in "${CASES[@]}"; do
+    IFS='|' read -r name commits paths <<<"$entry"
+    total=$((total + 1))
+    git -C "$SCRATCH/wt" reset -q --hard && git -C "$SCRATCH/wt" clean -qfd -e node_modules
+    applied=1
+    for c in $commits; do
+        # shellcheck disable=SC2086
+        git -C "$ROOT" diff "$c" "$c^" -- $paths | git -C "$SCRATCH/wt" apply -3 >/dev/null 2>&1 || applied=0
+    done
+    if [ "$applied" = 0 ] || git -C "$SCRATCH/wt" diff --quiet HEAD; then
+        echo "INCONCLUSIVE  $name (the undo does not apply on $REF)"
+        continue
+    fi
+    if run_gates; then
+        echo "MISSED        $name"
+    else
+        caught=$((caught + 1))
+        echo "CAUGHT        $name"
+        grep -E "error TS|●" "$SCRATCH/gate.log" | sed 's/^/                /' | sort -u | head -"${REPLAY_DETAIL:-0}"
+    fi
+done
+
+echo "$caught of $total past bugs caught by the generic gates at $(git -C "$ROOT" rev-parse --short "$REF")"
