@@ -1,5 +1,6 @@
 import request from "supertest";
 import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import subtasksRouter from "../index";
 import executionOutputsService from "@/api/api-v1/services/tapis/executionOutputsService";
 import { requireThreadAccess } from "@/api/api-v1/services/threadAccess";
@@ -21,7 +22,9 @@ jest.mock("@/classes/mint/mint-functions", () => ({
 
 const AUTH = "Bearer test-token";
 const SUBTASK_ID = "subtask-1";
-const URL = `/subtasks/${SUBTASK_ID}/outputs`;
+// The path the server serves: this router hangs under problem statements and tasks.
+const SUBTASKS = "/problemStatements/ps-1/tasks/task-1/subtasks";
+const URL = `${SUBTASKS}/${SUBTASK_ID}/outputs`;
 
 const threadWithExecutions = (executionIds: string[]) => ({
     thread_models: [
@@ -44,9 +47,12 @@ describe("POST /subtasks/:subtaskId/outputs", () => {
     let app: express.Application;
 
     beforeEach(() => {
-        app = express();
-        app.use(express.json());
-        app.use("/subtasks", subtasksRouter());
+        app = validatedApp((app) => {
+            app.use(
+                "/problemStatements/:problemStatementId/tasks/:taskId/subtasks",
+                subtasksRouter()
+            );
+        }, "");
         (threadFromGQL as jest.Mock).mockReturnValue({
             id: SUBTASK_ID,
             dataset_id: "dataset-1",

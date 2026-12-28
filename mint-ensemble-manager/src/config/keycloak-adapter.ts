@@ -1,8 +1,6 @@
 import { getConfiguration } from "@/classes/mint/mint-functions";
 import { User } from "@/classes/mint/mint-types";
 
-const prefs = getConfiguration();
-
 interface tokenResponse {
     access_token: string;
     expires_in: number;
@@ -27,9 +25,17 @@ interface decodedToken {
 }
 
 export class KeycloakAdapter {
-    private static server: string = prefs.auth_server;
-    private static realm: string = prefs.auth_realm;
-    private static clientId: string = prefs.auth_client_id;
+    // Read on use, not on import: mint-functions imports this module through graphql.ts,
+    // so a read on import fails when mint-functions is the first module loaded.
+    private static get server(): string {
+        return getConfiguration().auth_server;
+    }
+    private static get realm(): string {
+        return getConfiguration().auth_realm;
+    }
+    private static get clientId(): string {
+        return getConfiguration().auth_client_id;
+    }
     // Return values
     private static accessToken: string;
     private static refreshToken: string;

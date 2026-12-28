@@ -20,7 +20,8 @@
             "@/classes/*": ["src/classes/*"],
             "@/config/*": ["src/config/*"],
             "@/utils/*": ["src/utils/*"],
-            "@/interfaces/*": ["src/interfaces/*"]
+            "@/interfaces/*": ["src/interfaces/*"],
+            "@/test/*": ["src/test/*"]
         }
     },
     "include": ["src/typings/**/*.d.ts", "src/**/*.ts", "paths"],

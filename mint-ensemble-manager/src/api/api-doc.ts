@@ -1,6 +1,8 @@
 import { getConfiguration } from "@/classes/mint/mint-functions";
 
-const AUTHORIZATION_URL = getConfiguration().auth.authorization_url;
+// A test that mocks getConfiguration may answer undefined here; the spec then lacks the URL,
+// and the validator refuses it, which a deployment with no auth URL deserves.
+const AUTHORIZATION_URL = getConfiguration()?.auth?.authorization_url;
 
 const ModelCatalogSchema = {
     DatasetSpecification: {

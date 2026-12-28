@@ -512,7 +512,8 @@ export function pieceSecretsRouter(service: AdapterFrontService) {
                 req.params.repo,
                 req.params.name,
                 req.headers.authorization,
-                req.query.revoke === "true"
+                // The validator coerces the boolean query parameter, so it arrives as true.
+                String(req.query.revoke) === "true"
             )
         )
     );

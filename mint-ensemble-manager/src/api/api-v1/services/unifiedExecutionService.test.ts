@@ -1,5 +1,5 @@
 import { createHash, createHmac } from "crypto";
-import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import request from "supertest";
 import unifiedExecutionRouter from "@/api/api-v1/paths/unifiedExecution";
 import {
@@ -182,9 +182,9 @@ describe("unifiedExecutionService", () => {
                 }
             })
         });
-        const app = express();
-        app.use(express.json());
-        app.use("/plans", unifiedExecutionRouter(createUnifiedExecutionService(legacy)));
+        const app = validatedApp((app) => {
+            app.use("/plans", unifiedExecutionRouter(createUnifiedExecutionService(legacy)));
+        }, "");
 
         const response = await request(app)
             .post("/plans")

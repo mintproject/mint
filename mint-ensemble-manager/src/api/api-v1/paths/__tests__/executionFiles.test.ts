@@ -1,6 +1,7 @@
 import { Readable } from "stream";
 import request from "supertest";
 import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import executionsRouter from "../executions";
 import executionsService from "@/api/api-v1/services/executionsService";
 import executionFilesService from "@/api/api-v1/services/executionFilesService";
@@ -27,9 +28,9 @@ describe("GET /executions/:executionId/files", () => {
     let app: express.Application;
 
     beforeEach(() => {
-        app = express();
-        app.use(express.json());
-        app.use("/executions", executionsRouter(executionsService));
+        app = validatedApp((app) => {
+            app.use("/executions", executionsRouter(executionsService));
+        }, "");
     });
 
     afterEach(() => {
@@ -109,9 +110,9 @@ describe("GET /executions/:executionId/files/content", () => {
     const CONTENT_URL = "/executions/execution-1/files/content";
 
     beforeEach(() => {
-        app = express();
-        app.use(express.json());
-        app.use("/executions", executionsRouter(executionsService));
+        app = validatedApp((app) => {
+            app.use("/executions", executionsRouter(executionsService));
+        }, "");
     });
 
     afterEach(() => {

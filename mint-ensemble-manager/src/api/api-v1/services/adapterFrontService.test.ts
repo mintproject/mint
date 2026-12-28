@@ -1,4 +1,4 @@
-import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import request from "supertest";
 import {
     adapterForwardRouter,
@@ -33,13 +33,13 @@ function app(fake: jest.Mock, forward: jest.Mock = jest.fn()) {
         fake as unknown as typeof adapterRequest,
         forward as never
     );
-    const server = express();
-    server.use(express.json());
-    server.use("/v1/spatial", spatialRouter(service));
-    server.use("/v1/secrets", secretsRouter(service));
-    server.use("/v1/piece-secrets", pieceSecretsRouter(service));
-    server.use("/v1/etl-pieces", piecesRouter(service));
-    server.use("/v1/adapter", adapterForwardRouter(service));
+    const server = validatedApp((server) => {
+        server.use("/v1/spatial", spatialRouter(service));
+        server.use("/v1/secrets", secretsRouter(service));
+        server.use("/v1/piece-secrets", pieceSecretsRouter(service));
+        server.use("/v1/etl-pieces", piecesRouter(service));
+        server.use("/v1/adapter", adapterForwardRouter(service));
+    }, "/v1");
     return server;
 }
 
@@ -53,7 +53,10 @@ describe("the adapter front routes", () => {
     });
 
     it("forwards the caller's own token, and only that, for the secrets routes", async () => {
-        const fake = jest.fn().mockResolvedValue({ name: "earthdata" });
+        // The adapter lists secrets as an array and answers a write with the one secret.
+        const fake = jest.fn(async (_path: string, init: { method?: string }) =>
+            init.method ? { name: "earthdata" } : [{ name: "earthdata" }]
+        );
         const agent = request(app(fake));
         await agent.get("/v1/secrets").set("Authorization", BEARER).expect(200);
         await agent
