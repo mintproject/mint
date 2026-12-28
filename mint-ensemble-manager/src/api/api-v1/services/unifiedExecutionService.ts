@@ -7,7 +7,7 @@ import { AdapterPlanJson, AdapterPublication, AdapterResponse } from "./adapterT
 import { ModelSecretDeclaration, Region } from "@/classes/mint/mint-types";
 import { getConfiguration } from "@/classes/mint/mint-functions";
 import { getThread } from "@/classes/graphql/graphql_functions_v2";
-import { adapterBaseUrl, adapterInternalSecret } from "./adapterConfig";
+import { adapterBaseUrl, adapterInternalSecret, checkAdapterRequest } from "./adapterConfig";
 import { deriveRegionSource, InputSource, RegionGeometryError } from "./inputStepDerivation";
 import {
     createHasuraUnifiedExecutionStore,
@@ -385,6 +385,7 @@ export async function adapterRequest(
         );
     }
     const internalSecret = adapterInternalSecret();
+    checkAdapterRequest(init.method || "GET", path, init.body);
     const response = await fetch(`${base}${path}`, {
         method: init.method || "GET",
         headers: {

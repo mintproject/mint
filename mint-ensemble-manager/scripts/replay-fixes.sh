@@ -7,6 +7,7 @@
 # fact, have stopped this bug before it shipped?
 #
 # Usage: scripts/replay-fixes.sh [ref]     (default ref: HEAD)
+#        REPLAY_DETAIL=4 scripts/replay-fixes.sh   (also show the first failures of each catch)
 # Run it from mint-ensemble-manager/. It needs node_modules in place (npm ci).
 set -uo pipefail
 
@@ -71,7 +72,9 @@ for entry in "${CASES[@]}"; do
     else
         caught=$((caught + 1))
         echo "CAUGHT        $name"
-        grep -E "error TS|●" "$SCRATCH/gate.log" | sed 's/^/                /' | sort -u | head -"${REPLAY_DETAIL:-0}"
+        if [ "${REPLAY_DETAIL:-0}" -gt 0 ]; then
+            grep -E "error TS|●" "$SCRATCH/gate.log" | sed 's/^/                /' | sort -u | head -"$REPLAY_DETAIL"
+        fi
     fi
 done
 

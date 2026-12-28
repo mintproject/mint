@@ -51,6 +51,92 @@ export const ALLOWED_ADAPTER_ROUTES: AllowedRoute[] = [
     route("POST", "/run-prerequisites/scratch-folder")
 ];
 
+/**
+ * Why an adapter route is not in ALLOWED_ADAPTER_ROUTES. Every adapter route is either
+ * forwarded or listed here, and adapterContract.test.ts checks both against the adapter's own
+ * spec (svo-adapter-service/openapi.json). A route the adapter adds therefore fails that test
+ * until someone decides whether users may reach it.
+ *
+ * - operator: an `/admin` route, for the people who run the adapter.
+ * - ensemble-manager: the Ensemble Manager calls it itself, with its own checks, or behind a
+ *   route of its own (secrets, pieces, run plans, run control).
+ * - another-service: a client reaches it through another MINT service.
+ * - not-offered: no client of the Ensemble Manager needs it.
+ */
+export type NotForwardedReason =
+    "operator" | "ensemble-manager" | "another-service" | "not-offered";
+
+/** Adapter routes the forward refuses, keyed by `METHOD path` as the adapter's spec spells them. */
+export const NOT_FORWARDED_ADAPTER_ROUTES: Record<string, NotForwardedReason> = {
+    "POST /admin/poll": "operator",
+    "POST /admin/recompute-edges": "operator",
+    "POST /admin/reset": "operator",
+    "DELETE /admin/secrets": "operator",
+    "PUT /admin/secrets": "operator",
+    "POST /admin/seed-gma-dfc": "operator",
+    "POST /admin/seed-subside-forecast": "operator",
+    "POST /admin/seed-subside-h2i": "operator",
+    "POST /admin/seed-subside-werc": "operator",
+    "POST /admin/sync-from-ckan": "operator",
+    "POST /admin/sync-from-mint": "operator",
+    "GET /admin/sync-status": "operator",
+    "PUT /admin/transform-spec-approval": "operator",
+    "POST /admin/validate-tapis": "operator",
+    "GET /data-objects/{object_id}": "ensemble-manager",
+    "POST /datasets/dataset_resources": "ensemble-manager",
+    "GET /piece-secrets": "ensemble-manager",
+    "DELETE /piece-secrets/{github_owner}/{repo}/{name}": "ensemble-manager",
+    "GET /piece-secrets/{github_owner}/{repo}/{name}": "ensemble-manager",
+    "PUT /piece-secrets/{github_owner}/{repo}/{name}": "ensemble-manager",
+    "GET /pieces/approvals": "ensemble-manager",
+    "POST /pieces/from-repository": "ensemble-manager",
+    "POST /plans": "ensemble-manager",
+    "POST /plans/deferred": "ensemble-manager",
+    "POST /plans/deferred/{plan_id}/bind": "ensemble-manager",
+    "POST /plans/graph": "ensemble-manager",
+    "POST /plans/model-inputs": "ensemble-manager",
+    "GET /plans/{plan_id}": "ensemble-manager",
+    "GET /publishers": "ensemble-manager",
+    "GET /run-group": "ensemble-manager",
+    "GET /runs/{run_id}": "ensemble-manager",
+    "POST /runs/{run_id}/cancel": "ensemble-manager",
+    "GET /runs/{run_id}/credentials": "ensemble-manager",
+    "POST /runs/{run_id}/register-output": "ensemble-manager",
+    "POST /runs/{run_id}/resume": "ensemble-manager",
+    "POST /runs/{run_id}/signal": "ensemble-manager",
+    "GET /runs/{run_id}/steps/{step}/secrets": "ensemble-manager",
+    "POST /runs/{run_id}/token": "ensemble-manager",
+    "GET /secrets": "ensemble-manager",
+    "DELETE /secrets/{name}": "ensemble-manager",
+    "PUT /secrets/{name}": "ensemble-manager",
+    "GET /spatial/layers": "ensemble-manager",
+    "PUT /transform-specs/{spec_id}/app-approval": "ensemble-manager",
+    "GET /transform-specs/{spec_id}/approval": "ensemble-manager",
+    "PUT /transform-specs/{spec_id}/approval": "ensemble-manager",
+    "POST /workflows/submit": "ensemble-manager",
+    "GET /flows/{configuration_id}/availability": "another-service",
+    "GET /flows/{configuration_id}/settings": "another-service",
+    "GET /dfc-targets": "not-offered",
+    "GET /etl/common-variables": "not-offered",
+    "GET /forecast/ntgam/options": "not-offered",
+    "POST /forecast/plan": "not-offered",
+    "POST /forecast/run": "not-offered",
+    "POST /forecast/run-tapis": "not-offered",
+    "GET /forecast/run-tapis/{run_uuid}": "not-offered",
+    "POST /forecast/scenario": "not-offered",
+    "GET /health": "not-offered",
+    "GET /objectives": "not-offered",
+    "GET /objectives/{objective_id}": "not-offered",
+    "POST /objectives/{objective_id}/evaluate-plan": "not-offered",
+    "POST /plans/dfc-fanout": "not-offered",
+    "GET /qaqc/modflow6": "not-offered",
+    "POST /qaqc/modflow6/tapis": "not-offered",
+    "GET /qaqc/modflow6/tapis/{run_uuid}": "not-offered",
+    "GET /runtime-defaults": "not-offered",
+    // Pieces register from a repository commit (POST /pieces/from-repository) instead.
+    "POST /transform-specs": "not-offered"
+};
+
 /** Body fields only the Ensemble Manager's own server-owned calls may set. */
 export const SERVER_OWNED_BODY_KEYS = [
     "owner_execution_id",

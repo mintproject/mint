@@ -1,6 +1,6 @@
 import { UnifiedExecutionError } from "@/classes/common/errors";
 import { adapterRequest } from "./unifiedExecutionService";
-import { adapterBaseUrl, adapterInternalSecret } from "./adapterConfig";
+import { adapterBaseUrl, adapterInternalSecret, checkAdapterRequest } from "./adapterConfig";
 import { SERVER_OWNED_BODY_KEYS, isForwardable } from "./adapterAllowlist";
 
 type AdapterRequest = typeof adapterRequest;
@@ -62,6 +62,7 @@ export async function adapterForward(
         return adapterError(503, "SVO_ADAPTER_UNAVAILABLE", "SVO adapter is not configured");
     }
     const secret = adapterInternalSecret();
+    checkAdapterRequest(init.method || "GET", path, init.body);
     let response: Response;
     const controller = init.timeoutMs ? new AbortController() : undefined;
     const timer = controller ? setTimeout(() => controller.abort(), init.timeoutMs) : undefined;

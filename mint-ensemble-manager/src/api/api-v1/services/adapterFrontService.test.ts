@@ -148,11 +148,11 @@ describe("the shared secret sent to the adapter", () => {
 
     it("is the dedicated setting, from the environment first and then the config", async () => {
         mockConfig.svo_adapter_internal_secret = "from-config";
-        await adapterRequest("/x", {}, BEARER);
+        await adapterRequest("/runs", {}, BEARER);
         expect(fetchMock.mock.calls[0][1].headers["X-Ensemble-Manager-Secret"]).toBe("from-config");
 
         process.env.SVO_ADAPTER_INTERNAL_SERVICE_SECRET = "from-env";
-        await adapterRequest("/x", {}, BEARER);
+        await adapterRequest("/runs", {}, BEARER);
         expect(fetchMock.mock.calls[1][1].headers["X-Ensemble-Manager-Secret"]).toBe("from-env");
         delete process.env.SVO_ADAPTER_INTERNAL_SERVICE_SECRET;
     });
@@ -371,20 +371,20 @@ describe("adapterForward", () => {
             headers: { get: () => null }
         });
         global.fetch = fetchMock as unknown as typeof fetch;
-        await adapterForward("/plain", {}, BEARER);
+        await adapterForward("/runs", {}, BEARER);
         expect(fetchMock.mock.calls[0][1].redirect).toBeUndefined();
         expect(fetchMock.mock.calls[0][1].signal).toBeUndefined();
-        await adapterForward("/strict", { timeoutMs: 5000, noRedirect: true }, BEARER);
+        await adapterForward("/standard-variables", { timeoutMs: 5000, noRedirect: true }, BEARER);
         expect(fetchMock.mock.calls[1][1].redirect).toBe("error");
         expect(fetchMock.mock.calls[1][1].signal).toBeDefined();
     });
 
     it("answers 503 or 502 in the adapter's shape when it is unset or down", async () => {
         mockConfig.svo_adapter_api = "";
-        expect((await adapterForward("/x", {}, BEARER)).status).toBe(503);
+        expect((await adapterForward("/runs", {}, BEARER)).status).toBe(503);
         mockConfig.svo_adapter_api = "https://adapter.example";
         global.fetch = jest.fn().mockRejectedValue(new Error("down")) as unknown as typeof fetch;
-        const down = await adapterForward("/x", {}, BEARER);
+        const down = await adapterForward("/runs", {}, BEARER);
         expect(down.status).toBe(502);
         expect(JSON.parse(down.body).detail.code).toBe("SVO_ADAPTER_UNREACHABLE");
     });
