@@ -20,8 +20,10 @@ SVC=$EM/src/api/api-v1/services
 PATHS=$EM/src/api/api-v1/paths
 
 # name | commits to undo, newest first | paths to undo (only these; gates stay as they are)
+#      | optional: the names of the tests written for that one bug, which the run skips
+#        (for a fix whose test file later changes too much to undo)
 CASES=(
-    "570 submit by plan id drops accept_flow_settings|e51971ba|$SVC/unifiedExecutionService.ts $SVC/unifiedExecutionService.test.ts"
+    "570 submit by plan id drops accept_flow_settings|e51971ba|$SVC/unifiedExecutionService.ts|forwards the acceptance of a flow's author settings"
     "555 bare token where a Bearer header is expected|584bb25b|$SVC/threadModelUpdate.ts $SVC/threadModelUpdate.test.ts"
     "adapter routes missing from the allowlist|3a6105f7 2025cbb4|$SVC/adapterAllowlist.ts $SVC/adapterFrontService.test.ts"
     "graph submit sends a 202 its spec does not declare|ec69eacd|$PATHS/threads/graph.ts"
@@ -36,8 +38,11 @@ cleanup() {
 trap cleanup EXIT
 
 run_gates() {
+    local skip="${1:-}"
+    local names=()
+    [ -n "$skip" ] && names=(--testNamePattern "^(?!.*(${skip})).*$")
     (cd "$SCRATCH/wt/$EM" && npx tsc --noEmit >"$SCRATCH/gate.log" 2>&1 &&
-        ENSEMBLE_MANAGER_CONFIG_FILE=src/config/config.json npx jest --silent >>"$SCRATCH/gate.log" 2>&1)
+        ENSEMBLE_MANAGER_CONFIG_FILE=src/config/config.json npx jest --silent ${names[@]+"${names[@]}"} >>"$SCRATCH/gate.log" 2>&1)
 }
 
 git -C "$ROOT" worktree add --detach "$SCRATCH/wt" "$REF" >/dev/null 2>&1 || {
@@ -55,7 +60,7 @@ fi
 caught=0
 total=0
 for entry in "${CASES[@]}"; do
-    IFS='|' read -r name commits paths <<<"$entry"
+    IFS='|' read -r name commits paths skip <<<"$entry"
     total=$((total + 1))
     git -C "$SCRATCH/wt" reset -q --hard && git -C "$SCRATCH/wt" clean -qfd -e node_modules
     applied=1
@@ -67,7 +72,7 @@ for entry in "${CASES[@]}"; do
         echo "INCONCLUSIVE  $name (the undo does not apply on $REF)"
         continue
     fi
-    if run_gates; then
+    if run_gates "$skip"; then
         echo "MISSED        $name"
     else
         caught=$((caught + 1))

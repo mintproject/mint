@@ -17,6 +17,7 @@
  * status, steps and outputs. No column is added.
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "crypto";
+import { checkedBearerHeader, type BearerHeader } from "@/utils/credentials";
 import { NotFoundError, UnifiedExecutionError } from "@/classes/common/errors";
 import { adapterInternalSecret } from "./adapterConfig";
 import {
@@ -139,9 +140,9 @@ export interface GraphPlan {
 /** Where a thread's graph is kept. Both calls act as the caller, so the thread's own permissions decide. */
 export interface ThreadGraphStore {
     /** The saved graph, or null. Throws NotFoundError when the caller may not read the thread. */
-    read(threadId: string, authorization: string): Promise<GraphSnapshot | null>;
+    read(threadId: string, authorization: BearerHeader): Promise<GraphSnapshot | null>;
     /** Replace the saved graph. Throws ForbiddenError when the caller may not change the thread. */
-    write(threadId: string, snapshot: GraphSnapshot, authorization: string): Promise<void>;
+    write(threadId: string, snapshot: GraphSnapshot, authorization: BearerHeader): Promise<void>;
 }
 
 /** The composite path's model task: what the adapter runs for a plain model. */
@@ -774,11 +775,11 @@ function plannedEdit(edit: GraphEdit): PlannedEdit {
     };
 }
 
-function requireAuthorization(authorization: string | undefined, what: string): string {
+function requireAuthorization(authorization: string | undefined, what: string): BearerHeader {
     if (!authorization) {
         throw problem(401, `a Tapis token is required to ${what}`, "AUTH_REQUIRED");
     }
-    return authorization;
+    return checkedBearerHeader(authorization);
 }
 
 /** The saved graph of a thread, as the caller may read it. */
@@ -886,7 +887,7 @@ export async function checkGraphGaps(
     deps: GraphDeps,
     threadId: string,
     snapshot: Pick<GraphSnapshot, "nodes" | "links" | "edits">,
-    authorization: string
+    authorization: BearerHeader
 ): Promise<GraphGap[]> {
     const read = await readNodes(deps, threadId, snapshot.nodes, authorization, "read");
     checkModelNode(read, snapshot.links);
@@ -1393,7 +1394,7 @@ function listDigest(ids: string[]): string {
 async function assertGraphUnchanged(
     deps: GraphDeps,
     plan: { thread_id: string; graph: GraphPlan },
-    token: string
+    token: BearerHeader
 ): Promise<void> {
     const saved = await deps.graphs.read(plan.thread_id, token);
     const current = saved ? readGraphBody(saved) : { nodes: [], links: [], edits: [] };
