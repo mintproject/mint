@@ -1,0 +1,3 @@
+# Test-only dependencies. CI installs these with requirements.txt (the image installs only that).
+pytest>=8
+pytest-asyncio>=0.23
