@@ -342,7 +342,11 @@ jobs:
           TAPIS_PASSWORD: ${{ secrets.TAPIS_PASSWORD }}
         run: |
           set -euo pipefail
-          EM_TOKEN="$(python - <<'PY'
+          # The token never goes to stdout or into an argument: Python writes the header
+          # into a mode-600 file, and curl reads it from there (-H @file).
+          HEADER_FILE="$RUNNER_TEMP/em-auth-header"
+          trap 'rm -f "$HEADER_FILE"' EXIT
+          HEADER_FILE="$HEADER_FILE" python - <<'PY'
           import os
           from tapipy.tapis import Tapis
           t = Tapis(
@@ -351,12 +355,12 @@ jobs:
               password=os.environ["TAPIS_PASSWORD"],
           )
           t.get_tokens()
-          print(t.access_token.access_token)
+          fd = os.open(os.environ["HEADER_FILE"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w") as f:
+              f.write("Authorization: Bearer " + t.access_token.access_token + "\n")
           PY
-          )"
-          echo "::add-mask::$EM_TOKEN"
           EM_URL="$(python -c 'import sys; sys.path.insert(0, "deploy/tapis"); import register_mint_stack as r; print(r.pod_urls("https://portals.tapis.io")["ensemble"])')"
-          EM_URL="$EM_URL" EM_TOKEN="$EM_TOKEN" SMOKE_WAIT=600 mint-ensemble-manager/scripts/smoke.sh
+          EM_URL="$EM_URL" EM_AUTH_HEADER_FILE="$HEADER_FILE" SMOKE_WAIT=600 mint-ensemble-manager/scripts/smoke.sh
 
       - name: Summary
         run: |
