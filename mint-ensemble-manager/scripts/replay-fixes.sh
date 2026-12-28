@@ -25,6 +25,8 @@ PATHS=$EM/src/api/api-v1/paths
 CASES=(
     "570 submit by plan id drops accept_flow_settings|e51971ba|$SVC/unifiedExecutionService.ts|forwards the acceptance of a flow's author settings"
     "adapter routes missing from the allowlist|3a6105f7 2025cbb4|$SVC/adapterAllowlist.ts $SVC/adapterFrontService.test.ts"
+    # ec69eacd also added responseStatuses.test.ts, and this case keeps it: it is a guard over
+    # every route file, not a test of this one route. Without it, nothing catches this case.
     "graph submit sends a 202 its spec does not declare|ec69eacd|$PATHS/threads/graph.ts"
     "graph routes send 403/404/422/502 undeclared|6b75a6c8|$PATHS/threads/graph.ts"
     "a jsdoc block that is not YAML drops POST /regions|05576b3c|$PATHS/regions.ts"

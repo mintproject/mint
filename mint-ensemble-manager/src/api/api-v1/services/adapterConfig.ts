@@ -26,6 +26,20 @@ export function checkAdapterRequest(method: string, path: string, body: unknown)
 }
 
 /**
+ * `fetch` to the adapter at `base` + `path`, through the request check. A service that calls
+ * the adapter outside `adapterRequest` and `adapterForward` uses this, so tests check its
+ * requests against the adapter's spec too.
+ */
+export function adapterFetch(
+    base: string,
+    path: string,
+    init: RequestInit = {}
+): Promise<Response> {
+    checkAdapterRequest(init.method || "GET", path, init.body);
+    return fetch(base + path, init);
+}
+
+/**
  * The shared secret sent to the adapter as `X-Ensemble-Manager-Secret`. It is a
  * credential of its own: it never falls back to the Hasura admin secret
  * (`graphql.secret`), so a leak of one is not a leak of the other. Empty when it is

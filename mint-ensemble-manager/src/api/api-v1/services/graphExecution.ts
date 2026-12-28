@@ -17,7 +17,7 @@
  * status, steps and outputs. No column is added.
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "crypto";
-import { checkedBearerHeader, type BearerHeader } from "@/utils/credentials";
+import { asBearerHeader, type BearerHeader } from "@/utils/credentials";
 import { NotFoundError, UnifiedExecutionError } from "@/classes/common/errors";
 import { adapterInternalSecret } from "./adapterConfig";
 import {
@@ -776,10 +776,13 @@ function plannedEdit(edit: GraphEdit): PlannedEdit {
 }
 
 function requireAuthorization(authorization: string | undefined, what: string): BearerHeader {
-    if (!authorization) {
+    // A bare token is refused here, not passed on: the stores send this value as the
+    // Authorization header, and a token without "Bearer " fails there instead (#555).
+    const header = asBearerHeader(authorization);
+    if (!header) {
         throw problem(401, `a Tapis token is required to ${what}`, "AUTH_REQUIRED");
     }
-    return checkedBearerHeader(authorization);
+    return header;
 }
 
 /** The saved graph of a thread, as the caller may read it. */

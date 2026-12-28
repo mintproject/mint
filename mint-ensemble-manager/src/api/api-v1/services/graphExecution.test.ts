@@ -1684,6 +1684,14 @@ describe("a thread's graph of flows", () => {
                 });
             });
 
+            it("refuses a bare token with 401 and never passes it to the store (#555)", async () => {
+                await expect(getGraph(deps, THREAD, "user-token")).rejects.toMatchObject({
+                    statusCode: 401,
+                    code: "AUTH_REQUIRED"
+                });
+                expect(deps.graphs.read).not.toHaveBeenCalled();
+            });
+
             it("gives a snapshot saved before edits existed an empty list on read, and saved edits their stamps", async () => {
                 saved = { nodes: NODES, links: LINKS, updated_by: "alice", updated_at: "now" };
                 expect((await getGraph(deps, THREAD, AUTH)).graph?.edits).toEqual([]);

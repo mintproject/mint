@@ -11,6 +11,10 @@ Measure: `mint-ensemble-manager/scripts/replay-fixes.sh <ref>`. It puts each pas
 back in a scratch worktree. It also removes the test written for that one bug. Then it runs
 `tsc` and `jest`.
 
+One exception: the ec69eacd case keeps `responseStatuses.test.ts`, although ec69eacd added
+it. It is a guard over every route file, not a test of one route. Without it, nothing catches
+that case, and the count is 4 of 6. Both counts keep it, so the change from 2 to 5 stands.
+
 | Past bug | Before (`bd18f388`) | After (`5881045b`) | Check that catches it |
 |---|---|---|---|
 | #570 submit by plan id drops `accept_flow_settings` | missed | caught | pass-through table for `SubmitWorkflowIn` |
@@ -48,7 +52,18 @@ The services had 81-100 % line coverage. The bugs were at boundaries that the te
 5. `60dff2f8` CI workflow for the adapter tests, and repair of the 22 drifted tests.
 6. `3f13bd75` `npm run test:integration`. The old script ran 0 tests and reported success.
    The CKAN token is gone from the test source.
-7. `5881045b` Read-only smoke test after each dev deploy.
+7. `5881045b` Read-only smoke test after each dev deploy. `dd099789` keeps its Tapis token
+   out of stdout and argv.
+8. Fixes from an adversarial review (`interrogate`, two reviewers, each finding rerun):
+   - The server checks its spec before it listens and stops on a refused spec. Before, the
+     validator read the spec on the first request, and every route answered 500.
+   - `logsService` and `runHistoryService` call the adapter through `adapterFetch`, so the
+     contract check sees their requests too.
+   - The contract check refuses a missing required query parameter and an undeclared one.
+   - The graph entry points refuse a token without `Bearer ` with 401. Before, any string
+     became a `BearerHeader`.
+   - `smoke.sh` empties the body before each request.
+   - `fastapi` and `pydantic` are pinned, because the snapshot is their exact render.
 
 ## Decisions
 

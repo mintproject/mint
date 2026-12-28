@@ -29,7 +29,12 @@ import modelCacheRoutes from "@/api/api-v1/paths/modelCache";
 import monitorsRoutes from "@/api/api-v1/paths/monitors";
 import registrationRoutes from "@/api/api-v1/paths/registration";
 import threadsRoutes from "@/api/api-v1/paths/threads";
-import { buildOpenApiSpec, openApiErrorHandler, openApiValidator } from "@/api/openapi";
+import {
+    assertValidOpenApiSpec,
+    buildOpenApiSpec,
+    openApiErrorHandler,
+    openApiValidator
+} from "@/api/openapi";
 import tapisRouter from "@/api/api-v1/paths/tapis";
 import executionEnginesRouter from "@/api/api-v1/paths/executionEngines/tapis";
 import problemStatementsRouter from "@/api/api-v1/paths/problemStatements";
@@ -68,13 +73,15 @@ const dashboard_url = "/admin/queues";
 const CONFIG_SERVERS = getConfiguration().openapi?.servers || [];
 
 const swaggerSpec = buildOpenApiSpec(CONFIG_SERVERS);
+// A spec the validator cannot read stops the server. The validator itself fails only on the
+// first request, and then answers 500 to every route.
+assertValidOpenApiSpec(swaggerSpec);
 app.use(`/${version}/ui`, swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
 // Setup API
 app.use(bodyParser.json());
 app.use(cors());
 
-// A spec the validator cannot read stops the server: running without it hides contract errors.
 app.use(openApiValidator(swaggerSpec));
 
 // Register routes

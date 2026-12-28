@@ -21,6 +21,8 @@ status() {
     local args=(-s -o "$BODY" -w "%{http_code}" -X "$1" --max-time 30)
     [ -n "${3:-}" ] && args+=(-H "Content-Type: application/json" --data "$3")
     [ -n "${4:-}" ] && args+=(-H "@$4")
+    # Empty the body first: a curl that fails before a response must not show the last one.
+    : >"$BODY"
     curl "${args[@]}" "$EM_URL$2" || echo "000"
 }
 

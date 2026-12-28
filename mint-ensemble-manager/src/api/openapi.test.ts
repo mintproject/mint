@@ -1,10 +1,22 @@
-import { buildOpenApiSpec } from "@/api/openapi";
+import { assertValidOpenApiSpec, buildOpenApiSpec } from "@/api/openapi";
 
 const buildSpec = () => buildOpenApiSpec([]);
 
 describe("OpenAPI spec built from the route comments", () => {
     it("parses every route comment", () => {
         expect(() => buildSpec()).not.toThrow();
+    });
+
+    it("is a spec the validator accepts", () => {
+        expect(() => assertValidOpenApiSpec(buildSpec())).not.toThrow();
+    });
+
+    it("refuses a spec the validator would refuse, so the server stops at startup", () => {
+        const spec = buildSpec() as ReturnType<typeof buildSpec> & {
+            components: { securitySchemes: Record<string, unknown> };
+        };
+        spec.components.securitySchemes.oauth2 = { type: "oauth2", flows: { implicit: {} } };
+        expect(() => assertValidOpenApiSpec(spec)).toThrow(/the OpenAPI spec is invalid/);
     });
 
     it("documents POST /regions, so the request validator lets it through", () => {

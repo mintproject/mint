@@ -18,7 +18,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ### Contract checks (what the tests enforce)
 - Route tests mount routers with `validatedApp` (`src/test/validatedApp.ts`): the server's OpenAPI validator and error handler, so a test fails where production answers 404, 405 or 500. Mount new route tests the same way.
-- Every request to the SVO adapter in a test is checked against `svo-adapter-service/openapi.json`. After changing an adapter route or request model, run `python scripts/export_openapi.py` in `svo-adapter-service/`.
+- Every request to the SVO adapter in a test is checked against `svo-adapter-service/openapi.json` (route, query parameters, JSON body). Call the adapter through `adapterRequest`, `adapterForward` or `adapterFetch` (`adapterConfig.ts`), never a bare `fetch`, or the check does not see the request. After changing an adapter route or request model, run `python scripts/export_openapi.py` in `svo-adapter-service/`.
+- The server checks its OpenAPI spec before it listens (`assertValidOpenApiSpec`) and stops on a spec the validator refuses.
 - Every adapter route is in `ALLOWED_ADAPTER_ROUTES` or in `NOT_FORWARDED_ADAPTER_ROUTES` with a reason (`adapterAllowlist.ts`).
 - A bare token and a `Bearer` header are different types (`src/utils/credentials.ts`).
 - `scripts/replay-fixes.sh` puts six past bugs back and reports how many the generic checks catch.

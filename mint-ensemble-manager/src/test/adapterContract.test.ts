@@ -26,7 +26,17 @@ describe("the adapter contract snapshot", () => {
             "the adapter has no GET /no-such-route"
         ]);
         expect(adapterRequestProblems("POST", "/workflows/submit", { plan_id: "p" })).toEqual([]);
-        expect(adapterRequestProblems("GET", "/runs/r1/provenance?x=1", undefined)).toEqual([]);
+        expect(adapterRequestProblems("GET", "/runs/r1/provenance", undefined)).toEqual([]);
+    });
+
+    it("refuses a missing required query parameter, and one the route does not declare", () => {
+        expect(adapterRequestProblems("GET", "/publishers?configuration_id=c1", undefined)).toEqual(
+            []
+        );
+        expect(adapterRequestProblems("GET", "/publishers?model=c1", undefined)).toEqual([
+            "GET /publishers: query parameter configuration_id is required",
+            "GET /publishers: the adapter takes no query parameter model"
+        ]);
     });
 });
 

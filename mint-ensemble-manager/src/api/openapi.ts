@@ -8,6 +8,7 @@
  */
 import type { ErrorRequestHandler, RequestHandler } from "express";
 import * as OpenApiValidator from "express-openapi-validator";
+import { OpenAPISchemaValidator } from "express-openapi-validator/dist/framework/openapi.schema.validator";
 import swaggerJSDoc from "swagger-jsdoc";
 import apiDocComponents from "@/api/api-doc";
 
@@ -49,6 +50,20 @@ export function buildOpenApiSpec(servers: OpenApiServer[]): OpenApiSpec {
         apis: OPENAPI_SOURCES,
         failOnErrors: true
     }) as OpenApiSpec;
+}
+
+/**
+ * Throw when the validator would refuse the spec. The validator reads the spec on the first
+ * request, not at startup, so a refused spec leaves a running server that answers 500 to
+ * every route. The server calls this before it listens, so it stops instead.
+ */
+export function assertValidOpenApiSpec(spec: OpenApiSpec): void {
+    const validator = new OpenAPISchemaValidator({ version: "3.0.0", validateApiSpec: true });
+    const { errors } = validator.validate(spec as never);
+    if (errors && errors.length) {
+        const details = errors.map((e) => `${e.instancePath} ${e.message}`).join("; ");
+        throw new Error(`the OpenAPI spec is invalid: ${details}`);
+    }
 }
 
 /** Validate requests and responses against the spec. */

@@ -1,6 +1,6 @@
 import { getThread, getExecutionHistory } from "@/classes/graphql/graphql_functions_v2";
 import { getConfiguration } from "@/classes/mint/mint-functions";
-import { adapterInternalSecret } from "./adapterConfig";
+import { adapterFetch, adapterInternalSecret } from "./adapterConfig";
 import { getTokenFromAuthorizationHeader } from "@/utils/authUtils";
 import { BadRequestError, NotFoundError } from "@/classes/common/errors";
 import {
@@ -416,8 +416,9 @@ async function loadWorkflowEvents(
     const responses = await Promise.all(
         runIds.map(async (runId) => {
             try {
-                const response = await fetch(
-                    base + "/runs/" + encodeURIComponent(runId) + "/provenance",
+                const response = await adapterFetch(
+                    base,
+                    "/runs/" + encodeURIComponent(runId) + "/provenance",
                     {
                         headers: {
                             ...(secret ? { "X-Ensemble-Manager-Secret": secret } : {})

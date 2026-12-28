@@ -20,6 +20,11 @@ export function bearerHeaderFor(token: RawToken): BearerHeader {
     return `Bearer ${token}` as BearerHeader;
 }
 
+/** The header as a `BearerHeader` when it is `Bearer <token>`; otherwise undefined. */
+export function asBearerHeader(header: string | undefined): BearerHeader | undefined {
+    return /^Bearer \S+$/.test(header ?? "") ? (header as BearerHeader) : undefined;
+}
+
 /** A header already checked to be `Bearer <something>`, by a caller that refuses others. */
 export function checkedBearerHeader(header: string): BearerHeader {
     return header as BearerHeader;

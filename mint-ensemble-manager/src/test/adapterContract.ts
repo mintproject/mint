@@ -13,6 +13,7 @@ export const ADAPTER_SPEC_PATH = path.resolve(
 );
 
 interface Operation {
+    parameters?: { name: string; in: string; required?: boolean }[];
     requestBody?: { content?: Record<string, { schema?: unknown }> };
 }
 interface AdapterSpec {
@@ -82,7 +83,8 @@ export function adapterRequestProblems(method: string, rawPath: string, body: un
     const op = findAdapterOperation(method, rawPath);
     if (!op) return [`the adapter has no ${method.toUpperCase()} ${rawPath.split("?")[0]}`];
     const operation = adapterSpec.paths[op.template][op.method.toLowerCase()];
-    if (!operation.requestBody?.content?.["application/json"]?.schema) return [];
+    const problems = queryProblems(op, operation, rawPath);
+    if (!operation.requestBody?.content?.["application/json"]?.schema) return problems;
     let validate = validators.get(op.key);
     if (!validate) {
         const ref = `adapter.json#/${pointer(
@@ -97,8 +99,28 @@ export function adapterRequestProblems(method: string, rawPath: string, body: un
         validate = ajv.compile({ $ref: ref });
         validators.set(op.key, validate);
     }
-    if (validate(body ?? {})) return [];
-    return (validate.errors ?? []).map(
-        (e) => `${op.key}: body${e.instancePath} ${e.message ?? "is not valid"}`
+    if (validate(body ?? {})) return problems;
+    return problems.concat(
+        (validate.errors ?? []).map(
+            (e) => `${op.key}: body${e.instancePath} ${e.message ?? "is not valid"}`
+        )
     );
+}
+
+/**
+ * A required query parameter that is missing is wrong. So is one the route does not declare:
+ * the adapter ignores it, so a misspelt name silently drops the value.
+ */
+function queryProblems(op: AdapterOperation, operation: Operation, rawPath: string): string[] {
+    const declared = (operation.parameters ?? []).filter((p) => p.in === "query");
+    const query = rawPath.includes("?") ? rawPath.slice(rawPath.indexOf("?") + 1) : "";
+    const sent = new Set(Array.from(new URLSearchParams(query).keys()));
+    const missing = declared
+        .filter((p) => p.required && !sent.has(p.name))
+        .map((p) => `${op.key}: query parameter ${p.name} is required`);
+    const names = new Set(declared.map((p) => p.name));
+    const unknown = Array.from(sent)
+        .filter((name) => !names.has(name))
+        .map((name) => `${op.key}: the adapter takes no query parameter ${name}`);
+    return missing.concat(unknown);
 }
