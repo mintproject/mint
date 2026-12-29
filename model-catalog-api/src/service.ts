@@ -399,14 +399,29 @@ class CatalogServiceImpl {
     }
 
     const { mutation, variables } = compilePut(tree)
+    const updateKey = `update_${resourceConfig.hasuraTable}_by_pk`
 
     try {
       const writeClient = getWriteClient(authHeader)
+      // Hasura answers a filtered update by primary key with null, not with an error, so it
+      // does not roll back the other fields of the same mutation. A PUT with nested writes
+      // therefore first proves, with an update that changes nothing, that the caller may
+      // change the row. A refused PUT then writes no link and no child row.
+      if (tree.junctions.length > 0 || tree.childFks.length > 0) {
+        const probe = await writeClient.mutate({
+          mutation: gql`mutation ProbeUpdate($id: String!) {
+            ${updateKey}(pk_columns: { id: $id }, _set: { id: $id }) { id }
+          }`,
+          variables: { id: fullId },
+        })
+        if (await this.replyIfNoRowWritten(probe?.data, updateKey, resourceConfig.hasuraTable, fullId, reply)) {
+          return
+        }
+      }
       const result = await writeClient.mutate({
         mutation: gql`${mutation}`,
         variables,
       })
-      const updateKey = `update_${resourceConfig.hasuraTable}_by_pk`
       if (await this.replyIfNoRowWritten(result?.data, updateKey, resourceConfig.hasuraTable, fullId, reply)) {
         return
       }

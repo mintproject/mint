@@ -673,9 +673,10 @@ describe('PUT model with hasVersion sets software_id on child rows', () => {
     const reply = makeReply()
     await (CatalogService as any).models_id_put(req, reply)
 
-    expect(mockMutate).toHaveBeenCalledOnce()
+    // The first call is the probe that proves the caller may change the row (#584).
+    expect(mockMutate).toHaveBeenCalledTimes(2)
     expect(mockQuery).not.toHaveBeenCalled()
-    const args = mockMutate.mock.calls[0][0]
+    const args = mockMutate.mock.calls.at(-1)![0]
     const m = typeof args.mutation === 'string' ? args.mutation : args.mutation?.loc?.source?.body ?? ''
     expect(m).toContain('clear_software_versions: update_modelcatalog_software_version')
     expect(m).not.toContain('upsert_software_versions:')
@@ -705,7 +706,7 @@ describe('PUT model with hasVersion sets software_id on child rows', () => {
     const reply = makeReply()
     await (CatalogService as any).models_id_put(req, reply)
 
-    const args = mockMutate.mock.calls[0][0]
+    const args = mockMutate.mock.calls.at(-1)![0]
     const m = typeof args.mutation === 'string' ? args.mutation : args.mutation?.loc?.source?.body ?? ''
     expect(m).toContain('clear_software_versions:')
     expect(m).not.toContain('upsert_software_versions:')
@@ -728,7 +729,7 @@ describe('PUT model with hasVersion sets software_id on child rows', () => {
     const reply = makeReply()
     await (CatalogService as any).softwareversions_id_put(req, reply)
 
-    const args = mockMutate.mock.calls[0][0]
+    const args = mockMutate.mock.calls.at(-1)![0]
     const m = typeof args.mutation === 'string' ? args.mutation : args.mutation?.loc?.source?.body ?? ''
     expect(m).toContain('clear_configurations: update_modelcatalog_configuration')
     expect(m).not.toContain('upsert_configurations:')
@@ -817,6 +818,42 @@ describe('a write that Hasura refuses is not reported as success', () => {
     const reply = makeReply()
     await (CatalogService as any).models_id_put(putReq(), reply)
     expect(reply._status).toBe(200)
+    expect(mockQuery).not.toHaveBeenCalled()
+  })
+
+  it('PUT with nested writes on a row the caller may not change writes nothing and returns 403', async () => {
+    // #584: Hasura answers a filtered update by primary key with null, not with an error, so
+    // the nested writes of the same mutation would commit. The API probes the row first.
+    mockMutate.mockResolvedValueOnce({ data: { update_modelcatalog_software_by_pk: null } })
+    mockQuery.mockResolvedValueOnce({ data: { modelcatalog_software_by_pk: { id: uri } } })
+    const req = makeReq({
+      params: { id: encodeURIComponent(uri) },
+      headers: { authorization: 'Bearer test' },
+      body: { id: uri, label: ['M'], hasVersion: [{ id: 'https://w3id.org/okn/i/mint/V-BOB', label: ['Bob'] }] },
+    })
+    const reply = makeReply()
+    await (CatalogService as any).models_id_put(req, reply)
+    expect(reply._status).toBe(403)
+    expect(mockMutate).toHaveBeenCalledOnce()
+    const probe = mockMutate.mock.calls[0][0]
+    const m = typeof probe.mutation === 'string' ? probe.mutation : probe.mutation?.loc?.source?.body ?? ''
+    expect(m).toContain('update_modelcatalog_software_by_pk(pk_columns: { id: $id }, _set: { id: $id })')
+    expect(m).not.toContain('software_version')
+    expect(probe.variables).toEqual({ id: uri })
+  })
+
+  it('PUT with nested writes on a row the caller may change probes and then writes', async () => {
+    mockMutate.mockResolvedValueOnce({ data: { update_modelcatalog_software_by_pk: { id: uri } } })
+    mockMutate.mockResolvedValueOnce({ data: { update_modelcatalog_software_by_pk: { id: uri } } })
+    const req = makeReq({
+      params: { id: encodeURIComponent(uri) },
+      headers: { authorization: 'Bearer test' },
+      body: { id: uri, label: ['M'], hasVersion: [{ id: 'https://w3id.org/okn/i/mint/V-1' }] },
+    })
+    const reply = makeReply()
+    await (CatalogService as any).models_id_put(req, reply)
+    expect(reply._status).toBe(200)
+    expect(mockMutate).toHaveBeenCalledTimes(2)
     expect(mockQuery).not.toHaveBeenCalled()
   })
 

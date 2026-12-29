@@ -254,11 +254,6 @@ def test_bob_cannot_change_alices_version(catalog, token, tree):
     assert label_of(read(catalog, "softwareversions", tree["version"])) == "Alice's version"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#584: PUT /softwares answers 403 but still commits the hasVersion write: the refused root "
-    "update returns null without an error, so Hasura does not roll back the version insert and link",
-)
 @pytest.mark.parametrize("kind", ["new", "existing"])
 def test_a_refused_put_on_alices_software_writes_no_version(catalog, token, tree, kind):
     """A PUT /softwares that Bob may not make writes none of its hasVersion links"""
