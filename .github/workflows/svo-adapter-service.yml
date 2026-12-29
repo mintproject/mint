@@ -1,0 +1,45 @@
+name: SVO Adapter
+
+# No workflow ran these tests before, and the suite had drifted: 22 of 2370
+# failed. The Ensemble Manager depends on this service more than on any other,
+# and its tests read openapi.json from here as the adapter's contract, so this
+# suite gates every change as theirs does.
+#
+# No path filter, for the reason mint-ensemble-manager.yml gives: one commit
+# names the state of every service.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [develop, main]
+
+defaults:
+  run:
+    working-directory: svo-adapter-service
+
+concurrency:
+  group: svo-adapter-service-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Python 3.12 matches svo-adapter-service/Dockerfile.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            svo-adapter-service/requirements.txt
+            svo-adapter-service/requirements-dev.txt
+
+      # requirements-semantic.txt is the optional local indexing runtime (torch);
+      # the image leaves it out, and so do the tests.
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+
+      # Includes tests/test_openapi_snapshot.py: openapi.json must match the app.
+      - run: python -m pytest -q -p no:cacheprovider tests

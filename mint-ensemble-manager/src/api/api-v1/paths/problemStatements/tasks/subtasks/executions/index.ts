@@ -229,6 +229,34 @@ export const executionsRouter = (): Router => {
      *               properties:
      *                 message:
      *                   type: string
+     *       401:
+     *         description: No authorization header, or one the service does not accept
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     *               properties:
+     *                 message:
+     *                   type: string
+     *       403:
+     *         description: The caller may read the subtask but not edit it
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     *               properties:
+     *                 message:
+     *                   type: string
+     *       404:
+     *         description: >
+     *           The subtask is missing or unreadable, or the execution is not one of its own
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     *               properties:
+     *                 message:
+     *                   type: string
      *       422:
      *         description: >
      *           The execution succeeded, but the model configuration declares no

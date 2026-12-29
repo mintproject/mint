@@ -1,18 +1,18 @@
 import request from "supertest";
-import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import graphRouter, { allowedErrorDetails, GENERIC_ERROR_MESSAGE } from "../graph";
 import { HttpError, UnifiedExecutionError } from "@/classes/common/errors";
 
 function appFailingWith(error: unknown) {
-    const app = express();
-    app.use(express.json());
-    app.use(
-        "/threads",
-        graphRouter({
-            createGraphPlan: jest.fn().mockRejectedValue(error),
-            getThreadGraph: jest.fn().mockRejectedValue(error)
-        })
-    );
+    const app = validatedApp((app) => {
+        app.use(
+            "/threads",
+            graphRouter({
+                createGraphPlan: jest.fn().mockRejectedValue(error),
+                getThreadGraph: jest.fn().mockRejectedValue(error)
+            })
+        );
+    }, "");
     return app;
 }
 

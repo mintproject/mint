@@ -6,6 +6,39 @@ export function adapterBaseUrl(): string {
     return (prefs.svo_adapter_api || process.env.SVO_ADAPTER_API || "").replace(/\/$/, "");
 }
 
+/** A check every request to the adapter passes before it is sent. */
+export type AdapterRequestCheck = (method: string, path: string, body: unknown) => void;
+
+let adapterRequestCheck: AdapterRequestCheck | undefined;
+
+/**
+ * Set the check every adapter request passes. Production sets none. The Jest setup sets the
+ * adapter's own contract (src/test/adapterContract.ts), so a test that drives a request the
+ * adapter would refuse fails here, where a fake fetch would have accepted it.
+ */
+export function setAdapterRequestCheck(check: AdapterRequestCheck | undefined): void {
+    adapterRequestCheck = check;
+}
+
+/** Run the request check, if one is set. */
+export function checkAdapterRequest(method: string, path: string, body: unknown): void {
+    adapterRequestCheck?.(method, path, body);
+}
+
+/**
+ * `fetch` to the adapter at `base` + `path`, through the request check. A service that calls
+ * the adapter outside `adapterRequest` and `adapterForward` uses this, so tests check its
+ * requests against the adapter's spec too.
+ */
+export function adapterFetch(
+    base: string,
+    path: string,
+    init: RequestInit = {}
+): Promise<Response> {
+    checkAdapterRequest(init.method || "GET", path, init.body);
+    return fetch(base + path, init);
+}
+
 /**
  * The shared secret sent to the adapter as `X-Ensemble-Manager-Secret`. It is a
  * credential of its own: it never falls back to the Hasura admin secret

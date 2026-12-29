@@ -1,4 +1,4 @@
-import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { createHash } from "crypto";
@@ -743,9 +743,14 @@ describe("route order", () => {
             createScenario: jest.fn(async () => ({ from: "scenario" })),
             listRuns: jest.fn(async () => ({ from: "list" }))
         };
-        const app = express()
-            .use(express.json())
-            .use("/plans", unifiedExecutionRouter(unified, scenario as unknown as RouterScenario));
+        const app = validatedApp(
+            (server) =>
+                server.use(
+                    "/plans",
+                    unifiedExecutionRouter(unified, scenario as unknown as RouterScenario)
+                ),
+            ""
+        );
 
         const created = await request(app).post("/plans/scenario").send({ idempotency_key: "k" });
         const listed = await request(app).get("/plans/runs?app_label=SUBSIDE&limit=5");
@@ -754,8 +759,9 @@ describe("route order", () => {
 
         expect(created.body).toEqual({ from: "scenario" });
         expect(listed.body).toEqual({ from: "list" });
+        // The OpenAPI validator coerces the query to the spec's types before the route.
         expect(scenario.listRuns).toHaveBeenCalledWith(
-            { app_label: "SUBSIDE", limit: "5" },
+            { app_label: "SUBSIDE", limit: 5 },
             undefined
         );
         expect(one.body).toEqual({ from: "getRun" });
@@ -771,9 +777,14 @@ describe("route order", () => {
             }),
             listRuns: jest.fn()
         };
-        const app = express()
-            .use(express.json())
-            .use("/plans", unifiedExecutionRouter({}, scenario as unknown as RouterScenario));
+        const app = validatedApp(
+            (server) =>
+                server.use(
+                    "/plans",
+                    unifiedExecutionRouter({}, scenario as unknown as RouterScenario)
+                ),
+            ""
+        );
         const response = await request(app).post("/plans/scenario").send({});
         expect(response.status).toBe(422);
         expect(response.body).toEqual({
@@ -790,9 +801,10 @@ describe("authentication on the new routes", () => {
     it("answers 401 to a forged JWT before reading the body or touching any dependency", async () => {
         const { deps, service } = build();
         const unified = { getPlan: jest.fn(), getRun: jest.fn() };
-        const app = express()
-            .use(express.json())
-            .use("/plans", unifiedExecutionRouter(unified, service));
+        const app = validatedApp(
+            (server) => server.use("/plans", unifiedExecutionRouter(unified, service)),
+            ""
+        );
 
         const scenario = await request(app)
             .post("/plans/scenario")

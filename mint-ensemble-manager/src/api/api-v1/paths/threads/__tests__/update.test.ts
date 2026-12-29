@@ -1,13 +1,10 @@
 import request from "supertest";
-import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import updateRouter from "../update";
 import { ForbiddenError, UnifiedExecutionError } from "@/classes/common/errors";
 
 function app(service: Parameters<typeof updateRouter>[0]) {
-    const server = express();
-    server.use(express.json());
-    server.use("/threads", updateRouter(service));
-    return server;
+    return validatedApp((server) => server.use("/threads", updateRouter(service)), "");
 }
 
 describe("the model update routes", () => {

@@ -4,7 +4,6 @@ import cors from "cors";
 import { createBullBoard } from "@bull-board/api";
 import { BullAdapter } from "@bull-board/api/bullAdapter";
 import { ExpressAdapter } from "@bull-board/express";
-import swaggerJSDoc from "swagger-jsdoc";
 import swaggerUi from "swagger-ui-express";
 
 import v1ExecutionsService from "@/api/api-v1/services/executionsService";
@@ -30,8 +29,12 @@ import modelCacheRoutes from "@/api/api-v1/paths/modelCache";
 import monitorsRoutes from "@/api/api-v1/paths/monitors";
 import registrationRoutes from "@/api/api-v1/paths/registration";
 import threadsRoutes from "@/api/api-v1/paths/threads";
-import apiDocComponents from "@/api/api-doc";
-import { OPENAPI_SOURCES } from "@/api/openapiSources";
+import {
+    assertValidOpenApiSpec,
+    buildOpenApiSpec,
+    openApiErrorHandler,
+    openApiValidator
+} from "@/api/openapi";
 import tapisRouter from "@/api/api-v1/paths/tapis";
 import executionEnginesRouter from "@/api/api-v1/paths/executionEngines/tapis";
 import problemStatementsRouter from "@/api/api-v1/paths/problemStatements";
@@ -61,8 +64,6 @@ import threadUpdateRouter from "@/api/api-v1/paths/threads/update";
 import { createHasuraThreadModelUpdateStore } from "@/api/api-v1/services/threadModelUpdateStore";
 import { createUnifiedExecutionService } from "@/api/api-v1/services/unifiedExecutionService";
 import runHistoryService from "@/api/api-v1/services/runHistoryService";
-import * as OpenApiValidator from "express-openapi-validator";
-import fs from "fs";
 
 // Main Express Server
 const app = express();
@@ -71,45 +72,17 @@ const version = VERSION;
 const dashboard_url = "/admin/queues";
 const CONFIG_SERVERS = getConfiguration().openapi?.servers || [];
 
-// Swagger-jsdoc setup
-const swaggerOptions = {
-    definition: {
-        openapi: "3.0.0",
-        info: {
-            title: "Mint Ensemble Manager API",
-            version: "1.0.0",
-            license: {
-                name: "MIT",
-                url: "https://opensource.org/license/mit"
-            }
-        },
-        servers: CONFIG_SERVERS,
-        components: apiDocComponents.components
-    },
-    apis: OPENAPI_SOURCES
-};
-const swaggerSpec = swaggerJSDoc(swaggerOptions);
-fs.writeFileSync("./swagger.json", JSON.stringify(swaggerSpec, null, 2));
+const swaggerSpec = buildOpenApiSpec(CONFIG_SERVERS);
+// A spec the validator cannot read stops the server. The validator itself fails only on the
+// first request, and then answers 500 to every route.
+assertValidOpenApiSpec(swaggerSpec);
 app.use(`/${version}/ui`, swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
 // Setup API
 app.use(bodyParser.json());
 app.use(cors());
 
-try {
-    const validator = OpenApiValidator.middleware({
-        apiSpec: "./swagger.json",
-        validateRequests: true, // (default)
-        validateResponses: true, // false by default
-        // The allowlisted adapter forward (paths.adapterFront): one catch-all route.
-        ignorePaths: /\/adapter(\/|$)/
-    });
-    app.use(validator);
-} catch (error) {
-    console.error(error);
-}
-
-// Apply OpenAPI validator middleware to all routes
+app.use(openApiValidator(swaggerSpec));
 
 // Register routes
 app.use(`/${version}/problemStatements`, problemStatementsRouter());
@@ -157,15 +130,7 @@ app.use(
     )
 );
 
-// Setup Error Handler
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-app.use((err, req, res, next) => {
-    // format error
-    res.status(err.status || 500).json({
-        message: err.message,
-        errors: err.errors
-    });
-});
+app.use(openApiErrorHandler);
 
 // Setup Queue
 const executionQueue = new Queue(EXECUTION_QUEUE_NAME, REDIS_URL);

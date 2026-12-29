@@ -332,6 +332,36 @@ jobs:
             echo "No application pod restarts required"
           fi
 
+      # Read-only checks of the deployed Ensemble Manager (mint-ensemble-manager/scripts/smoke.sh):
+      # the server and its OpenAPI validator answer, and it reaches the SVO adapter with a
+      # caller's token. It runs on every deploy, since a restart of any pod can break the path.
+      - name: Smoke-test the Ensemble Manager
+        env:
+          TAPIS_USERNAME: ${{ secrets.TAPIS_USERNAME }}
+          TAPIS_ID: ${{ secrets.TAPIS_ID }}
+          TAPIS_PASSWORD: ${{ secrets.TAPIS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # The token never goes to stdout or into an argument: Python writes the header
+          # into a mode-600 file, and curl reads it from there (-H @file).
+          HEADER_FILE="$RUNNER_TEMP/em-auth-header"
+          trap 'rm -f "$HEADER_FILE"' EXIT
+          HEADER_FILE="$HEADER_FILE" python - <<'PY'
+          import os
+          from tapipy.tapis import Tapis
+          t = Tapis(
+              base_url=os.environ.get("TAPIS_BASE_URL", "https://portals.tapis.io"),
+              username=os.environ.get("TAPIS_USERNAME") or os.environ["TAPIS_ID"],
+              password=os.environ["TAPIS_PASSWORD"],
+          )
+          t.get_tokens()
+          fd = os.open(os.environ["HEADER_FILE"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w") as f:
+              f.write("Authorization: Bearer " + t.access_token.access_token + "\n")
+          PY
+          EM_URL="$(python -c 'import sys; sys.path.insert(0, "deploy/tapis"); import register_mint_stack as r; print(r.pod_urls("https://portals.tapis.io")["ensemble"])')"
+          EM_URL="$EM_URL" EM_AUTH_HEADER_FILE="$HEADER_FILE" SMOKE_WAIT=600 mint-ensemble-manager/scripts/smoke.sh
+
       - name: Summary
         run: |
           echo "## MINT dev selective deployment" >> "$GITHUB_STEP_SUMMARY"

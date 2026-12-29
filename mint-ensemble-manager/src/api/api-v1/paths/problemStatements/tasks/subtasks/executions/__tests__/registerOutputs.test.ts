@@ -1,5 +1,6 @@
 import request from "supertest";
 import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import { executionsRouter } from "../index";
 import executionOutputsService from "@/api/api-v1/services/tapis/executionOutputsService";
 import { requireThreadAccess } from "@/api/api-v1/services/threadAccess";
@@ -20,15 +21,20 @@ jest.mock("@/classes/mint/mint-functions", () => ({
 }));
 
 const AUTH = "Bearer test-token";
-const URL = "/executions/execution-1/outputs";
+// The path the server serves: this router hangs under problem statements, tasks and subtasks.
+const EXECUTIONS = "/problemStatements/ps-1/tasks/task-1/subtasks/subtask-1/executions";
+const URL = `${EXECUTIONS}/execution-1/outputs`;
 
 describe("POST /executions/:executionId/outputs", () => {
     let app: express.Application;
 
     beforeEach(() => {
-        app = express();
-        app.use(express.json());
-        app.use("/executions", executionsRouter());
+        app = validatedApp((app) => {
+            app.use(
+                "/problemStatements/:problemStatementId/tasks/:taskId/subtasks/:subtaskId/executions",
+                executionsRouter()
+            );
+        }, "");
         // A caller with Edit on a subtask that ran execution-1.
         (requireThreadAccess as jest.Mock).mockResolvedValue({
             thread: {
@@ -105,7 +111,7 @@ describe("POST /executions/:executionId/outputs", () => {
 
     it("answers 404 and publishes nothing for an execution of another subtask", async () => {
         const response = await request(app)
-            .post("/executions/execution-of-someone-else/outputs")
+            .post(`${EXECUTIONS}/execution-of-someone-else/outputs`)
             .set("Authorization", AUTH)
             .expect(404);
 
@@ -115,11 +121,11 @@ describe("POST /executions/:executionId/outputs", () => {
 
     it("answers 200 with the results when the execution publishes", async () => {
         (executionOutputsService.registerOutputs as jest.Mock).mockResolvedValue([
-            { resource: { id: "r1" } }
+            { resource: { id: "r1", url: "https://data.test/r1" } }
         ]);
 
         const response = await request(app).post(URL).set("Authorization", AUTH).expect(200);
 
-        expect(response.body).toEqual([{ resource: { id: "r1" } }]);
+        expect(response.body).toEqual([{ resource: { id: "r1", url: "https://data.test/r1" } }]);
     });
 });

@@ -14,6 +14,7 @@
  *    rights, and write.
  */
 import { createHash } from "crypto";
+import { bearerHeaderFor, type BearerHeader, type RawToken } from "@/utils/credentials";
 import { UnifiedExecutionError } from "@/classes/common/errors";
 import { bearerToken } from "./threadAccess";
 import {
@@ -869,9 +870,9 @@ const refusal = (status: number, code: string, message: string) =>
 
 interface Prepared {
     /** The bare token, for this file's own Hasura reads and the write. */
-    token: string;
+    token: RawToken;
     /** The whole `Bearer …` header, as the graph store and the graph check take it. */
-    authorization: string;
+    authorization: BearerHeader;
     row: ThreadModelRow;
     siblings: ThreadModelRow[];
     from: ConfigurationShape;
@@ -899,7 +900,7 @@ async function prepare(
     };
     const from = row.configuration_id ? await read(row.configuration_id) : null;
     if (!from) throw refusal(404, "THREAD_MODEL_NOT_FOUND", "This thread has no such model.");
-    return { token, authorization: `Bearer ${token}`, row, siblings, from, graph: null, read };
+    return { token, authorization: bearerHeaderFor(token), row, siblings, from, graph: null, read };
 }
 
 const plansFor = (

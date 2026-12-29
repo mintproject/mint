@@ -45,11 +45,19 @@ describe("which secret header a call to the adapter sends", () => {
     }
 
     it("sends the Ensemble Manager's own header by default, and the user header for a user's call", async () => {
-        await adapterRequest("/workflows/submit", { method: "POST", body: {} }, BEARER);
+        await adapterRequest(
+            "/workflows/submit",
+            { method: "POST", body: { plan_id: "p1" } },
+            BEARER
+        );
         expect(lastHeaders()[EM_HEADER]).toBe("service-only");
         expect(lastHeaders()).not.toHaveProperty(USER_HEADER);
 
-        await adapterRequest("/plans", { method: "POST", body: {}, asUser: true }, BEARER);
+        await adapterRequest(
+            "/plans",
+            { method: "POST", body: { data_object_id: "do-1" }, asUser: true },
+            BEARER
+        );
         expect(lastHeaders()[USER_HEADER]).toBe("service-only");
         expect(lastHeaders()).not.toHaveProperty(EM_HEADER);
         expect(lastHeaders().Authorization).toBe(BEARER);
@@ -96,7 +104,11 @@ describe("which secret header a call to the adapter sends", () => {
             unified_plan_secret: "test-secret"
         });
         try {
-            await adapterRequest("/plans", { method: "POST", body: {}, asUser: true }, BEARER);
+            await adapterRequest(
+                "/plans",
+                { method: "POST", body: { data_object_id: "do-1" }, asUser: true },
+                BEARER
+            );
             const headers = lastHeaders();
             expect(headers).not.toHaveProperty(USER_HEADER);
             expect(headers).not.toHaveProperty(EM_HEADER);

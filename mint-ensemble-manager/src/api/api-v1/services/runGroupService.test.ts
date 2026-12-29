@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import request from "supertest";
 import adminRunGroupRouter from "@/api/api-v1/paths/adminRunGroup";
 import { createRunGroupService, RunGroupDeps } from "./runGroupService";
@@ -590,9 +590,9 @@ describe("logging and the stored record", () => {
 describe("the routes", () => {
     function app() {
         const { service, tapis } = setup(admin);
-        const server = express();
-        server.use(express.json());
-        server.use("/v1/admin/run-group", adminRunGroupRouter(service));
+        const server = validatedApp((server) => {
+            server.use("/v1/admin/run-group", adminRunGroupRouter(service));
+        }, "/v1");
         return { server, tapis };
     }
 
