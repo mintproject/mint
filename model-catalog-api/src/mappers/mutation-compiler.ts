@@ -125,10 +125,6 @@ function buildChildFkInsert(c: ChildFkEdge): Record<string, unknown> | null {
   };
 }
 
-function buildPutJunctionRow(j: JunctionEdge, idx: number): Record<string, unknown> {
-  return buildJunctionRow(j, j.children[idx], idx);
-}
-
 function appendLinkOps(
   ops: LinkOp[],
   parts: string[],
@@ -162,13 +158,28 @@ export function compilePut(tree: WriteNode): CompiledMutation {
 
   for (const j of tree.junctions) {
     const juncSuffix = tableSuffix(j.junctionTable);
+    // Upsert the inline targets while their old links still exist. The update filter on
+    // modelcatalog_parameter needs the parameter to belong to the caller's configuration;
+    // after the delete below it belongs to none, and a nested upsert matches no row.
+    const inline = j.children.filter((ch) => !isLinkOnly(ch));
+    if (inline.length > 0) {
+      const targetTable = inline[0].table;
+      const targetsVar = `targets_${j.hasuraRelName}`;
+      variables[targetsVar] = inline.map((ch) => buildInsertObject(ch));
+      varDecls.push(`$${targetsVar}: [modelcatalog_${tableSuffix(targetTable)}_insert_input!]!`);
+      const updateCols = [...new Set(inline.flatMap((ch) => Object.keys(ch.columns)))];
+      parts.push(
+        `upsert_${j.hasuraRelName}_targets: insert_modelcatalog_${tableSuffix(targetTable)}(objects: $${targetsVar}, on_conflict: { constraint: ${targetTable}_pkey, update_columns: [${updateCols.join(', ')}] }) { affected_rows }`,
+      );
+    }
     parts.push(
       `del_${j.junctionRelName}s: delete_modelcatalog_${juncSuffix}(where: { ${j.parentFkColumn}: { _eq: $id } }) { affected_rows }`,
     );
     if (j.children.length > 0) {
       const varName = `junc_${j.junctionRelName}s`;
-      const objects = j.children.map((_, i) => ({
-        ...buildPutJunctionRow(j, i),
+      const objects = j.children.map((child, i) => ({
+        ...j.junctionColumns[i],
+        [j.targetFkColumn]: child.id,
         [j.parentFkColumn]: tree.id,
       }));
       variables[varName] = objects;

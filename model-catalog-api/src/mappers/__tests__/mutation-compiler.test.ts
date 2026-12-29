@@ -352,9 +352,48 @@ describe('compilePut', () => {
     const juncVar = variables.junc_inputs as Record<string, unknown>[];
     expect(juncVar).toHaveLength(1);
     const row = juncVar[0] as any;
-    expect(row.input.data.id).toBe('ds-new');
-    expect(row.input.data.label).toBe('new');
-    expect(row.input.on_conflict.update_columns).toEqual(['label']);
+    expect(row.input_id).toBe('ds-new');
+    expect(row.input).toBeUndefined();
+    const targets = variables.targets_inputs as any[];
+    expect(targets).toEqual([{ id: 'ds-new', label: 'new' }]);
+    expect(mutation).toMatch(
+      /upsert_inputs_targets:\s*insert_modelcatalog_dataset_specification\(objects: \$targets_inputs, on_conflict: \{ constraint: modelcatalog_dataset_specification_pkey, update_columns: \[label\] \}\)/,
+    );
+  });
+
+  it('upserts an inline junction target before it deletes the links (#588)', () => {
+    // The update filter on modelcatalog_parameter needs the parameter to belong to the
+    // caller's configuration. Deleting the link first leaves it with no configuration, and
+    // the upsert then matches no row.
+    const tree: WriteNode = {
+      table: 'modelcatalog_configuration',
+      id: 'setup-1',
+      columns: { label: 's' },
+      junctions: [
+        {
+          apiFieldName: 'hasParameter',
+          junctionTable: 'modelcatalog_configuration_parameter',
+          hasuraRelName: 'parameters',
+          junctionRelName: 'parameter',
+          parentFkColumn: 'configuration_id',
+          targetFkColumn: 'parameter_id',
+          junctionColumns: [{}],
+          children: [
+            { table: 'modelcatalog_parameter', id: 'p-1', columns: { label: 'p', has_fixed_value: '2' }, junctions: [], childFks: [] },
+          ],
+        },
+      ],
+      childFks: [],
+    };
+    const { mutation, variables } = compilePut(tree);
+    const upsert = mutation.indexOf('upsert_parameters_targets: insert_modelcatalog_parameter(');
+    const del = mutation.indexOf('del_parameters: delete_modelcatalog_configuration_parameter(');
+    const ins = mutation.indexOf('ins_parameters: insert_modelcatalog_configuration_parameter(');
+    expect(upsert).toBeGreaterThan(-1);
+    expect(upsert).toBeLessThan(del);
+    expect(del).toBeLessThan(ins);
+    expect(variables.targets_parameters).toEqual([{ id: 'p-1', label: 'p', has_fixed_value: '2' }]);
+    expect(variables.junc_parameters).toEqual([{ parameter_id: 'p-1', configuration_id: 'setup-1' }]);
   });
 
   it('uses targetFkColumn from edge (bug-087 fold-in)', () => {

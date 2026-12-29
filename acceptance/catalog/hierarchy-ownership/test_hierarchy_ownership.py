@@ -487,12 +487,6 @@ def test_alice_can_change_her_own_setup(catalog, hasura, token, tree):
     assert setup_state(catalog, tree)[1:3] == (set(), set())
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#588: PUT deletes the setup's parameter links before it upserts the parameter; the parameter then "
-    "belongs to no configuration, the update filter on modelcatalog_parameter matches nothing, and the "
-    "API answers 500 'affects zero rows'",
-)
 def test_alice_can_change_a_parameter_value_inside_her_own_setup(catalog, token, tree):
     """Alice can change a parameter value of her own setup with PUT /modelconfigurationsetups"""
     body = {"label": ["Alice's setup"],
