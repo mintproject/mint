@@ -222,3 +222,24 @@ Read docs/design/2026-12-28-acceptance-scenarios.md and build it, steps 1 to 6 i
 Run each step's check and show its output before the next step. Commit locally. Do not push.
 Stop and ask if a fact in the spec is wrong.
 ```
+
+## Results
+
+### Step 4: the scenario finds a broken ownership rule
+
+Date: 2026-12-29 (UTC). Docker 29.8.2 on OrbStack, Apple Silicon.
+
+| Commit | Change | "Bob cannot change Alice's model" | Other five tests | Run id |
+|---|---|---|---|---|
+| `8ba000a7` | none | passed | passed | `20261229-005344-8eee9f` |
+| `4dcd98b3` (throwaway) | update `filter` and `check` on `modelcatalog_software` set to `{}` | **failed**: `assert 200 == 403` | passed | `20261229-005537-f9d2c9` |
+
+Both runs ended with `verified: true` and `cleanup.ok: true`. The throwaway worktree is deleted.
+
+### Notes
+
+- The first live run found that `docker/postgres-pgvector` did not build: `apt.postgresql.org` no
+  longer serves `bullseye-pgdg`. Fixed in this branch. Issue: mintproject/mint#576.
+- A token signed with another key gets 500 from `model-catalog-api`, not 401. Hasura refuses the
+  request, and the catalog reports that as an internal error. The test asks for "not 2xx", so it
+  passes.
