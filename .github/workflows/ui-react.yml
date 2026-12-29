@@ -1,8 +1,13 @@
 name: UI React — Build & Test
 
+# On a pull request the test jobs run only when a covered path changes. A
+# `paths:` filter would skip the whole workflow, and a required check that
+# never reports blocks the merge, so the `changes` job decides instead. A push
+# to develop or main always runs every job. Branch protection matches the job
+# names, so do not rename a job without changing the protection too.
 on:
   push:
-    branches: ['**']
+    branches: [develop, main]
   pull_request:
     branches: [develop, main]
 
@@ -22,8 +27,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      changed: ${{ steps.paths.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+      - id: paths
+        uses: ./.github/actions/changed-paths
+        with:
+          paths: '^ui-react/|^graphql_engine/tests/fixtures/|^\.github/workflows/ui-react\.yml$|^\.github/actions/changed-paths/'
+
   lint:
-    name: Lint & Format
+    name: UI Lint & Format
+    needs: changes
+    # On a pull request, skip when no covered path changed; a skipped job counts
+    # as a pass. Run when the changes job failed, so a broken detector never
+    # becomes a pass. A push always runs, so the publish gate stays.
+    if: >-
+      !cancelled() &&
+      (needs.changes.result != 'success' || needs.changes.outputs.changed == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -41,7 +70,14 @@ jobs:
       - run: npm run format:check
 
   typecheck:
-    name: TypeScript
+    name: UI TypeScript
+    needs: changes
+    # On a pull request, skip when no covered path changed; a skipped job counts
+    # as a pass. Run when the changes job failed, so a broken detector never
+    # becomes a pass. A push always runs, so the publish gate stays.
+    if: >-
+      !cancelled() &&
+      (needs.changes.result != 'success' || needs.changes.outputs.changed == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -57,7 +93,14 @@ jobs:
       - run: npx tsc -b
 
   test:
-    name: Tests
+    name: UI Tests
+    needs: changes
+    # On a pull request, skip when no covered path changed; a skipped job counts
+    # as a pass. Run when the changes job failed, so a broken detector never
+    # becomes a pass. A push always runs, so the publish gate stays.
+    if: >-
+      !cancelled() &&
+      (needs.changes.result != 'success' || needs.changes.outputs.changed == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -83,7 +126,7 @@ jobs:
           retention-days: 14
 
   build:
-    name: Build
+    name: UI Build
     runs-on: ubuntu-latest
     needs: [lint, typecheck, test]
     steps:

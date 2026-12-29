@@ -23,7 +23,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import settings
-from .etl_contract import mint_label_mapping
+from . import step_secrets
+from .etl_contract import mint_label_mapping, normalize_constants
+from .planner import normalize_format
 
 log = logging.getLogger(__name__)
 
@@ -237,13 +239,23 @@ def _build_contracts(
             contract: dict[str, Any] = {
                 "role": role,
                 "standard_variable_uri": sv_uri,
-                "format": has_format,
+                "format": normalize_format(has_format),
                 "unit": unit,
             }
-            if metadata is not None:
-                contract["metadata_json"] = dict(metadata)
+            # A readable name for the flow form: the presentation's label, else the
+            # dataset specification's. Not all inputs or outputs name a variable.
+            name = _text(pres.get("label")) or _text(spec.get("label"))
+            if metadata is not None or name:
+                contract["metadata_json"] = {**(metadata or {}), **({"label": name} if name else {})}
             contracts.append(contract)
     return contracts
+
+
+def _text(value: Any) -> str | None:
+    if isinstance(value, list):
+        value = value[0] if value else None
+    text = str(value).strip() if value is not None else ""
+    return text or None
 
 
 def mint_config_to_spec_row(
@@ -313,6 +325,15 @@ def etl_process_to_spec_row(
         warnings.append(f"{process_id}: ETL process requires input and output contracts — skipped.")
         return None
     runtime = process.get("runtime_json") or {}
+    try:
+        # The catalog row's secret declarations travel inside the runtime that the
+        # row keeps whole (metadata.runtime). A malformed one is not synced: the
+        # piece then cannot be planned, rather than running without its secret.
+        declared = (step_secrets.parse_secrets(runtime.get("secrets"), process_id),
+                    step_secrets.parse_sends_data_to(runtime.get("sends_data_to"), process_id))
+    except step_secrets.StepSecretError as error:
+        warnings.append(f"{process_id}: {error.detail['message']} — skipped.")
+        return None
     app_id = runtime.get("tapis_app_id")
     app_version = runtime.get("tapis_app_version")
     visibility = process.get("visibility")
@@ -322,7 +343,9 @@ def etl_process_to_spec_row(
         "mint_etl_process_id": process_id,
         "visibility": process.get("visibility"),
         "runtime_kind": process.get("runtime_kind"),
-        "runtime": runtime,
+        "runtime": {**runtime,
+                    **({"secrets": declared[0]} if declared[0] else {}),
+                    **({"sends_data_to": declared[1]} if declared[1] else {})},
     }
     # MINT's ETL contract includes catalog ordering (`position`), while the
     # adapter contract table stores only execution-relevant fields. Normalize
@@ -361,6 +384,8 @@ def etl_process_to_spec_row(
             normalized["schema_requirement_json"] = schema or None
         if metadata_json:
             normalized["metadata_json"] = metadata_json
+        if "format" in normalized:
+            normalized["format"] = normalize_format(normalized["format"])
         normalized_contracts.append(normalized)
     # A hosted adapter piece (registered by scripts/register_existing_etl_pieces)
     # records its adapter transform_type and job-shaping hints in runtime_json,
@@ -387,6 +412,20 @@ def etl_process_to_spec_row(
     for key in ("stage", "env_from_args", "file_inputs"):
         if runtime.get(key) is not None:
             row[key] = runtime[key]
+    if runtime.get("constants") is not None:
+        # adapter.transform_spec has no constants column: like POST /transform-specs,
+        # keep them under parameters_schema_json.tapis, where app_approval.job_hint
+        # reads them. Invalid ones are not synced: the piece then cannot be planned,
+        # rather than running without its OPERATION.
+        try:
+            constants = normalize_constants(runtime["constants"])
+        except ValueError as error:
+            warnings.append(f"{process_id}: {error} — skipped.")
+            return None
+        if constants:
+            tapis = dict(row["parameters_schema_json"].get("tapis") or {})
+            tapis["constants"] = constants
+            row["parameters_schema_json"]["tapis"] = tapis
     return row
 
 
@@ -408,6 +447,37 @@ def _infer_transform_type(config: dict[str, Any]) -> str:
     return "transform"
 
 
+class SpecIdCollision(ValueError):
+    """The id belongs to a registry spec that is not the catalog piece."""
+
+
+async def sync_one_etl_process(hasura_client: Any, process: dict[str, Any]) -> dict[str, Any] | None:
+    """Put one catalog ETL process into the adapter's registry now, as the full
+    sync would, instead of at its next run. Returns the registry row, or None
+    when the process cannot be a registry row. ``hasura_client`` is the adapter's
+    own (admin) client: it writes the adapter schema. An approval already
+    recorded for the piece is kept; it still has to match the piece to count."""
+    from .hasura import GET_APPROVAL_SPEC_QUERY, REPLACE_ETL_TRANSFORM_SPEC_MUTATION
+
+    row = etl_process_to_spec_row(process, [])
+    if row is None:
+        return None
+    # The registry row's id is the process id. Never replace a row that is some
+    # other spec (a MINT configuration's, or one registered by hand).
+    existing = (await hasura_client.execute(GET_APPROVAL_SPEC_QUERY, {"id": row["id"]})
+                ).get("adapter_transform_spec_by_pk")
+    if existing and existing.get("mint_etl_process_id") != row["id"]:
+        raise SpecIdCollision(f"a registry spec with id {row['id']} already exists and is not this piece")
+    contracts = row.pop("contracts", None)
+    row["mint_synced_at"] = "now()"
+    if contracts:
+        row["contracts"] = contracts
+    # The old contracts go in the same transaction as the upsert (see
+    # REPLACE_ETL_TRANSFORM_SPEC_MUTATION), so the piece is never seen without them.
+    await hasura_client.execute(REPLACE_ETL_TRANSFORM_SPEC_MUTATION, {"ids": [row["id"]], "obj": row})
+    return row
+
+
 async def sync_mint_to_adapter(
     hasura_client: Any,
     mint_client: MintCatalogClient | None = None,
@@ -424,12 +494,11 @@ async def sync_mint_to_adapter(
     5. Return a SyncResult with counts + warnings
     """
     from .hasura import (
-        UPSERT_TRANSFORM_SPEC_MUTATION,
-        UPSERT_ETL_TRANSFORM_SPEC_MUTATION,
+        REPLACE_TRANSFORM_SPEC_MUTATION,
+        REPLACE_ETL_TRANSFORM_SPEC_MUTATION,
         DELETE_OBSOLETE_MINT_SPECS_MUTATION,
         DELETE_OBSOLETE_ETL_SPECS_MUTATION,
         GET_MINT_SPEC_IDS_QUERY,
-        DELETE_SPEC_CONTRACTS_MUTATION,
     )
 
     if mint_client is None:
@@ -491,27 +560,22 @@ async def sync_mint_to_adapter(
     }
     existing_ids = set(spec_id_by_config)
 
-    # Replace, don't append: clear the contracts of every spec this sync is
-    # about to re-insert them for.
-    replace_ids = sorted({
-        str(row["id"]) if "mint_model_config_id" not in row
-        else str(spec_id_by_config.get(row["mint_model_config_id"]) or "")
-        for row in rows_to_upsert if row.get("contracts")
-    } - {""})
-    if replace_ids:
-        await hasura_client.execute(DELETE_SPEC_CONTRACTS_MUTATION, {"ids": replace_ids})
-
     for row in rows_to_upsert:
         contracts = row.pop("contracts", None)
         is_etl = "mint_model_config_id" not in row
         is_update = row.get("mint_model_config_id") in existing_ids if not is_etl else False
-        # Upsert on mint_model_config_id: if the row exists, update all fields;
-        # contracts are deleted and re-inserted via the nested mutation.
+        # Replace, don't append: a row whose contracts are re-inserted has its old
+        # ones deleted in the same transaction as the upsert, so no reader ever
+        # sees the row without contracts. A row synced without contracts keeps
+        # the ones it has.
+        spec_id = (str(row["id"]) if is_etl
+                   else str(spec_id_by_config.get(row["mint_model_config_id"]) or ""))
+        replace_ids = [spec_id] if contracts and spec_id else []
         row["mint_synced_at"] = "now()"
         if contracts:
             row["contracts"] = contracts
-        mutation = UPSERT_ETL_TRANSFORM_SPEC_MUTATION if is_etl else UPSERT_TRANSFORM_SPEC_MUTATION
-        await hasura_client.execute(mutation, {"obj": row})
+        mutation = REPLACE_ETL_TRANSFORM_SPEC_MUTATION if is_etl else REPLACE_TRANSFORM_SPEC_MUTATION
+        await hasura_client.execute(mutation, {"ids": replace_ids, "obj": row})
         if is_update:
             result.updated += 1
         else:

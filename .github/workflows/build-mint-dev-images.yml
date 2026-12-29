@@ -1,8 +1,11 @@
 name: MINT Dev Images
 
+# A push to develop or main gives every image a sha-<commit> tag: the changed
+# services are built, the others are retagged from the base commit's image. Other
+# branches publish only on demand: run this workflow by hand on the branch.
 on:
   push:
-    branches: ['**']
+    branches: [develop, main]
   pull_request:
     branches: [develop, main]
   workflow_dispatch:
@@ -13,7 +16,8 @@ permissions:
 
 concurrency:
   group: mint-dev-images-${{ github.ref }}
-  cancel-in-progress: true
+  # A push waits for the run before it, so the base images it retags exist.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   detect-changes:
@@ -21,11 +25,20 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       has_changes: ${{ steps.plan.outputs.has_changes }}
+      has_retag: ${{ steps.plan.outputs.has_retag }}
       plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create change plan
         id: plan
@@ -34,6 +47,13 @@ jobs:
           set -euo pipefail
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            # A branch builds what it changed since develop and retags the rest.
+            # A dispatch on develop itself rebuilds the full application stack.
+            BASE_SHA="$(git merge-base origin/develop "$GITHUB_SHA")"
+            if [[ "$BASE_SHA" == "$GITHUB_SHA" ]]; then
+              BASE_SHA="$(git rev-list --max-parents=0 HEAD | sed -n '1p')"
+            fi
           else
             BASE_SHA="${{ github.event.before }}"
             if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then
@@ -45,13 +65,29 @@ jobs:
             fi
           fi
           git diff --name-only "$BASE_SHA" "$GITHUB_SHA" > changed_paths.txt
-          PLAN="$(python deploy/mint_change_plan.py --source-sha "$GITHUB_SHA" < changed_paths.txt)"
+          RETAG_ARGS=()
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            # An image the base run never published cannot be retagged; build it.
+            UNAVAILABLE=()
+            for entry in postgres:postgres-pgvector graphql:graphql-engine api:model-catalog-api \
+                ensemble:ensemble-manager svo:svo-adapter semantic_search:semantic-search ui:ui; do
+              ref="ghcr.io/mintproject/${entry#*:}:sha-${BASE_SHA::7}"
+              if ! docker buildx imagetools inspect "$ref" > /dev/null 2>&1; then
+                echo "No base image $ref; ${entry%%:*} is built instead."
+                UNAVAILABLE+=("${entry%%:*}")
+              fi
+            done
+            RETAG_ARGS=(--base-sha "$BASE_SHA" --unavailable "$(IFS=,; echo "${UNAVAILABLE[*]:-}")")
+          fi
+          PLAN="$(python deploy/mint_change_plan.py --source-sha "$GITHUB_SHA" "${RETAG_ARGS[@]}" < changed_paths.txt)"
           HAS_CHANGES="$(python -c 'import json,sys; print(str(json.load(sys.stdin)["has_changes"]).lower())' <<< "$PLAN")"
+          HAS_RETAG="$(python -c 'import json,sys; print(str(bool(json.load(sys.stdin)["retag"])).lower())' <<< "$PLAN")"
           {
             echo "plan<<PLAN_EOF"
             echo "$PLAN"
             echo "PLAN_EOF"
             echo "has_changes=$HAS_CHANGES"
+            echo "has_retag=$HAS_RETAG"
           } >> "$GITHUB_OUTPUT"
           echo "$PLAN" | python -m json.tool
 
@@ -107,15 +143,43 @@ jobs:
           echo "## ${{ matrix.service }}" >> "$GITHUB_STEP_SUMMARY"
           echo "${{ steps.tags.outputs.tags }}" | tr ',' '\n' | sed 's/^/- /' >> "$GITHUB_STEP_SUMMARY"
 
+  retag:
+    name: Retag unchanged images
+    needs: detect-changes
+    if: github.event_name != 'pull_request' && needs.detect-changes.outputs.has_retag == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Point each sha tag at the base commit's image
+        env:
+          PLAN: ${{ needs.detect-changes.outputs.plan }}
+        run: |
+          set -euo pipefail
+          echo "## Retagged" >> "$GITHUB_STEP_SUMMARY"
+          python3 -c 'import json,os; [print(e["source_ref"], e["target_ref"]) for e in json.loads(os.environ["PLAN"])["retag"]]' |
+            while read -r source target; do
+              docker buildx imagetools create --tag "$target" "$source"
+              echo "- $target <- $source" >> "$GITHUB_STEP_SUMMARY"
+            done
+
   publish-change-manifest:
     name: Publish deploy manifest
-    needs: [detect-changes, build]
+    needs: [detect-changes, build, retag]
     if: >-
       ${{
         always() &&
         github.event_name != 'pull_request' &&
         needs.detect-changes.result == 'success' &&
-        (needs.build.result == 'success' || needs.build.result == 'skipped')
+        (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+        (needs.retag.result == 'success' || needs.retag.result == 'skipped')
       }}
     runs-on: ubuntu-latest
     steps:

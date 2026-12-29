@@ -12,6 +12,7 @@ export interface MintConfig {
   MODEL_CATALOG_API: string;
   EXECUTION_ENGINE: string;
   BRANDING: string;
+  SUPPORT_CONTACT: string;
   ENSEMBLE_MANAGER_API?: string;
   SVO_ADAPTER_ENABLED?: string;
   AUTH_CALLBACK_ORIGIN?: string;

@@ -2,8 +2,8 @@
  * Hand-authored mutation for the model-registration region picker.
  *
  * The picker reads regions via the generated `useListRegionsByCategoryQuery`
- * (same query the /regions pages use, so it shares the `parent_region_id IS NOT
- * NULL` leaf filter). Only this upsert is hand-authored: it has no generated
+ * (same query the /regions pages use; container regions carry no category, so it
+ * never returns them). Only this upsert is hand-authored: it has no generated
  * counterpart and would otherwise need a codegen run against a live Hasura.
  */
 import { gql } from '@apollo/client';

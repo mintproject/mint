@@ -3,7 +3,8 @@ rows and updates their status (and provenance) in the adapter schema.
 
 Started as an asyncio task at application startup (see main.lifespan) whenever
 SVO_ADAPTER_POLL_INTERVAL_SECONDS > 0 and demo mode is off. Two independent
-halves run each tick: Tapis status polling (needs SVO_ADAPTER_TAPIS_TOKEN) and
+halves run each tick: Tapis status polling (needs SVO_ADAPTER_TAPIS_TOKEN, or the
+token keeper, which holds each flow run's own token) and
 the staleness sweep (needs SVO_ADAPTER_RUN_SIGNAL_SECRETS; see run_state.py).
 
 Design:
@@ -26,12 +27,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from starlette.concurrency import run_in_threadpool
 
-from . import run_state, run_tokens
+from . import graph_reuse, graph_run, run_state, run_tokens
 from .config import settings
 from . import tapis as tapis_mod
 from .result_contract import task_result
@@ -48,6 +50,46 @@ query ListActiveRuns {
   adapter_workflow_run(where: {status: {_in: ["running", "submitting"]}}) {
     id status tapis_workflow_id tapis_run_id execution_id workflow_plan_id
     health signals_armed dispatched_at started_at last_signal_at model_job_uuid
+  }
+}
+"""
+
+# Runs stopped at their pause: completed in the adapter's words, with the step they
+# stopped after. The sweep reads only these.
+_LIST_PAUSED_RUNS = """
+query ListPausedRuns {
+  adapter_workflow_run(where: {paused_after_step: {_is_null: false}, status: {_eq: "completed"}}) {
+    id status completed_at resumed_run_id
+  }
+}
+"""
+
+# Which of these runs are runs of a graph plan: those that have node rows.
+_LIST_GRAPH_RUNS = """
+query ListGraphRuns($ids: [String!]!) {
+  adapter_graph_run_node(where: {run_id: {_in: $ids}}, distinct_on: run_id) { run_id }
+}
+"""
+
+# Written at submit (status queued) and on every poll of a graph run.
+UPSERT_GRAPH_RUN_NODES = """
+mutation UpsertGraphRunNodes($objs: [adapter_graph_run_node_insert_input!]!) {
+  insert_adapter_graph_run_node(objects: $objs, on_conflict: {
+    constraint: graph_run_node_pkey, update_columns: [status, outputs_json, updated_at]
+  }) { affected_rows }
+}
+"""
+
+_GET_RUN_STATUS = """
+query GetRunStatus($id: String!) {
+  adapter_workflow_run_by_pk(id: $id) { id status created_at dispatched_at completed_at }
+}
+"""
+
+_UPDATE_RUN_IF = """
+mutation UpdateRunIf($id: String!, $status: String!, $set: adapter_workflow_run_set_input!) {
+  update_adapter_workflow_run(where: {id: {_eq: $id}, status: {_eq: $status}}, _set: $set) {
+    affected_rows
   }
 }
 """
@@ -140,11 +182,16 @@ _TERMINAL: dict[str, str] = {
 }
 
 
+# A task in any of these states did not produce its result. A pipeline run that
+# Tapis reports COMPLETED while one of its tasks is in one of them has not worked.
+_FAILED_TASK_STATES = frozenset({"FAILED", "ERROR", "TERMINATED", "CANCELLED", "CANCELED"})
+
+
 def _failed_task_messages(detail: dict[str, Any]) -> list[str]:
     """Extract child task failures from a Tapis run detail payload."""
     failed = []
     for task in detail.get("tasks") or []:
-        if (task.get("status") or "").upper() not in ("FAILED", "ERROR"):
+        if str(task.get("status") or "").strip().upper() not in _FAILED_TASK_STATES:
             continue
         task_id = task.get("task_id") or task.get("id") or "unknown-task"
         message = task.get("last_message") or task.get("stderr") or task.get("stdout") or "no detail"
@@ -164,6 +211,14 @@ def _terminal_update_set(
         return None, {}
 
     detail = detail or {}
+    if adapter_status == "completed" and (detail.get("tasks_error") or detail.get("run_error")):
+        # Child-task failures are only visible in the task detail; without it a
+        # failed run would be recorded as completed. Leave it open to retry.
+        log.warning(
+            "run reported %s but its task detail was unreadable (%s); not closing it",
+            tapis_status, detail.get("tasks_error") or detail.get("run_error"),
+        )
+        return None, {}
     failed_tasks = _failed_task_messages(detail)
     _, result_error = task_result(detail)
     if result_error:
@@ -306,13 +361,218 @@ async def _auto_bind_completed_run(
     return {"execution_id": execution_id, "model_io_id": ds_id, "resource_id": do_result["id"]}
 
 
-async def poll_once(token: str) -> list[dict[str, Any]]:
+def graph_terminal(
+    plan_json: dict[str, Any], tapis_status: str, detail: dict[str, Any], *, now: datetime | None = None,
+    reused: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str | None, dict[str, Any]]:
+    """``_terminal_update_set`` for a run of a graph plan: the same, except that a run Tapis
+    reports completed while a node failed (its task reported an error, or is still recorded
+    active and never reported: ``task status lost``) is failed, naming the nodes."""
+    adapter_status, update = _terminal_update_set(tapis_status, detail, now=now)
+    if adapter_status is None:
+        return adapter_status, update
+    # A task of a graph plan that fails exits 0 and says so (see graph_run), so Tapis can call
+    # the run completed with a node failed: the run is failed, and names the nodes.
+    lost = graph_run.failures(graph_run.view(plan_json, detail, run_finished=True, reused=reused))
+    if not lost:
+        return adapter_status, update
+    if adapter_status == "completed":
+        adapter_status, update = _terminal_update_set("FAILED", detail, now=now)
+    update["error_message"] = safe_error_message("; ".join(lost))
+    return adapter_status, update
+
+
+async def sync_graph_nodes(h, run_id: str, shown: dict[str, Any] | None) -> None:
+    """Write each node's status and outputs from the run view. Best effort: the run's
+    own status does not wait on it."""
+    if not shown:
+        return
+    stamp = datetime.now(tz=timezone.utc).isoformat()
+    try:
+        await h.execute(UPSERT_GRAPH_RUN_NODES, {"objs": [
+            {"run_id": run_id, "node_key": node["key"], "node_kind": node.get("kind") or "flow",
+             "configuration_id": node.get("flow_id") or node.get("configuration_id"),
+             "status": node["status"], "outputs_json": node["outputs"], "updated_at": stamp}
+            for node in shown["nodes"]]})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("poller: could not write the nodes of run %s: %s", run_id, type(exc).__name__)
+
+
+# Runs of a graph plan whose nodes were all seen finished while Tapis still had the run
+# active, and when (monotonic seconds). In memory: after a restart the wait starts again.
+_FINISHED_SEEN: dict[str, float] = {}
+
+
+async def _close_run(
+    h, run_id: str, tapis_status: str, adapter_status: str, update_set: dict[str, Any], *, inferred: bool = False,
+) -> dict[str, Any] | None:
+    try:
+        await release_run_token(h, run_id, f"terminal:{adapter_status}")
+        await h.execute(_UPDATE_RUN, {"id": run_id, "set": update_set})
+        await h.execute(_INSERT_PROVENANCE, {"obj": {
+            "workflow_run_id": run_id,
+            "event_type": "run_status_polled",
+            "payload_json": {
+                "tapis_status": tapis_status,
+                "adapter_status": adapter_status,
+                **({"inferred": "every node of the graph had finished"} if inferred else {}),
+            },
+        }})
+        log.info("poller: run %s → %s (tapis=%s)", run_id[:12], adapter_status, tapis_status)
+        return {"run_id": run_id, "tapis_status": tapis_status, "adapter_status": adapter_status}
+    except Exception as exc:  # noqa: BLE001
+        log.error("poller: failed to write update for run %s: %s", run_id, exc)
+        return None
+
+
+async def _reconcile_graph_run(
+    h, run: dict[str, Any], read, tapis_status: str, plan_json: dict[str, Any],
+) -> dict[str, Any] | None:
+    """A run of a graph plan: its task detail is read on every pass, since its nodes are
+    written from it, and Tapis's own status is not taken alone as the truth (see graph_run)."""
+    run_id = run["id"]
+    terminal = _TERMINAL.get(tapis_status.upper()) is not None
+    try:
+        detail = await read(tapis_mod.get_run_detail)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("poller: could not fetch task detail for run %s: %s", run_id, exc)
+        detail = {"tasks_error": type(exc).__name__}
+    readable = not (detail.get("tasks_error") or detail.get("run_error"))
+    reused = await graph_reuse.load_reused(h, run_id)
+    shown = graph_run.view(plan_json, detail, run_finished=terminal, reused=reused, run=run) if readable else None
+    await sync_graph_nodes(h, run_id, shown)
+    if terminal:
+        _FINISHED_SEEN.pop(run_id, None)
+        adapter_status, update_set = graph_terminal(plan_json, tapis_status, detail, reused=reused)
+        if adapter_status is None:
+            return None
+        return await _close_run(h, run_id, tapis_status, adapter_status, update_set)
+    if not graph_run.finished(shown):
+        _FINISHED_SEEN.pop(run_id, None)
+        return None
+    # Every node has ended but Tapis has not closed the run. Give it a grace period first.
+    first_seen = _FINISHED_SEEN.setdefault(run_id, time.monotonic())
+    if time.monotonic() - first_seen < settings.graph_finish_grace_seconds:
+        return None
+    failed = graph_run.failures(shown)
+    adapter_status, update_set = _terminal_update_set("FAILED" if failed else "COMPLETED", detail)
+    if failed:
+        update_set["error_message"] = safe_error_message("; ".join(failed))
+    closed = await _close_run(h, run_id, tapis_status, adapter_status, update_set, inferred=True)
+    if closed:
+        _FINISHED_SEEN.pop(run_id, None)
+    return closed
+
+
+async def reconcile_run(
+    h, run: dict[str, Any], token: str, *, timeout: float | None = None,
+    graph_plan: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Check one active run against Tapis and close it when Tapis says it has ended.
+
+    Returns {run_id, tapis_status, adapter_status} when the run was closed, else None
+    (still active, no Tapis ids, Tapis unreachable or the task detail unreadable: the
+    run is left as it was, never closed on a guess). ``timeout`` bounds each Tapis read.
+    ``graph_plan`` is the plan_json of a run of a graph plan (see _reconcile_graph_run).
+    """
+    run_id = run["id"]
+    pipeline_id = run.get("tapis_workflow_id")
+    run_uuid = run.get("tapis_run_id")
+    if not (pipeline_id and run_uuid):
+        log.debug("poller: run %s missing pipeline_id/run_uuid, skipping", run_id)
+        return None
+
+    async def read(fn):
+        call = run_in_threadpool(fn, pipeline_id, run_uuid, token=token)
+        return await (asyncio.wait_for(call, timeout) if timeout else call)
+
+    # --- status check (fast path — no task logs) -----------------------------
+    try:
+        tapis_status: str | None = await read(tapis_mod.get_run_status)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("poller: Tapis unreachable for run %s: %s", run_id, type(exc).__name__)
+        return None
+
+    if not tapis_status:
+        log.debug("poller: no status returned for run %s", run_id)
+        return None
+
+    if graph_plan is not None:
+        return await _reconcile_graph_run(h, run, read, tapis_status, graph_plan)
+
+    if _TERMINAL.get(tapis_status.upper()) is None:
+        return None  # still active — no write needed
+
+    # --- terminal: build the update payload ----------------------------------
+    detail: dict[str, Any] = {}
+    try:
+        detail = await read(tapis_mod.get_run_detail)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("poller: could not fetch task detail for run %s: %s", run_id, exc)
+        detail = {"tasks_error": type(exc).__name__}
+    adapter_status, update_set = _terminal_update_set(tapis_status, detail)
+    if adapter_status is None:
+        return None
+
+    # --- write ---------------------------------------------------------------
+    return await _close_run(h, run_id, tapis_status, adapter_status, update_set)
+
+
+# What a credential change spends reconciling the caller's open runs before it is
+# refused: at most this many runs, and this long, in total.
+RECONCILE_MAX_RUNS = 10
+RECONCILE_BUDGET_SECONDS = 20.0
+
+
+async def reconcile_open_runs(h, runs: list[dict[str, Any]], token: str) -> list[dict[str, Any]]:
+    """Reconcile some of ``runs`` against Tapis, with the caller's own token.
+
+    Bounded by RECONCILE_MAX_RUNS and RECONCILE_BUDGET_SECONDS; runs past either
+    bound are left untouched. Returns the transitions made.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + RECONCILE_BUDGET_SECONDS
+    closed: list[dict[str, Any]] = []
+    for run in runs[:RECONCILE_MAX_RUNS]:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        update = await reconcile_run(h, run, token, timeout=remaining)
+        if update:
+            closed.append(update)
+    return closed
+
+
+async def _run_owner_token(h, run_id: str) -> str | None:
+    """The live token the token keeper holds for a run, or None.
+
+    The keeper stores the submitter's token for a run whose flow has app steps, so the
+    steps can renew it. With no service token, the poller reads the run's status with it:
+    the same person's run, read with the token that run already uses.
+    """
+    if not run_tokens.keeper_configured():
+        return None
+    try:
+        row = (await h.execute(GET_RUN_TOKEN_STATE, {"id": run_id})).get("adapter_workflow_run_by_pk") or {}
+        if not row.get("run_token_enc"):
+            return None
+        return run_tokens.decrypt_run_token(run_id, row["run_token_enc"])
+    except Exception as exc:  # noqa: BLE001 — a run whose token cannot be read is left as it is
+        log.debug("poller: no keeper token for run %s: %s", run_id[:12], type(exc).__name__)
+        return None
+
+
+async def poll_once(token: str | None) -> list[dict[str, Any]]:
     """Single poll pass.
 
     Fetches all active runs, checks each against Tapis, and writes status
     updates for any that have reached a terminal state.
     Returns a list of {run_id, tapis_status, adapter_status} dicts (one per
     transition made this pass).
+
+    Each run is read with the service token when there is one, else with the
+    token the keeper holds for that run (_run_owner_token); a run with neither
+    is skipped.
     """
     from .hasura import get_client  # noqa: PLC0415 — deferred to avoid import cycle
 
@@ -321,78 +581,30 @@ async def poll_once(token: str) -> list[dict[str, Any]]:
     if not rows:
         return []
 
+    try:
+        graph_ids = {
+            row["run_id"] for row in
+            (await h.execute(_LIST_GRAPH_RUNS, {"ids": [run["id"] for run in rows]})).get("adapter_graph_run_node") or []}
+    except Exception as exc:  # noqa: BLE001 — a database without the table still has its other runs
+        log.warning("poller: could not tell which runs are graphs: %s", type(exc).__name__)
+        graph_ids = set()
     updates: list[dict[str, Any]] = []
     for run in rows:
-        run_id = run["id"]
-        pipeline_id = run.get("tapis_workflow_id")
-        run_uuid = run.get("tapis_run_id")
         if run.get("execution_id") and not settings.poll_coordinator_runs:
             # Ensemble Manager polls these with the UI caller's bearer token,
             # and only while someone requests the run. Opt out of the service
             # token reading them (see poll_coordinator_runs in config).
             continue
-        if not (pipeline_id and run_uuid):
-            log.debug("poller: run %s missing pipeline_id/run_uuid, skipping", run_id)
+        graph_plan = None
+        if run["id"] in graph_ids:
+            plan = (await h.execute(_GET_PLAN, {"id": run.get("workflow_plan_id")})).get("adapter_workflow_plan_by_pk")
+            graph_plan = (plan or {}).get("plan_json") or None
+        read_with = token or await _run_owner_token(h, run["id"])
+        if not read_with:
             continue
-
-        # --- status check (fast path — no task logs) -------------------------
-        try:
-            tapis_status: str | None = await run_in_threadpool(
-                tapis_mod.get_run_status, pipeline_id, run_uuid, token=token,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning("poller: Tapis unreachable for run %s: %s", run_id, exc)
-            continue
-
-        if not tapis_status:
-            log.debug("poller: no status returned for run %s", run_id)
-            continue
-
-        adapter_status = _TERMINAL.get(tapis_status.upper())
-        if adapter_status is None:
-            continue  # still active — no write needed
-
-        # --- terminal: build the update payload ------------------------------
-        detail: dict[str, Any] = {}
-        try:
-            detail = await run_in_threadpool(
-                tapis_mod.get_run_detail, pipeline_id, run_uuid, token=token,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.debug("poller: could not fetch task detail for run %s: %s", run_id, exc)
-        adapter_status, update_set = _terminal_update_set(tapis_status, detail)
-        if adapter_status is None:
-            continue
-        if adapter_status == "completed" and (detail.get("tasks_error") or detail.get("run_error")):
-            # Child-task failures are only visible in the task detail; without
-            # it a failed run would be recorded as completed. Retry next pass.
-            log.warning(
-                "poller: run %s reported %s but task detail was unreadable (%s); retrying",
-                run_id[:12], tapis_status, detail.get("tasks_error") or detail.get("run_error"),
-            )
-            continue
-
-        # --- write -----------------------------------------------------------
-        try:
-            await release_run_token(h, run_id, f"terminal:{adapter_status}")
-            await h.execute(_UPDATE_RUN, {"id": run_id, "set": update_set})
-            await h.execute(_INSERT_PROVENANCE, {"obj": {
-                "workflow_run_id": run_id,
-                "event_type": "run_status_polled",
-                "payload_json": {
-                    "tapis_status": tapis_status,
-                    "adapter_status": adapter_status,
-                },
-            }})
-            updates.append({
-                "run_id": run_id,
-                "tapis_status": tapis_status,
-                "adapter_status": adapter_status,
-            })
-            log.info("poller: run %s → %s (tapis=%s)", run_id[:12], adapter_status, tapis_status)
-        except Exception as exc:  # noqa: BLE001
-            log.error("poller: failed to write update for run %s: %s", run_id, exc)
-            continue
+        update = await reconcile_run(h, run, read_with, graph_plan=graph_plan)
+        if update:
+            updates.append(update)
 
     return updates
 
@@ -440,6 +652,63 @@ async def sweep_stalled(now: datetime | None = None) -> list[dict[str, Any]]:
         flagged.append({"run_id": run["id"], "phase": phase})
         log.warning("sweep: run %s marked stalled (%s)", run["id"][:12], phase)
     return flagged
+
+
+async def sweep_superseded_secrets() -> int:
+    """Delete the retained earlier version of a piece owner's credential once no active
+    run is bound to it (design D6). Returns the number deleted."""
+    from .hasura import get_client  # noqa: PLC0415 — deferred to avoid import cycle
+    from . import secrets as secrets_store  # noqa: PLC0415
+
+    return await secrets_store.purge_superseded(get_client(None))
+
+
+async def sweep_paused(now: datetime | None = None) -> list[str]:
+    """Cancel runs left paused for an edit longer than ``flow_pause_max_days``.
+
+    A paused run holds the thread's one open run of its flow, so one that is
+    forgotten would block it. No Tapis run is open during a pause, so cancelling is
+    one guarded write: it succeeds only on a run that is still ``completed``. A run
+    that was resumed is left alone unless what resumed it failed (it is paused
+    again). Returns the ids cancelled.
+    """
+    from .hasura import get_client  # noqa: PLC0415 — deferred to avoid import cycle
+
+    now = now or datetime.now(tz=timezone.utc)
+    limit = timedelta(days=max(1, int(settings.flow_pause_max_days)))
+    h = get_client(None)
+    cancelled: list[str] = []
+    for run in (await h.execute(_LIST_PAUSED_RUNS))["adapter_workflow_run"]:
+        since = run_state.parse_ts(run.get("completed_at"))
+        if since is None:
+            continue
+        try:
+            if run.get("resumed_run_id"):
+                child = (await h.execute(_GET_RUN_STATUS, {"id": run["resumed_run_id"]}))["adapter_workflow_run_by_pk"]
+                if child and str(child.get("status") or "") != "failed":
+                    continue  # it is running or done: not paused
+                # Waiting again since the continuation last failed (a child that was
+                # never recorded counts as no later than the pause itself).
+                stamps = [run_state.parse_ts((child or {}).get(k))
+                          for k in ("completed_at", "dispatched_at", "created_at")]
+                since = max([since, *[t for t in stamps if t]])
+            if now - since < limit:
+                continue
+            claimed = await h.execute(_UPDATE_RUN_IF, {"id": run["id"], "status": "completed", "set": {
+                "status": "cancelled",
+                "error_message": f"Cancelled: paused for an edit for more than {limit.days} days"}})
+            if (claimed.get("update_adapter_workflow_run") or {}).get("affected_rows", 0) != 1:
+                continue
+            await h.execute(_INSERT_PROVENANCE, {"obj": {
+                "workflow_run_id": run["id"], "event_type": "run.cancelled",
+                "payload_json": {"reason": "paused_too_long", "max_days": limit.days, "counted_from": since.isoformat(),
+                                 "paused_at": run.get("completed_at"), "decided_at": now.isoformat()}}})
+        except Exception as exc:  # noqa: BLE001
+            log.error("sweep: failed to cancel paused run %s: %s", run["id"], type(exc).__name__)
+            continue
+        cancelled.append(run["id"])
+        log.warning("sweep: paused run %s cancelled after %d days", run["id"][:12], limit.days)
+    return cancelled
 
 
 # ---------------------------------------------------------------------------
@@ -580,24 +849,26 @@ async def run_poller() -> None:
     """Long-running asyncio task started by main.lifespan.
 
     Every settings.poll_interval_seconds: poll Tapis for active runs when a
-    service token is configured, and sweep armed runs for staleness when run
+    service token is configured, or else with each run's keeper-held token when
+    the token keeper is configured, and sweep armed runs for staleness when run
     signals are configured. Either half can be absent; the loop still runs.
     """
     from . import run_state  # noqa: PLC0415
 
     token = settings.tapis_token
+    tapis_poll = bool(token) or run_tokens.keeper_configured()
     interval = settings.poll_interval_seconds
     sweep_enabled = run_state.signals_configured() and settings.stall_after_seconds > 0
     keeper_sweep_enabled = run_tokens.keeper_configured() and settings.run_token_keeper_sweep_enabled
     log.info(
         "poller: started (interval=%ds, tapis_poll=%s, stall_sweep=%s, token_keeper_sweep=%s)",
-        interval, "on" if token else "off", "on" if sweep_enabled else "off",
+        interval, ("on" if token else "on, with each run's own token") if tapis_poll else "off", "on" if sweep_enabled else "off",
         "on" if keeper_sweep_enabled else "off",
     )
     while True:
-        if token:
+        if tapis_poll:
             try:
-                updates = await poll_once(token)
+                updates = await poll_once(token or None)
                 if updates:
                     log.info(
                         "poller: %d run(s) transitioned: %s",
@@ -611,6 +882,15 @@ async def run_poller() -> None:
                 await sweep_stalled()
             except Exception as exc:  # noqa: BLE001
                 log.error("sweep: unexpected error: %s", exc)
+        if settings.flow_pause_enabled:
+            try:
+                await sweep_paused()
+            except Exception as exc:  # noqa: BLE001
+                log.error("sweep: unexpected error in the paused-run sweep: %s", type(exc).__name__)
+        try:
+            await sweep_superseded_secrets()
+        except Exception as exc:  # noqa: BLE001
+            log.error("sweep: unexpected error in the superseded-secret purge: %s", type(exc).__name__)
         if keeper_sweep_enabled:
             try:
                 await renew_run_tokens()

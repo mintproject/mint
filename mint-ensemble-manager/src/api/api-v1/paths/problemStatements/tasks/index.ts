@@ -73,7 +73,9 @@ const tasksRouter = (): Router => {
      * /problemStatements/{problemStatementId}/tasks:
      *   post:
      *     summary: Create a new task
-     *     description: Creates a new task for a specific problem statement
+     *     description: >-
+     *       Creates a new task for a specific problem statement, as the caller. The caller
+     *       needs Edit on the problem statement; the task inherits its access.
      *     security:
      *       - BearerAuth: []
      *         oauth2: []

@@ -9,8 +9,10 @@ import {
   type ModelSetupInfo,
   useGetModelTreeWithRegionsQuery,
 } from '@/graphql/generated/modeling';
+import { useRetiredConfigurationIds } from '@/hooks/useRetiredConfigurationIds';
 import { canonicalStandardVariable } from '@/lib/datasets/ckan';
 import type { DatasetDiscoveryResult } from '@/lib/datasets/types';
+import { withoutRetired } from '@/lib/retired-configurations';
 import { slugFromUri } from '@/lib/uri';
 
 interface DatasetCompatibilityPanelProps {
@@ -23,6 +25,8 @@ interface ModelMatch {
   id: string;
   name: string;
   family: string;
+  /** The software version the configuration belongs to; empty when it has no label. */
+  version: string;
   required: number;
   matchedRequired: number;
   matchedOptional: number;
@@ -32,6 +36,7 @@ interface ModelMatch {
 
 interface ModelCandidate {
   family: string;
+  version: string;
   config: ModelConfigInfo | ModelSetupInfo;
 }
 
@@ -42,7 +47,7 @@ function intersects(datasetVariables: string[], variableIds: string[], labels: s
 
 function modelMatches(dataset: DatasetDiscoveryResult, configs: ModelCandidate[]): ModelMatch[] {
   return configs
-    .map(({ family, config }) => {
+    .map(({ family, version, config }) => {
       const io = extractModelIO(config);
       const required = io.inputs.filter((input) => !input.optional);
       const optional = io.inputs.filter((input) => input.optional);
@@ -59,6 +64,7 @@ function modelMatches(dataset: DatasetDiscoveryResult, configs: ModelCandidate[]
         id: config.id,
         name: config.label ?? config.id,
         family,
+        version,
         required: required.length,
         matchedRequired: matchedRequired.length,
         matchedOptional: matchedOptional.length,
@@ -83,21 +89,26 @@ export function DatasetCompatibilityPanel({
   const navigate = useNavigate();
   const { data, loading, error } = useGetModelTreeWithRegionsQuery({ skip: !open });
 
+  const { retiredIds } = useRetiredConfigurationIds();
+
   const configs = useMemo<ModelCandidate[]>(() => {
     if (!data) return [];
-    return data.modelcatalog_software.flatMap((software) =>
+    return withoutRetired(data, retiredIds).modelcatalog_software.flatMap((software) =>
       software.versions.flatMap((version) =>
-        version.configurations.flatMap((config) =>
-          config.child_configurations.length > 0
+        version.configurations.flatMap((config) => {
+          const family = software.label ?? software.id;
+          const versionLabel = version.label?.trim() ?? '';
+          return config.child_configurations.length > 0
             ? config.child_configurations.map((child) => ({
-                family: software.label ?? software.id,
+                family,
+                version: versionLabel,
                 config: child,
               }))
-            : [{ family: software.label ?? software.id, config }],
-        ),
+            : [{ family, version: versionLabel, config }];
+        }),
       ),
     );
-  }, [data]);
+  }, [data, retiredIds]);
 
   const matches = useMemo(
     () => (dataset ? modelMatches(dataset, configs) : []),
@@ -151,7 +162,9 @@ export function DatasetCompatibilityPanel({
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <p className="font-medium">{match.name}</p>
-                    <p className="text-xs text-muted-foreground">{match.family}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {match.version ? `${match.family} · ${match.version}` : match.family}
+                    </p>
                   </div>
                   <Badge variant={match.complete ? 'default' : 'secondary'}>
                     {match.complete ? 'Complete match' : 'Partial match'}

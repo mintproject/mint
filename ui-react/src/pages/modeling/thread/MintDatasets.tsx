@@ -14,11 +14,8 @@
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
-import {
-  Thread,
-  getUserPermission,
-  useUpdateThreadDataMutation,
-} from '@/graphql/generated/modeling';
+import { Thread, useUpdateThreadDataMutation } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import { useDataCatalogDatasets } from '@/hooks/useDataCatalog';
 import { DataCatalogDataset, DataCatalogResource, loadDatasetResources } from '@/lib/data-catalog';
 import { hashResourceId, newDatasliceId as newId } from '@/lib/thread-datasets';
@@ -693,7 +690,7 @@ export function MintDatasets({
 }: MintDatasetsProps) {
   const { user } = useAuth();
   const { toast } = useToast();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   const [editMode, setEditMode] = useState(false);
   const [waiting, setSaving] = useState(false);
@@ -837,7 +834,8 @@ export function MintDatasets({
                     data: resourceObjs,
                     on_conflict: {
                       constraint: 'dataslice_resource_pkey',
-                      update_columns: ['dataslice_id'],
+                      // Do nothing on a repeat; the slice id is not updatable.
+                      update_columns: [],
                     },
                   },
                 },
@@ -865,13 +863,15 @@ export function MintDatasets({
         return;
       }
 
+      // Provenance is written in the signed-in user's own name only.
+      if (!user?.username) throw new Error('Sign in to save your changes.');
       await updateThreadData({
         variables: {
           threadId: thread.id,
           event: {
             thread_id: thread.id,
             event: 'SELECT_DATA',
-            userid: user?.username ?? 'anonymous',
+            userid: user.username,
             notes: notesRef.current?.value ?? null,
           },
           data: dataSlices,

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { MapContainer, TileLayer, GeoJSON as LeafletGeoJSON, useMapEvents } from 'react-leaflet';
 import L from 'leaflet';
+import { useQuery } from '@apollo/client';
 import 'leaflet/dist/leaflet.css';
 import { Plus, Download, AlertCircle } from 'lucide-react';
 
@@ -19,6 +20,7 @@ import { LoadingSpinner } from '@/components/common/LoadingSpinner';
 import { useAuth } from '@/lib/auth/useAuth';
 
 import { useListRegionsByCategoryQuery } from '@/graphql/generated/graphql';
+import { LIST_REGION_IMPORT_PARENTS } from '@/graphql/queries/regions';
 import { useListRegionCategoriesWithHierarchy } from './useRegionCategories';
 import { RegionDatasets } from './RegionDatasets';
 import { RegionModels } from './RegionModels';
@@ -28,9 +30,11 @@ import {
   parseGeometry,
   parseGeoJsonFeatures,
   generateRegionId,
+  mergedOutline,
+  topLevelRegionId,
   type NewRegionFromGeoJSON,
 } from './regionUtils';
-import { getSvoAdapterApiUrl } from '@/lib/config';
+import { fetchSpatialLayers, spatialLayersAvailable } from '@/lib/spatial-layers';
 import { getRegionImportAccess, importRegions } from '@/lib/region-import-api';
 import { createRegionSubcategory } from '@/lib/region-category-api';
 
@@ -119,7 +123,7 @@ interface RegionsEditorProps {
 
 /** Map + GeoJSON polygon CRUD + subcategory tabs. */
 export function RegionsEditor({
-  regionId = 'global',
+  regionId,
   regionType = 'administrative',
   mapHeight = '320px',
 }: RegionsEditorProps) {
@@ -559,6 +563,9 @@ function AddSubcategoryDialog({
 
 // ─── Add Regions Dialog ───────────────────────────────────────────────────────
 
+/** The parent choice for regions that have none: they become top-level regions. */
+const NO_PARENT = '__none__';
+
 interface SubcatItem {
   id: string;
   name: string;
@@ -568,7 +575,8 @@ interface SubcatItem {
 interface AddRegionsDialogProps {
   open: boolean;
   onClose: () => void;
-  parentRegionId: string;
+  /** Preselected parent region; the dialog asks for one when omitted. */
+  parentRegionId?: string;
   regionType: string;
   subcategories: SubcatItem[];
   activeCategoryId: string;
@@ -588,6 +596,16 @@ function AddRegionsDialog({
 }: AddRegionsDialogProps) {
   const { isAuthenticated } = useAuth();
   const [selectedCategoryId, setSelectedCategoryId] = useState(activeCategoryId);
+  const [selectedParentId, setSelectedParentId] = useState(parentRegionId ?? '');
+  const noParent = selectedParentId === NO_PARENT;
+  // With no parent: merge the shapes into one outline that becomes their parent, or make each
+  // a top-level region of its own. Either way the regions take a category, which groups them.
+  const [mergeIntoOutline, setMergeIntoOutline] = useState(true);
+  const [outlineName, setOutlineName] = useState('');
+  const { data: parentData, loading: parentsLoading } = useQuery<{
+    region: Array<{ id: string; name: string }>;
+  }>(LIST_REGION_IMPORT_PARENTS, { skip: !open });
+  const parentOptions = parentData?.region ?? [];
   const [parsedFeatures, setParsedFeatures] = useState<NewRegionFromGeoJSON[]>([]);
   const [nameProperty, setNameProperty] = useState<string>('');
   const [idProperty, setIdProperty] = useState<string>('');
@@ -601,16 +619,14 @@ function AddRegionsDialog({
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    const adapterApi = getSvoAdapterApiUrl();
-    if (!open || !adapterApi) return;
+    if (!open || !spatialLayersAvailable()) return;
     const controller = new AbortController();
-    void fetch(`${adapterApi}/spatial/layers`, { signal: controller.signal })
-      .then((response) => (response.ok ? response.json() : { layers: [] }))
-      .then((payload: { layers?: RemoteSpatialLayerOption[] }) => {
-        setSourceOptions(payload.layers ?? []);
+    void fetchSpatialLayers<RemoteSpatialLayerOption>(controller.signal)
+      .then((layers) => {
+        setSourceOptions(layers);
       })
       .catch(() => {
-        // The custom URL field remains usable when the adapter is unavailable.
+        // The custom URL field remains usable when the layer catalog is unavailable.
       });
     return () => controller.abort();
   }, [open]);
@@ -722,13 +738,41 @@ function AddRegionsDialog({
       return;
     }
 
+    if (!selectedParentId) {
+      setError('Please choose the parent region these regions belong to, or None.');
+      return;
+    }
+
+    // The new parent, when the shapes are merged into their outline.
+    let newParent: { id: string; name: string; geometries: string[] } | undefined;
+    if (noParent && mergeIntoOutline) {
+      const name = outlineName.trim();
+      const id = topLevelRegionId(name);
+      if (!id) {
+        setError('Please name the outline region, for example Colorado.');
+        return;
+      }
+      const outline = mergedOutline(selected.flatMap((i) => parsedFeatures[i]!.geometries));
+      if (!outline) {
+        setError('The selected shapes have no area, so they cannot be merged into an outline.');
+        return;
+      }
+      newParent = { id, name, geometries: [JSON.stringify(outline)] };
+    }
+    const parentId = noParent ? (newParent?.id ?? null) : selectedParentId;
+
     const regions = selected.map((i) => {
       const feature = parsedFeatures[i]!;
       const name = names[i] ?? '';
       const sourceId = idProperty ? String(feature.featureProperties[idProperty] ?? '').trim() : '';
-      const id = sourceId
-        ? `${parentRegionId}__${sourceId.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`
-        : generateRegionId(parentRegionId, name);
+      const sourceSlug = sourceId.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+      const id = parentId
+        ? sourceId
+          ? `${parentId}__${sourceSlug}`
+          : generateRegionId(parentId, name)
+        : sourceId
+          ? sourceSlug
+          : topLevelRegionId(name);
       return {
         id,
         name: name.trim(),
@@ -738,11 +782,13 @@ function AddRegionsDialog({
 
     setLoading(true);
     try {
-      await importRegions({
-        parent_region_id: parentRegionId,
-        category_id: selectedCategoryId,
-        regions,
-      });
+      await importRegions(
+        noParent
+          ? newParent
+            ? { new_parent: newParent, category_id: selectedCategoryId, regions }
+            : { category_id: selectedCategoryId, regions }
+          : { parent_region_id: selectedParentId, category_id: selectedCategoryId, regions },
+      );
     } catch (err) {
       setError(`Error adding regions: ${err instanceof Error ? err.message : String(err)}`);
       return;
@@ -779,7 +825,85 @@ function AddRegionsDialog({
         </DialogHeader>
 
         <div className="space-y-4">
-          {/* Category selector */}
+          {/* Parent region selector */}
+          <div>
+            <Label htmlFor="parent-region-select">Parent region</Label>
+            <select
+              id="parent-region-select"
+              className="mt-1 block w-full rounded border border-input bg-background px-3 py-2 text-sm"
+              value={selectedParentId}
+              onChange={(e) => setSelectedParentId(e.target.value)}
+              disabled={parentsLoading}
+            >
+              <option value="">
+                {parentsLoading ? 'Loading regions…' : 'Choose a parent region'}
+              </option>
+              <option value={NO_PARENT}>None: these are new top-level regions</option>
+              {parentOptions.map((parent) => (
+                <option key={parent.id} value={parent.id}>
+                  {parent.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {noParent && (
+            <fieldset
+              className="space-y-2 rounded border border-input p-3 text-sm"
+              data-testid="no-parent-choice"
+            >
+              <legend className="px-1 text-xs font-medium text-muted-foreground">
+                With no parent
+              </legend>
+              <label className="flex items-start gap-2">
+                <input
+                  type="radio"
+                  name="no-parent-mode"
+                  checked={mergeIntoOutline}
+                  onChange={() => setMergeIntoOutline(true)}
+                  className="mt-1"
+                  data-testid="no-parent-merge"
+                />
+                <span>
+                  Merge the selected shapes into one outline, and put them under it
+                  <span className="block text-xs text-muted-foreground">
+                    For example, Colorado&apos;s counties make Colorado.
+                  </span>
+                </span>
+              </label>
+              {mergeIntoOutline && (
+                <div className="pl-6">
+                  <Label htmlFor="outline-name">Name of the outline region</Label>
+                  <Input
+                    id="outline-name"
+                    className="mt-1"
+                    value={outlineName}
+                    placeholder="Colorado"
+                    onChange={(e) => setOutlineName(e.target.value)}
+                    data-testid="outline-name"
+                  />
+                </div>
+              )}
+              <label className="flex items-start gap-2">
+                <input
+                  type="radio"
+                  name="no-parent-mode"
+                  checked={!mergeIntoOutline}
+                  onChange={() => setMergeIntoOutline(false)}
+                  className="mt-1"
+                  data-testid="no-parent-each"
+                />
+                <span>
+                  Make each selected shape a top-level region of its own
+                  <span className="block text-xs text-muted-foreground">
+                    They stay together as one set under the category you choose below.
+                  </span>
+                </span>
+              </label>
+            </fieldset>
+          )}
+
+          {/* Category: groups the regions, under a parent or at top level. */}
           <div>
             <Label htmlFor="category-select">Category</Label>
             <select
@@ -962,6 +1086,8 @@ function AddRegionsDialog({
               !isAuthenticated ||
               !canImportRegions ||
               loading ||
+              !selectedParentId ||
+              (noParent && mergeIntoOutline && !outlineName.trim()) ||
               parsedFeatures.length === 0 ||
               checkedIndices.size === 0
             }

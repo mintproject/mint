@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { StatusBadge } from '@/components/ui/status-badge';
+import { CalendarRange, Circle, CircleDot, MapPin, Package } from 'lucide-react';
 import { Search } from 'lucide-react';
 
 import {
   Thread,
-  getUserPermission,
   useInsertThreadProvenanceMutation,
   useUpdateThreadMutation,
   useUpdateThreadDataMutation,
 } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import type {
   ModelEnsembleMap,
   ThreadExecutionData,
@@ -22,6 +24,8 @@ import type {
 import { loadDatasetResources } from '@/lib/data-catalog';
 import {
   buildThreadDataInsert,
+  collectionDefaultSelection,
+  datasliceRegionId,
   newDatasliceId,
   type ThreadDataInsert,
 } from '@/lib/thread-datasets';
@@ -32,7 +36,22 @@ import { boundingBoxesOverlap, type BoundingBox } from '@/lib/geo/bbox';
 import { spatialCoverageBoundingBox } from '@/lib/datasets/spatial';
 import { cn } from '@/lib/utils';
 import { StepShell } from './StepShell';
+import { COLLECTION_EXPLANATION, CollectionFiles } from './CollectionFiles';
+import { UploadFiles } from './UploadFiles';
+import type { UploadedDataset } from '@/lib/ckan-upload';
 import { FilteredByBanner } from './FilteredByBanner';
+import { isLinkedInput, type LinkedInputs } from '@/lib/thread-graph';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import {
+  groupByMember,
+  membersDiffer,
+  nameList,
+  otherMemberNames,
+  sharedInputGroups,
+  sharedInputKey,
+  type SharedInputGroup,
+} from '@/lib/shared-inputs';
 
 interface RequestedRange {
   start: Date;
@@ -267,6 +286,8 @@ interface DatasetsStepProps {
   spatialScopeName?: string | null;
   /** Dataset ids confirmed by guided setup and offered as initial choices. */
   initialDatasetIds?: string[];
+  /** Inputs a saved graph link feeds. They take no dataset: the run reads the source's output. */
+  linkedInputs?: LinkedInputs;
   onUpdated: () => void | Promise<void>;
   onContinue: () => void;
   onBack?: () => void;
@@ -438,7 +459,7 @@ function DatasetCoverageTimeline({
           </p>
         </div>
         <div
-          className="flex flex-wrap gap-1.5 text-[11px] text-slate-600"
+          className="flex flex-wrap gap-1.5 text-xs text-slate-600"
           aria-label="Coverage summary"
         >
           <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-800 ring-1 ring-emerald-200">
@@ -454,7 +475,7 @@ function DatasetCoverageTimeline({
       </div>
 
       <div className="min-w-[42rem]">
-        <div className="relative ml-48 h-8 border-b border-slate-300 text-[11px] text-slate-500">
+        <div className="relative ml-48 h-8 border-b border-slate-300 text-xs text-slate-500">
           {targetLeft !== null && targetRight !== null && (
             <span
               className="absolute inset-y-0 bg-blue-100/80"
@@ -505,9 +526,14 @@ function DatasetCoverageTimeline({
                 )}
               >
                 <span className="min-w-0 truncate text-xs font-medium text-slate-800">
-                  <span className="mr-1 text-slate-400" aria-hidden>
-                    {selected ? '●' : '○'}
-                  </span>
+                  {selected ? (
+                    <CircleDot className="mr-1 inline h-3 w-3 text-foreground" aria-hidden="true" />
+                  ) : (
+                    <Circle
+                      className="mr-1 inline h-3 w-3 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                  )}
                   {dataset.name}
                   {dataset.region_match === 'unknown' && (
                     <span className="font-normal text-slate-500"> · ! no location</span>
@@ -540,12 +566,12 @@ function DatasetCoverageTimeline({
                     />
                   )}
                   {!hasBar && (
-                    <span className="absolute inset-y-0 left-2 flex items-center text-[11px] text-slate-500">
+                    <span className="absolute inset-y-0 left-2 flex items-center text-xs text-slate-500">
                       No temporal extent declared
                     </span>
                   )}
                 </span>
-                <span className="text-[11px] text-slate-600">
+                <span className="text-xs text-slate-600">
                   <span className="block font-medium">{coverageLabel(coverage)}</span>
                   <span className="block text-slate-500">{periodLabel(dataset.time_period)}</span>
                 </span>
@@ -671,12 +697,12 @@ function InputPicker({
   );
 
   if (loading) {
-    return <span className="text-xs text-gray-400">Loading datasets…</span>;
+    return <span className="text-xs text-muted-foreground">Loading datasets…</span>;
   }
   if (candidates.length === 0) {
     return (
       <div className="space-y-2">
-        <span className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
+        <span className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           No matching datasets in this region.
           {outsideToggle}
         </span>
@@ -691,7 +717,7 @@ function InputPicker({
       <div className="flex flex-wrap items-center gap-2">
         <label className="relative min-w-[16rem] flex-1">
           <Search
-            className="pointer-events-none absolute left-2 top-2 h-4 w-4 text-slate-400"
+            className="pointer-events-none absolute left-2 top-2 h-4 w-4 text-muted-foreground"
             aria-hidden
           />
           <input
@@ -748,6 +774,73 @@ function InputPicker({
   );
 }
 
+const NO_LINKED_INPUTS: LinkedInputs = {};
+
+/** An input another model's output feeds in the saved graph: nothing to assign here. */
+/** An input of a shared group that follows the group's first card: no picker of its own. */
+function SharedFollowerCard({
+  inputName,
+  leadName,
+  datasetName,
+  disabled,
+  onSeparate,
+  testId,
+}: {
+  inputName: string;
+  leadName: string;
+  datasetName: string | null;
+  disabled: boolean;
+  onSeparate: () => void;
+  testId: string;
+}) {
+  return (
+    <li className="rounded border border-info/40 bg-info/10 p-3" data-testid={testId}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium text-foreground">{inputName}</span>
+        <Button
+          type="button"
+          variant="link"
+          className="h-auto p-0 text-xs"
+          disabled={disabled}
+          onClick={onSeparate}
+        >
+          Pick separately
+        </Button>
+      </div>
+      <p className="mt-1 text-xs text-foreground">
+        Same dataset as {leadName}: {datasetName ?? 'not chosen yet, pick it there'}.
+      </p>
+    </li>
+  );
+}
+
+function LinkedInputCard({
+  inputName,
+  source,
+  models,
+}: {
+  inputName: string;
+  source: { modelId: string; output: number };
+  models: Record<string, ThreadModel>;
+}) {
+  const sourceModel = models[source.modelId];
+  const sourceName = sourceModel?.name ?? source.modelId;
+  const outputName = sourceModel?.output_files[source.output]?.name;
+  return (
+    <li className="rounded border bg-muted/40 p-3" data-testid="linked-input">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium text-foreground">{inputName}</span>
+        <StatusBadge tone="linked">Linked</StatusBadge>
+      </div>
+      <p className="mt-1 text-xs text-muted-foreground">
+        Comes from {sourceName}
+        {outputName ? ` (${outputName})` : ''}. The run uses that model&apos;s output, so no dataset
+        is needed. To use a dataset instead, remove the link in the Models step.
+      </p>
+    </li>
+  );
+}
+
 export function DatasetsStep({
   thread,
   models,
@@ -756,13 +849,14 @@ export function DatasetsStep({
   regionGeometry,
   spatialScopeName,
   initialDatasetIds = [],
+  linkedInputs = NO_LINKED_INPUTS,
   onUpdated,
   onContinue,
   onBack,
 }: DatasetsStepProps) {
   const { user } = useAuth();
   const { toast } = useToast();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
   const [saving, setSaving] = useState(false);
   const [spatialBox, setSpatialBox] = useState<BoundingBox | null>(null);
   const [collapsedInputs, setCollapsedInputs] = useState<Record<string, boolean>>({});
@@ -784,6 +878,13 @@ export function DatasetsStep({
     Record<string, DataCatalogDataset>
   >({});
 
+  // Files chosen for each collection input, keyed like the input cards. An input
+  // that is not a collection never appears here: all its files are bound.
+  const [collectionPicks, setCollectionPicks] = useState<Record<string, DataCatalogResource[]>>({});
+  const reportCollectionPick = useCallback((key: string, chosen: DataCatalogResource[]) => {
+    setCollectionPicks((prev) => ({ ...prev, [key]: chosen }));
+  }, []);
+
   const [savingArchiveDates, setSavingArchiveDates] = useState(false);
   const [updateThread] = useUpdateThreadMutation();
   const [insertThreadProvenance] = useInsertThreadProvenanceMutation();
@@ -791,14 +892,91 @@ export function DatasetsStep({
 
   const modelIds = Object.keys(models);
 
-  const assignmentFor = useCallback(
+  // Inputs on different models that take the same variable and no link feeds: one dataset for
+  // all of them unless the person picks separately, or their datasets already differ.
+  const sharedGroups = useMemo(
+    () =>
+      sharedInputGroups(
+        Object.entries(models).flatMap(([modelId, model]) =>
+          sortModelInputs(model.input_files).map((input) => ({
+            modelId,
+            modelName: model.name ?? modelId,
+            inputId: input.id,
+            inputName: input.name,
+            variableIds: input.variableIds ?? [],
+            linked: isLinkedInput(linkedInputs, modelId, input.id),
+          })),
+        ),
+      ),
+    [models, linkedInputs],
+  );
+  const groupOf = useMemo(() => groupByMember(sharedGroups), [sharedGroups]);
+  const [separateGroups, setSeparateGroups] = useState<ReadonlySet<string>>(new Set());
+  /** The input's own assignment: what this session chose, else what the database holds. */
+  const ownAssignment = useCallback(
     (modelId: string, inputId: string): Assignment | null => {
+      // A linked input reads another model's output; a dataset bound before the link is ignored.
+      if (isLinkedInput(linkedInputs, modelId, inputId)) return null;
       const override = overrides[modelId]?.[inputId];
       if (override !== undefined) return override;
       return persisted[modelId]?.[inputId] ?? null;
     },
-    [overrides, persisted],
+    [overrides, persisted, linkedInputs],
   );
+
+  /**
+   * What the input reads. A member of a shared group with no dataset of its own reads the
+   * group's: the first member's that has one.
+   */
+  const assignmentFor = useCallback(
+    (modelId: string, inputId: string): Assignment | null => {
+      const own = ownAssignment(modelId, inputId);
+      if (own) return own;
+      const group = groupOf.get(sharedInputKey(modelId, inputId));
+      if (!group || separateGroups.has(group.variableId)) return null;
+      for (const member of group.members) {
+        const theirs = ownAssignment(member.modelId, member.inputId);
+        if (theirs) return theirs;
+      }
+      return null;
+    },
+    [ownAssignment, groupOf, separateGroups],
+  );
+
+  const datasetIdFor = (modelId: string, inputId: string) =>
+    ownAssignment(modelId, inputId)?.datasetId;
+  const isShared = (group: SharedInputGroup | undefined): group is SharedInputGroup =>
+    Boolean(group) &&
+    !separateGroups.has(group!.variableId) &&
+    !membersDiffer(group!, datasetIdFor);
+  /** The inputs an assignment goes to: every member of a shared group, else the one input. */
+  const assignTargets = (modelId: string, inputId: string) => {
+    const group = groupOf.get(sharedInputKey(modelId, inputId));
+    return isShared(group)
+      ? group.members.map((member) => ({ modelId: member.modelId, inputId: member.inputId }))
+      : [{ modelId, inputId }];
+  };
+  function setShared(group: SharedInputGroup, shared: boolean) {
+    setSeparateGroups((current) => {
+      const next = new Set(current);
+      if (shared) next.delete(group.variableId);
+      else next.add(group.variableId);
+      return next;
+    });
+    if (!shared) return;
+    // Joining: every member takes the first member's dataset that has one.
+    const first = group.members
+      .map((member) => ownAssignment(member.modelId, member.inputId))
+      .find((assignment): assignment is Assignment => Boolean(assignment));
+    if (!first) return;
+    setOverrides((prev) => {
+      const next = { ...prev };
+      for (const member of group.members) {
+        next[member.modelId] = { ...(next[member.modelId] ?? {}), [member.inputId]: first };
+      }
+      return next;
+    });
+  }
 
   const reportKnownDatasetMetadata = useCallback((dataset: DataCatalogDataset) => {
     setKnownDatasetMetadata((previous) =>
@@ -831,21 +1009,32 @@ export function DatasetsStep({
     return { start, end };
   }, [thread.start_date, thread.end_date]);
 
-  const requiredInputCount = useMemo(
-    () =>
-      modelIds.reduce(
-        (acc, mid) => acc + (models[mid]?.input_files.filter((i) => !i.isOptional).length ?? 0),
-        0,
-      ),
-    [modelIds, models],
+  /** The required inputs that need a dataset: a linked input is fed by another model. */
+  const inputsNeedingData = useCallback(
+    (modelId: string) =>
+      models[modelId]?.input_files.filter(
+        (i) => !i.isOptional && !isLinkedInput(linkedInputs, modelId, i.id),
+      ) ?? [],
+    [models, linkedInputs],
   );
 
-  const assignedCount = modelIds.reduce((acc, mid) => {
-    const reqInputs = models[mid]?.input_files.filter((i) => !i.isOptional) ?? [];
-    return acc + reqInputs.filter((i) => assignmentFor(mid, i.id)).length;
-  }, 0);
+  const requiredInputCount = modelIds.reduce((acc, mid) => acc + inputsNeedingData(mid).length, 0);
 
-  const allAssigned = requiredInputCount > 0 && assignedCount === requiredInputCount;
+  const linkedInputCount = modelIds.reduce(
+    (acc, mid) =>
+      acc +
+      (models[mid]?.input_files.filter((i) => isLinkedInput(linkedInputs, mid, i.id)).length ?? 0),
+    0,
+  );
+
+  const assignedCount = modelIds.reduce(
+    (acc, mid) => acc + inputsNeedingData(mid).filter((i) => assignmentFor(mid, i.id)).length,
+    0,
+  );
+
+  // Same rule as datasetsComplete: every input that needs data has some. When links
+  // feed every required input there is nothing to assign, and Continue saves no data.
+  const allAssigned = modelIds.length > 0 && assignedCount === requiredInputCount;
 
   const selectedArchivePeriods = useMemo(() => {
     const periods: Array<DataCatalogTimePeriod | null> = [];
@@ -915,7 +1104,23 @@ export function DatasetsStep({
     datasetId: string | null,
     dataset?: DataCatalogDataset,
   ) {
+    const targets = assignTargets(modelId, inputId);
+    // The files chosen for the old dataset do not carry over to a new one.
+    setCollectionPicks((prev) => {
+      const next = { ...prev };
+      for (const target of targets) delete next[inputCardKey(target.modelId, target.inputId)];
+      return next;
+    });
     setOverrides((prev) => {
+      let next = prev;
+      for (const target of targets) next = assignOne(next, target.modelId, target.inputId);
+      return next;
+    });
+    function assignOne(
+      prev: Record<string, Record<string, Assignment | null>>,
+      modelId: string,
+      inputId: string,
+    ) {
       const bucket = { ...(prev[modelId] ?? {}) };
       bucket[inputId] =
         datasetId && dataset
@@ -927,6 +1132,30 @@ export function DatasetsStep({
             }
           : null;
       return { ...prev, [modelId]: bucket };
+    }
+  }
+
+  /** Bind an input to the catalog dataset just made from the user's files. */
+  function assignUpload(modelId: string, inputId: string, upload: UploadedDataset) {
+    const targets = assignTargets(modelId, inputId);
+    setCollectionPicks((prev) => {
+      const next = { ...prev };
+      for (const target of targets) delete next[inputCardKey(target.modelId, target.inputId)];
+      return next;
+    });
+    setOverrides((prev) => {
+      const next = { ...prev };
+      for (const target of targets) {
+        next[target.modelId] = {
+          ...(next[target.modelId] ?? {}),
+          [target.inputId]: {
+            datasetId: upload.datasetId,
+            datasetName: upload.datasetName,
+            resources: upload.resources,
+          },
+        };
+      }
+      return next;
     });
   }
 
@@ -957,12 +1186,23 @@ export function DatasetsStep({
           // binding read back from Hasura already carries its files; a freshly
           // picked dataset does not, and the catalog only narrows resources to
           // the input's variables on demand.
-          const resources =
+          const isCollection = Boolean(model.collectionInputs?.includes(input.id));
+          // A shared input follows the files chosen on its group's first card.
+          const sharedGroup = groupOf.get(sharedInputKey(modelId, input.id));
+          const lead = isShared(sharedGroup) ? sharedGroup.members[0] : undefined;
+          const picked = isCollection
+            ? (collectionPicks[inputCardKey(modelId, input.id)] ??
+              (lead ? collectionPicks[inputCardKey(lead.modelId, lead.inputId)] : undefined))
+            : undefined;
+          const all =
+            picked ??
             assignment.resources ??
             (await loadDatasetResources({
               datasetId: assignment.datasetId,
               variableNames: input.variables ?? [],
             }));
+          // A collection holds only files the backend can gather, up to its cap.
+          const resources = isCollection && !picked ? collectionDefaultSelection(all) : all;
 
           if (resources.length === 0) {
             toast({
@@ -974,12 +1214,22 @@ export function DatasetsStep({
             return;
           }
 
+          if (!datasliceRegionId(thread)) {
+            toast({
+              title: 'This thread has no region',
+              description:
+                'Data is filed under a region. Choose one in the Framing step, then assign the data again.',
+              variant: 'destructive',
+            });
+            setSaving(false);
+            return;
+          }
           const datasliceId = newDatasliceId();
           data.push(
             buildThreadDataInsert({
               threadId: thread.id,
               threadName: thread.name,
-              regionId: thread.region_id,
+              regionId: datasliceRegionId(thread),
               startDate: thread.start_date,
               endDate: thread.end_date,
               datasliceId,
@@ -995,13 +1245,15 @@ export function DatasetsStep({
         }
       }
 
+      // Provenance is written in the signed-in user's own name only.
+      if (!user?.username) throw new Error('Sign in to save your changes.');
       await updateThreadData({
         variables: {
           threadId: thread.id,
           event: {
             thread_id: thread.id,
             event: 'SELECT_DATA',
-            userid: user?.username ?? 'anonymous',
+            userid: user.username,
             notes: null,
           },
           data,
@@ -1020,7 +1272,7 @@ export function DatasetsStep({
 
   if (modelIds.length === 0) {
     return (
-      <StepShell title="Datasets" description="Assign a dataset to every model input.">
+      <StepShell title="Inputs" description="Assign a dataset to every model input.">
         <p className="text-sm text-orange-600">Please select model(s) first.</p>
       </StepShell>
     );
@@ -1031,12 +1283,17 @@ export function DatasetsStep({
   const regionHasExtent = Array.isArray(regionGeometry)
     ? regionGeometry.length > 0
     : Boolean(regionGeometry);
+  const continueHint =
+    linkedInputCount > 0
+      ? `${assignedCount} of ${requiredInputCount} inputs assigned · ${linkedInputCount} fed by linked models`
+      : `${assignedCount} of ${requiredInputCount} inputs assigned`;
+
   const chips = [
-    { icon: '📦', label: 'Input', value: 'per model input' },
+    { icon: Package, label: 'Input', value: 'per model input' },
     ...(thread.region_id || spatialScopeName
       ? [
           {
-            icon: '⌖',
+            icon: MapPin,
             label: spatialScopeName ? 'Boundary' : 'Region',
             value:
               spatialScopeName ?? thread.region?.name ?? thread.region_id ?? 'Selected boundary',
@@ -1047,7 +1304,7 @@ export function DatasetsStep({
     ...(requested
       ? [
           {
-            icon: '🗓',
+            icon: CalendarRange,
             label: 'Dates',
             value: `${thread.start_date} – ${thread.end_date}`,
             source: 'from Framing',
@@ -1058,10 +1315,10 @@ export function DatasetsStep({
 
   return (
     <StepShell
-      title="Datasets"
-      description="Assign a dataset to every input, per model. Each model's assignments are independent."
+      title="Inputs"
+      description="Assign a dataset to every input. Inputs on different models that take the same variable share one dataset, unless you pick separately."
       canContinue={allAssigned && !saving && perm.write}
-      continueHint={`${assignedCount} of ${requiredInputCount} inputs assigned`}
+      continueHint={continueHint}
       continueLabel={saving ? 'Saving…' : 'Continue'}
       onContinue={handleContinue}
       onBack={onBack}
@@ -1097,13 +1354,13 @@ export function DatasetsStep({
         {modelIds.map((modelId) => {
           const model = models[modelId]!;
           const sortedInputs = sortModelInputs(model.input_files);
-          const reqInputs = model.input_files.filter((i) => !i.isOptional);
+          const reqInputs = inputsNeedingData(modelId);
           const doneForModel = reqInputs.filter((i) => assignmentFor(modelId, i.id)).length;
           return (
             <div key={modelId} className="rounded border p-3 text-sm">
               <div className="mb-2 flex items-center justify-between">
                 <span className="font-medium">
-                  <span className="text-xs font-normal text-gray-400">MODEL · </span>
+                  <span className="text-xs font-normal text-muted-foreground">MODEL · </span>
                   {model.name}
                 </span>
                 <span className="text-xs text-gray-500">
@@ -1112,25 +1369,54 @@ export function DatasetsStep({
               </div>
               <ul className="space-y-2">
                 {sortedInputs.map((input) => {
+                  const source = linkedInputs[modelId]?.[input.id];
+                  if (source) {
+                    return (
+                      <LinkedInputCard
+                        key={input.id}
+                        inputName={input.name}
+                        source={source}
+                        models={models}
+                      />
+                    );
+                  }
                   const current = assignmentFor(modelId, input.id);
+                  const group = groupOf.get(sharedInputKey(modelId, input.id));
+                  const shared = isShared(group);
+                  const lead = group?.members[0];
+                  const isLead = lead?.modelId === modelId && lead.inputId === input.id;
+                  if (shared && lead && !isLead) {
+                    return (
+                      <SharedFollowerCard
+                        key={input.id}
+                        inputName={input.name}
+                        leadName={lead.modelName}
+                        datasetName={current?.datasetName ?? null}
+                        disabled={!perm.write}
+                        onSeparate={() => setShared(group, false)}
+                        testId={`shared-follower-${modelId}-${input.id}`}
+                      />
+                    );
+                  }
                   const cov = dateCoverage(requested, toPeriod(current?.timePeriod));
                   const key = inputCardKey(modelId, input.id);
                   const collapsed = collapsedInputs[key] ?? false;
                   const panelId = inputCardPanelId(modelId, input.id);
+                  const isCollection = Boolean(model.collectionInputs?.includes(input.id));
                   return (
                     <li key={input.id} className="rounded border bg-white p-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-medium text-gray-700">
                           {input.name}
                           {input.isOptional && (
-                            <span className="ml-1 text-xs font-normal text-gray-400">
+                            <span className="ml-1 text-xs font-normal text-muted-foreground">
                               (optional)
                             </span>
                           )}
                         </span>
                         <span className="flex flex-wrap items-center gap-2 text-xs">
                           {!current && !input.isOptional && (
-                            <span className="text-amber-600">⚠ no dataset assigned</span>
+                            <StatusBadge tone="warning">no dataset assigned</StatusBadge>
                           )}
                           {current && cov !== 'none' && (
                             <span
@@ -1143,7 +1429,8 @@ export function DatasetsStep({
                                     : 'bg-slate-100 text-slate-700',
                               )}
                             >
-                              🗓 {coverageLabel(cov)}
+                              <CalendarRange className="mr-1 inline h-3 w-3" aria-hidden="true" />
+                              {coverageLabel(cov)}
                             </span>
                           )}
                           <button
@@ -1163,6 +1450,32 @@ export function DatasetsStep({
                           </button>
                         </span>
                       </div>
+                      {group && (isLead || !shared) && (
+                        <div
+                          className="mt-2 rounded border border-info/40 bg-info/10 px-2 py-1.5"
+                          data-testid={`shared-input-${modelId}-${input.id}`}
+                        >
+                          <Checkbox
+                            label={`Same dataset for all ${group.members.length}`}
+                            description={
+                              membersDiffer(group, datasetIdFor)
+                                ? `${nameList(otherMemberNames(group, modelId))} take the same input but read a different dataset. Tick to give them all ${current?.datasetName ?? 'one dataset'}.`
+                                : `${nameList(otherMemberNames(group, modelId))} take the same input. Pick it once here for all of them.`
+                            }
+                            checked={shared}
+                            disabled={!perm.write}
+                            onChange={(event) => setShared(group, event.target.checked)}
+                          />
+                        </div>
+                      )}
+                      {isCollection && (
+                        <div className="mt-1 text-xs text-purple-900">
+                          <span className="rounded bg-purple-100 px-1.5 py-0.5 font-medium">
+                            Takes a collection
+                          </span>{' '}
+                          {COLLECTION_EXPLANATION}
+                        </div>
+                      )}
                       <div id={panelId} hidden={collapsed}>
                         <InputPicker
                           thread={thread}
@@ -1176,6 +1489,29 @@ export function DatasetsStep({
                           onDatasetMetadata={reportKnownDatasetMetadata}
                           onAssign={(dsId, ds) => assign(modelId, input.id, dsId, ds)}
                         />
+                        <UploadFiles
+                          flowName={model.name ?? ''}
+                          inputName={input.name}
+                          variables={input.variables ?? []}
+                          format={input.format}
+                          multiple={isCollection}
+                          startDate={thread.start_date}
+                          endDate={thread.end_date}
+                          regionGeometry={regionGeometry}
+                          username={user?.username ?? ''}
+                          disabled={!perm.write || !user?.username}
+                          forcePublic={!model.isFlow}
+                          onUploaded={(upload) => assignUpload(modelId, input.id, upload)}
+                        />
+                        {isCollection && current && (
+                          <CollectionFiles
+                            key={current.datasetId}
+                            datasetId={current.datasetId}
+                            variables={input.variables ?? []}
+                            initial={current.resources}
+                            onChange={(chosen) => reportCollectionPick(key, chosen)}
+                          />
+                        )}
                       </div>
                     </li>
                   );

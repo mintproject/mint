@@ -749,3 +749,59 @@ describe('DatasetsStep', () => {
     expect(screen.getByText(/select model\(s\) first/i)).toBeInTheDocument();
   });
 });
+
+describe('DatasetsStep with graph links', () => {
+  const linkedModels: Record<string, ThreadModel> = {
+    cfgSrc: {
+      id: 'cfgSrc',
+      name: 'Transcribe only',
+      input_files: [{ id: 'audio', name: 'audio', variables: ['sv-audio'], isOptional: false }],
+      output_files: [{ id: 'out0', name: 'transcript', variables: ['sv-text'] }],
+      input_parameters: [],
+    },
+    cfgA: models.cfgA!,
+  };
+  const linkedEnsembles: ModelEnsembleMap = {
+    cfgSrc: { id: 'tm-src', bindings: {} },
+    cfgA: { id: 'tm-1', bindings: {} },
+  };
+
+  it('shows a linked input as fed by its source, and counts only inputs that need data', async () => {
+    renderWithProviders(
+      <DatasetsStep
+        thread={makeThread()}
+        models={linkedModels}
+        ensembles={linkedEnsembles}
+        persistedData={{}}
+        linkedInputs={{ cfgA: { inA: { modelId: 'cfgSrc', output: 0 } } }}
+        onUpdated={vi.fn()}
+        onContinue={vi.fn()}
+        onBack={vi.fn()}
+      />,
+    );
+    const card = screen.getByTestId('linked-input');
+    expect(card).toHaveTextContent('precipitation');
+    expect(card).toHaveTextContent('Comes from Transcribe only (transcript)');
+    // Only the source's own input asks for a dataset.
+    expect(screen.getAllByText(/no dataset assigned/)).toHaveLength(1);
+    expect(screen.getByText(/0 of 1 inputs assigned · 1 fed by linked models/)).toBeInTheDocument();
+  });
+
+  it('lets Continue through with nothing to assign when links feed every required input', async () => {
+    const onContinue = vi.fn();
+    renderWithProviders(
+      <DatasetsStep
+        thread={makeThread()}
+        models={models}
+        ensembles={ensembles}
+        persistedData={{}}
+        linkedInputs={{ cfgA: { inA: { modelId: 'cfgSrc', output: 0 } } }}
+        onUpdated={vi.fn()}
+        onContinue={onContinue}
+        onBack={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText(/no dataset assigned/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
+  });
+});

@@ -1,12 +1,15 @@
 import asyncio
+import json
 import logging
 import os
+import urllib.error
+import urllib.request
 from collections import defaultdict
 from functools import lru_cache
 from typing import Any, Literal
 
 import psycopg
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sentence_transformers import SentenceTransformer
@@ -27,11 +30,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://mint:mint@postgres:5432/mint")
+# Hasura decides who may see a saved problem statement; this service reads the
+# database directly, so it asks Hasura first, with the caller's token.
+HASURA_GRAPHQL_URL = os.getenv("HASURA_GRAPHQL_URL", "http://hasura:8080/v1/graphql")
 MODEL_NAME = os.getenv("SVO_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 EMBEDDING_REFRESH_SECONDS = max(float(os.getenv("SVO_EMBEDDING_REFRESH_SECONDS", "60")), 5.0)
 MIN_RECOMMENDATION_CONTEXT_LENGTH = max(
     int(os.getenv("SVO_MIN_RECOMMENDATION_CONTEXT_LENGTH", "1")), 1
 )
+# Regions made from a dataset's own extent (#523). They name coordinates, not a place.
+DATASET_AREA_CATEGORY = "dataset_area"
 log = logging.getLogger(__name__)
 refresh_task: asyncio.Task | None = None
 refresh_event: asyncio.Event | None = None
@@ -172,12 +180,43 @@ MODEL_CONFIGURATION_CONTEXT_SQL = """
 """
 
 
+ETL_PIECE_CONTEXT_SQL = """
+    SELECT p.id,
+           p.label,
+           p.description,
+           concat_ws(' ',
+             'Inputs:', COALESCE(io.inputs, ''),
+             'Outputs:', COALESCE(io.outputs, '')
+           ) AS io_context,
+           p.semantic_text,
+           p.embedding IS NOT NULL AS has_embedding
+    FROM modelcatalog_etl_process p
+    LEFT JOIN LATERAL (
+      SELECT string_agg(concat_ws(' ', sv.label, sv.description), '; ' ORDER BY c.position)
+               FILTER (WHERE c.role = 'input') AS inputs,
+             string_agg(concat_ws(' ', sv.label, sv.description), '; ' ORDER BY c.position)
+               FILTER (WHERE c.role = 'output') AS outputs
+      FROM modelcatalog_etl_process_contract c
+      JOIN modelcatalog_standard_variable sv ON sv.id = c.standard_variable_uri
+      WHERE c.etl_process_id = p.id
+    ) io ON TRUE
+"""
+
+
 def catalog_variable_rows(conn):
     return conn.execute(CATALOG_VARIABLE_CONTEXT_SQL).fetchall()
 
 
 def catalog_configuration_rows(conn):
     return conn.execute(MODEL_CONFIGURATION_CONTEXT_SQL).fetchall()
+
+
+def catalog_etl_piece_rows(conn):
+    return conn.execute(ETL_PIECE_CONTEXT_SQL).fetchall()
+
+
+def etl_piece_embedding_text(label, description, io_context):
+    return f"{label or ''}. {description or ''}. Data contract: {io_context or ''}"
 
 
 def embedding_text(label, description, model_context):
@@ -188,45 +227,49 @@ def configuration_embedding_text(label, description, searchable_context):
     return f"{label or ''}. {description or ''}. Catalog context: {searchable_context or ''}"
 
 
+EMBEDDING_UPDATE_SQL = {
+    "svo": "UPDATE modelcatalog_standard_variable SET semantic_text = %s, embedding = %s::vector WHERE id = %s",
+    "model_configuration": "UPDATE modelcatalog_configuration SET semantic_text = %s, embedding = %s::vector WHERE id = %s",
+    "etl_piece": "UPDATE modelcatalog_etl_process SET semantic_text = %s, embedding = %s::vector WHERE id = %s",
+}
+
+
+def pending_rows(rows, text_builder, force: bool):
+    """Rows whose stored semantic_text is stale or that have no embedding yet."""
+    pending = []
+    for row in rows:
+        text = text_builder(row[1], row[2], row[3])
+        if force or row[4] != text or not row[5]:
+            pending.append((row, text))
+    return pending
+
+
 def index_catalog_embeddings(force: bool = False) -> int:
-    """Index new/changed SVO and configuration context."""
+    """Index new/changed SVO, configuration and ETL piece context."""
     with psycopg.connect(DATABASE_URL) as conn:
-        variable_rows = catalog_variable_rows(conn)
-        variable_pending = [
-            (row, embedding_text(row[1], row[2], row[3]))
-            for row in variable_rows
-            if force or row[4] != embedding_text(row[1], row[2], row[3]) or not row[5]
+        pending = [
+            ("svo", row, text)
+            for row, text in pending_rows(catalog_variable_rows(conn), embedding_text, force)
         ]
-
-        configuration_rows = catalog_configuration_rows(conn)
-        configuration_pending = [
-            (row, configuration_embedding_text(row[1], row[2], row[3]))
-            for row in configuration_rows
-            if force
-            or row[4] != configuration_embedding_text(row[1], row[2], row[3])
-            or not row[5]
+        pending += [
+            ("model_configuration", row, text)
+            for row, text in pending_rows(
+                catalog_configuration_rows(conn), configuration_embedding_text, force
+            )
         ]
-
-        pending = variable_pending + configuration_pending
+        pending += [
+            ("etl_piece", row, text)
+            for row, text in pending_rows(
+                catalog_etl_piece_rows(conn), etl_piece_embedding_text, force
+            )
+        ]
         if not pending:
             return 0
 
-        vectors = model().encode([text for _, text in pending], normalize_embeddings=True)
-        variable_count = len(variable_pending)
-        for index, ((row, text), vector) in enumerate(zip(pending, vectors)):
-            entity_id = row[0]
+        vectors = model().encode([text for _, _, text in pending], normalize_embeddings=True)
+        for (target, row, text), vector in zip(pending, vectors):
             literal = "[" + ",".join(str(value) for value in vector.tolist()) + "]"
-            if index < variable_count:
-                conn.execute(
-                    "UPDATE modelcatalog_standard_variable SET semantic_text = %s, embedding = %s::vector "
-                    "WHERE id = %s",
-                    (text, literal, entity_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE modelcatalog_configuration SET semantic_text = %s, embedding = %s::vector WHERE id = %s",
-                    (text, literal, entity_id),
-                )
+            conn.execute(EMBEDDING_UPDATE_SQL[target], (text, literal, row[0]))
         conn.commit()
         return len(pending)
 
@@ -304,16 +347,21 @@ async def catalog_event():
 @app.get("/search")
 def search(
     q: str = Query(min_length=1),
-    target: Literal["svo", "model_configuration"] = Query(default="svo"),
+    target: Literal["svo", "model_configuration", "etl_piece"] = Query(default="svo"),
     limit: int = Query(default=20, ge=1, le=100),
     region_id: list[str] | None = Query(default=None),
     category_id: list[str] | None = Query(default=None),
     variable_id: list[str] | None = Query(default=None),
     output_variable_id: list[str] | None = Query(default=None),
     role: Literal["input", "output"] | None = Query(default=None),
+    include_retired: bool = Query(default=False),
 ):
-    """Search one catalog target with deterministic relationship filters."""
+    """Search one catalog target with deterministic relationship filters.
+
+    Retired model configurations (see RETIRED_SQL) are left out unless include_retired is true.
+    """
     filters = SearchFilters(
+        include_retired=include_retired,
         region_ids=region_id or [],
         category_ids=category_id or [],
         variable_ids=variable_id or [],
@@ -326,15 +374,29 @@ def search(
     return {"target": target, "query": q, "filters": filters.as_response(), "results": results}
 
 
+@app.get("/similar")
+def similar(
+    id: str = Query(min_length=1),
+    target: Literal["svo"] = Query(default="svo"),
+    limit: int = Query(default=10, ge=1, le=100),
+):
+    """Return the standard variables nearest by embedding to the given one."""
+    with psycopg.connect(DATABASE_URL) as conn:
+        return similar_variables(conn, id, limit)
+
+
 class SearchFilters(BaseModel):
     region_ids: list[str] = Field(default_factory=list)
     category_ids: list[str] = Field(default_factory=list)
     variable_ids: list[str] = Field(default_factory=list)
     output_variable_ids: list[str] = Field(default_factory=list)
     role: Literal["input", "output"] | None = None
+    # Not a relationship filter: it widens the search to retired configurations.
+    include_retired: bool = False
 
     def as_response(self):
         return {
+            "include_retired": self.include_retired,
             "region_ids": self.region_ids,
             "category_ids": self.category_ids,
             "variable_ids": self.variable_ids,
@@ -375,7 +437,20 @@ def vector_literal(query: str) -> str:
     return "[" + ",".join(str(value) for value in vector) + "]"
 
 
-CONFIGURATION_FILTER_SQL = """
+# A configuration (a model or a flow) is retired by setting valid_until to a date; it is
+# retired from the day after. This is the rule ui-react/src/lib/retired-configurations.ts
+# uses, with two differences: a value that does not start with YYYY-MM-DD is never retired
+# here, and the day is the UTC day (the day the catalog API counts from when it retires a
+# flow). A missing, blank or unreadable value never hides an entry: COALESCE turns the NULL
+# that a missing valid_until gives into "not retired", so NOT (...) keeps the row.
+RETIRED_SQL = """COALESCE(
+        c.valid_until ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+        AND left(c.valid_until, 10) < to_char((now() AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'),
+        false
+      )"""
+
+CONFIGURATION_FILTER_SQL = f"""
+      AND (%s::boolean OR NOT {RETIRED_SQL})
       AND (
         cardinality(%s::text[]) = 0
         OR EXISTS (
@@ -442,6 +517,7 @@ CONFIGURATION_FILTER_SQL = """
 
 def configuration_filter_parameters(filters: SearchFilters):
     return (
+        filters.include_retired,
         filters.region_ids,
         filters.region_ids,
         filters.region_ids,
@@ -457,20 +533,27 @@ def configuration_filter_parameters(filters: SearchFilters):
 
 
 def resolve_region_ids(conn, region_ids: list[str]):
-    """Accept either legacy UI region IDs or model-catalog region URIs."""
+    """Accept either legacy UI region IDs or model-catalog region URIs.
+
+    A dataset area (a region made from a dataset's own extent, category `dataset_area`) is
+    dropped: no model is linked to one, so filtering on it would hide every model.
+    docs/design/2026-12-08-guided-setup-dataset-area-region.md, section 6.
+    """
     if not region_ids:
         return []
     rows = conn.execute(
         """
-        SELECT id, model_catalog_uri
+        SELECT id, model_catalog_uri, category_id
         FROM region
         WHERE id = ANY(%s::text[]) OR model_catalog_uri = ANY(%s::text[])
         """,
         (region_ids, region_ids),
     ).fetchall()
     resolved = set(region_ids)
-    for legacy_id, model_catalog_uri in rows:
-        if model_catalog_uri:
+    for legacy_id, model_catalog_uri, category_id in rows:
+        if category_id == DATASET_AREA_CATEGORY:
+            resolved.discard(legacy_id)
+        elif model_catalog_uri:
             resolved.add(model_catalog_uri)
         else:
             resolved.add(legacy_id)
@@ -482,7 +565,119 @@ def search_target(conn, target: str, query: str, limit: int, filters: SearchFilt
         return search_svos(conn, query, limit, filters)
     if target == "model_configuration":
         return search_configurations(conn, query, limit, filters)
-    raise HTTPException(status_code=422, detail="target must be svo or model_configuration")
+    if target == "etl_piece":
+        return search_etl_pieces(conn, query, limit)
+    raise HTTPException(
+        status_code=422, detail="target must be svo, model_configuration or etl_piece"
+    )
+
+
+def similar_variables(conn, variable_id: str, limit: int):
+    row = conn.execute(
+        "SELECT embedding IS NOT NULL FROM modelcatalog_standard_variable WHERE id = %s",
+        (variable_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="standard variable not found")
+    if not row[0]:
+        return {"target": "svo", "id": variable_id, "status": "not_indexed", "results": []}
+    rows = conn.execute(
+        """
+        SELECT sv.id, sv.label, sv.description,
+               1 - (sv.embedding <=> origin.embedding) AS score
+        FROM modelcatalog_standard_variable sv,
+             (SELECT embedding FROM modelcatalog_standard_variable WHERE id = %s) origin
+        WHERE sv.id <> %s AND sv.embedding IS NOT NULL
+        ORDER BY sv.embedding <=> origin.embedding
+        LIMIT %s
+        """,
+        (variable_id, variable_id, limit),
+    ).fetchall()
+    return {
+        "target": "svo",
+        "id": variable_id,
+        "results": [
+            {"id": r[0], "label": r[1], "description": r[2], "score": float(r[3] or 0)}
+            for r in rows
+        ],
+    }
+
+
+# The service has no caller identity (the browser calls it directly, with no
+# token), so it must never return a private piece. Callers merge in their own
+# private pieces from Hasura.
+ETL_PIECE_VISIBILITY_SQL = "p.visibility IN ('public', 'shared')"
+
+
+def try_vector_literal(query: str) -> str | None:
+    """Embed the query, or return None so callers can fall back to keywords."""
+    try:
+        return vector_literal(query)
+    except Exception:
+        log.exception("embedding model unavailable; falling back to keyword search")
+        return None
+
+
+def search_etl_pieces(conn, query: str, limit: int):
+    query_vector = try_vector_literal(query)
+    if query_vector is not None:
+        score_sql = """(0.7 * (1 - (p.embedding <=> %s::vector)) +
+              0.3 * ts_rank(to_tsvector('english', coalesce(p.semantic_text, '')),
+                            plainto_tsquery('english', %s)))"""
+        embedded_sql = "p.embedding IS NOT NULL"
+        params = (query_vector, query, limit)
+        ranking_source = "0.7 embedding + 0.3 english_text_search"
+    else:
+        score_sql = """ts_rank(
+              to_tsvector('english', concat_ws(' ', p.label, p.description, p.semantic_text)),
+              plainto_tsquery('english', %s))"""
+        embedded_sql = """to_tsvector('english', concat_ws(' ', p.label, p.description, p.semantic_text))
+              @@ plainto_tsquery('english', %s)"""
+        params = (query, query, limit)
+        ranking_source = "english_text_search (embedding unavailable)"
+    rows = conn.execute(
+        f"""
+        SELECT p.id, p.label, p.description, p.visibility, p.owner_username,
+               {score_sql} AS score
+        FROM modelcatalog_etl_process p
+        WHERE {ETL_PIECE_VISIBILITY_SQL}
+          AND {embedded_sql}
+        ORDER BY score DESC
+        LIMIT %s
+        """,
+        params,
+    ).fetchall()
+    if not rows:
+        return []
+    contract_rows = conn.execute(
+        """
+        SELECT c.etl_process_id, c.role, c.position, c.standard_variable_uri, sv.label, c.format
+        FROM modelcatalog_etl_process_contract c
+        LEFT JOIN modelcatalog_standard_variable sv ON sv.id = c.standard_variable_uri
+        WHERE c.etl_process_id = ANY(%s::text[])
+        ORDER BY c.etl_process_id, c.role, c.position
+        """,
+        ([row[0] for row in rows],),
+    ).fetchall()
+    contracts = defaultdict(lambda: {"input": [], "output": []})
+    for piece_id, role, position, uri, label, fmt in contract_rows:
+        contracts[piece_id][role].append(
+            {"position": position, "standard_variable_uri": uri, "label": label, "format": fmt}
+        )
+    return [
+        {
+            "id": row[0],
+            "label": row[1],
+            "description": row[2],
+            "score": float(row[5] or 0),
+            "ranking_source": ranking_source,
+            "visibility": row[3],
+            "owner_username": row[4],
+            "inputs": contracts[row[0]]["input"],
+            "outputs": contracts[row[0]]["output"],
+        }
+        for row in rows
+    ]
 
 
 def search_svos(conn, query: str, limit: int, filters: SearchFilters):
@@ -627,7 +822,8 @@ def search_configurations(conn, query: str, limit: int, filters: SearchFilters):
                fallback_region.label AS fallback_region_label,
           (0.7 * (1 - (c.embedding <=> %s::vector)) +
            0.3 * ts_rank(to_tsvector('english', coalesce(c.semantic_text, '')),
-                         plainto_tsquery('english', %s))) AS score
+                         plainto_tsquery('english', %s))) AS score,
+               c.valid_until, c.replaced_by, {RETIRED_SQL} AS retired
         FROM modelcatalog_configuration c
         LEFT JOIN modelcatalog_software_version v ON v.id = c.software_version_id
         LEFT JOIN modelcatalog_region fallback_region ON fallback_region.id = c.has_region
@@ -741,6 +937,9 @@ def search_configurations(conn, query: str, limit: int, filters: SearchFilters):
             "description": row[2],
             "parent_id": row[3],
             "software_version": {"id": row[4], "label": row[5]} if row[4] else None,
+            "retired": bool(row[11]),
+            "valid_until": row[9],
+            "replaced_by": row[10],
             "score": float(row[8] or 0),
             "ranking_source": "0.7 embedding + 0.3 english_text_search",
             "standard_variables": variables.get(row[0], []),
@@ -787,6 +986,11 @@ def fetch_selected_context(conn, request: ProblemStatementRequest):
 
 def recommendation_response(conn, request: ProblemStatementRequest):
     selected_context = fetch_selected_context(conn, request)
+    region_ids = resolve_region_ids(conn, [request.region_id]) if request.region_id else []
+    if request.region_id and not region_ids:
+        # The region is a dataset area: its name is coordinates, which would only add noise
+        # to the embedded text. Covers both the draft and the saved-statement path.
+        request = request.model_copy(update={"region_name": None})
     query, context_pieces = normalize_context(request, selected_context)
     if len(query.strip()) < MIN_RECOMMENDATION_CONTEXT_LENGTH:
         return {
@@ -799,7 +1003,7 @@ def recommendation_response(conn, request: ProblemStatementRequest):
         }
 
     filters = SearchFilters(
-        region_ids=resolve_region_ids(conn, [request.region_id]) if request.region_id else [],
+        region_ids=region_ids,
         category_ids=request.category_ids,
         variable_ids=[],
         output_variable_ids=[],
@@ -880,9 +1084,64 @@ def draft_problem_statement_recommendations(request: ProblemStatementRequest = B
         return recommendation_response(conn, request)
 
 
+# Hasura error codes that mean the token itself was refused.
+_REFUSED_TOKEN_CODES = {"access-denied", "invalid-jwt", "invalid-headers", "jwt-invalid-claims"}
+
+
+def bearer_token(authorization: str | None) -> str:
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise HTTPException(status_code=401, detail="a bearer token is required")
+    return token.strip()
+
+
+def require_visible_problem_statement(problem_statement_id: str, authorization: str | None) -> None:
+    """401 without a token Hasura accepts; 404 unless Hasura shows the caller this problem
+    statement, exactly as for an id that does not exist.
+    docs/design/2026-12-07-problem-statement-sharing.md, section 7."""
+    token = bearer_token(authorization)
+    body = json.dumps({
+        "query": "query($id: String!) { problem_statement_by_pk(id: $id) { id } }",
+        "variables": {"id": problem_statement_id},
+    }).encode()
+    request = urllib.request.Request(HASURA_GRAPHQL_URL, data=body, headers={
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            payload = json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403):
+            raise HTTPException(status_code=401, detail="the token was refused") from None
+        # Still a 404 to the caller, but a broken Hasura must not look like a missing id.
+        log.warning("Hasura answered HTTP %s to a visibility check", error.code)
+        raise HTTPException(status_code=404, detail="problem statement not found") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        log.warning("Hasura unreachable for a visibility check: %s", error)
+        raise HTTPException(status_code=503, detail="cannot check access right now") from None
+    except ValueError:
+        raise HTTPException(status_code=404, detail="problem statement not found") from None
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    if errors:
+        codes = {(e.get("extensions") or {}).get("code") for e in errors if isinstance(e, dict)}
+        if codes & _REFUSED_TOKEN_CODES:
+            raise HTTPException(status_code=401, detail="the token was refused")
+        log.warning("Hasura refused a visibility check: %s", sorted(str(c) for c in codes))
+        raise HTTPException(status_code=404, detail="problem statement not found")
+    row = ((payload or {}).get("data") or {}).get("problem_statement_by_pk")
+    if not row or row.get("id") != problem_statement_id:
+        raise HTTPException(status_code=404, detail="problem statement not found")
+
+
 @app.get("/problem-statements/{problem_statement_id}/recommendations")
-def saved_problem_statement_recommendations(problem_statement_id: str, limit: int = Query(default=10, ge=1, le=50)):
-    """Return recommendations for a saved catalog problem statement."""
+def saved_problem_statement_recommendations(
+    problem_statement_id: str,
+    limit: int = Query(default=10, ge=1, le=50),
+    authorization: str | None = Header(default=None),
+):
+    """Return recommendations for a saved problem statement the caller may read."""
+    require_visible_problem_statement(problem_statement_id, authorization)
     with psycopg.connect(DATABASE_URL) as conn:
         request = saved_problem_statement_request(conn, problem_statement_id)
         request.limit = limit

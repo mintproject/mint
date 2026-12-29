@@ -67,8 +67,26 @@ export default function (executionQueueService: ExecutionQueueService) {
      *                   example: success
      *       406:
      *         description: Error emptying execution queue
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     *               properties:
+     *                 result:
+     *                   type: string
+     *                 message:
+     *                   type: string
      *       500:
      *         description: Server error
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     *               properties:
+     *                 result:
+     *                   type: string
+     *                 message:
+     *                   type: string
      */
     router.delete("/", async (req, res) => {
         try {

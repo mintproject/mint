@@ -124,7 +124,9 @@ const problemStatementsRouter = (): Router => {
      * /problemStatements:
      *   post:
      *     summary: Create a new problem statement
-     *     description: Creates a new problem statement with the provided information
+     *     description: >-
+     *       Creates a new problem statement owned by the caller and private to them. The
+     *       request's events and permissions are ignored. Requires a valid token.
      *     security:
      *       - BearerAuth: []
      *         oauth2: []
@@ -265,7 +267,10 @@ const problemStatementsRouter = (): Router => {
      * /problemStatements/{id}/taskAndSubtask:
      *   post:
      *     summary: Create a task and subtask together
-     *     description: Creates both a task and its associated subtask in a single operation
+     *     description: >-
+     *       Creates both a task and its associated subtask in a single operation, as the
+     *       caller. The caller needs Edit on the problem statement; the new items inherit its
+     *       access.
      *     security:
      *       - BearerAuth: []
      *         oauth2: []

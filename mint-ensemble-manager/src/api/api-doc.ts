@@ -1,6 +1,8 @@
 import { getConfiguration } from "@/classes/mint/mint-functions";
 
-const AUTHORIZATION_URL = getConfiguration().auth.authorization_url;
+// A test that mocks getConfiguration may answer undefined here; the spec then lacks the URL,
+// and the validator refuses it, which a deployment with no auth URL deserves.
+const AUTHORIZATION_URL = getConfiguration()?.auth?.authorization_url;
 
 const ModelCatalogSchema = {
     DatasetSpecification: {
@@ -1320,14 +1322,16 @@ const ProblemStatementSchema = {
             },
             events: {
                 type: "array",
-                description: "List of events associated with the problem statement",
+                description:
+                    "Ignored. The server records the CREATE event in the name of the verified caller.",
                 items: {
                     $ref: "#/components/schemas/MintEvent"
                 }
             },
             permissions: {
                 type: "array",
-                description: "List of permissions for the problem statement",
+                description:
+                    "Ignored. A new problem statement is owned by its creator and private to them; the owner shares it from the UI.",
                 items: {
                     type: "object",
                     properties: {
@@ -1365,23 +1369,6 @@ const ProblemStatementSchema = {
                 start_date: "2024-01-01T00:00:00Z",
                 end_date: "2024-12-31T23:59:59Z"
             },
-            events: [
-                {
-                    event: "CREATE",
-                    userid: "mint@isi.edu",
-                    timestamp: "2024-01-15T10:30:00Z",
-                    notes: "Initial problem statement creation for Texas water management analysis"
-                }
-            ],
-            permissions: [
-                {
-                    userid: "*",
-                    read: true,
-                    write: false,
-                    execute: false,
-                    owner: false
-                }
-            ],
             preview: [
                 "Water availability assessment for major Texas regions",
                 "Climate impact analysis on water resources",
@@ -2204,6 +2191,20 @@ const ExecutionSchema = {
         },
         required: ["name", "path", "size", "url"]
     },
+    ExecutionResultLocation: {
+        type: "object",
+        description: "A result of an execution that points at Tapis storage",
+        properties: {
+            name: { type: "string", description: "The name of the result" },
+            url: { type: "string", description: "The tapis:// URI of the result" },
+            kind: {
+                type: "string",
+                enum: ["file", "folder"],
+                description: "Whether Tapis says the URI is a file or a folder"
+            }
+        },
+        required: ["name", "url", "kind"]
+    },
     ExecutionFilesError: {
         type: "object",
         description: "The error answer of the execution files endpoint",
@@ -2214,6 +2215,10 @@ const ExecutionSchema = {
             },
             message: {
                 type: "string"
+            },
+            code: {
+                type: "string",
+                description: "A stable name for the cause, such as FILE_NOT_IN_RESULTS"
             }
         },
         required: ["result", "message"]

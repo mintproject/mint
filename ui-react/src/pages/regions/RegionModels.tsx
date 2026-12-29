@@ -3,6 +3,8 @@ import { Link } from 'react-router-dom';
 import { Globe, ChevronDown, ChevronRight } from 'lucide-react';
 import { LoadingSpinner } from '@/components/common/LoadingSpinner';
 import { useGetModelTreeQuery } from '@/graphql/generated/graphql';
+import { useRetiredConfigurationIds } from '@/hooks/useRetiredConfigurationIds';
+import { withoutRetired } from '@/lib/retired-configurations';
 
 interface RegionModelsProps {
   regionId: string;
@@ -33,12 +35,13 @@ interface CategorizedSetups {
  */
 export function RegionModels({ regionName }: RegionModelsProps) {
   const { data, loading } = useGetModelTreeQuery();
+  const { retiredIds } = useRetiredConfigurationIds();
 
   const categorized: CategorizedSetups = useMemo(() => {
     if (!data?.modelcatalog_software) return {};
 
     const result: CategorizedSetups = {};
-    data.modelcatalog_software.forEach((software) => {
+    withoutRetired(data, retiredIds).modelcatalog_software.forEach((software) => {
       software.versions?.forEach((version) => {
         version.configurations?.forEach((config) => {
           const category = software.label ?? 'Uncategorized';
@@ -54,7 +57,7 @@ export function RegionModels({ regionName }: RegionModelsProps) {
       });
     });
     return result;
-  }, [data]);
+  }, [data, retiredIds]);
 
   const totalSetups = Object.values(categorized).reduce((acc, arr) => acc + arr.length, 0);
 

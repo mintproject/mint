@@ -5,7 +5,7 @@ name: GraphQL Engine
 # image for every service, so one tag names the whole system state.
 on:
   push:
-    branches: ['**']
+    branches: [develop, main]
   pull_request:
     branches: [develop, main]
 

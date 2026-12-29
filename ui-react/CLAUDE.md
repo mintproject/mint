@@ -86,7 +86,12 @@ ui-react/
         DatasetsHome.tsx          # /datasets
         DatasetsBrowse.tsx        # /datasets/browse
         DatasetsSearch.tsx        # /datasets/search
+        DatasetUploadPage.tsx     # /datasets/upload
         DatasetDetail.tsx         # /datasets/detail/:id
+      admin/
+        AccessAdminPage.tsx       # /admin/access — Catalog access + Run access
+        CatalogAccessPage.tsx     # Catalog access section (CKAN organisations)
+        RunAccessSection.tsx      # Run access section (Tapis Workflows run group)
       regions/
         RegionsHome.tsx           # /regions
         RegionsEditor.tsx         # /regions/editor
@@ -192,6 +197,9 @@ Keys:
   preset in `src/lib/branding.ts`; the logo files, link targets and alt text are
   not configurable. Defaults to `'none'` — an unbranded deployment must be a
   default, not an accident
+- `SUPPORT_CONTACT` — email address a user is told to ask for catalog upload access;
+  shown in the upload notice and used as its `mailto:` link. Defaults to
+  `dso@tacc.utexas.edu`
 - `AUTH_CALLBACK_ORIGIN`, `AUTH_PREVIEW_ORIGIN_ALLOWLIST`
 
 Each key accepts a bare or `VITE_`-prefixed env var name; empty string is
@@ -236,6 +244,26 @@ Follow the shadcn/ui pattern:
 - Feature components in `src/components/<feature>/` compose the primitives.
 - `cn()` utility (`src/lib/utils.ts`) merges class names: `cn(clsx(...), tailwind-merge(...))`.
 
+### Visual consistency
+
+From docs/design/2026-12-03-thread-wizard-redesign.md:
+
+- **Colour.** Use theme tokens, not fixed palette colours. Status meanings have their own
+  tokens: `info`, `warning`, `success`, `destructive`, and `suggested`, which is the only thing
+  drawn dashed. The base colour fills tints and borders (`bg-warning/10`, `border-warning/50`).
+  Text and icons use the `-foreground` colour, which is at least 4.5:1 on the tint.
+- **Components.** Use `Alert` for messages, `StatusBadge` for states (an icon plus words, never
+  colour alone), `Tooltip` instead of `title=`, `Checkbox` (always labelled), and the existing
+  `Button`, `Input` and `Select`.
+- **Text.** Helper text is `text-muted-foreground` (4.75:1). Never use `text-gray-300/400` or
+  `slate-400` for text, and nothing smaller than `text-xs`.
+- **Icons.** Lucide only, with `aria-hidden` next to words or an `aria-label` when alone. No emoji
+  in markup.
+- **Focus.** `globals.css` gives every control a visible `:focus-visible` outline. Do not remove
+  it with `outline-none` unless you replace it with a ring.
+- **Lint.** `no-restricted-syntax` in `src/pages/**` warns on raw `<button>`, `<input>` and
+  `<select>`, fixed palette colours, and faint or tiny text.
+
 ### Forms
 
 React Hook Form + Zod. Schema-first: define Zod schemas in `src/schemas/` (currently placeholder), derive TypeScript types with `z.infer<>`, pass schema to `zodResolver()` from `@hookform/resolvers/zod`.
@@ -278,6 +306,7 @@ Coverage: `npm run test:coverage` — enforces 30% threshold on all four metrics
   page.
 - Database schema prefix: `modelcatalog_`. 4-level hierarchy: Software > SoftwareVersion > Configuration > Configuration (setup/child).
 - Junction tables use composite PKs — Apollo cache type policies are pre-configured in `apollo-client.ts`.
+- **Retired configurations.** A configuration whose `valid_until` date has passed is retired: pickers and recommendations leave it out, threads that already use it still show it, marked Retired. Set the date to retire a superseded registration; do not delete it (thread and execution links would be set to null). The rule is `isRetiredOn` in `src/lib/retired-configurations.ts`, the ids come from `useRetiredConfigurationIds`, and `withoutRetired` filters the model tree. Name the replacement in `replaced_by` when you retire one (or register the new flow with `replaces`): threads on the retired entry are then offered **Update**. Retiring without one makes the catalog API's PUT answer with a `warning` and a `threads_using` count.
 
 ## Routing
 
@@ -298,6 +327,8 @@ All routes are declared in `src/App.tsx`. Current routes:
 | `/datasets` | DatasetsHome |
 | `/datasets/browse` | DatasetsBrowse |
 | `/datasets/search` | DatasetsSearch |
+| `/datasets/upload` | DatasetUploadPage (protected) |
+| `/datasets/access` | Redirects to `/admin/access` |
 | `/datasets/detail/:id` | DatasetDetail |
 | `/regions` | RegionsHome |
 | `/regions/editor` | RegionsEditor |
@@ -305,6 +336,7 @@ All routes are declared in `src/App.tsx`. Current routes:
 | `/regions/:id/models` | RegionModels |
 | `/regions/:id` | Redirects to `/regions/:id/models` |
 | `/variables` | VariablesHome |
+| `/admin/access` | AccessAdminPage (protected); sidebar link shown by `useAccessAdminVisibility` |
 | `*` | NotFoundPage |
 
 Provider tree in `main.tsx` (outermost first): `StrictMode > BrowserRouter > ApolloProvider > AuthProvider > App`.

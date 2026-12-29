@@ -5,6 +5,24 @@
 query query_thread($id: String!) {
     thread_by_pk(id: $id) {
         ...thread_info
+        # The ancestors' owners and the grants the caller can see: the run check
+        # (modelingAccess) needs the whole chain. Null where the caller cannot read.
+        task {
+            owner_username
+            permissions {
+                user_id
+                read
+                write
+            }
+            problem_statement {
+                owner_username
+                permissions {
+                    user_id
+                    read
+                    write
+                }
+            }
+        }
         thread_data {
             dataslice {
                 id

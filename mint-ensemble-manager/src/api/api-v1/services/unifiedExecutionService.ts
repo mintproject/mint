@@ -1,7 +1,13 @@
 import crypto from "crypto";
 import { UnifiedExecutionError } from "@/classes/common/errors";
+import { ModelThread } from "@/classes/api";
+import { ExecutionJob, SubmissionResult } from "@/interfaces/IExecutionService";
+import { GenericResponse } from "./util";
+import { AdapterPlanJson, AdapterPublication, AdapterResponse } from "./adapterTypes";
 import { ModelSecretDeclaration, Region } from "@/classes/mint/mint-types";
 import { getConfiguration } from "@/classes/mint/mint-functions";
+import { getThread } from "@/classes/graphql/graphql_functions_v2";
+import { adapterBaseUrl, adapterInternalSecret, checkAdapterRequest } from "./adapterConfig";
 import { deriveRegionSource, InputSource, RegionGeometryError } from "./inputStepDerivation";
 import {
     createHasuraUnifiedExecutionStore,
@@ -10,15 +16,83 @@ import {
 } from "./unifiedExecutionStore";
 import {
     FlowDeps,
+    FlowPause,
     FlowPlan,
+    FlowReplacement,
     FlowThreadService,
     flowStages,
     planFlow,
     reconcileFlow,
+    resumeFlow,
     submitFlow
 } from "./flowExecution";
+import {
+    failNodeExecutions,
+    getGraph,
+    GRAPH_MODEL_ID,
+    GraphDeps,
+    GraphPlan,
+    GraphSubmitBody,
+    graphRunNodes,
+    graphStages,
+    openGraphHolding,
+    planGraph,
+    reconcileGraph,
+    saveGraph,
+    submitGraph,
+    ThreadGraphStore
+} from "./graphExecution";
+import { requireThreadAccess } from "./threadAccess";
+import {
+    applyUpdate,
+    previewUpdate,
+    ThreadModelUpdateStore,
+    UpdateBody
+} from "./threadModelUpdate";
 
 export type UnifiedExecutor = "ensemble_manager" | "svo_adapter";
+
+/**
+ * A client request body for the plan, submit and resume routes. It is
+ * unvalidated JSON: the types state what each field should be, and the
+ * service checks the ones it relies on where they are read.
+ */
+/** A pre-model adapter step as a client sends it. */
+interface AdapterStepRequest {
+    adapter_plan_id?: unknown;
+    model_io_id?: unknown;
+    source_resource_id?: unknown;
+}
+
+export interface UnifiedRequestBody {
+    [key: string]: unknown;
+    executor?: string;
+    plan_id?: string;
+    thread_id?: string;
+    model_id?: string;
+    execution_engine?: string;
+    execution_id?: string;
+    idempotency_key?: string;
+    run_name?: string;
+    recreate?: boolean;
+    dry_run?: boolean;
+    /** For a plan made from a flow: use the settings the flow's author chose for pieces that run with the
+     *  caller's token. The adapter refuses such a plan (FLOW_SETTINGS_NOT_ACCEPTED) until this is true or the
+     *  caller sends its own values. */
+    accept_flow_settings?: boolean;
+    max_minutes?: unknown;
+    queue?: unknown;
+    publish?: unknown;
+    strict_inputs?: boolean;
+    input_etl?: boolean;
+    model_output_key?: unknown;
+    parameter_values?: Record<string, unknown>;
+    adapter_parameter_values?: Record<string, Record<string, unknown> | undefined>;
+    adapter_request?: unknown;
+    adapter?: unknown;
+    adapter_steps?: Array<AdapterStepRequest | null | undefined>;
+    post_model_adapter?: PostModelAdapterRequest;
+}
 
 export interface UnifiedParameterDefinition {
     name: string;
@@ -33,6 +107,7 @@ export interface UnifiedParameterDefinition {
     transform_spec_id?: string;
     managed?: boolean;
     managed_source?: string;
+    default_source?: string;
 }
 
 export { UnifiedExecutionError };
@@ -43,6 +118,13 @@ interface LegacyPlan {
     model_id: string;
     execution_engine: string;
     adapter_steps?: AdapterStep[];
+    // Makes each planning its own plan. A plan id is the encoded plan, and a
+    // submit of a plan id that already has a record returns that record. Pre-model
+    // steps name saved adapter plans, so their plan id would never change; a flow's
+    // or post-model plan id changes only if the adapter happens to mint a new plan
+    // each time. The nonce makes a re-plan after a failure a new run whatever the
+    // adapter does, while submitting one plan twice still returns one run.
+    nonce?: string;
     post_model_adapter?: PostModelAdapter;
     // Input ETL is planned by the bridge (POST /plans/model-inputs). The plan
     // records only what submit needs to plan the same steps again: the region
@@ -58,6 +140,9 @@ interface LegacyPlan {
     // Set when the thread's model is a flow of ETL pieces: the adapter's plan for
     // it. A flow has no model job, so none of the model fields above apply.
     flow?: FlowPlan;
+    // Set when the plan is a thread's graph of flows: the adapter's one plan for it.
+    // Beside `flow`, never with it.
+    graph?: GraphPlan;
 }
 
 interface ConsideredInput {
@@ -97,6 +182,12 @@ interface PostModelAdapter {
     parameters: UnifiedParameterDefinition[];
 }
 
+/** The post-model adapter as a client sends it, before planning adds its id, hash and parameters. */
+type PostModelAdapterRequest = Pick<
+    PostModelAdapter,
+    "model_io_id" | "model_output_key" | "source_contract" | "target_contract"
+> & { target_dataset_specification_id?: string };
+
 interface AdapterChildRun {
     adapter_plan_id: string;
     model_io_id: string;
@@ -112,6 +203,11 @@ interface AdapterChildRun {
     health?: string | null;
     model_job_id?: string | null;
     started_at?: string | null;
+    stage?: string;
+    publication?: ReturnType<typeof publicationOf>;
+    // What a run stopped for an edit shows, and the edit it continued on.
+    pause?: FlowPause | null;
+    replacement?: FlowReplacement | null;
 }
 
 interface UnifiedWorkflowStage {
@@ -167,31 +263,9 @@ interface TapisWorkflowTracking {
 interface AdapterPlanResponse {
     status?: string;
     plan_id?: string;
-    plan_json?: {
-        parameters?: UnifiedParameterDefinition[];
-        steps?: unknown[];
-        [key: string]: unknown;
-    };
+    plan_json?: AdapterPlanJson;
     plan_hash?: string;
     message?: string;
-}
-
-function adapterBaseUrl(): string {
-    const prefs = getConfiguration() as { svo_adapter_api?: string };
-    return (prefs.svo_adapter_api || process.env.SVO_ADAPTER_API || "").replace(/\/$/, "");
-}
-
-function adapterInternalSecret(): string {
-    const prefs = getConfiguration() as {
-        svo_adapter_internal_secret?: string;
-        graphql?: { secret?: string };
-    };
-    return (
-        process.env.SVO_ADAPTER_INTERNAL_SERVICE_SECRET ||
-        prefs.svo_adapter_internal_secret ||
-        prefs.graphql?.secret ||
-        ""
-    );
 }
 
 function unifiedPlanSecret(): string {
@@ -267,11 +341,41 @@ function decodePlan(planId: string): LegacyPlan {
     }
 }
 
-async function adapterRequest(
-    path: string,
-    init: { method?: string; body?: unknown; idempotencyKey?: string },
+/**
+ * Refuse a run the caller may not see. A unified run is stored with the thread it was
+ * made for, and the Ensemble Manager reconciles it with its own service header, which
+ * lets the adapter read any run. So before any of that, the caller's own Hasura token
+ * must be able to read the run's thread: the thread's row-level permissions decide.
+ * The answer for a thread that is not theirs is the same as for a missing run.
+ */
+export async function assertThreadReadable(
+    threadId: string,
     authorization?: string
-): Promise<any> {
+): Promise<void> {
+    const token = authorization?.startsWith("Bearer ") ? authorization.split(" ")[1] : "";
+    if (!token) {
+        throw new UnifiedExecutionError(
+            401,
+            "a Tapis bearer token is required to read a run",
+            "AUTHORIZATION_REQUIRED"
+        );
+    }
+    let thread: unknown = null;
+    try {
+        thread = await getThread(threadId, token);
+    } catch {
+        thread = null;
+    }
+    if (!thread) {
+        throw new UnifiedExecutionError(404, "execution run not found", "RUN_NOT_FOUND");
+    }
+}
+
+export async function adapterRequest(
+    path: string,
+    init: { method?: string; body?: unknown; idempotencyKey?: string; asUser?: boolean },
+    authorization?: string
+): Promise<AdapterResponse> {
     const base = adapterBaseUrl();
     if (!base) {
         throw new UnifiedExecutionError(
@@ -281,12 +385,24 @@ async function adapterRequest(
         );
     }
     const internalSecret = adapterInternalSecret();
+    checkAdapterRequest(init.method || "GET", path, init.body);
     const response = await fetch(`${base}${path}`, {
         method: init.method || "GET",
         headers: {
             "Content-Type": "application/json",
             ...(init.idempotencyKey ? { "Idempotency-Key": init.idempotencyKey } : {}),
-            ...(internalSecret ? { "X-Ensemble-Manager-Secret": internalSecret } : {}),
+            // `asUser`: the call acts for the signed-in user, so the secret is sent as
+            // X-Front-Door-Secret, which only opens the adapter's front door and leaves
+            // the adapter's own owner checks in force. Without it the secret is the
+            // Ensemble Manager's own (X-Ensemble-Manager-Secret), which also lets the
+            // adapter read any run and accept server-owned writes, and is for the
+            // Ensemble Manager's service routes and run reconciliation only.
+            ...(internalSecret
+                ? {
+                      [init.asUser ? "X-Front-Door-Secret" : "X-Ensemble-Manager-Secret"]:
+                          internalSecret
+                  }
+                : {}),
             ...(authorization ? { Authorization: authorization } : {})
         },
         ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) })
@@ -348,10 +464,17 @@ function adapterPlanId(planId: string): string {
     return planId.startsWith("svo_") ? planId.slice(4) : planId;
 }
 
+/** The record's output_handoff JSON. Only the fields read here are named. */
+interface OutputHandoff {
+    [key: string]: unknown;
+    publication?: AdapterPublication;
+    resource_uri?: string;
+}
+
 // What the adapter reports about a run's output publication, reduced to the
 // fields the unified execution keeps in output_handoff.publication.
-function publicationOf(run: Record<string, any> | null | undefined) {
-    const publication = run?.publication;
+function publicationOf(run: { publication?: unknown } | null | undefined) {
+    const publication = run?.publication as AdapterPublication | undefined;
     if (!publication || typeof publication !== "object") return undefined;
     if (publication.status === "published") {
         return {
@@ -374,6 +497,10 @@ function isRunOwnerMismatch(error: unknown): boolean {
         error.statusCode === 403 &&
         error.code === "RUN_OWNER_MISMATCH"
     );
+}
+
+function planNonce(): string {
+    return crypto.randomBytes(6).toString("hex");
 }
 
 function planHash(plan: LegacyPlan): string {
@@ -419,7 +546,7 @@ function compactParameters(
 
 function adapterParameterValues(
     plan: LegacyPlan,
-    body: any
+    body: UnifiedRequestBody
 ): { values: Record<string, unknown>; hash: string } {
     const adapter = plan.post_model_adapter;
     const values: Record<string, unknown> = adapter
@@ -562,8 +689,9 @@ function modelStageStatus(record: UnifiedExecutionRecord, plan: LegacyPlan): str
 function workflowStages(record: UnifiedExecutionRecord, plan: LegacyPlan): UnifiedWorkflowStage[] {
     // A flow is its steps: one stage each, and no model stage.
     if (plan.flow) return flowStages(record);
+    if (plan.graph) return graphStages(record);
     const stages: UnifiedWorkflowStage[] = [];
-    const adapterChildren = (record.adapter_run_ids || []) as Array<Record<string, any>>;
+    const adapterChildren = (record.adapter_run_ids || []) as AdapterChildRun[];
     const adapterStageType = plan.post_model_adapter ? "adapter_output" : "adapter_input";
 
     adapterChildren.forEach((child, index) => {
@@ -603,6 +731,7 @@ function workflowStages(record: UnifiedExecutionRecord, plan: LegacyPlan): Unifi
         });
     }
 
+    const modelFields = record.model_result as ModelResultFields | undefined;
     const modelStage: UnifiedWorkflowStage = {
         stage_id: "model",
         type: "model",
@@ -619,11 +748,18 @@ function workflowStages(record: UnifiedExecutionRecord, plan: LegacyPlan): Unifi
                   ...(modelProviderJobId(record.model_result)
                       ? { tapis_job_id: modelProviderJobId(record.model_result)! }
                       : {}),
-                  ...(typeof (record.model_result as any)?.tapis_workflow_id === "string"
-                      ? { tapis_workflow_id: (record.model_result as any).tapis_workflow_id }
+                  ...(typeof modelFields?.tapis_workflow_id === "string"
+                      ? {
+                            tapis_workflow_id: (
+                                record.model_result as ModelResultFields | undefined
+                            ).tapis_workflow_id
+                        }
                       : {}),
-                  ...(typeof (record.model_result as any)?.tapis_run_id === "string"
-                      ? { tapis_run_id: (record.model_result as any).tapis_run_id }
+                  ...(typeof modelFields?.tapis_run_id === "string"
+                      ? {
+                            tapis_run_id: (record.model_result as ModelResultFields | undefined)
+                                .tapis_run_id
+                        }
                       : {})
               }
             : {}
@@ -664,7 +800,7 @@ function workflowStages(record: UnifiedExecutionRecord, plan: LegacyPlan): Unifi
 }
 
 function tapisWorkflowTracking(record: UnifiedExecutionRecord): TapisWorkflowTracking {
-    const workflows = ((record.adapter_run_ids || []) as Array<Record<string, unknown>>)
+    const workflows = ((record.adapter_run_ids || []) as AdapterChildRun[])
         .map((child) => ({
             workflow_id:
                 typeof child.tapis_workflow_id === "string" ? child.tapis_workflow_id : null,
@@ -684,18 +820,22 @@ function tapisWorkflowTracking(record: UnifiedExecutionRecord): TapisWorkflowTra
     };
 }
 
+export type ParentRunResponse = ReturnType<typeof parentResponse>;
+
 function parentResponse(record: UnifiedExecutionRecord) {
     const plan = decodePlan(record.plan_id);
     const hasWorkflowStage = Boolean(
-        plan.flow || plan.post_model_adapter || record.adapter_steps?.length
+        plan.flow || plan.graph || plan.post_model_adapter || record.adapter_steps?.length
     );
     const adapterStage = plan.flow
         ? "flow"
-        : plan.post_model_adapter
-          ? "post_model"
-          : record.adapter_steps?.length
-            ? "pre_model"
-            : "none";
+        : plan.graph
+          ? "graph"
+          : plan.post_model_adapter
+            ? "post_model"
+            : record.adapter_steps?.length
+              ? "pre_model"
+              : "none";
     const modelJobId = modelProviderJobId(record.model_result) || record.model_child_id || null;
     return {
         run_id: parentRunId(record.id),
@@ -711,46 +851,140 @@ function parentResponse(record: UnifiedExecutionRecord) {
         model_child_id: record.model_child_id || null,
         model_job_id: modelJobId,
         model_output_id: record.model_output_id || null,
-        output_handoff: record.output_handoff || null,
+        output_handoff: (record.output_handoff as OutputHandoff | undefined) || null,
         failure_code: record.failure_code || null,
         model_result: record.model_result || null,
-        error_message: record.error_message || null
+        error_message: record.error_message || null,
+        ...(plan.flow ? { started_by: plan.flow.planned_by, ...flowPauseFields(record) } : {}),
+        ...(plan.graph ? { started_by: plan.graph.planned_by } : {})
     };
 }
 
-function legacyModelExecutionId(result: any): string | null {
-    const submitted = Array.isArray(result?.submittedExecutions) ? result.submittedExecutions : [];
-    const first = submitted[0];
+/**
+ * What a run stopped for an edit shows, and the edit a run continued on: the file
+ * to download and where to send the replacement, and later who replaced it, when,
+ * and the hash of what the run fetched. Both are null when there is none.
+ */
+/** The fields of a stored model result that the parent response reads. */
+interface ModelResultFields {
+    tapis_workflow_id?: string;
+    tapis_run_id?: string;
+    replacement?: FlowReplacement;
+}
+
+function flowPauseFields(record: UnifiedExecutionRecord) {
+    const child = ((record.adapter_run_ids || []) as AdapterChildRun[])[0];
+    return {
+        pause: record.status === "awaiting_edit" ? child?.pause || null : null,
+        replacement:
+            child?.replacement ||
+            (record.model_result as ModelResultFields | undefined)?.replacement ||
+            null
+    };
+}
+
+/** What a legacy engine's submit returns that the unified service reads. */
+interface SubmitResultFields {
+    provider_job_id?: unknown;
+    submittedExecutions?: unknown;
+}
+
+/** One entry of submittedExecutions: an execution ID, or an object carrying one. */
+interface SubmittedEntry {
+    [key: string]: unknown;
+    execution?: { id?: unknown; runid?: unknown };
+}
+
+function firstSubmitted(result: SubmitResultFields | null | undefined): unknown {
+    const submitted: unknown[] = Array.isArray(result?.submittedExecutions)
+        ? result.submittedExecutions
+        : [];
+    return submitted[0];
+}
+
+function legacyModelExecutionId(result: unknown): string | null {
+    const first = firstSubmitted(result as SubmitResultFields | null | undefined);
     if (typeof first === "string") return first;
     if (!first || typeof first !== "object") return null;
-    const execution = first.execution;
+    const entry = first as SubmittedEntry;
+    const execution = entry.execution;
     if (typeof execution?.id === "string") return execution.id;
     for (const key of ["id", "executionId", "jobId", "job_id"]) {
-        if (typeof first[key] === "string") return first[key];
+        const value = entry[key];
+        if (typeof value === "string") return value;
     }
     return null;
 }
 
-function modelProviderJobId(result: any): string | null {
-    if (typeof result?.provider_job_id === "string") return result.provider_job_id;
-    const submitted = Array.isArray(result?.submittedExecutions) ? result.submittedExecutions : [];
-    const first = submitted[0];
+function modelProviderJobId(result: unknown): string | null {
+    const fields = result as SubmitResultFields | null | undefined;
+    if (typeof fields?.provider_job_id === "string") return fields.provider_job_id;
+    const first = firstSubmitted(fields);
     if (!first || typeof first !== "object") return null;
+    const entry = first as SubmittedEntry;
     for (const key of ["jobId", "job_id", "tapisJobId", "tapis_job_id"]) {
-        if (typeof first[key] === "string") return first[key];
+        const value = entry[key];
+        if (typeof value === "string") return value;
     }
-    if (typeof first.execution?.runid === "string") return first.execution.runid;
+    if (typeof entry.execution?.runid === "string") return entry.execution.runid;
     return null;
 }
+
+/** What the unified service asks a legacy engine to submit. */
+export type LegacySubmitRequest = ModelThread & {
+    max_minutes?: number;
+    queue?: string;
+    output_name?: string;
+    adapter_resource_overrides?: unknown[];
+};
+
+/** A resource a model run produced. */
+interface ModelRunResource {
+    url?: string;
+    name?: string;
+}
+
+/** One result of a model run, keyed by the model I/O it fills. */
+interface ModelRunResult {
+    model_io?: { id?: string } | null;
+    model_io_id?: string;
+    resource?: ModelRunResource;
+}
+
+/** A model execution as the legacy status lookup reports it. */
+interface LegacyModelRun {
+    status?: string;
+    runid?: string;
+    error?: unknown;
+    output_uri?: string;
+    provider_job_id?: string;
+    // A list of results, or a map of resource by model I/O id.
+    results?: ModelRunResult[] | Record<string, ModelRunResource>;
+}
+
+export type UnifiedExecutionService = ReturnType<typeof createUnifiedExecutionService>;
 
 export function createUnifiedExecutionService(
     legacyServices: {
-        local: { submitExecution(body: any): Promise<any> };
-        wings: { submitExecution(body: any): Promise<any> };
+        local: {
+            submitExecution(
+                body: LegacySubmitRequest,
+                authorization?: string
+            ): Promise<GenericResponse>;
+        };
+        wings: {
+            submitExecution(
+                body: LegacySubmitRequest,
+                authorization?: string
+            ): Promise<GenericResponse>;
+        };
         tapis: {
-            submitExecution(body: any, authorization: string): Promise<any>;
+            submitExecution(
+                body: LegacySubmitRequest,
+                authorization: string
+            ): Promise<SubmissionResult>;
             buildCompositeWorkflowModelTask?(
-                body: any,
+                body: LegacySubmitRequest,
                 workflowPath: string,
                 authorization: string
             ): Promise<{
@@ -780,8 +1014,8 @@ export function createUnifiedExecutionService(
                 outputName: string,
                 authorization: string
             ) => Promise<string | null>;
-            getExecution?: (executionId: string, authorization: string) => Promise<any>;
-            getJobStatus?: (jobId: string, authorization: string) => Promise<any>;
+            getExecution?: (executionId: string, authorization: string) => Promise<LegacyModelRun>;
+            getJobStatus?: (jobId: string, authorization: string) => Promise<ExecutionJob>;
             updateCompositeWorkflowExecution?: (
                 threadId: string,
                 modelId: string,
@@ -796,7 +1030,12 @@ export function createUnifiedExecutionService(
             ) => Promise<void>;
         };
     },
-    dependencies: { store?: UnifiedExecutionStore; flows?: FlowThreadService } = {}
+    dependencies: {
+        store?: UnifiedExecutionStore;
+        flows?: FlowThreadService;
+        graphs?: ThreadGraphStore;
+        modelUpdates?: ThreadModelUpdateStore;
+    } = {}
 ) {
     const store = dependencies.store || createHasuraUnifiedExecutionStore();
     // The thread's side of running a flow. Without it a flow is planned like a
@@ -805,6 +1044,62 @@ export function createUnifiedExecutionService(
         dependencies.flows
             ? { store, adapterRequest, parentRunId, flows: dependencies.flows }
             : null;
+
+    // The graph of a thread's flows: flows, plus where the graph is kept.
+    const graphDeps = (): GraphDeps => {
+        if (!dependencies.flows || !dependencies.graphs) {
+            throw new UnifiedExecutionError(
+                503,
+                "this service is not set up to run graphs",
+                "GRAPHS_UNAVAILABLE"
+            );
+        }
+        return {
+            store,
+            adapterRequest,
+            parentRunId,
+            flows: dependencies.flows,
+            graphs: dependencies.graphs,
+            // A graph's plain model runs as the composite path's model task.
+            buildModelTask: legacyServices.tapis.buildCompositeWorkflowModelTask
+                ? (body, workflowPath, authorization) =>
+                      legacyServices.tapis.buildCompositeWorkflowModelTask!(
+                          body,
+                          workflowPath,
+                          authorization
+                      )
+                : undefined
+        };
+    };
+
+    // Moving a thread's retired model to the version that replaced it.
+    const updateDeps = () => {
+        if (!dependencies.modelUpdates || !dependencies.graphs) {
+            throw new UnifiedExecutionError(
+                503,
+                "this service is not set up to update models",
+                "MODEL_UPDATES_UNAVAILABLE"
+            );
+        }
+        return {
+            store: dependencies.modelUpdates,
+            graphs: dependencies.graphs,
+            access: async (
+                threadId: string,
+                authorization: string | undefined,
+                access: "read" | "write"
+            ) => {
+                const { caller } = await requireThreadAccess(threadId, authorization, access);
+                return { caller };
+            },
+            graphDeps
+        };
+    };
+
+    const reconcileGraphRun = async (record: UnifiedExecutionRecord, authorization?: string) => {
+        if (!authorization) return parentResponse(record);
+        return parentResponse(await reconcileGraph(graphDeps(), record, authorization));
+    };
 
     const reconcileFlowRun = async (record: UnifiedExecutionRecord, authorization?: string) => {
         const deps = flowDeps();
@@ -881,9 +1176,9 @@ export function createUnifiedExecutionService(
             }
         }
         if (plan.execution_engine === "wings") {
-            return legacyServices.wings.submitExecution(request);
+            return legacyServices.wings.submitExecution(request, authorization);
         }
-        return legacyServices.local.submitExecution(request);
+        return legacyServices.local.submitExecution(request, authorization);
     };
 
     const reconcilePostModel = async (
@@ -915,17 +1210,17 @@ export function createUnifiedExecutionService(
             record.status === "unknown" &&
             record.failure_code === "COMPOSITE_WORKFLOW_STATUS_UNKNOWN";
         const retryableAdapterAuthFailure = isRetryableAdapterAuthFailure(record);
-        const modelResult = (record.model_result || {}) as Record<string, any>;
+        const modelResult = (record.model_result || {}) as Record<string, unknown>;
         const compositeWorkflowRunId =
             modelResult.composite_workflow_run_id || modelResult.tapis_run_id;
-        const existingHandoff = (record.output_handoff || {}) as Record<string, any>;
+        const existingHandoff = (record.output_handoff || {}) as OutputHandoff;
         const finalUriLooksLikeModelUri =
             typeof existingHandoff.final_resource_uri === "string" &&
             typeof existingHandoff.resource_uri === "string" &&
             (existingHandoff.final_resource_uri === existingHandoff.resource_uri ||
                 existingHandoff.resource_uri.startsWith(existingHandoff.final_resource_uri) ||
                 existingHandoff.final_resource_uri.startsWith(existingHandoff.resource_uri));
-        const existingChildren = (record.adapter_run_ids || []) as Array<Record<string, any>>;
+        const existingChildren = (record.adapter_run_ids || []) as AdapterChildRun[];
         const stalePostModelChild = existingChildren.find(
             (child) =>
                 child.execution_kind === "workflow" &&
@@ -986,7 +1281,7 @@ export function createUnifiedExecutionService(
             if (!hasPendingPostModelHandoff) return parentResponse(record);
         }
         if (!adapter) return parentResponse(record);
-        let adapterChildren = (record.adapter_run_ids || []) as Array<Record<string, any>>;
+        let adapterChildren = (record.adapter_run_ids || []) as AdapterChildRun[];
         const postModelAttemptSuffix =
             stalePostModelChild?.status === "failed" ? `:retry-${stalePostModelChild.run_id}` : "";
         if (stalePostModelChild) {
@@ -994,12 +1289,10 @@ export function createUnifiedExecutionService(
             // for the deferred stage. Treat that child as the completed model
             // stage and submit a fresh output workflow below.
             adapterChildren = adapterChildren.filter((child) => child !== stalePostModelChild);
-            const previousHandoff = (record.output_handoff || {}) as Record<string, any>;
-            const {
-                final_output_data_object_id: _discardedOutputId,
-                final_resource_uri: _discardedResourceUri,
-                ...modelHandoff
-            } = previousHandoff;
+            const previousHandoff = (record.output_handoff || {}) as OutputHandoff;
+            const modelHandoff = { ...previousHandoff };
+            delete modelHandoff.final_output_data_object_id;
+            delete modelHandoff.final_resource_uri;
             const updated = await store.update(record.id, {
                 status: "model_succeeded",
                 adapter_run_ids: adapterChildren,
@@ -1031,7 +1324,7 @@ export function createUnifiedExecutionService(
                     {},
                     authorization
                 );
-                const run = { ...(polled || {}), ...(persisted || {}) } as Record<string, any>;
+                const run: AdapterResponse = { ...(polled || {}), ...(persisted || {}) };
                 if (!run.output_uri && polled?.output_uri) run.output_uri = polled.output_uri;
                 compositeChild.status = run.status;
                 compositeChild.tapis_workflow_id =
@@ -1101,7 +1394,7 @@ export function createUnifiedExecutionService(
                         adapter_run_ids: adapterChildren,
                         model_result: nextModelResult,
                         output_handoff: {
-                            ...((record.output_handoff as Record<string, unknown> | null) || {}),
+                            ...((record.output_handoff as OutputHandoff | null) || {}),
                             final_output_data_object_id: compositeChild.output_data_object_id,
                             final_resource_uri: run.output_uri,
                             ...(run.result && typeof run.result === "object"
@@ -1163,7 +1456,7 @@ export function createUnifiedExecutionService(
                     {},
                     authorization
                 );
-                const run = { ...(polled || {}), ...(persisted || {}) } as Record<string, any>;
+                const run: AdapterResponse = { ...(polled || {}), ...(persisted || {}) };
                 if (!run.output_uri && polled?.output_uri) run.output_uri = polled.output_uri;
                 // A null persisted publication must not hide the polled one.
                 if (!run.publication && polled?.publication) run.publication = polled.publication;
@@ -1181,10 +1474,10 @@ export function createUnifiedExecutionService(
                     // registered or mirrored, and nothing waits on it. The child
                     // is never resubmitted (see the stale-child predicate).
                     const outcomeHandoff = {
-                        ...((record.output_handoff as Record<string, unknown> | null) || {}),
+                        ...((record.output_handoff as OutputHandoff | null) || {}),
                         publication
                     };
-                    const modelOutputUri = (outcomeHandoff as Record<string, any>).resource_uri;
+                    const modelOutputUri = (outcomeHandoff as OutputHandoff).resource_uri;
                     if (
                         legacyServices.tapis.updateCompositeWorkflowExecution &&
                         record.model_child_id
@@ -1301,7 +1594,7 @@ export function createUnifiedExecutionService(
                     output_handoff:
                         nextStatus === "completed"
                             ? {
-                                  ...((record.output_handoff as Record<string, unknown>) || {}),
+                                  ...((record.output_handoff as OutputHandoff) || {}),
                                   final_output_data_object_id: child.output_data_object_id,
                                   final_resource_uri: run.output_uri || null,
                                   ...(run.result && typeof run.result === "object"
@@ -1335,7 +1628,7 @@ export function createUnifiedExecutionService(
             return parentResponse(updated || { ...record, status: "unknown" });
         }
 
-        let model: any;
+        let model: LegacyModelRun;
         if (!getExecution && typeof knownCompositeOutput === "string") {
             // Composite model tasks already carry their output URI. Do not
             // require a legacy execution lookup just to start the deferred
@@ -1414,14 +1707,14 @@ export function createUnifiedExecutionService(
             failure_code: null
         });
 
-        const modelResults = Array.isArray(model.results)
+        const modelResults: ModelRunResult[] = Array.isArray(model.results)
             ? model.results
             : Object.entries(model.results || {}).map(([model_io_id, resource]) => ({
                   model_io_id,
                   resource
               }));
         const result = modelResults.find(
-            (candidate: any) =>
+            (candidate: ModelRunResult) =>
                 candidate?.model_io?.id === adapter.model_io_id ||
                 candidate?.model_io_id === adapter.model_io_id
         );
@@ -1435,7 +1728,7 @@ export function createUnifiedExecutionService(
             return parentResponse(updated || { ...record, status: "output_registering" });
         }
 
-        let handoff = (record.output_handoff || {}) as Record<string, any>;
+        let handoff = (record.output_handoff || {}) as OutputHandoff;
         if (!handoff.data_object_id) {
             await store.update(record.id, { status: "output_registering", model_result: model });
             try {
@@ -1784,11 +2077,12 @@ export function createUnifiedExecutionService(
             }
             throw error;
         }
-        let planned: any;
+        let planned: AdapterResponse;
         try {
             planned = await adapterRequest(
                 "/plans/model-inputs",
                 {
+                    asUser: true,
                     method: "POST",
                     body: {
                         configuration_id: context.configuration_id,
@@ -1941,7 +2235,7 @@ export function createUnifiedExecutionService(
         if (!tokens.length) return { tokens: [], offered: [] };
         const response = await adapterRequest(
             `/publishers?configuration_id=${encodeURIComponent(modelId)}`,
-            {},
+            { asUser: true },
             authorization
         );
         const offered = (response?.publishers || []) as OfferedPublisher[];
@@ -2004,12 +2298,12 @@ export function createUnifiedExecutionService(
             }
             return adapterRequest(
                 `/publishers?configuration_id=${encodeURIComponent(modelId)}`,
-                {},
+                { asUser: true },
                 authorization
             );
         },
 
-        async createPlan(body: any, authorization?: string) {
+        async createPlan(body: UnifiedRequestBody, authorization?: string) {
             const executor = body?.executor as UnifiedExecutor;
             let inputPlan: InputPlanResult | undefined;
             if (executor === "svo_adapter") {
@@ -2040,7 +2334,9 @@ export function createUnifiedExecutionService(
                     }
                     const registered = await adapterRequest(
                         "/data-objects",
-                        { method: "POST", body: dataObject },
+                        // The body came from the client: no server-owned fields, and the
+                        // adapter records the signed-in user as its owner.
+                        { method: "POST", body: dataObject, asUser: true },
                         authorization
                     );
                     if (typeof registered?.id !== "string") {
@@ -2056,6 +2352,7 @@ export function createUnifiedExecutionService(
                     "/plans",
                     {
                         method: "POST",
+                        asUser: true,
                         body: planRequest
                     },
                     authorization
@@ -2100,7 +2397,8 @@ export function createUnifiedExecutionService(
                     thread_id: body.thread_id,
                     model_id: body.model_id,
                     execution_engine: "tapis",
-                    flow: plannedFlow.flow
+                    flow: plannedFlow.flow,
+                    nonce: planNonce()
                 };
                 return {
                     executor,
@@ -2114,7 +2412,17 @@ export function createUnifiedExecutionService(
                     adapter_steps: [],
                     post_model_adapter: null,
                     flow_steps: plannedFlow.steps,
-                    flow_settings: plannedFlow.flow_settings
+                    flow_settings: plannedFlow.flow_settings,
+                    // The runner's own credentials the flow needs, and whether they are
+                    // stored with the adapter; what each step sends to whom. No value.
+                    required_secrets: plannedFlow.required_secrets,
+                    secrets_ready: plannedFlow.secrets_ready,
+                    sends_data_to: plannedFlow.sends_data_to,
+                    // Credentials a step takes from the piece's owner: whether each is
+                    // provided (no name, no value). Undefined, so left out of the JSON,
+                    // when no step uses one.
+                    owner_credentials: plannedFlow.owner_credentials,
+                    owner_credentials_ready: plannedFlow.owner_credentials_ready
                 };
             }
             const { tokens: publish, offered: offeredPublishers } = await validatedPublishTokens(
@@ -2330,7 +2638,7 @@ export function createUnifiedExecutionService(
                 if (!Array.isArray(body.adapter_steps)) {
                     throw new UnifiedExecutionError(400, "adapter_steps must be an array");
                 }
-                plan.adapter_steps = body.adapter_steps.map((step: any) => {
+                plan.adapter_steps = body.adapter_steps.map((step) => {
                     if (
                         typeof step?.adapter_plan_id !== "string" ||
                         typeof step?.model_io_id !== "string" ||
@@ -2349,6 +2657,7 @@ export function createUnifiedExecutionService(
                     };
                 });
             }
+            if (plan.post_model_adapter || plan.adapter_steps?.length) plan.nonce = planNonce();
             return {
                 executor,
                 version: 1,
@@ -2376,11 +2685,107 @@ export function createUnifiedExecutionService(
             };
         },
 
+        /** The thread's saved graph of flows, or null. */
+        async getThreadGraph(threadId: string, authorization?: string) {
+            await assertThreadReadable(threadId, authorization);
+            return getGraph(graphDeps(), threadId, authorization);
+        },
+
+        /** Save the thread's graph after the adapter has checked its links. */
+        async saveThreadGraph(threadId: string, body: unknown, authorization?: string) {
+            return saveGraph(graphDeps(), threadId, body, authorization);
+        },
+
+        /** What moving a thread's model to the version that replaced it would change. Writes nothing. */
+        async previewThreadModelUpdate(
+            threadId: string,
+            threadModelId: string,
+            authorization?: string
+        ) {
+            return previewUpdate(updateDeps(), threadId, threadModelId, authorization);
+        },
+
+        /** Move a thread's model to the version that replaced it. */
+        async updateThreadModel(
+            threadId: string,
+            threadModelId: string,
+            body: UpdateBody,
+            authorization?: string
+        ) {
+            return applyUpdate(updateDeps(), threadId, threadModelId, body, authorization);
+        },
+
+        /** Plan the thread's saved graph as one pipeline. */
+        async createGraphPlan(threadId: string, authorization?: string) {
+            const planned = await planGraph(graphDeps(), threadId, authorization);
+            const { graph, ...shown } = planned;
+            const graphPlan: LegacyPlan = {
+                executor: "ensemble_manager",
+                thread_id: threadId,
+                model_id: GRAPH_MODEL_ID,
+                execution_engine: "tapis",
+                graph,
+                nonce: planNonce()
+            };
+            return {
+                plan_id: encodePlan(graphPlan),
+                plan_hash: planHash(graphPlan),
+                adapter_plan_id: graph.adapter_plan_id,
+                graph_digest: graph.graph_digest,
+                status: "graph_ready",
+                execution_mode: "workflow_pipeline",
+                adapter_stage: "graph",
+                ...shown
+            };
+        },
+
+        /** Run a planned graph of the thread. */
+        async submitGraphPlan(
+            threadId: string,
+            body: GraphSubmitBody & { plan_id?: unknown },
+            authorization?: string
+        ) {
+            if (typeof body?.plan_id !== "string") {
+                throw new UnifiedExecutionError(400, "plan_id is required", "PLAN_ID_REQUIRED");
+            }
+            const plan = decodePlan(body.plan_id);
+            if (!plan.graph || plan.thread_id !== threadId) {
+                throw new UnifiedExecutionError(
+                    404,
+                    "graph plan not found for this thread",
+                    "PLAN_NOT_FOUND"
+                );
+            }
+            const record = await submitGraph(
+                graphDeps(),
+                { ...plan, graph: plan.graph },
+                body.plan_id,
+                planHash(plan),
+                body,
+                authorization
+            );
+            await persistWorkflowStages(record);
+            return parentResponse(record);
+        },
+
+        /** A graph run of the thread, with a row per node from the adapter's graph view. */
+        async getGraphRun(threadId: string, runId: string, authorization?: string) {
+            const record = runId.startsWith("ue_") ? await store.getById(runId.slice(3)) : null;
+            if (!record || record.thread_id !== threadId || record.model_id !== GRAPH_MODEL_ID) {
+                throw new UnifiedExecutionError(404, "execution run not found", "RUN_NOT_FOUND");
+            }
+            await assertThreadReadable(record.thread_id, authorization);
+            const run = await reconcileGraphRun(record, authorization);
+            const latest = (await store.getById(record.id)) || record;
+            await persistWorkflowStages(latest);
+            return { run, nodes: graphRunNodes(latest) };
+        },
+
         async getPlan(planId: string, authorization?: string) {
             if (planId.startsWith("svo_")) {
                 const result = await adapterRequest(
                     `/plans/${encodeURIComponent(adapterPlanId(planId))}`,
-                    {},
+                    { asUser: true },
                     authorization
                 );
                 return {
@@ -2415,20 +2820,24 @@ export function createUnifiedExecutionService(
                         "RUN_NOT_FOUND"
                     );
                 }
+                await assertThreadReadable(record.thread_id, authorization);
                 const decoded = decodePlan(record.plan_id);
                 const response = decoded.flow
                     ? reconcileFlowRun(record, authorization)
-                    : decoded.post_model_adapter
-                      ? reconcilePostModel(record, authorization)
-                      : reconcileParent(record, authorization);
+                    : decoded.graph
+                      ? reconcileGraphRun(record, authorization)
+                      : decoded.post_model_adapter
+                        ? reconcilePostModel(record, authorization)
+                        : reconcileParent(record, authorization);
                 const result = await response;
                 const latest = await store.getById(runId.slice(3));
                 if (latest) await persistWorkflowStages(latest);
                 return result;
             }
+            // A run id the user typed: the adapter must check it is theirs.
             const result = await adapterRequest(
                 `/runs/${encodeURIComponent(runId)}`,
-                {},
+                { asUser: true },
                 authorization
             );
             return {
@@ -2449,7 +2858,7 @@ export function createUnifiedExecutionService(
             if (!runId.startsWith("ue_")) {
                 const result = await adapterRequest(
                     `/runs/${encodeURIComponent(runId)}/cancel`,
-                    { method: "POST" },
+                    { method: "POST", asUser: true },
                     authorization
                 );
                 return { ...result, executor: "svo_adapter", child_execution_id: runId };
@@ -2458,6 +2867,7 @@ export function createUnifiedExecutionService(
             if (!record) {
                 throw new UnifiedExecutionError(404, "execution run not found", "RUN_NOT_FOUND");
             }
+            await assertThreadReadable(record.thread_id, authorization);
             const children = (record.adapter_run_ids || []) as AdapterChildRun[];
             const active = children.filter(
                 (child) =>
@@ -2478,12 +2888,12 @@ export function createUnifiedExecutionService(
             for (const child of active) {
                 await adapterRequest(
                     `/runs/${encodeURIComponent(child.run_id)}/cancel`,
-                    { method: "POST" },
+                    { method: "POST", asUser: true },
                     authorization
                 );
                 const run = await adapterRequest(
                     `/runs/${encodeURIComponent(child.run_id)}`,
-                    {},
+                    { asUser: true },
                     authorization
                 );
                 child.status = run.status || "cancelled";
@@ -2511,11 +2921,41 @@ export function createUnifiedExecutionService(
                     )
                     .catch(() => undefined);
             }
+            if (decodePlan(record.plan_id).graph && dependencies.flows) {
+                // Each node of a graph has its own execution on its own thread model.
+                await failNodeExecutions({ flows: dependencies.flows }, latest);
+            }
             await persistWorkflowStages(latest);
             return parentResponse(latest);
         },
 
-        async submit(body: any, authorization: string | undefined) {
+        async resumeRun(runId: string, body: UnifiedRequestBody, authorization?: string) {
+            const deps = flowDeps();
+            const record = runId.startsWith("ue_") ? await store.getById(runId.slice(3)) : null;
+            if (!record) {
+                throw new UnifiedExecutionError(404, "execution run not found", "RUN_NOT_FOUND");
+            }
+            await assertThreadReadable(record.thread_id, authorization);
+            const plan = decodePlan(record.plan_id);
+            if (!deps || !plan.flow) {
+                throw new UnifiedExecutionError(
+                    409,
+                    "only a flow run can be resumed",
+                    "RUN_NOT_RESUMABLE"
+                );
+            }
+            const resumed = await resumeFlow(
+                deps,
+                { thread_id: plan.thread_id, model_id: plan.model_id, flow: plan.flow },
+                record,
+                body,
+                authorization
+            );
+            await persistWorkflowStages(resumed);
+            return parentResponse(resumed);
+        },
+
+        async submit(body: UnifiedRequestBody, authorization: string | undefined) {
             if (typeof body?.plan_id !== "string") {
                 throw new UnifiedExecutionError(400, "plan_id is required", "PLAN_ID_REQUIRED");
             }
@@ -2538,6 +2978,8 @@ export function createUnifiedExecutionService(
                             run_name: body.run_name,
                             recreate: body.recreate,
                             dry_run: body.dry_run,
+                            // A flow plan's author settings are accepted here, as the thread-flow path does.
+                            accept_flow_settings: body.accept_flow_settings === true,
                             execution_id: body.execution_id,
                             idempotency_key: body.idempotency_key
                         },
@@ -2555,6 +2997,18 @@ export function createUnifiedExecutionService(
             }
 
             const plan = decodePlan(body.plan_id);
+            if (plan.graph) {
+                const graphRecord = await submitGraph(
+                    graphDeps(),
+                    { ...plan, graph: plan.graph },
+                    body.plan_id,
+                    planHash(plan),
+                    body,
+                    authorization
+                );
+                await persistWorkflowStages(graphRecord);
+                return parentResponse(graphRecord);
+            }
             if (plan.flow) {
                 const deps = flowDeps();
                 if (!deps) {
@@ -2579,6 +3033,21 @@ export function createUnifiedExecutionService(
                 const adapter = plan.post_model_adapter;
                 const existing = await store.getByPlanId(body.plan_id);
                 if (existing) return parentResponse(existing);
+                // The graph lock is two-way: an open graph run with this model as its node holds it.
+                const openGraph = await openGraphHolding(
+                    store,
+                    plan.thread_id,
+                    plan.model_id,
+                    body.plan_id
+                );
+                if (openGraph) {
+                    throw new UnifiedExecutionError(
+                        409,
+                        "this thread's graph, which includes this model, has a run in progress; wait for it or cancel it",
+                        "GRAPH_ALREADY_RUNNING",
+                        { run_id: parentRunId(openGraph.id), graph: true }
+                    );
+                }
                 const adapterValues = adapterParameterValues(plan, body);
                 const parent = await store.insert({
                     plan_id: body.plan_id,

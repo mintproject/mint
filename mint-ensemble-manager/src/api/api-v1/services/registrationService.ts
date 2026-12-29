@@ -1,12 +1,14 @@
 import { getThread } from "@/classes/graphql/graphql_functions";
+import { ModelThread } from "@/classes/api";
 import { Thread } from "@/classes/mint/mint-types";
 import { registerExecutionResults } from "@/classes/mint/mint-local-functions";
 import { fetchMintConfig } from "@/classes/mint/mint-functions";
 import { createResponse } from "./util";
-import { KeycloakAdapter } from "@/config/keycloak-adapter";
+import { requireThreadAccess } from "./threadAccess";
 
 const registrationService = {
-    async registerExecutionOutputs(threadmodel: any) {
+    async registerExecutionOutputs(threadmodel: ModelThread, authorization?: string) {
+        await requireThreadAccess(threadmodel.thread_id, authorization, "write");
         try {
             const prefs = await fetchMintConfig();
             const thread: Thread = await getThread(threadmodel.thread_id); //.then((thread: Thread) => {

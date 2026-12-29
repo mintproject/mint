@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { CalendarRange, MapPin } from 'lucide-react';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { FilteredByBanner } from '../FilteredByBanner';
@@ -8,8 +9,8 @@ describe('FilteredByBanner', () => {
     render(
       <FilteredByBanner
         chips={[
-          { icon: '⌖', label: 'Region', value: 'Texas Gulf', source: 'from Framing' },
-          { icon: '🗓', label: 'Dates', value: '2000–2026', source: 'from Framing' },
+          { icon: MapPin, label: 'Region', value: 'Texas Gulf', source: 'from Framing' },
+          { icon: CalendarRange, label: 'Dates', value: '2000–2026', source: 'from Framing' },
         ]}
       />,
     );
@@ -26,7 +27,7 @@ describe('FilteredByBanner', () => {
     const onEdit = vi.fn();
     render(
       <FilteredByBanner
-        chips={[{ icon: '⌖', label: 'Region', value: 'Texas Gulf' }]}
+        chips={[{ icon: MapPin, label: 'Region', value: 'Texas Gulf' }]}
         editLabel="edit region"
         onEdit={onEdit}
       />,

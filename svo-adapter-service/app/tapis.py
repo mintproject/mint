@@ -27,15 +27,19 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import time
+import urllib.parse
 import textwrap
+from dataclasses import dataclass
 from typing import Any
 
 from .config import settings
-from .etl_contract import normalize_env_from_args
-from .run_tokens import run_token_ttl
-from .stored_source import allowed_args, runnable_code
+from .etl_contract import normalize_constants, normalize_env_from_args
+from .run_tokens import RUN_TOKEN_FETCH_CODE, run_token_ttl
+from . import step_secrets
+from .stored_source import allowed_args, outcome_script, runnable_code
 
 try:
     from .config import settings
@@ -50,6 +54,8 @@ except ImportError:  # pydantic-settings absent (e.g. offline generation tests)
         tapis_allocation = "PT2050-DataX"
         request_timeout_seconds = 30.0
     settings = _Defaults()
+
+log = logging.getLogger(__name__)
 
 # Run params the generated pipeline declares. Names + intent match SUBSIDE's
 # werc-opera.yaml so a SUBSIDE-style arg builder is interchangeable. Each task's
@@ -170,6 +176,28 @@ def plan_publishes(steps: list[dict[str, Any]]) -> bool:
     return any(str(s.get("transform_type") or "").lower() == PUBLISH_STEP_TYPE for s in steps)
 
 
+# The geo_toolkit built-in step (design 2026-12-12-geospatial-toolkit.md): one call to the
+# toolkit actor, whose output goes to a folder of the run's staging folder on the exec system.
+GEO_TOOLKIT_STEP_TYPE = "geo_toolkit"
+
+
+def plan_uses_run_folder(steps: list[dict[str, Any]]) -> bool:
+    """Whether a plan has a step that writes into the run's own staging folder, so that the
+    submit must name one (flow_staging_uri) even when the plan is no flow."""
+    return any(str(s.get("transform_type") or "").lower() == GEO_TOOLKIT_STEP_TYPE for s in steps)
+
+
+def geo_toolkit_wait_seconds(constants: dict[str, str]) -> int:
+    """How long a geo_toolkit step waits for the actor: its WAIT_SECONDS constant, held to the
+    configured ceiling (which is also the default)."""
+    ceiling = max(settings.geo_toolkit_wait_ceiling_seconds, 1)
+    try:
+        wanted = int(constants.get("WAIT_SECONDS") or ceiling)
+    except ValueError:
+        raise ValueError("WAIT_SECONDS must be a whole number of seconds")
+    return max(1, min(wanted, ceiling))
+
+
 # Staging of input-side ETL results (design 2026-11-05-aoi-etl-piece.md, section 3).
 # Spliced into the (dedented) model task source only when a run has input steps.
 _INPUT_STAGING_DEFS = textwrap.dedent(
@@ -255,6 +283,54 @@ def output_file_error(value: Any) -> str | None:
 
 
 _INPUT_STAGING_CALL = "    _stage_inputs(_definition)\n"
+
+OUTPUT_DIRECTORY_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,254}$"
+
+
+def output_directory_error(value: Any) -> str | None:
+    """Why ``value`` is not an acceptable archived output folder, or None.
+
+    One plain folder name in the job archive root: no glob and no ``/``, so the
+    file-name grammar (``OUTPUT_FILE_PATTERN``) is left as it is.
+    """
+    if not isinstance(value, str) or not re.fullmatch(OUTPUT_DIRECTORY_PATTERN, value) or value in (".", ".."):
+        return "output directory must be one folder name of 1-255 characters from A-Za-z0-9._-"
+    if value.lower().startswith("tapisjob"):
+        return "output directory must not name a Tapis job service file (tapisjob*)"
+    return None
+
+
+# The model node of a graph plan (a descriptor with a ``node``) follows the outcome protocol of
+# every task of a graph (see stored_source._OUTCOME_HEAD): the engine stops a whole pipeline at the
+# first task that exits non-zero, so a failed model must end with exit 0 and say so in its own
+# output ``outcome`` and on its last line, and the flow steps that read it skip themselves. The
+# liveness signal ``finished`` goes out first, as it does for any model. Each pair is
+# (text of the code above, what replaces it).
+_MODEL_OUTCOME = (
+    ('    raise RuntimeError("%s: %s" % (code, message))\n',
+     '    _ctx_set("outcome", "error")\n'
+     '    # Whoever waits for this task reads the token it ends with; it skips before using it.\n'
+     '    _ctx_set("token", str(((globals().get("_auth") or {}).get("token")) or ""))\n'
+     '    print(json.dumps({"status": "error", "code": code, "message": message[:500], "svo_flow_outputs": {}}))\n'
+     '    raise SystemExit(0)\n'),
+    ('        _ctx.set_output("token", _auth["token"])\n',
+     '        _ctx.set_output("token", _auth["token"])\n'
+     '        _ctx.set_output("outcome", "ok")\n'),
+    ('print(json.dumps(_manifest))\n',
+     'print(json.dumps(_manifest))\n'
+     'print(json.dumps({"status": "ok", "svo_flow_outputs": {"result": _resource_uri}}))\n'),
+    ('_attempts = []\n',
+     '_attempts = []\n'
+     '\n'
+     'def _ctx_set(name, value):\n'
+     '    if _ctx is not None:\n'
+     '        try:\n'
+     '            _ctx.set_output(name, value)\n'
+     '        except Exception:\n'
+     '            pass\n'),
+)
+# The id of the model task of a graph plan. It is the one the run signals under (run_state.SIGNAL_TASK_ID).
+MODEL_NODE_TASK_ID = "model"
 
 
 def _model_execution_code(model_task: dict[str, Any]) -> str:
@@ -421,35 +497,7 @@ def _model_execution_code(model_task: dict[str, Any]) -> str:
         _token_url = _input("TOKEN_URL", "", allow_environment=False).strip()
         _fetch_cred = _input("TOKEN_FETCH_TOKEN", "", allow_environment=False).strip()
         _fetch_expires = _input("TOKEN_FETCH_EXPIRES", "", allow_environment=False).strip()
-        _auth["fetches"] = 0
-
-        def _fetch_token():
-            # True when a different, non-empty token was installed.
-            if not (_token_url and _fetch_cred) or _auth["fetches"] >= 20:
-                return False
-            _auth["fetches"] += 1
-            request = _ur.Request(
-                _token_url, data=b"", method="POST",
-                headers={"X-Run-Token-Credential": _fetch_cred,
-                         "X-Run-Token-Expires": _fetch_expires,
-                         "Accept": "application/json"})
-            for _try in range(3):
-                try:
-                    with _ur.urlopen(request, timeout=5) as response:
-                        fresh = ((json.loads(response.read().decode()) or {}).get("token") or "").strip()
-                    _note({"method": "FETCH", "path": "run-token", "status": "ok" if fresh else "empty"})
-                    if fresh and fresh != _auth["token"]:
-                        _auth["token"] = fresh
-                        return True
-                    return False
-                except _ue.HTTPError as exc:
-                    _note({"method": "FETCH", "path": "run-token", "status": exc.code})
-                    if exc.code in (401, 404, 429):
-                        return False  # refused for good; do not hammer the adapter
-                except Exception:
-                    _note({"method": "FETCH", "path": "run-token", "status": "transport_error"})
-                time.sleep(2 * (_try + 1))
-            return False
+        __RUN_TOKEN_FETCH__
 
         def _token_expired_or_due():
             expires_at = _claims(_auth["token"]).get("exp")
@@ -632,19 +680,19 @@ def _model_execution_code(model_task: dict[str, Any]) -> str:
                 attached=bool(_attempts and _attempts[-1].get("status") == "existing_job"))
         _status_path = "/v3/jobs/%s/status" % _up.quote(_job_uuid, safe="")
         _terminal = None
-        _last_ok = time.time()
+        _outage_wait = 0
         while True:
             _renew_if_due()
             try:
                 _status_payload = _request(_status_path, tolerate=True)
             except _Transient:
-                # Ride out a Tapis/network outage; give up only if it persists.
-                if time.time() - _last_ok > __OUTAGE_SECONDS__:
-                    _die("Tapis job status was unreachable for over %d seconds" % __OUTAGE_SECONDS__,
-                         "MODEL_PROVIDER_REQUEST_FAILED", {"job_uuid": _job_uuid})
-                time.sleep(15)
+                # A Tapis or network outage says nothing about the job, which keeps running.
+                # Keep asking, less often the longer it lasts, and end the stage only on the
+                # job's own end, a refused token or an unknown job (the _request dies above).
+                _outage_wait = min(300, max(15, _outage_wait * 2))
+                time.sleep(_outage_wait)
                 continue
-            _last_ok = time.time()
+            _outage_wait = 0
             _status_result = ((_status_payload or {}).get("result")
                               if isinstance(_status_payload, dict) else None)
             _status = str(_find(_status_result, {"status", "state", "job_status", "jobStatus"})
@@ -760,10 +808,17 @@ def _model_execution_code(model_task: dict[str, Any]) -> str:
         print(json.dumps(_manifest))
         """
     )
+    if model_task.get("node"):
+        # The model node of a graph: it reports how it went and exits 0 (see _MODEL_OUTCOME).
+        for before, after in _MODEL_OUTCOME:
+            assert source.count(before) == 1, before
+            source = source.replace(before, after, 1)
     stages = model_task.get("input_stages") or []
     # Without produced inputs both placeholders vanish and the code is unchanged.
     source = source.replace(
         "__INPUT_STAGING_DEFS__\n", _INPUT_STAGING_DEFS if stages else "", 1
+    ).replace(
+        "__RUN_TOKEN_FETCH__\n", RUN_TOKEN_FETCH_CODE, 1
     ).replace(
         "    __INPUT_STAGING_CALL__\n", _INPUT_STAGING_CALL if stages else "", 1
     )
@@ -776,7 +831,6 @@ def _model_execution_code(model_task: dict[str, Any]) -> str:
         .replace("__OUTPUT_NAME__", repr(output_name))
         .replace("__OUTPUT_FORMAT__", repr(output_format))
         .replace("__RENEW_TTL__", str(renew_ttl))
-        .replace("__OUTAGE_SECONDS__", str(max(0, int(settings.model_poll_outage_seconds))))
         .replace("__TARGET_PREFIX__", settings.run_token_target_prefix)
         .replace("__OUTPUT_FILE_PATTERN__", repr(OUTPUT_FILE_PATTERN))
         # Last: the value is caller-controlled and must never be re-scanned
@@ -810,6 +864,32 @@ def input_stage_arg_names(input_steps: list[dict[str, Any]] | None) -> set[str]:
 
 
 # Server-injected, secret-bearing standard params an input step may never bind.
+def _wire_geo_toolkit(task: dict[str, Any], inputs: dict[str, Any], params: dict[str, dict[str, Any]],
+                      task_id: str, constants: dict[str, str]) -> None:
+    """What a geo_toolkit task is given beyond its registration: where in the run's staging
+    folder to write, the toolkit actor, the wait and a time limit to match. The actor, the
+    Tapis address and the staging folder come from the adapter, never from a caller's args:
+    the caller's token goes to that address."""
+    wait = geo_toolkit_wait_seconds(constants)
+    poll = max(settings.geo_toolkit_poll_seconds, 1)
+    inputs.pop("WAIT_SECONDS", None)
+    literal = lambda value: {"type": "string", "value": str(value)}  # noqa: E731
+    inputs.setdefault("TAPIS_TOKEN", {"type": "string", "value_from": {"args": "tapis_token"}})
+    inputs["TAPIS_BASE_URL"] = literal(settings.tapis_base_url)
+    if settings.geo_toolkit_actor_id:
+        inputs["GEO_ACTOR_ID"] = literal(settings.geo_toolkit_actor_id)
+    inputs["OUTPUT_FOLDER"] = {"type": "string", "value_from": {"args": "flow_staging_uri"}}
+    inputs["OUTPUT_STEP"] = literal(task_id)
+    inputs["ACTOR_POLL_SECONDS"] = literal(poll)
+    inputs["ACTOR_POLL_COUNT"] = literal(-(-wait // poll))
+    params.setdefault("flow_staging_uri", {
+        "type": "string", "default": "", "required": False,
+        "description": "The run's staging folder; filled in at submit"})
+    task["output"].setdefault("details", {"type": "string"})
+    task["execution_profile"] = {
+        "max_retries": 0, "max_exec_time": wait + max(settings.geo_toolkit_exec_margin_seconds, 0)}
+
+
 def _function_code(step: dict[str, Any], inputs: dict[str, Any]) -> str:
     """Code for a hosted function task: the step's stored source (with a call to
     its entrypoint appended when it defines one), else the built-in transform.
@@ -818,12 +898,35 @@ def _function_code(step: dict[str, Any], inputs: dict[str, Any]) -> str:
     script, so none is emitted.
     """
     source = step.get("python_source")
+    # A step of a graph plan reports how it went and exits 0 (see stored_source._OUTCOME_HEAD).
+    outcome = bool(step.get("node_key"))
     if not source:
         from . import task_code
-        return task_code.get_code(step.get("transform_type"))
+        code = task_code.get_code(step.get("transform_type"))
+        return outcome_script(code, inputs) if outcome else code
     # Every flow step, whatever it returns, reports its outputs where the adapter
     # can read them. A chain step is wrapped exactly as before.
-    return runnable_code(source, step.get("python_entrypoint"), inputs, flow_output_ids(step))
+    return runnable_code(source, step.get("python_entrypoint"), inputs, flow_output_ids(step),
+                         secret_step=int(step["step"]) if step.get("secrets") else None, outcome=outcome)
+
+
+# The output every task of a graph plan declares, and the inputs it reads it through: the
+# task's outcome is ``ok``, ``error`` or ``skipped_upstream``, and a task waiting for others
+# is given each one's as ``UPSTREAM_<n>``, ``n`` being the position in its ``depends_on``.
+OUTCOME_OUTPUT = "outcome"
+
+
+def upstream_inputs(dependency_ids: list[str]) -> dict[str, dict[str, Any]]:
+    return {f"UPSTREAM_{n}": {"type": "string", "value_from": {
+                "task_output": {"task_id": dep_id, "output_id": OUTCOME_OUTPUT}}}
+            for n, dep_id in enumerate(dependency_ids)}
+
+
+def step_task_id(step: dict[str, Any]) -> str:
+    """The pipeline task a plan step becomes. A step of a graph plan carries its node's
+    key, which names the task so that two nodes' steps never share an id."""
+    base = f"step-{step['step']}-{(step.get('transform_type') or 'transform')}"
+    return f"n{step['node_key']}__{base}" if step.get("node_key") else base
 
 
 def flow_output_ids(step: dict[str, Any]) -> dict[str, dict[str, str]] | None:
@@ -844,6 +947,22 @@ def flow_output_ids(step: dict[str, Any]) -> dict[str, dict[str, str]] | None:
     }
 
 
+# Pipeline arguments the keeper fills (see STANDARD_PARAMS) that an app piece's task reads
+# to renew the runner's token. Task inputs only, never the Tapis job's environment.
+_APP_PIECE_KEEPER_INPUTS = {
+    "TOKEN_URL": "token_url", "TOKEN_FETCH_TOKEN": "token_fetch_token",
+    "TOKEN_FETCH_EXPIRES": "token_fetch_expires"}
+_APP_ARG_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+_APP_PIECE_OWN_INPUTS = frozenset({"TAPIS_BASE_URL", "TAPIS_TOKEN", "ALLOCATION", *_APP_PIECE_KEEPER_INPUTS})
+
+
+def flow_app_steps(plan_json: dict[str, Any]) -> list[dict[str, Any]]:
+    """The steps of a flow plan that run as a Tapis app (none for a chain)."""
+    if not isinstance(plan_json.get("flow"), dict):
+        return []
+    return [step for step in plan_json.get("steps") or [] if step.get("tapis_app_id")]
+
+
 def _app_piece_task(
     step: dict[str, Any],
     pipeline_id: str,
@@ -852,24 +971,29 @@ def _app_piece_task(
     task_ids_by_step: dict[int, str],
     steps_by_number: dict[int, dict[str, Any]],
     params: dict[str, dict[str, Any]],
+    upstream: list[str] | None = None,
+    model_ids_by_node: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """The function task for a flow step whose piece is a Tapis app."""
+    """The function task for a flow step whose piece is a Tapis app.
+
+    ``upstream`` is given for a step of a graph plan: the ids of the tasks it waits for. The
+    task then reports an outcome (see ``OUTCOME_OUTPUT``) and exits 0 when the job fails."""
     from .app_piece import app_piece_code
 
     env_map = normalize_env_from_args(step.get("env_from_args") or {}) or {}
     refused = sorted(set(map(str, env_map.values())) & (_INPUT_SECRET_PARAMS - {"tapis_token"}))
     if refused:
         raise ValueError(f"an app piece in a flow may not bind: {', '.join(refused)}")
+    keeper_envs = sorted(str(env) for env in env_map if str(env) in _APP_PIECE_KEEPER_INPUTS)
+    if keeper_envs:
+        raise ValueError(f"an app piece in a flow may not set the task input: {', '.join(keeper_envs)}")
     inputs: dict[str, dict[str, Any]] = {
         env: {"type": "string", "value_from": {"args": str(arg)}} for env, arg in env_map.items()}
-    for env, arg in (("TAPIS_BASE_URL", "tapis_base_url"), ("TAPIS_TOKEN", "tapis_token"), ("ALLOCATION", "allocation")):
+    for env, arg in (("TAPIS_BASE_URL", "tapis_base_url"), ("TAPIS_TOKEN", "tapis_token"), ("ALLOCATION", "allocation"),
+                     *_APP_PIECE_KEEPER_INPUTS.items()):
         inputs[env] = {"type": "string", "value_from": {"args": arg}}
-    for wire in step.get("wires") or []:
-        arg = (wire.get("from") or {}).get("arg")
-        if arg and arg not in params:
-            params[str(arg)] = {
-                "type": "string", "required": True, "description": "A dataset the flow takes as an input"}
-    linked, taken_away = _flow_inputs(step, env_map, task_ids_by_step, steps_by_number)
+    _declare_wire_params(step, params)
+    linked, taken_away = _flow_inputs(step, env_map, task_ids_by_step, steps_by_number, model_ids_by_node)
     for env in taken_away:
         inputs.pop(env, None)
     inputs.update(linked)
@@ -894,39 +1018,273 @@ def _app_piece_task(
         file_inputs.append({"name": str(declared["name"]), "target_path": declared.get("target_path"),
                             "task_input": task_input})
 
+    # Settings the piece maps to the app's own arguments, and to a per-run time limit.
+    app_args = []
+    for index, (name, arg) in enumerate(sorted((step.get("app_args") or {}).items())):
+        if not _APP_ARG_NAME.match(str(name)) or str(arg) in _INPUT_SECRET_PARAMS:
+            raise ValueError(f"an app piece may not map {arg!r} to the app argument {name!r}")
+        inputs[f"APPARG_{index}"] = {"type": "string", "value_from": {"args": str(arg)}}
+        app_args.append({"name": str(name), "task_input": f"APPARG_{index}"})
+    minutes_arg = step.get("max_minutes_arg")
+    if minutes_arg:
+        if str(minutes_arg) in _INPUT_SECRET_PARAMS:
+            raise ValueError(f"an app piece may not bind: {minutes_arg}")
+        inputs["MAX_MINUTES"] = {"type": "string", "value_from": {"args": str(minutes_arg)}}
+
     ids = flow_output_ids(step) or {"outputs": {}, "values": {}}
     files = (step.get("flow_outputs") or {}).get("files") or {}
+    directories = (step.get("flow_outputs") or {}).get("directories") or {}
     outputs = []
     for position, output_id in sorted(ids["outputs"].items(), key=lambda item: int(item[0])):
         wanted = files.get(position)
+        folder = directories.get(position)
         if wanted is not None and output_file_error(wanted):
             raise ValueError(f"output {position}: {output_file_error(wanted)}")
-        outputs.append({"id": output_id, "file": wanted})
+        if folder is not None and output_directory_error(folder):
+            raise ValueError(f"output {position}: {output_directory_error(folder)}")
+        if wanted is not None and folder is not None:
+            raise ValueError(f"output {position}: an output is a file or a folder, not both")
+        outputs.append({"id": output_id, "directory": folder} if folder is not None
+                       else {"id": output_id, "file": wanted})
     spec = {
         "app_id": str(step["tapis_app_id"]),
         "app_version": str(step.get("app_version") or "${LATEST}"),
         "exec_system": exec_system,
         "job_name": f"{pipeline_id}-{task_id}"[:64],
         "stage": str(step.get("stage") or step.get("name") or "run"),
-        "env_keys": sorted(env for env in env_map if env in inputs),
+        # Never an input the adapter owns, and never an env bound to a credential under
+        # another name (MY_TOKEN: tapis_token): the job's environment is the app's, and the
+        # runner's token and the keeper's address and credential stay in this task.
+        "env_keys": sorted(env for env, arg in env_map.items()
+                           if env in inputs and env not in _APP_PIECE_OWN_INPUTS and not _carries_secret(arg)),
         "file_inputs": file_inputs,
+        "app_args": app_args,
+        "max_minutes_input": "MAX_MINUTES" if minutes_arg else None,
+        "max_minutes_cap": max(1, int(settings.app_piece_max_minutes_cap)),
+        "approved_app": step.get("approved_app"),
         "outputs": outputs,
         "job_uuid_output": ids["values"].get("job_uuid"),
-        "outage_seconds": max(0, int(settings.model_poll_outage_seconds)),
         "poll_seconds": 15,
     }
     declared_outputs = {output["id"] for output in outputs} | set(ids["values"].values()) or {"result"}
+    if upstream is not None:
+        spec["outcome"] = True
+        spec["upstream"] = [f"UPSTREAM_{n}" for n in range(len(upstream))]
+        inputs.update(upstream_inputs(upstream))
     return {
         "id": task_id,
         "type": "function",
         "runtime": "python:3.11",
         "installer": "pip",
         "description": step.get("name"),
-        "output": {output_id: {"type": "string"} for output_id in sorted(declared_outputs)},
+        # ``token``: the run's token as this step ends, renewed while it waited. The steps
+        # after it take this one (_hand_on_app_tokens), not the run's starting token.
+        "output": {output_id: {"type": "string"}
+                   for output_id in sorted(declared_outputs | {APP_TOKEN_OUTPUT}
+                                           | ({OUTCOME_OUTPUT} if upstream is not None else set()))},
         # The job may queue for hours. One attempt: a retry would submit it again.
         "execution_profile": {"max_retries": 0, "max_exec_time": int(settings.model_task_max_exec_seconds)},
         "input": inputs,
         "code": app_piece_code(spec),
+    }
+
+
+APP_TOKEN_OUTPUT = "token"
+
+
+def _hand_on_app_tokens(tasks: list[dict[str, Any]], app_piece_ids: set[str]) -> None:
+    """Give each hosted task that runs after an app step the token that step ended with.
+
+    An app step's job can queue and run for longer than the run token lives. The step
+    renews its own copy from the token keeper while it waits, but a task after it reads
+    ``tapis_token``, the token minted at submit, and would start with it expired. So a
+    function task that takes the run's starting token and runs after an app step takes
+    the ``token`` output of the nearest app step before it instead, as the steps after a
+    composite model stage take the model's. App steps are left alone: each fetches a live
+    token from the keeper when it starts late.
+    """
+    by_id = {task["id"]: task for task in tasks}
+    nearest: dict[str, str | None] = {}
+
+    def app_step_before(task_id: str) -> str | None:
+        if task_id not in nearest:
+            found = None
+            for dependency in by_id.get(task_id, {}).get("depends_on") or []:
+                dep_id = dependency.get("id")
+                found = dep_id if dep_id in app_piece_ids else app_step_before(dep_id)
+                if found:
+                    break
+            nearest[task_id] = found
+        return nearest[task_id]
+
+    for task in tasks:
+        if task.get("type") != "function" or task["id"] in app_piece_ids:
+            continue
+        token_input = (task.get("input") or {}).get("TAPIS_TOKEN") or {}
+        if token_input.get("value_from") != {"args": "tapis_token"}:
+            continue
+        source = app_step_before(task["id"])
+        if not source:
+            continue
+        task["input"]["TAPIS_TOKEN"] = {
+            "type": "string",
+            "value_from": {"task_output": {"task_id": source, "output_id": APP_TOKEN_OUTPUT}},
+        }
+        # The step is already upstream; name it, as the model-token handoff does.
+        if all(dependency.get("id") != source for dependency in task.get("depends_on") or []):
+            task.setdefault("depends_on", []).append({"id": source})
+
+
+# Put first in the code of every task of a graph plan. Tapis Workflows fails a task whose
+# input reads an output the task before it never set ("No output found for task ..."), and
+# one failed task stops the whole pipeline. A graph task that fails or skips sets ``outcome``
+# but not its data outputs, so the task reading them could not start, never got to skip
+# itself, and every other branch of the run stopped with it. So the moment a task reports
+# an outcome other than ``ok``, each output it declares and has not set is set empty; the
+# task reading one gets None (the SDK's get_input) and skips on its upstream outcome. A
+# task that reports ``ok`` without setting an output is left to stop the pipeline as
+# before, so a missing value is never passed on as an empty one.
+_FILL_OUTPUTS_UNLESS_OK = '''# --- written by the SVO adapter: a task that fails or skips still sets every output it declares ---
+from owe_python_sdk.runtime import execution_context as _svo_declared_ctx
+
+
+def _svo_declared_outputs(_set_output, _declared):
+    _done = set()
+
+    def _set_and_fill(_id, _value, *_args, **_kwargs):
+        _result = _set_output(_id, _value, *_args, **_kwargs)
+        _done.add(_id)
+        if _id == "outcome" and _value != "ok":
+            for _other in _declared:
+                if _other not in _done:
+                    _set_output(_other, "")
+                    _done.add(_other)
+        return _result
+    return _set_and_fill
+
+
+_svo_declared_ctx.set_output = _svo_declared_outputs(_svo_declared_ctx.set_output, __OUTPUT_IDS__)
+del _svo_declared_ctx, _svo_declared_outputs
+
+'''
+
+
+def _fill_outputs_unless_ok(tasks: list[dict[str, Any]]) -> None:
+    """Have each task of a graph plan (one that reports an ``outcome``) set every output it
+    declares and has not set when it reports a failure or a skip (see ``_FILL_OUTPUTS_UNLESS_OK``).
+    A pipeline of a single flow is left as it is: there a failed task is meant to stop it."""
+    for task in tasks:
+        output_ids = sorted(task.get("output") or {})
+        if task.get("type") != "function" or OUTCOME_OUTPUT not in output_ids or not task.get("code"):
+            continue
+        task["code"] = _FILL_OUTPUTS_UNLESS_OK.replace("__OUTPUT_IDS__", json.dumps(output_ids)) + task["code"]
+
+
+def _declare_wire_params(step: dict[str, Any], params: dict[str, dict[str, Any]]) -> None:
+    """Declare the pipeline arguments a flow step's links read: a flow input, or a
+    value an earlier segment of the run reported."""
+    for wire in step.get("wires") or []:
+        source = wire.get("from") or {}
+        if source.get("arg") and source["arg"] not in params:
+            params[str(source["arg"])] = {
+                "type": "string", "required": True, "description": "A dataset the flow takes as an input"}
+        if source.get("resume") and source["resume"] not in params:
+            params[str(source["resume"])] = {
+                "type": "string", "required": True, "managed": True, "managed_source": "resume",
+                "description": "What an earlier segment of this run reported; set when the run resumes"}
+
+
+def gather_ids(step: dict[str, Any]) -> list[str]:
+    """The gather tasks a flow step reads, in the order its links name them."""
+    found: list[str] = []
+    for wire in step.get("wires") or []:
+        gather = (wire.get("from") or {}).get("gather") if isinstance(wire, dict) else None
+        if isinstance(gather, str) and gather not in found:
+            found.append(gather)
+    return found
+
+
+def _model_task_id(node: Any, model_ids_by_node: dict[str, str] | None) -> str:
+    """The task that runs the graph's model node ``node``; ValueError when the plan has no such node."""
+    try:
+        return (model_ids_by_node or {})[str(node)]
+    except KeyError:
+        raise ValueError(f"a link reads the model node {node!r}, which the plan does not have") from None
+
+
+def model_wire_ids(step: dict[str, Any], model_ids_by_node: dict[str, str]) -> list[str]:
+    """The model tasks a flow step reads, in the order its links name them."""
+    found: list[str] = []
+    for wire in step.get("wires") or []:
+        node = (wire.get("from") or {}).get("model") if isinstance(wire, dict) else None
+        if node is not None and (task_id := _model_task_id(node, model_ids_by_node)) not in found:
+            found.append(task_id)
+    return found
+
+
+def _gather_task(collection: dict[str, Any]) -> dict[str, Any]:
+    """The function task that copies one collection input into a folder."""
+    from .gather_piece import GATHER_MAX_EXEC_SECONDS, gather_code
+
+    spec = {
+        "gather_id": str(collection["gather"]),
+        "label": str(collection.get("label") or ""),
+        "resources": [{"name": str(r.get("name") or ""), "url": str(r["url"])}
+                      for r in collection.get("resources") or []],
+        "max_bytes": int(collection.get("max_bytes") or settings.flow_collection_max_bytes),
+        # An edited file is checked before it is stored (gather_fetch.check_edit), and
+        # may be put into the summary a later step is handed (see flow_segments).
+        "check": str(collection["check"]) if collection.get("check") else "",
+        "merge_key": str((collection.get("merge") or {}).get("key") or ""),
+        # An edited file's address is handed to the task as an argument of the run, so a
+        # link that carries a credential never sits in the registered pipeline.
+        "url_input": bool(collection.get("url_arg")),
+        # The content hash the plan recorded for an edited file: a fetched file with another is refused.
+        **({"expected_sha256": str(collection["expected_sha256"])} if collection.get("expected_sha256") else {}),
+        # What the task itself holds the run to, whatever its inputs say.
+        "tapis_host": (urllib.parse.urlsplit(settings.tapis_base_url).hostname or "").lower(),
+        "tapis_systems": [name.strip() for name in settings.flow_collection_tapis_systems.split(",")
+                          if name.strip()],
+        # An input's own limit, set by the flow's author and capped by the server, else the default.
+        "resource_seconds": int(collection.get("resource_seconds") or settings.flow_collection_resource_seconds),
+        "tries": max(1, int(settings.flow_collection_resource_tries)),
+        "backoff_seconds": float(settings.flow_collection_retry_backoff_seconds),
+        "backoff_cap_seconds": float(settings.flow_collection_retry_backoff_cap_seconds),
+        "resume": bool(settings.flow_collection_resume_enabled),
+        # The one https host that gets the runner's token (the catalog); empty = none.
+        # One file for an ordinary input: the result is the staged file, not the folder.
+        "single": bool(collection.get("single")),
+        "catalog_host": (settings.flow_collection_catalog_host or "").strip().lower(),
+    }
+    inputs = {
+        "TAPIS_TOKEN": {"type": "string", "value_from": {"args": "tapis_token"}},
+        "TAPIS_BASE_URL": {"type": "string", "value_from": {"args": "tapis_base_url"}},
+        "STAGING_URI": {"type": "string", "value_from": {"args": "flow_staging_uri"}},
+    }
+    outputs = {"result": {"type": "string"}}
+    if collection.get("node"):
+        # A gather of a graph plan: it reports how it went and exits 0 (see OUTCOME_OUTPUT).
+        spec["outcome"] = True
+        outputs[OUTCOME_OUTPUT] = {"type": "string"}
+        if collection.get("url_arg"):
+            spec["graph_edit"] = True  # an edited copy: its failures are reported without an address
+    if spec["url_input"]:
+        inputs["EDIT_URL"] = {"type": "string", "value_from": {"args": str(collection["url_arg"])}}
+    if spec["merge_key"]:
+        inputs["CARRIED"] = {"type": "string", "value_from": {"args": str(collection["merge"]["carried_arg"])}}
+        outputs["carried"] = {"type": "string"}
+    return {
+        "id": spec["gather_id"],
+        "type": "function",
+        "runtime": "python:3.11",
+        "installer": "pip",
+        "description": f"Gather {spec['label']}"[:200],
+        "output": outputs,
+        "input": inputs,
+        # Each file is retried inside the task; a second run of the whole task would
+        # only copy it all again.
+        "execution_profile": {"max_retries": 0, "max_exec_time": GATHER_MAX_EXEC_SECONDS},
+        "code": gather_code(spec),
     }
 
 
@@ -935,6 +1293,7 @@ def _flow_inputs(
     env_map: dict[str, Any],
     task_ids_by_step: dict[int, str],
     steps_by_number: dict[int, dict[str, Any]],
+    model_ids_by_node: dict[str, str] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Task inputs for what a flow step receives through its links, and the
     inputs to take away.
@@ -942,7 +1301,9 @@ def _flow_inputs(
     Each linked input ``k`` of the piece arrives as ``SOURCE_<k>``, from a pipeline
     argument (a flow input) or from an earlier task's output. The first linked
     input is also given under the names a chain uses: the input the piece bound
-    to ``source_uri``, and ``SOURCE_RESULT`` when it comes from an earlier step.
+    to ``source_uri``, and ``SOURCE_RESULT`` when it comes from an earlier task (a
+    step, the gather task of a collection input, or the model node of a graph, read
+    through its ``result``: the location of the output it filed).
     A step with no linked input is handed no dataset at all, so the input it
     bound to ``source_uri`` is taken away. A linked setting replaces the argument
     the piece would otherwise have read for it.
@@ -952,6 +1313,18 @@ def _flow_inputs(
     def value_from(source: dict[str, Any]) -> dict[str, Any]:
         if "arg" in source:
             return {"args": str(source["arg"])}
+        if "resume" in source:
+            # Made by a segment that ran before this one (flow_segments): carried
+            # in as a pipeline argument, since a task of another pipeline cannot be named.
+            return {"args": str(source["resume"])}
+        if "gather" in source:
+            # A flow input that takes a collection: the folder its gather task wrote.
+            # An edited file's task also hands on the summary it was put into.
+            return {"task_output": {
+                "task_id": str(source["gather"]), "output_id": str(source.get("gather_output") or "result")}}
+        if "model" in source:
+            return {"task_output": {"task_id": _model_task_id(source["model"], model_ids_by_node),
+                                    "output_id": "result"}}
         number = int(source["step"])
         ids = flow_output_ids(steps_by_number[number]) or {"outputs": {}, "values": {}}
         output_id = (ids["values"][str(source["value"])] if "value" in source
@@ -971,7 +1344,7 @@ def _flow_inputs(
         if index == 0:
             for env in source_envs:
                 inputs[env] = dict(bound)
-            if "step" in wire["from"]:
+            if any(kind in wire["from"] for kind in ("step", "gather", "resume", "model")):
                 inputs["SOURCE_RESULT"] = dict(bound)
     for wire in wires:
         if "setting" not in wire["to"]:
@@ -992,6 +1365,11 @@ def _flow_inputs(
 _INPUT_SECRET_PARAMS = frozenset({
     "credentials_url", "signal_url", "signal_token", "signal_expires", "token_url",
     "token_fetch_token", "token_fetch_expires", "ckan_token", "stac_token", "tapis_token"})
+
+
+def _carries_secret(arg: Any) -> bool:
+    """Whether a pipeline argument is one the adapter fills with a credential."""
+    return str(arg).strip().lower() in _INPUT_SECRET_PARAMS
 
 
 def _input_stage_tasks(
@@ -1029,6 +1407,8 @@ def _input_stage_tasks(
         for n, step in enumerate(item["steps"]):
             if step.get("tapis_app_id"):
                 raise ValueError("input steps must be hosted function pieces")
+            if step.get("secrets"):
+                step_secrets.check_supported(step, in_flow=False)
             task_id = f"in{k}-step-{n}-{step.get('transform_type') or 'transform'}"
             env_map = normalize_env_from_args(step.get("env_from_args") or {}) or {}
             if secret := sorted(set(map(str, env_map.values())) & _INPUT_SECRET_PARAMS):
@@ -1128,6 +1508,13 @@ def generate_tapis_workflow(
 
     tasks: list[dict[str, Any]] = []
     prev_id: str | None = None
+    model_id: str | None = None
+    # The model of a graph plan carries the key its node has in the graph (``node``). The steps of
+    # a graph read it through their links, so nothing is chained to it, and only the steps that
+    # come after it take the token it ends with.
+    model_node = str(model_task["node"]) if model_task and model_task.get("node") else None
+    model_ids_by_node: dict[str, str] = {}
+    after_model: set[int] = set()
     input_stages: list[dict[str, Any]] = []
     if model_task and model_task.get("input_steps"):
         # Input chains run before the model and never touch prev_id, so the
@@ -1144,14 +1531,17 @@ def generate_tapis_workflow(
             raise ValueError("composite model task requires appId and appVersion")
         job_definition.setdefault("execSystemInputDir", "${JobWorkingDir}")
         job_definition.setdefault("execSystemOutputDir", "${JobWorkingDir}/output")
-        model_id = str(model_task.get("stage_id") or "model")
+        model_id = MODEL_NODE_TASK_ID if model_node else str(model_task.get("stage_id") or "model")
+        if model_node:
+            model_ids_by_node[model_node] = model_id
         tasks.append({
             "id": model_id,
             "type": "function",
             "runtime": "python:3.11",
             "installer": "pip",
             "description": "Run the model and resolve its declared output for adapter stages",
-            "output": {"result": {"type": "string"}, "token": {"type": "string"}},
+            "output": {"result": {"type": "string"}, "token": {"type": "string"},
+                       **({OUTCOME_OUTPUT: {"type": "string"}} if model_node else {})},
             "code": _model_execution_code({
                 **model_task, "job_definition": job_definition, "input_stages": input_stages}),
             "input": {
@@ -1187,29 +1577,41 @@ def generate_tapis_workflow(
                 tasks[-1]["input"][f"INPUT_{k}"] = {"type": "string", "value_from": {
                     "task_output": {"task_id": stage["task_id"], "output_id": "result"}}}
             tasks[-1]["depends_on"] = [{"id": stage["task_id"]} for stage in input_stages]
-        prev_id = model_id
+        prev_id = None if model_node else model_id
     # Keep each transform as its own task. Hosted function tasks publish a
     # named `result` output, and scalar-consuming transforms bind explicitly to
     # that output. Task ordering alone is not a data handoff.
     from . import task_code as _task_code
     task_ids_by_step: dict[int, str] = {}
     function_task_ids_by_step: dict[int, str] = {}
+    app_piece_ids: set[str] = set()
     steps_by_number = {int(s["step"]): s for s in steps}
+    # Flow inputs that take a collection are gathered before the steps that read them.
+    for collection in (plan_json.get("flow") or {}).get("collections") or []:
+        tasks.append(_gather_task(collection))
     for s in steps:
-        task_id = f"step-{s['step']}-{(s.get('transform_type') or 'transform')}"
+        task_id = step_task_id(s)
         app_id = s.get("tapis_app_id")
+        if s.get("secrets"):
+            step_secrets.check_supported(s, in_flow=isinstance(plan_json.get("flow"), dict))
         declared_dependencies = [int(dep) for dep in (s.get("depends_on") or [])]
         dependency_ids = [
-            task_ids_by_step[dep]
-            for dep in declared_dependencies
-            if dep in task_ids_by_step
+            *gather_ids(s),
+            *model_wire_ids(s, model_ids_by_node),
+            *(task_ids_by_step[dep] for dep in declared_dependencies if dep in task_ids_by_step),
         ]
+        # In a graph, the steps that read the model, and those that follow them.
+        reads_model = bool(model_wire_ids(s, model_ids_by_node)) or any(
+            dep in after_model for dep in declared_dependencies)
+        takes_model_token = bool(model_task) and (reads_model or not model_node)
         if app_id and s.get("wires") is not None:
             # A flow step: a Tapis Workflows job task returns nothing a later
             # task can read, so the app runs through a function that submits
             # the job and finds its outputs in the archive.
             task = _app_piece_task(
-                s, pipeline_id, task_id, exec_system, task_ids_by_step, steps_by_number, params)
+                s, pipeline_id, task_id, exec_system, task_ids_by_step, steps_by_number, params,
+                upstream=dependency_ids if s.get("node_key") else None, model_ids_by_node=model_ids_by_node)
+            app_piece_ids.add(task_id)
         elif app_id:
             task = {
                 "id": task_id,
@@ -1257,15 +1659,24 @@ def generate_tapis_workflow(
             for group in (flow_output_ids(s) or {}).values():
                 for output_id in group.values():
                     task["output"].setdefault(output_id, {"type": "string"})
+            if s.get("node_key"):
+                task["output"][OUTCOME_OUTPUT] = {"type": "string"}
             if s.get("python_source"):
                 task["execution_profile"] = {
                     "max_retries": 0, "max_exec_time": settings.stored_source_max_exec_seconds}
             env_map = normalize_env_from_args(s.get("env_from_args") or {}) or {}
+            if s.get("secrets"):
+                # Said first, whatever else is wrong with the mapping.
+                step_secrets.step_inputs_check(s, [], env_map)
             if s.get("python_source"):
                 # The piece's author chose this mapping, so stored code may only
                 # be handed the args it is allowed to see.
-                refused = sorted(set(map(str, env_map.values()))
-                                 - allowed_args(s, _INPUT_SECRET_PARAMS))
+                allowed = allowed_args(s, _INPUT_SECRET_PARAMS)
+                if s.get("node_key"):
+                    # A graph names a node's declared settings for the node (graph_plan.namespace).
+                    allowed |= {f"n{s['node_key']}__{name}"
+                                for name in (s.get("parameters_schema_json") or {}).get("properties") or {}}
+                refused = sorted(set(map(str, env_map.values())) - allowed)
                 if refused:
                     raise ValueError(
                         f"stored-source pieces may not bind: {', '.join(refused)}")
@@ -1286,21 +1697,17 @@ def generate_tapis_workflow(
             )
             if s.get("wires") is not None:
                 # A flow step: what it receives is stated link by link.
-                for wire in s["wires"]:
-                    arg = (wire.get("from") or {}).get("arg")
-                    if arg and arg not in params:
-                        params[str(arg)] = {
-                            "type": "string", "required": True,
-                            "description": "A dataset the flow takes as an input",
-                        }
-                linked, taken_away = _flow_inputs(s, env_map, task_ids_by_step, steps_by_number)
+                _declare_wire_params(s, params)
+                linked, taken_away = _flow_inputs(s, env_map, task_ids_by_step, steps_by_number, model_ids_by_node)
                 for env in taken_away:
                     inputs.pop(env, None)
                 inputs.update(linked)
-            elif (transform_type == "unit_convert" or s.get("python_source")) and source_task_id:
+            elif (transform_type in ("unit_convert", GEO_TOOLKIT_STEP_TYPE)
+                  or s.get("python_source")) and source_task_id:
                 # Stored code keeps any SOURCE_URI it bound and also receives the
-                # preceding function's result.
-                if not s.get("python_source"):
+                # preceding function's result. So does a geo_toolkit step, which reads
+                # SOURCE_RESULT first (the location the earlier step filed).
+                if transform_type == "unit_convert" and not s.get("python_source"):
                     inputs.pop("SOURCE_URI", None)
                 inputs["SOURCE_RESULT"] = {
                     "type": "string",
@@ -1314,26 +1721,42 @@ def generate_tapis_workflow(
             # The model task publishes the verified URI as a named output. A
             # planned source_uri is only a descriptor and must never be passed
             # directly to the first adapter transform.
-            model_task_id = str(model_task.get("stage_id") or "model") if model_task else None
-            if model_task and prev_id == model_task_id:
+            if model_task and prev_id == model_id:
                 inputs["SOURCE_URI"] = {
                     "type": "string",
                     "value_from": {
                         "task_output": {
-                            "task_id": model_task_id,
+                            "task_id": model_id,
                             "output_id": "result",
                         }
                     },
                 }
             # The model stage can outlast the token the run was submitted with, so
             # every hosted stage after it takes the token the model stage ends with.
-            if model_task and "TAPIS_TOKEN" in inputs:
+            if takes_model_token and "TAPIS_TOKEN" in inputs:
                 inputs["TAPIS_TOKEN"] = {
                     "type": "string",
                     "value_from": {
-                        "task_output": {"task_id": model_task_id, "output_id": "token"}
+                        "task_output": {"task_id": model_id, "output_id": "token"}
                     },
                 }
+            if s.get("secrets"):
+                # The destination rule is checked on what the step finally receives.
+                step_secrets.step_inputs_check(s, inputs, env_map)
+                inputs.update(step_secrets.fixed_inputs(int(s["step"])))
+                params.update(step_secrets.fixed_params(int(s["step"])))
+            if not s.get("python_source"):
+                # Fixed values a registered built-in step carries (runtime.constants).
+                constants = normalize_constants(s.get("constants"))
+                clash = sorted(set(constants) & set(inputs))
+                if clash:
+                    raise ValueError(f"constants may not replace task inputs: {', '.join(clash)}")
+                inputs.update({name: {"type": "string", "value": value} for name, value in constants.items()})
+                if str(transform_type or "").lower() == GEO_TOOLKIT_STEP_TYPE:
+                    _wire_geo_toolkit(task, inputs, params, task_id, constants)
+            if s.get("node_key"):
+                # The outcome of each task this one waits for (see upstream_inputs).
+                inputs.update(upstream_inputs(dependency_ids))
             if inputs:
                 task["input"] = inputs
             task["code"] = _function_code(s, inputs)
@@ -1350,7 +1773,7 @@ def generate_tapis_workflow(
                 }
         if dependency_ids:
             if (
-                model_task
+                takes_model_token
                 and not app_id
                 and model_id not in dependency_ids
                 and "TAPIS_TOKEN" in (task.get("input") or {})
@@ -1365,6 +1788,8 @@ def generate_tapis_workflow(
             task["depends_on"] = [{"id": prev_id}]
         tasks.append(task)
         task_ids_by_step[int(s["step"])] = task_id
+        if reads_model:
+            after_model.add(int(s["step"]))
         if not app_id:
             function_task_ids_by_step[int(s["step"])] = task_id
         prev_id = task_id
@@ -1391,6 +1816,8 @@ def generate_tapis_workflow(
                 if f"args.{name}" in value:
                     referenced_args.add(name)
 
+    _hand_on_app_tokens(tasks, app_piece_ids)
+    _fill_outputs_unless_ok(tasks)
     collect_arg_references(tasks)
     for name in FRAMING_PARAMS:
         if name in params and name not in referenced_args and params[name].get("required"):
@@ -1421,6 +1848,8 @@ def _env_variables(step: dict[str, Any]) -> list[dict[str, str]]:
     one image, many stages dispatched by STAGE); the rest bind from pipeline args."""
     env = [{"key": "STAGE", "value": step.get("stage") or step.get("name") or "run"}]
     for key, arg in (normalize_env_from_args(step.get("env_from_args") or {}) or {}).items():
+        if _carries_secret(arg):
+            continue  # a credential never goes to a job's environment, whatever the name
         env.append({"key": key, "value": f"${{args.{arg}}}"})
     return env
 
@@ -1641,16 +2070,76 @@ def _api(client, method: str, path: str, body: dict | None = None):
     )
 
 
+GROUP_NOT_MEMBER = "not_member"
+GROUP_NO_ACCESS = "no_access"
+# What Tapis Workflows says to a signed-in caller who is not in the group.
+_GROUP_NOT_MEMBER_MESSAGE = "you do not have access to this group"
+
+
+class RunGroupAccessError(RuntimeError):
+    """The caller may not use the run group: not a member (``not_member``), or an
+    account that cannot use Tapis Workflows at all (``no_access``). ``str()`` is the
+    message to show the user; it never carries Tapis's own text."""
+
+    def __init__(self, group: str, reason: str, status: int = 403):
+        self.group = group
+        self.reason = reason
+        self.status = status
+        if reason == GROUP_NOT_MEMBER:
+            message = f"You are not in the run group {group}. Ask a DYNAMO admin to add you."
+        else:
+            # The 403 text is all that tells the two apart, so this wording covers both
+            # in case Tapis words a non-member refusal differently.
+            message = (f"You are not in the run group {group}, or your account cannot use "
+                       f"Tapis Workflows. Ask a DYNAMO admin, or write to {settings.support_contact}.")
+        super().__init__(message)
+
+
+def _group_denial(resp) -> str:
+    """Why a 403 on the group read: read from the JSON ``message`` field only."""
+    try:
+        message = str((resp.json() or {}).get("message") or "")
+    except (ValueError, AttributeError):
+        return GROUP_NO_ACCESS
+    return GROUP_NOT_MEMBER if _GROUP_NOT_MEMBER_MESSAGE in message.strip().lower() else GROUP_NO_ACCESS
+
+
+def run_group_membership(token: str, group_id: str) -> str:
+    """Whether the caller is in the run group: ``ok``, ``not_member``, ``no_access``,
+    or ``unknown`` for anything else (401, 404, 5xx, a timeout, a network error)."""
+    import requests
+    base = settings.tapis_base_url.rstrip("/")
+    try:
+        resp = requests.get(f"{base}/v3/workflows/groups/{urllib.parse.quote(group_id, safe='')}",
+                            headers={"X-Tapis-Token": token, "Accept": "application/json"},
+                            timeout=min(settings.request_timeout_seconds, 5))
+        if 200 <= resp.status_code < 300:
+            return "ok"
+        if resp.status_code == 403:
+            return _group_denial(resp)
+    except Exception:  # noqa: BLE001 — any doubt is "unknown", which never blocks
+        return "unknown"
+    return "unknown"
+
+
 def _ensure_group(client, group_id: str) -> None:
     resp = _api(client, "GET", f"/v3/workflows/groups/{group_id}")
     if 200 <= resp.status_code < 300:
         return
+    if resp.status_code == 403:
+        raise RunGroupAccessError(group_id, _group_denial(resp))
+    if resp.status_code != 404:
+        raise RuntimeError(
+            f"Tapis Workflows did not answer (HTTP {resp.status_code}) while checking "
+            f"the run group {group_id}. Try again.")
     create = _api(client, "POST", "/v3/workflows/groups",
                   {"id": group_id, "owner": getattr(client, "username", None) or "user"})
     if not (200 <= create.status_code < 300):
+        # Tapis's text stays in the server log; it never reaches a run's error message.
+        log.warning("could not create Workflows group %s: HTTP %s %s",
+                    group_id, create.status_code, create.text[:300])
         raise RuntimeError(
-            f"could not ensure Workflows group {group_id}: "
-            f"HTTP {create.status_code} {create.text[:300]}"
+            f"could not ensure Workflows group {group_id}: HTTP {create.status_code}"
         )
 
 
@@ -1683,17 +2172,81 @@ def userinfo_username(token: str) -> str | None:
     return str(username) if username else None
 
 
-_SCRATCH_ROOTS: dict[tuple[str, str], str] = {}
+# Learned scratch roots: (username, system) -> (when learned, on the monotonic clock,
+# and the root), trusted for ``scratch_root_ttl_seconds``.
+_SCRATCH_ROOTS: dict[tuple[str, str], tuple[float, str]] = {}
 
 # Job records read in full (one request each) when a listing row lacks the exec dir.
 _SCRATCH_DETAIL_READS = 3
 
+# A segment of a scratch root: letters, digits, dot, underscore and hyphen only, so a
+# root is used in a path or a tapis:// URI as it is, with nothing to encode or decode
+# (no whitespace, control characters, %, ?, # or the like).
+_SCRATCH_SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
 
-def _scratch_root_from_exec_dir(exec_dir: Any) -> str:
-    """``<scratch root>`` from a job's ``execSystemExecDir``, or '' without a ``/tapis/`` segment."""
-    text = str(exec_dir or "")
-    root = text.split("/tapis/", 1)[0] if "/tapis/" in text else ""
-    return root.rstrip("/") if root.startswith("/") else ""
+
+def scratch_root_error(root: Any, username: str) -> str | None:
+    """Why ``root`` is not a scratch folder the adapter will use for ``username``, or None.
+
+    A learned root becomes part of the staging path of every run the user sends, so
+    it must be a plain absolute path: no empty, ``.`` or ``..`` segment, each segment
+    made of letters, digits, ``.``, ``_`` and ``-`` alone, ending in the user's own
+    name, as TACC's ``/scratch/<number>/<username>`` does.
+    """
+    text = root if isinstance(root, str) else ""
+    if not text.startswith("/"):
+        return "not an absolute path"
+    segments = text[1:].split("/")
+    if any(segment in ("", ".", "..") for segment in segments):
+        return "has an empty, . or .. segment"
+    if not all(_SCRATCH_SEGMENT.fullmatch(segment) for segment in segments):
+        return "holds a character other than a letter, digit, ., _ or -"
+    if segments[-1] != username:
+        return "does not end in the user's name"
+    return None
+
+
+def scratch_root_from_exec_dir(exec_dir: Any, username: str, job_uuid: str | None = None) -> str:
+    """``<scratch root>`` from a job's ``execSystemExecDir``, which on ls6 is
+    ``<scratch root>/tapis/<uuid>``; '' when the directory has another shape, the root
+    fails ``scratch_root_error``, or ``job_uuid`` is given and the directory is another
+    job's."""
+    text = exec_dir if isinstance(exec_dir, str) else ""
+    root, separator, uuid = text.rstrip("/").rpartition("/tapis/")
+    if not separator or not uuid or "/" in uuid:
+        return ""
+    if job_uuid is not None and uuid != job_uuid:
+        return ""
+    return root if scratch_root_error(root, username) is None else ""
+
+
+def _scratch_root_ttl() -> float:
+    return float(getattr(settings, "scratch_root_ttl_seconds", 86400))
+
+
+def cached_scratch_root(username: str, system: str) -> str | None:
+    """The root learned for (user, system) within ``scratch_root_ttl_seconds``, or None."""
+    entry = _SCRATCH_ROOTS.get((username, system))
+    if not entry:
+        return None
+    learned_at, root = entry
+    if time.monotonic() - learned_at >= _scratch_root_ttl():
+        _SCRATCH_ROOTS.pop((username, system), None)
+        return None
+    return root
+
+
+# Past this many learned roots, the expired ones are dropped.
+_SCRATCH_ROOTS_LIMIT = 4096
+
+
+def _remember_scratch_root(username: str, system: str, root: str) -> None:
+    now = time.monotonic()
+    if len(_SCRATCH_ROOTS) > _SCRATCH_ROOTS_LIMIT:
+        for key, (learned_at, _root) in list(_SCRATCH_ROOTS.items()):
+            if now - learned_at >= _scratch_root_ttl():
+                _SCRATCH_ROOTS.pop(key, None)
+    _SCRATCH_ROOTS[(username, system)] = (now, root)
 
 
 def resolve_scratch_root(token: str, username: str, system: str) -> str | None:
@@ -1705,10 +2258,10 @@ def resolve_scratch_root(token: str, username: str, system: str) -> str | None:
     search endpoint returns that field, and only when ``select`` asks for it;
     ``/v3/jobs/list`` is a fixed summary that names the system but not the
     directory, so it serves as the fallback and any row still missing the
-    directory is read in full. Cached per (user, system) for the life of the
-    process.
+    directory is read in full. A root that fails ``scratch_root_error`` is skipped,
+    never cached. Cached per (user, system) for ``scratch_root_ttl_seconds``.
     """
-    cached = _SCRATCH_ROOTS.get((username, system))
+    cached = cached_scratch_root(username, system)
     if cached:
         return cached
     import requests
@@ -1736,11 +2289,294 @@ def resolve_scratch_root(token: str, username: str, system: str) -> str | None:
         if not exec_dir and row.get("uuid") and detail_reads < _SCRATCH_DETAIL_READS:
             detail_reads += 1
             exec_dir = (get_job(token, str(row["uuid"])) or {}).get("execSystemExecDir")
-        root = _scratch_root_from_exec_dir(exec_dir)
+        root = scratch_root_from_exec_dir(exec_dir, username)
         if root:
-            _SCRATCH_ROOTS[(username, system)] = root
+            _remember_scratch_root(username, system, root)
             return root
+        if isinstance(exec_dir, str) and "/tapis/" in exec_dir:
+            log.warning("scratch root: skipped a job directory on %s for %s that is not a usable "
+                        "scratch path", system, username)
     return None
+
+
+# How a person knows the TACC systems a run can execute on; any other id is shown as is.
+_SYSTEM_LABELS = {"ls6": "Lonestar6", "frontera": "Frontera", "stampede3": "Stampede3",
+                  "vista": "Vista"}
+
+
+def system_label(system: str) -> str:
+    """The name a person knows ``system`` by, such as Lonestar6 for ls6."""
+    return _SYSTEM_LABELS.get(system, system)
+
+
+# What a Tapis error says when the system refused the user's own login (Tapis has
+# no keys for them, or the system would not take them): the codes seen for ls6 in
+# #524 (Jobs: SYSAPI_CRED_VALID_FAIL; Files, as a 401: SSH_POOL_MISSING_CREDENTIALS)
+# and the SSH client's own words. Kept narrow on purpose: a 401 for the token itself,
+# or anything else, is ``unknown``, not ``rejected``.
+_LOGIN_REFUSED = re.compile(
+    r"CRED_VALID_FAIL|MISSING_CREDENTIALS|no more authentication methods|\bauth fail\b"
+    r"|permission denied \(publickey",
+    re.IGNORECASE)
+
+
+def login_refused(message: str) -> bool:
+    """Whether a Tapis error message says the system refused the user's own login."""
+    return bool(_LOGIN_REFUSED.search(message or ""))
+
+
+def check_system_access(token: str, system: str) -> str:
+    """Whether Tapis can sign in to ``system`` as the caller: ``ok``, ``rejected``
+    or ``unknown``.
+
+    Lists one entry of the system's root folder. Every job of a run signs in to the
+    system the same way, so a refused login here is the one a run would meet (a new
+    TACC account whose access to the system is not set up yet). On a TMS_KEYS system
+    the listing may be what makes Tapis create the user's keys, as a first job would.
+    The answer is read from Tapis's message, not its status: Files answers a missing
+    login with a 401, the same status as a bad token. Anything that does not name a
+    refused login is ``unknown``: the check cannot tell, and a run is still refused on
+    its own if it must be.
+    """
+    import requests
+    base = settings.tapis_base_url.rstrip("/")
+    try:
+        resp = requests.get(f"{base}/v3/files/ops/{urllib.parse.quote(system, safe='')}/",
+                            params={"limit": "1"},
+                            headers={"X-Tapis-Token": token, "Accept": "application/json"},
+                            timeout=settings.request_timeout_seconds)
+    except requests.RequestException:
+        return "unknown"
+    if resp.ok:
+        return "ok"
+    try:
+        message = str((resp.json() or {}).get("message") or "")
+    except ValueError:
+        message = resp.text or ""
+    return "rejected" if login_refused(message) else "unknown"
+
+
+@dataclass
+class ScratchSetup:
+    """What one workspace setup did (``set_up_scratch_root``).
+
+    ``outcome`` is ``ok`` (``root`` learned), ``rejected`` (the system refused the
+    user's login), ``unavailable`` (the setup app is missing, not shared with the user,
+    or not the app the adapter expects) or ``failed`` (anything else). ``job_uuid`` is
+    the setup job, once Tapis created one; ``cancelled`` whether its cancel was
+    accepted (None when there was no job). ``note`` says why, for the log only: it
+    never carries Tapis's own text.
+    """
+    outcome: str
+    root: str | None = None
+    job_uuid: str | None = None
+    cancelled: bool | None = None
+    note: str = ""
+
+
+# The one scheduler option the setup app may carry: the TACC apptainer profile.
+_SETUP_SCHEDULER_OPTIONS = frozenset({"--tapis-profile tacc-apptainer"})
+# Where the setup job's folders may be: its own working folder on the exec system, as
+# in deploy/tapis/apps/dynamo-scratch-setup.json (unset means Tapis's default, which is
+# the same for the working and input folders).
+_SETUP_JOB_DIRS = {
+    "execSystemExecDir": ("${JobWorkingDir}",),
+    "execSystemInputDir": ("${JobWorkingDir}",),
+    "execSystemOutputDir": ("${JobWorkingDir}/output",),
+    "archiveSystemDir": ("${JobWorkingDir}/output",),
+}
+_SETUP_MAX_MEMORY_MB = 100
+
+
+def _whole_number(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def scratch_setup_app_error(app: Any, system: str) -> str | None:
+    """Why ``app`` is not the setup app the adapter expects to submit on ``system``, or
+    None. The app runs as every user who sets up their workspace, so anything that
+    could make it run something else, somewhere else, for longer, or tell anyone about
+    the job is refused: the owner, image, runtime and its options, job type, system,
+    queue, every job folder and the archive, command prefix and MPI, limits and memory,
+    arguments, environment, file inputs, scheduler options and notification
+    subscriptions. Descriptive fields (description, notes, tags) are not checked."""
+    if not isinstance(app, dict):
+        return "no app record"
+    # Fail closed on a shape the check cannot read.
+    attributes = app.get("jobAttributes")
+    if not isinstance(attributes, dict):
+        return "the job attributes are not a record"
+    parameters = attributes.get("parameterSet") or {}
+    if not isinstance(parameters, dict):
+        return "the parameter set is not a record"
+    expected = {
+        "owner": settings.scratch_setup_app_owner,
+        "containerImage": settings.scratch_setup_image,
+        "runtime": "SINGULARITY",
+        "jobType": "BATCH",
+    }
+    for name, value in expected.items():
+        if app.get(name) != value:
+            return f"{name} is not {value}"
+    if app.get("runtimeOptions") != ["SINGULARITY_RUN"] or app.get("runtimeVersion"):
+        return "the runtime options are not SINGULARITY_RUN alone"
+    if app.get("enabled") is False:
+        return "the app is disabled"
+    if attributes.get("execSystemId") != system or attributes.get("dynamicExecSystem"):
+        return f"the app does not run on {system} alone"
+    if attributes.get("execSystemLogicalQueue") != settings.scratch_setup_queue:
+        return f"the queue is not {settings.scratch_setup_queue}"
+    for name, allowed in _SETUP_JOB_DIRS.items():
+        if attributes.get(name) not in (None, "", *allowed):
+            return f"{name} is not the job's own folder"
+    if attributes.get("archiveSystemId") not in (None, "", system):
+        return f"the archive is not on {system}"
+    if attributes.get("cmdPrefix") or attributes.get("isMpi") or attributes.get("mpiCmd"):
+        return "the app has a command prefix or MPI"
+    if _whole_number(attributes.get("nodeCount")) != 1 or _whole_number(attributes.get("coresPerNode")) != 1:
+        return "the app asks for more than one node or core"
+    minutes = _whole_number(attributes.get("maxMinutes"))
+    if minutes is None or not 0 < minutes <= 1:
+        return "the app may run longer than one minute"
+    memory = attributes.get("memoryMB")
+    if memory is not None and (_whole_number(memory) is None or memory > _SETUP_MAX_MEMORY_MB):
+        return f"the app asks for more than {_SETUP_MAX_MEMORY_MB} MB"
+    if attributes.get("subscriptions"):
+        return "the app has notification subscriptions"
+    for name in ("appArgs", "containerArgs", "envVariables"):
+        if parameters.get(name):
+            return f"the app has {name}"
+    archive_filter = parameters.get("archiveFilter")
+    if isinstance(archive_filter, dict) and (archive_filter.get("includes") or archive_filter.get("excludes")):
+        return "the app has an archive filter"
+    for name in ("fileInputs", "fileInputArrays"):
+        if attributes.get(name):
+            return f"the app has {name}"
+    options = parameters.get("schedulerOptions") or []
+    if not isinstance(options, list):
+        return "the scheduler options are not a list"
+    for option in options:
+        arg = option.get("arg") if isinstance(option, dict) else None
+        if str(arg or "").strip() not in _SETUP_SCHEDULER_OPTIONS:
+            return "the app has a scheduler option other than the TACC apptainer profile"
+    return None
+
+
+def _tapis_json(response) -> dict[str, Any]:
+    try:
+        payload = response.json()
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _cancel_setup_job(token: str, job_uuid: str, timeout: float) -> bool:
+    """Cancel the setup job once, best effort: True when Tapis accepted the cancel.
+    Never raises, never retries; a miss costs at most the app's one minute."""
+    import requests
+    try:
+        response = requests.post(
+            f"{settings.tapis_base_url.rstrip('/')}/v3/jobs/{urllib.parse.quote(job_uuid, safe='')}/cancel",
+            headers={"X-Tapis-Token": token, "Accept": "application/json"}, timeout=timeout)
+    except requests.RequestException:
+        log.warning("scratch setup: the cancel of job %s did not reach Tapis", job_uuid)
+        return False
+    if not response.ok:
+        log.warning("scratch setup: Tapis refused the cancel of job %s (HTTP %s)",
+                    job_uuid, response.status_code)
+        return False
+    return True
+
+
+# Job statuses after which no directory will appear.
+_JOB_ENDED = frozenset({"FINISHED", "CANCELLED", "FAILED"})
+
+
+def set_up_scratch_root(token: str, username: str, system: str) -> ScratchSetup:
+    """Learn the user's scratch root on ``system`` from a setup job, as the user.
+
+    Reads the setup app (``scratch_setup_app_id`` at ``scratch_setup_app_version``) and
+    checks it with ``scratch_setup_app_error``; submits it with a fixed body charged to
+    ``tapis_allocation``; reads ``execSystemExecDir`` from the submit response (Tapis
+    works it out before answering; the spike of 2026-12-08 found it there), or polls
+    the job for it; validates the root against ``username`` and the submitted job;
+    cancels the job; and caches the root. Everything runs within
+    ``scratch_setup_deadline_seconds``. Every job submitted is cancelled before this
+    returns, whatever the outcome. Never raises for a Tapis answer.
+    """
+    import requests
+    deadline = time.monotonic() + settings.scratch_setup_deadline_seconds
+    base = settings.tapis_base_url.rstrip("/")
+    headers = {"X-Tapis-Token": token, "Accept": "application/json"}
+    app_id, version = settings.scratch_setup_app_id, settings.scratch_setup_app_version
+
+    def time_left(floor: float = 1.0) -> float:
+        return max(floor, deadline - time.monotonic())
+
+    try:
+        response = requests.get(
+            f"{base}/v3/apps/{urllib.parse.quote(app_id, safe='')}/{urllib.parse.quote(version, safe='')}",
+            headers=headers, timeout=min(settings.request_timeout_seconds, time_left()))
+    except requests.RequestException:
+        return ScratchSetup("failed", note="the setup app could not be read")
+    if response.status_code in (403, 404):
+        return ScratchSetup("unavailable", note=f"the setup app answered HTTP {response.status_code}")
+    if not response.ok:
+        return ScratchSetup("failed", note=f"the setup app answered HTTP {response.status_code}")
+    problem = scratch_setup_app_error(_tapis_json(response).get("result"), system)
+    if problem:
+        return ScratchSetup("unavailable", note=problem)
+
+    body = {
+        "name": app_id,
+        "appId": app_id,
+        "appVersion": version,
+        "description": "DYNAMO workspace setup: finds your scratch folder, then is cancelled",
+        "parameterSet": {"schedulerOptions": [
+            {"name": "TACC Allocation", "arg": f"-A {settings.tapis_allocation}"}]},
+    }
+    try:
+        response = requests.post(f"{base}/v3/jobs/submit", json=body, headers=headers,
+                                 timeout=time_left(floor=5.0))
+    except requests.RequestException:
+        # Tapis may have created the job all the same; with no uuid it cannot be
+        # cancelled, and it ends on its own within the app's one minute.
+        return ScratchSetup("failed", note="the submit did not answer")
+    payload = _tapis_json(response)
+    if not response.ok:
+        refused = login_refused(str(payload.get("message") or response.text or ""))
+        return ScratchSetup("rejected" if refused else "failed",
+                            note=f"the submit answered HTTP {response.status_code}")
+    job = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    job_uuid = str(job.get("uuid") or "")
+    if not job_uuid:
+        return ScratchSetup("failed", note="the submit answered with no job")
+
+    exec_dir, outcome, note = job.get("execSystemExecDir"), "failed", ""
+    while not exec_dir and time.monotonic() < deadline:
+        time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
+        try:
+            response = requests.get(f"{base}/v3/jobs/{urllib.parse.quote(job_uuid, safe='')}",
+                                    headers=headers, timeout=time_left())
+        except requests.RequestException:
+            continue
+        job = _tapis_json(response).get("result") if response.ok else None
+        if not isinstance(job, dict):
+            continue
+        exec_dir = job.get("execSystemExecDir")
+        if not exec_dir and job.get("status") in _JOB_ENDED:
+            if login_refused(str(job.get("lastMessage") or "")):
+                outcome = "rejected"
+            note = f"the job ended {job.get('status')} with no directory"
+            break
+    root = scratch_root_from_exec_dir(exec_dir, username, job_uuid) if exec_dir else ""
+    cancelled = _cancel_setup_job(token, job_uuid, timeout=min(settings.request_timeout_seconds, 10.0))
+    if not root:
+        return ScratchSetup(outcome, job_uuid=job_uuid, cancelled=cancelled,
+                            note=note or ("the job directory is not a usable scratch path" if exec_dir
+                                          else "no job directory by the deadline"))
+    _remember_scratch_root(username, system, root)
+    return ScratchSetup("ok", root=root, job_uuid=job_uuid, cancelled=cancelled)
 
 
 def get_job(token: str, job_uuid: str) -> dict[str, Any] | None:

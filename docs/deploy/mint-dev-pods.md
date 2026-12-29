@@ -30,8 +30,14 @@ ghcr.io/mintproject/semantic-search:<tag>
 ghcr.io/mintproject/ui:<tag>
 ```
 
-For a source commit, `<tag>` is `sha-<7-character-commit>`. Pushes also publish
-a branch tag, and the default branch publishes `latest`. Automatic and manual
+For a source commit, `<tag>` is `sha-<7-character-commit>`. Every push to
+`develop` or `main` gives all seven images that tag. The workflow builds the
+changed services. It retags each other image from the `sha-` tag of the base
+commit with `docker buildx imagetools create`, so no unchanged image is rebuilt.
+If the base image does not exist, the workflow builds that service and restarts
+it (PostgreSQL is built but not restarted). Built images also get a branch tag,
+and the default branch publishes `latest`. Other branches publish only when
+someone runs the workflow on them by hand. Automatic and manual
 dev deployments use the moving `:develop` tags at runtime. The exact SHA image
 references remain in the build manifest for provenance and fail-closed
 validation.
@@ -39,8 +45,8 @@ validation.
 ## GitHub Actions
 
 - `MINT Dev Images` classifies changed paths, builds only affected custom images,
-  and uploads an exact change manifest. Documentation-only changes produce a
-  no-op manifest.
+  retags the unchanged ones, and uploads an exact change manifest.
+  Documentation-only changes build nothing and produce a no-op manifest.
 - `Deploy MINT Dev Pods` consumes that exact manifest after a successful image
   workflow on `develop`, plus manual dispatch. It validates the exact SHA
   image references recorded by the build, then updates only the changed
@@ -53,8 +59,9 @@ validation.
 
 Changes only to `.github/**` or most `deploy/**` paths produce a no-op manifest.
 The Tapis pod-spec registration script is the exception: changes to
-`deploy/tapis/register_mint_stack.py` build and restart the affected UI pod so
-environment-variable and runtime-definition changes reach the running stack.
+`deploy/tapis/register_mint_stack.py` build and restart the Ensemble Manager and
+semantic-search pods, so their settings-sync steps (below) carry environment
+changes to the running stack.
 Use manual dispatch for other deployment-code changes that need to be applied
 to the running stack.
 
@@ -89,6 +96,22 @@ environment variables, resources, networking, CORS, or auth settings. The
 schema-changing migration stage owns the GraphQL restart and waits for a new
 container start time before executing Hasura CLI commands. Other restart-only
 deploys remain dispatch-only.
+
+Because the image step never changes a pod's environment, a setting added to a
+pod spec reaches a running pod only through a settings-sync step, which runs
+before the restart step when that service is restarted:
+
+- Ensemble Manager (`--sync-ensemble-config`): the generated
+  `ENSEMBLE_MANAGER_CONFIG_JSON`, including the plan-signing secret.
+- SVO adapter (`--sync-svo-runtime`): the actor ID and the listed runtime
+  variables and secrets.
+- Semantic search (`--sync-semantic-search-runtime`): every plain setting in its
+  pod spec, such as `HASURA_GRAPHQL_URL`. Secret-named keys (`DATABASE_URL`) and
+  empty values are never sent, the rest of the live environment is kept, and
+  nothing is sent when the pod already matches.
+
+Other pods need a hand-set or a full `register_mint_stack.py --pods <service>`
+run for an environment change.
 
 PostgreSQL image changes use the protected volume-preserving replacement path;
 the pod is replaced only with `--migrate-postgres-image`, and the existing

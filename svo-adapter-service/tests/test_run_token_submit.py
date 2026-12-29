@@ -126,3 +126,19 @@ def test_mint_failure_returns_502_and_never_submits_or_leaves_a_run(monkeypatch,
     assert CALLER not in resp.text
     assert stubs["submits"] == []  # caller token is never used as a fallback
     assert client.get("/runs").json()["runs"] == []  # failed before any run row
+
+
+@pytest.mark.parametrize("allocation,ok", [
+    ("PT2050-DataX", True), ("my_alloc-2", True), ("A; rm -rf /", False), ("A B", False),
+    ("a\nb", False), ("a/b", False), ("-A x", True)])
+def test_the_allocation_is_a_project_name_and_nothing_else(monkeypatch, stubs, allocation, ok):
+    # Sent to the scheduler as "-A <allocation>", so it may hold letters, digits, - and _ only.
+    plan_id = _plan_id()
+    response = client.post("/workflows/submit", headers={"Authorization": f"Bearer {CALLER}"},
+                           json={"plan_id": plan_id, "args": {**WERC_ARGS, "allocation": allocation}, "dry_run": True})
+    if allocation == "-A x":
+        ok = False   # a space is not allowed either
+    if ok:
+        assert response.status_code == 200, response.text
+    else:
+        assert response.status_code == 422 and response.json()["detail"]["code"] == "INVALID_ALLOCATION"

@@ -1,13 +1,22 @@
-import { createHash } from "crypto";
-import express from "express";
+import { createHash, createHmac } from "crypto";
+import { adapterSpec } from "@/test/adapterContract";
+import { validatedApp } from "@/test/validatedApp";
 import request from "supertest";
 import unifiedExecutionRouter from "@/api/api-v1/paths/unifiedExecution";
-import { createUnifiedExecutionService, UnifiedExecutionError } from "./unifiedExecutionService";
+import {
+    createUnifiedExecutionService,
+    ParentRunResponse,
+    UnifiedExecutionError
+} from "./unifiedExecutionService";
 import {
     UnifiedExecutionRecord,
     UnifiedExecutionStep,
     UnifiedExecutionStore
 } from "./unifiedExecutionStore";
+
+jest.mock("@/classes/graphql/graphql_functions_v2", () => ({
+    getThread: jest.fn().mockResolvedValue({ id: "thread-1" })
+}));
 
 jest.mock("@/classes/mint/mint-functions", () => ({
     getConfiguration: jest.fn().mockReturnValue({
@@ -16,6 +25,19 @@ jest.mock("@/classes/mint/mint-functions", () => ({
         unified_plan_secret: "test-secret"
     })
 }));
+
+/** A run the Ensemble Manager answers for itself, as the routes return it. */
+const asParent = (response: unknown) => response as ParentRunResponse;
+
+/** A plan as the routes return it; the tests read the fields they check. */
+interface PlanView {
+    [key: string]: unknown;
+    plan_id: string;
+    input_warnings?: string[];
+    parameters?: Array<{ name?: string; allowed_values?: unknown }>;
+    post_model_adapter?: { target_contract?: unknown };
+}
+const asPlan = (response: unknown) => response as PlanView;
 
 describe("unifiedExecutionService", () => {
     const legacy = {
@@ -161,9 +183,9 @@ describe("unifiedExecutionService", () => {
                 }
             })
         });
-        const app = express();
-        app.use(express.json());
-        app.use("/plans", unifiedExecutionRouter(createUnifiedExecutionService(legacy)));
+        const app = validatedApp((app) => {
+            app.use("/plans", unifiedExecutionRouter(createUnifiedExecutionService(legacy)));
+        }, "");
 
         const response = await request(app)
             .post("/plans")
@@ -384,6 +406,56 @@ describe("unifiedExecutionService", () => {
         });
     });
 
+    describe("planning pre-model adapter steps again", () => {
+        const request = {
+            executor: "ensemble_manager",
+            thread_id: "thread-1",
+            model_id: "model-1",
+            execution_engine: "tapis",
+            adapter_steps: [
+                {
+                    adapter_plan_id: "adapter-plan-1",
+                    model_io_id: "springflow-input",
+                    source_resource_id: "source-1"
+                }
+            ]
+        };
+
+        it("gives each planning its own plan id, so a failed run can be run again", async () => {
+            const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
+            const first = asPlan(await service.createPlan(request));
+            const second = asPlan(await service.createPlan(request));
+            expect(second.plan_id).not.toBe(first.plan_id);
+        });
+
+        it("still returns the same run when one plan is submitted twice", async () => {
+            (global.fetch as jest.Mock).mockResolvedValue({
+                ok: true,
+                json: async () => ({
+                    run_id: "adapter-run-1",
+                    status: "running",
+                    tapis_workflow_id: "workflow-1",
+                    tapis_run_id: "tapis-run-1"
+                })
+            });
+            const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
+            const plan = asPlan(await service.createPlan(request));
+            const first = asParent(await service.submit({ plan_id: plan.plan_id }, "Bearer t"));
+            const calls = (global.fetch as jest.Mock).mock.calls.length;
+            const again = asParent(await service.submit({ plan_id: plan.plan_id }, "Bearer t"));
+            expect(again.run_id).toBe(first.run_id);
+            expect((global.fetch as jest.Mock).mock.calls.length).toBe(calls);
+        });
+
+        it("leaves a plan with no adapter steps unchanged", async () => {
+            const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
+            const plain = { ...request, adapter_steps: undefined };
+            const a = asPlan(await service.createPlan(plain));
+            const b = asPlan(await service.createPlan(plain));
+            expect(b.plan_id).toBe(a.plan_id);
+        });
+    });
+
     it("rejects a tampered legacy plan identifier", async () => {
         const service = createUnifiedExecutionService(legacy);
         const plan = await service.createPlan({
@@ -439,6 +511,91 @@ describe("unifiedExecutionService", () => {
         });
     });
 
+    describe("a submit by plan id passes the caller's fields to the adapter", () => {
+        // Each field of the adapter's SubmitWorkflowIn either reaches the adapter as the caller
+        // sent it, or is named here with the reason it does not. A field the adapter adds fails
+        // this test until someone decides (#570: accept_flow_settings was silently dropped).
+        const NOT_PASSED_THROUGH: Record<string, string> = {
+            plan_id: "the service strips the svo_ prefix the caller sends",
+            args: "built from parameter_values",
+            model_task: "server-owned: built from the catalog for a model run from a thread",
+            through_step: "not offered: a flow submitted by plan id runs to its pause",
+            graph_digest: "graph plans submit through /threads/{id}/graph/submit",
+            accepted_nodes: "graph plans submit through /threads/{id}/graph/submit",
+            force_fresh: "graph plans submit through /threads/{id}/graph/submit"
+        };
+        const SAMPLE: Record<string, unknown> = {
+            boolean: true,
+            string: "caller-value",
+            integer: 3,
+            array: ["n1"],
+            object: { k: "v" }
+        };
+        const fields = Object.entries(
+            adapterSpec.components.schemas.SubmitWorkflowIn.properties as Record<
+                string,
+                { type?: string; anyOf?: { type: string }[] }
+            >
+        );
+
+        it.each(fields.filter(([name]) => !(name in NOT_PASSED_THROUGH)))(
+            "forwards %s",
+            async (name, schema) => {
+                (global.fetch as jest.Mock).mockResolvedValue({
+                    ok: true,
+                    json: async () => ({ run_id: "adapter-run-3", status: "running" })
+                });
+                const type = schema.type ?? schema.anyOf?.find((t) => t.type !== "null")?.type;
+                const value = SAMPLE[type ?? "string"];
+                await createUnifiedExecutionService(legacy).submit(
+                    { plan_id: "svo_plan-1", [name]: value } as never,
+                    "Bearer user-token"
+                );
+                const sent = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body);
+                expect(sent[name]).toEqual(value);
+            }
+        );
+
+        it("names only fields the adapter has", () => {
+            const known = new Set(fields.map(([name]) => name));
+            expect(Object.keys(NOT_PASSED_THROUGH).filter((n) => !known.has(n))).toEqual([]);
+        });
+    });
+
+    it("forwards the acceptance of a flow's author settings to the adapter, and only when given", async () => {
+        // The adapter refuses a plan made from a flow (FLOW_SETTINGS_NOT_ACCEPTED) until the caller accepts the
+        // author's settings. A caller submitting by plan id alone sends that acceptance here; it must reach the
+        // adapter as the thread-flow path already sends it.
+        (global.fetch as jest.Mock).mockResolvedValue({
+            ok: true,
+            json: async () => ({ run_id: "adapter-run-2", status: "running" })
+        });
+        const service = createUnifiedExecutionService(legacy);
+
+        await service.submit(
+            { plan_id: "svo_flow-plan-1", accept_flow_settings: true, idempotency_key: "key-1" },
+            "Bearer user-token"
+        );
+        expect(JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body)).toMatchObject({
+            plan_id: "flow-plan-1",
+            accept_flow_settings: true,
+            idempotency_key: "key-1"
+        });
+
+        await service.submit(
+            { plan_id: "svo_flow-plan-1", accept_flow_settings: "yes" as unknown as boolean }, // not a true
+            "Bearer user-token"
+        );
+        expect(
+            JSON.parse((global.fetch as jest.Mock).mock.calls[1][1].body).accept_flow_settings
+        ).toBe(false);
+
+        await service.submit({ plan_id: "svo_flow-plan-1" }, "Bearer user-token");
+        expect(
+            JSON.parse((global.fetch as jest.Mock).mock.calls[2][1].body).accept_flow_settings
+        ).toBe(false);
+    });
+
     it("reconciles adapter output before dispatching the downstream model", async () => {
         legacy.tapis.submitExecution.mockResolvedValue({ submittedExecutions: ["model-run-1"] });
         (global.fetch as jest.Mock)
@@ -488,12 +645,14 @@ describe("unifiedExecutionService", () => {
             ]
         });
 
-        const submitted = await service.submit(
-            {
-                plan_id: plan.plan_id,
-                adapter_parameter_values: { "adapter-plan-1": { start_date: "2024-01-01" } }
-            },
-            "Bearer user-token"
+        const submitted = asParent(
+            await service.submit(
+                {
+                    plan_id: plan.plan_id,
+                    adapter_parameter_values: { "adapter-plan-1": { start_date: "2024-01-01" } }
+                },
+                "Bearer user-token"
+            )
         );
         expect(submitted).toMatchObject({
             status: "adapter_running",
@@ -589,7 +748,7 @@ describe("unifiedExecutionService", () => {
                 })
             });
 
-        const recovered = await service.getRun("ue_parent-1", "Bearer refreshed-token");
+        const recovered = asParent(await service.getRun("ue_parent-1", "Bearer refreshed-token"));
 
         expect(recovered).toMatchObject({
             status: "adapter_running",
@@ -648,16 +807,16 @@ describe("unifiedExecutionService", () => {
             })
             .mockResolvedValueOnce({ ok: true, json: async () => stalledRun });
 
-        const stalled = await service.getRun("ue_parent-1", "Bearer user-token");
+        const stalled = asParent(await service.getRun("ue_parent-1", "Bearer user-token"));
 
         expect(stalled).toMatchObject({
             status: "adapter_running",
             failure_code: "COMPOSITE_WORKFLOW_STALLED",
             error_message: expect.stringContaining("no signal has been received")
         });
-        expect((stalled.adapter_runs as any[])[0]).toMatchObject({ health: "stalled" });
+        expect(stalled.adapter_runs[0]).toMatchObject({ health: "stalled" });
         expect(
-            (stalled.workflow_stages as any[]).find((stage) => stage.type === "adapter_input")
+            stalled.workflow_stages.find((stage) => stage.type === "adapter_input")
         ).toMatchObject({ status: "running", health: "stalled" });
 
         (global.fetch as jest.Mock)
@@ -676,14 +835,14 @@ describe("unifiedExecutionService", () => {
                 })
             });
 
-        const recovered = await service.getRun("ue_parent-1", "Bearer user-token");
+        const recovered = asParent(await service.getRun("ue_parent-1", "Bearer user-token"));
 
         expect(recovered).toMatchObject({
             status: "adapter_running",
             failure_code: null,
             error_message: null
         });
-        expect((recovered.adapter_runs as any[])[0]).toMatchObject({
+        expect(recovered.adapter_runs[0]).toMatchObject({
             health: "ok",
             model_job_id: "job-1",
             started_at: "2026-11-02T13:05:20Z"
@@ -735,7 +894,7 @@ describe("unifiedExecutionService", () => {
                 })
             });
 
-        const cancelled = await service.cancelRun("ue_parent-1", "Bearer user-token");
+        const cancelled = asParent(await service.cancelRun("ue_parent-1", "Bearer user-token"));
 
         expect(cancelled).toMatchObject({
             status: "failed",
@@ -748,7 +907,7 @@ describe("unifiedExecutionService", () => {
             method: "POST",
             headers: expect.objectContaining({ Authorization: "Bearer user-token" })
         });
-        expect((cancelled.adapter_runs as any[])[0]).toMatchObject({ status: "cancelled" });
+        expect(cancelled.adapter_runs[0]).toMatchObject({ status: "cancelled" });
 
         await expect(service.cancelRun("ue_parent-1", "Bearer user-token")).rejects.toMatchObject({
             statusCode: 409,
@@ -799,7 +958,9 @@ describe("unifiedExecutionService", () => {
             )
         ).rejects.toMatchObject({ statusCode: 422, code: "INVALID_PARAMETERS" });
         expect(legacy.tapis.submitExecution).not.toHaveBeenCalled();
-        await expect(service.getRun("ue_parent-1")).resolves.toMatchObject({ status: "failed" });
+        await expect(service.getRun("ue_parent-1", "Bearer user-token")).resolves.toMatchObject({
+            status: "failed"
+        });
     });
 
     it("runs a deferred output adapter after the model execution succeeds", async () => {
@@ -880,19 +1041,21 @@ describe("unifiedExecutionService", () => {
             })
         });
 
-        const submitted = await service.submit(
-            {
-                plan_id: plan.plan_id,
-                adapter_parameter_values: {
-                    "deferred-plan-1": {
-                        threshold: 0.5,
-                        start_date: "2001-01-01",
-                        end_date: "2010-12-31",
-                        aoi_geojson_uri: "https://example.test/gma/4"
+        const submitted = asParent(
+            await service.submit(
+                {
+                    plan_id: plan.plan_id,
+                    adapter_parameter_values: {
+                        "deferred-plan-1": {
+                            threshold: 0.5,
+                            start_date: "2001-01-01",
+                            end_date: "2010-12-31",
+                            aoi_geojson_uri: "https://example.test/gma/4"
+                        }
                     }
-                }
-            },
-            "Bearer user-token"
+                },
+                "Bearer user-token"
+            )
         );
         expect(submitted).toMatchObject({
             status: "model_running",
@@ -905,17 +1068,15 @@ describe("unifiedExecutionService", () => {
             "ue_parent-1",
             "Bearer user-token"
         );
+        expect(submitted.workflow_stages.find((stage) => stage.stage_id === "model")).toMatchObject(
+            {
+                type: "model",
+                status: "running",
+                provider_ids: { model_child_id: "model-child-1" }
+            }
+        );
         expect(
-            (submitted.workflow_stages as any[]).find((stage) => stage.stage_id === "model")
-        ).toMatchObject({
-            type: "model",
-            status: "running",
-            provider_ids: { model_child_id: "model-child-1" }
-        });
-        expect(
-            (submitted.workflow_stages as any[]).find(
-                (stage) => stage.stage_id === "output-handoff"
-            )
+            submitted.workflow_stages.find((stage) => stage.stage_id === "output-handoff")
         ).toMatchObject({ type: "output_handoff", status: "planned" });
         await expect(store.listSteps?.("parent-1")).resolves.toEqual(
             expect.arrayContaining([
@@ -1003,7 +1164,7 @@ describe("unifiedExecutionService", () => {
                 })
             });
 
-        const completed = await service.getRun("ue_parent-1", "Bearer user-token");
+        const completed = asParent(await service.getRun("ue_parent-1", "Bearer user-token"));
         expect(completed).toMatchObject({
             status: "completed",
             output_handoff: { result: { value: 49.7, unit: "cfs" } }
@@ -1020,9 +1181,7 @@ describe("unifiedExecutionService", () => {
             undefined
         );
         expect(
-            (completed.workflow_stages as any[]).find(
-                (stage) => stage.stage_id === "output-handoff"
-            )
+            completed.workflow_stages.find((stage) => stage.stage_id === "output-handoff")
         ).toMatchObject({ status: "succeeded" });
         expect(legacy.tapis.updateCompositeWorkflowExecution).toHaveBeenCalledTimes(1);
         expect(legacy.tapis.submitExecution).not.toHaveBeenCalled();
@@ -1088,7 +1247,7 @@ describe("unifiedExecutionService", () => {
                 json: async () => ({ id: "post-model-run-1", status: "running" })
             });
 
-        const recovered = await service.getRun("ue_parent-1", "Bearer refreshed-token");
+        const recovered = asParent(await service.getRun("ue_parent-1", "Bearer refreshed-token"));
 
         expect(recovered).toMatchObject({
             status: "model_running",
@@ -1304,7 +1463,9 @@ describe("unifiedExecutionService", () => {
         // when the bridge hashes the steps it builds.
         function stubAdapter(
             deferredSteps: unknown[] = [],
-            modelInputs: (body: any) => { status?: number; json: any } = (body) => ({
+            modelInputs: (body: { sources?: unknown }) => { status?: number; json: unknown } = (
+                body
+            ) => ({
                 json: {
                     input_steps: [plannedStep],
                     considered: [
@@ -1321,30 +1482,32 @@ describe("unifiedExecutionService", () => {
                 }
             })
         ) {
-            (global.fetch as jest.Mock).mockImplementation(async (url: string, init: any) => {
-                const path = String(url).replace("http://adapter.local", "");
-                if (path === "/plans/model-inputs") {
-                    const result = modelInputs(JSON.parse(init.body));
-                    const status = result.status ?? 200;
-                    return { ok: status < 400, status, json: async () => result.json };
+            (global.fetch as jest.Mock).mockImplementation(
+                async (url: string, init: { body: string }) => {
+                    const path = String(url).replace("http://adapter.local", "");
+                    if (path === "/plans/model-inputs") {
+                        const result = modelInputs(JSON.parse(init.body));
+                        const status = result.status ?? 200;
+                        return { ok: status < 400, status, json: async () => result.json };
+                    }
+                    if (path === "/plans/deferred") {
+                        return {
+                            ok: true,
+                            json: async () => ({
+                                status: "deferred",
+                                plan_id: "deferred-plan-1",
+                                plan_hash: "deferred-hash-1",
+                                plan_json: { parameters: [], steps: deferredSteps }
+                            })
+                        };
+                    }
+                    return { ok: true, json: async () => ({ run_id: "run-1", status: "queued" }) };
                 }
-                if (path === "/plans/deferred") {
-                    return {
-                        ok: true,
-                        json: async () => ({
-                            status: "deferred",
-                            plan_id: "deferred-plan-1",
-                            plan_hash: "deferred-hash-1",
-                            plan_json: { parameters: [], steps: deferredSteps }
-                        })
-                    };
-                }
-                return { ok: true, json: async () => ({ run_id: "run-1", status: "queued" }) };
-            });
+            );
         }
         const adapterCalls = (path: string) =>
             (global.fetch as jest.Mock).mock.calls.filter(([url]) => String(url).endsWith(path));
-        const context = (geometries: any[], extra: Record<string, unknown> = {}) => ({
+        const context = (geometries: unknown[], extra: Record<string, unknown> = {}) => ({
             configuration_id: "config/subside",
             region: { id: "region-waco", name: "Waco", category_id: "c", geometries },
             has_bound_inputs: true,
@@ -1358,10 +1521,12 @@ describe("unifiedExecutionService", () => {
             stubAdapter();
             legacy.tapis.compositeModelContext.mockResolvedValue(context([square(0), square(3)]));
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan(
-                { ...baseRequest, post_model_adapter: postModel },
-                "Bearer user-token"
-            )) as any;
+            const plan = asPlan(
+                await service.createPlan(
+                    { ...baseRequest, post_model_adapter: postModel },
+                    "Bearer user-token"
+                )
+            );
 
             expect(legacy.tapis.compositeModelContext).toHaveBeenCalledWith(
                 { thread_id: "thread-1", model_id: "model-1" },
@@ -1388,7 +1553,7 @@ describe("unifiedExecutionService", () => {
             expect(plan.input_warnings).toBeUndefined();
             // The signed plan keeps only the references: plan_id is a uniquely
             // indexed column, so geometry and steps must not be encoded into it.
-            const stored = (await service.getPlan(plan.plan_id)) as any;
+            const stored = asPlan(await service.getPlan(plan.plan_id));
             expect(stored.input_region_id).toBe("region-waco");
             expect(stored.steps_digest).toBe(plan.steps_digest);
             expect(stored.input_steps).toBeUndefined();
@@ -1407,10 +1572,12 @@ describe("unifiedExecutionService", () => {
                 context([{ type: "Polygon", coordinates: [ring] }])
             );
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan(
-                { ...baseRequest, post_model_adapter: postModel },
-                "Bearer user-token"
-            )) as any;
+            const plan = asPlan(
+                await service.createPlan(
+                    { ...baseRequest, post_model_adapter: postModel },
+                    "Bearer user-token"
+                )
+            );
             expect(plan.input_steps).toHaveLength(1);
             expect(plan.plan_id.length).toBeLessThan(2400);
         });
@@ -1426,10 +1593,12 @@ describe("unifiedExecutionService", () => {
                 context([{ type: "Polygon", coordinates: [ring] }])
             );
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan(
-                { ...baseRequest, post_model_adapter: postModel },
-                "Bearer user-token"
-            )) as any;
+            const plan = asPlan(
+                await service.createPlan(
+                    { ...baseRequest, post_model_adapter: postModel },
+                    "Bearer user-token"
+                )
+            );
             const request = JSON.parse(adapterCalls("/plans/model-inputs")[0][1].body);
             expect(request.sources[0]).toMatchObject({
                 kind: "bbox",
@@ -1471,10 +1640,12 @@ describe("unifiedExecutionService", () => {
                 context([], { has_bound_inputs: false, region: null })
             );
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan(
-                { ...baseRequest, post_model_adapter: postModel },
-                "Bearer user-token"
-            )) as any;
+            const plan = asPlan(
+                await service.createPlan(
+                    { ...baseRequest, post_model_adapter: postModel },
+                    "Bearer user-token"
+                )
+            );
             expect(plan.input_steps).toBeUndefined();
             expect(adapterCalls("/plans/model-inputs")).toHaveLength(0);
             // Not silent: the plan says why nothing was planned.
@@ -1568,10 +1739,9 @@ describe("unifiedExecutionService", () => {
                     context([square(0)], { unmatched_optional_inputs: ["extra-input"] })
                 );
                 const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-                const plan = (await service.createPlan(
-                    { ...baseRequest },
-                    "Bearer user-token"
-                )) as any;
+                const plan = asPlan(
+                    await service.createPlan({ ...baseRequest }, "Bearer user-token")
+                );
                 expect(plan.input_warnings).toHaveLength(4);
                 expect(plan.input_warnings.join("\n")).toEqual(
                     expect.stringContaining("sync-from-mint")
@@ -1587,7 +1757,7 @@ describe("unifiedExecutionService", () => {
                 expect(plan.input_steps).toBeUndefined();
                 expect(plan.status).toBe("ready");
                 // Warnings are advisory and travel with the response, not the plan.
-                expect((await service.getPlan(plan.plan_id)) as any).not.toHaveProperty(
+                expect(asPlan(await service.getPlan(plan.plan_id))).not.toHaveProperty(
                     "input_warnings"
                 );
             });
@@ -1605,10 +1775,12 @@ describe("unifiedExecutionService", () => {
                 stubAdapter();
                 legacy.tapis.compositeModelContext.mockResolvedValue(context([square(0)]));
                 const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-                const plan = (await service.createPlan(
-                    { ...baseRequest, strict_inputs: true },
-                    "Bearer user-token"
-                )) as any;
+                const plan = asPlan(
+                    await service.createPlan(
+                        { ...baseRequest, strict_inputs: true },
+                        "Bearer user-token"
+                    )
+                );
                 expect(plan.input_warnings).toBeUndefined();
                 expect(plan.input_steps).toHaveLength(1);
             });
@@ -1618,7 +1790,7 @@ describe("unifiedExecutionService", () => {
             stubAdapter([]);
             legacy.tapis.compositeModelContext.mockResolvedValue(context([square(0)]));
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan({ ...baseRequest }, "Bearer user-token")) as any;
+            const plan = asPlan(await service.createPlan({ ...baseRequest }, "Bearer user-token"));
             expect(plan.status).toBe("post_model_ready");
             expect(plan.input_steps).toHaveLength(1);
             expect(plan.post_model_adapter).toMatchObject({ adapter_plan_id: "deferred-plan-1" });
@@ -1628,10 +1800,9 @@ describe("unifiedExecutionService", () => {
             stubAdapter([]);
             legacy.tapis.compositeModelContext.mockResolvedValue(context([square(0)]));
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan(
-                { ...baseRequest, input_etl: false },
-                "Bearer user-token"
-            )) as any;
+            const plan = asPlan(
+                await service.createPlan({ ...baseRequest, input_etl: false }, "Bearer user-token")
+            );
             expect(legacy.tapis.compositeModelContext).not.toHaveBeenCalled();
             expect(adapterCalls("/plans/model-inputs")).toHaveLength(0);
             expect(plan.input_steps).toBeUndefined();
@@ -1644,7 +1815,7 @@ describe("unifiedExecutionService", () => {
                 context([square(0)], { has_bound_inputs: false })
             );
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan({ ...baseRequest }, "Bearer user-token")) as any;
+            const plan = asPlan(await service.createPlan({ ...baseRequest }, "Bearer user-token"));
             expect(plan.status).toBe("ready");
             expect(plan.input_steps).toBeUndefined();
             expect(plan.post_model_adapter).toBeNull();
@@ -1655,10 +1826,9 @@ describe("unifiedExecutionService", () => {
             stubAdapter([]);
             legacy.tapis.compositeModelContext.mockResolvedValue(context([square(0)]));
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan(
-                { ...baseRequest, input_etl: true },
-                "Bearer user-token"
-            )) as any;
+            const plan = asPlan(
+                await service.createPlan({ ...baseRequest, input_etl: true }, "Bearer user-token")
+            );
             expect(plan.status).toBe("post_model_ready");
             expect(plan.input_steps).toHaveLength(1);
             const deferred = JSON.parse(adapterCalls("/plans/deferred")[0][1].body);
@@ -1678,10 +1848,9 @@ describe("unifiedExecutionService", () => {
             }));
             legacy.tapis.compositeModelContext.mockResolvedValue(context([square(0)]));
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan(
-                { ...baseRequest, input_etl: true },
-                "Bearer user-token"
-            )) as any;
+            const plan = asPlan(
+                await service.createPlan({ ...baseRequest, input_etl: true }, "Bearer user-token")
+            );
             expect(plan.status).toBe("ready");
             expect(plan.post_model_adapter).toBeNull();
             expect(adapterCalls("/plans/deferred")).toHaveLength(0);
@@ -1727,16 +1896,18 @@ describe("unifiedExecutionService", () => {
                 job_definition: { appId: "model-app", appVersion: "0.0.1", fileInputs }
             });
 
-            async function planAndSubmit(geometries: any[]) {
+            async function planAndSubmit(geometries: unknown[]) {
                 stubAdapter();
                 legacy.tapis.compositeModelContext.mockResolvedValue(context(geometries));
                 legacy.tapis.buildCompositeWorkflowModelTask.mockResolvedValue(modelTaskResult());
                 const store = fakeStore();
                 const service = createUnifiedExecutionService(legacy, { store });
-                const plan = (await service.createPlan(
-                    { ...baseRequest, post_model_adapter: postModel },
-                    "Bearer user-token"
-                )) as any;
+                const plan = asPlan(
+                    await service.createPlan(
+                        { ...baseRequest, post_model_adapter: postModel },
+                        "Bearer user-token"
+                    )
+                );
                 (global.fetch as jest.Mock).mockClear();
                 await service
                     .submit({ plan_id: plan.plan_id }, "Bearer user-token")
@@ -1782,10 +1953,12 @@ describe("unifiedExecutionService", () => {
                 legacy.tapis.compositeModelContext.mockResolvedValue(context([square(0)]));
                 legacy.tapis.buildCompositeWorkflowModelTask.mockResolvedValue(modelTaskResult());
                 const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-                const plan = (await service.createPlan(
-                    { ...baseRequest, post_model_adapter: postModel },
-                    "Bearer user-token"
-                )) as any;
+                const plan = asPlan(
+                    await service.createPlan(
+                        { ...baseRequest, post_model_adapter: postModel },
+                        "Bearer user-token"
+                    )
+                );
                 legacy.tapis.compositeModelContext.mockResolvedValue(
                     context([square(0)], {
                         region: {
@@ -1819,10 +1992,12 @@ describe("unifiedExecutionService", () => {
                 );
                 legacy.tapis.buildCompositeWorkflowModelTask.mockResolvedValue(modelTaskResult());
                 const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-                const plan = (await service.createPlan(
-                    { ...baseRequest, post_model_adapter: postModel },
-                    "Bearer user-token"
-                )) as any;
+                const plan = asPlan(
+                    await service.createPlan(
+                        { ...baseRequest, post_model_adapter: postModel },
+                        "Bearer user-token"
+                    )
+                );
                 (global.fetch as jest.Mock).mockClear();
                 await service.submit({ plan_id: plan.plan_id }, "Bearer user-token");
                 const body = JSON.parse(adapterCalls("/workflows/submit")[0][1].body);
@@ -1939,7 +2114,7 @@ describe("unifiedExecutionService", () => {
             offered: unknown = publishers,
             planParameters: unknown[] = publishers.publishers[0].parameters
         ) {
-            (global.fetch as jest.Mock).mockImplementation(async (url: string, init: any) => {
+            (global.fetch as jest.Mock).mockImplementation(async (url: string) => {
                 const path = String(url).replace("http://adapter.local", "");
                 const ok = (json: unknown) => ({ ok: true, status: 200, json: async () => json });
                 if (path.startsWith("/publishers")) return ok(offered);
@@ -1984,10 +2159,12 @@ describe("unifiedExecutionService", () => {
         it("sets the target catalog from publish and lists the publisher parameters", async () => {
             stubAdapter();
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan(
-                { ...baseRequest, publish: ["ckan", "stac"] },
-                "Bearer user-token"
-            )) as any;
+            const plan = asPlan(
+                await service.createPlan(
+                    { ...baseRequest, publish: ["ckan", "stac"] },
+                    "Bearer user-token"
+                )
+            );
 
             const deferred = JSON.parse(calls("/plans/deferred")[0][1].body);
             expect(deferred.source_contract).toEqual({ format: "geotiff" });
@@ -1997,12 +2174,9 @@ describe("unifiedExecutionService", () => {
                 Authorization: "Bearer user-token"
             });
             expect(plan.status).toBe("post_model_ready");
-            expect(plan.parameters.map((p: any) => p.name)).toEqual(["stac_collection", "public"]);
+            expect(plan.parameters.map((p) => p.name)).toEqual(["stac_collection", "public"]);
             expect(plan.parameters[0].allowed_values).toEqual(["subsidence-rates-dev"]);
-            expect(((await service.getPlan(plan.plan_id)) as any).publish).toEqual([
-                "ckan",
-                "stac"
-            ]);
+            expect(asPlan(await service.getPlan(plan.plan_id)).publish).toEqual(["ckan", "stac"]);
         });
 
         it("merges the catalog into an explicit post_model_adapter target contract", async () => {
@@ -2100,15 +2274,14 @@ describe("unifiedExecutionService", () => {
         it("does not consult the adapter publishers when publish is empty or absent", async () => {
             stubAdapter([]);
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan(
-                { ...baseRequest, publish: [] },
-                "Bearer user-token"
-            )) as any;
+            const plan = asPlan(
+                await service.createPlan({ ...baseRequest, publish: [] }, "Bearer user-token")
+            );
             expect(calls("/publishers?configuration_id=model-1")).toHaveLength(0);
             expect(JSON.parse(calls("/plans/deferred")[0][1].body).target_contract).toEqual({
                 format: "geotiff"
             });
-            expect(((await service.getPlan(plan.plan_id)) as any).publish).toBeUndefined();
+            expect(asPlan(await service.getPlan(plan.plan_id)).publish).toBeUndefined();
         });
 
         it("builds the publish plan for a model that derives no input steps and dispatches it as usual", async () => {
@@ -2129,10 +2302,12 @@ describe("unifiedExecutionService", () => {
             });
             const store = fakeStore();
             const service = createUnifiedExecutionService(legacy, { store });
-            const plan = (await service.createPlan(
-                { ...baseRequest, publish: ["ckan", "stac"] },
-                "Bearer user-token"
-            )) as any;
+            const plan = asPlan(
+                await service.createPlan(
+                    { ...baseRequest, publish: ["ckan", "stac"] },
+                    "Bearer user-token"
+                )
+            );
             expect(plan.status).toBe("post_model_ready");
             expect(plan.input_steps).toBeUndefined();
             expect(plan.post_model_adapter.target_contract).toEqual({
@@ -2286,15 +2461,17 @@ describe("unifiedExecutionService", () => {
                 outputs: [{ id: "o".repeat(120), name: "displacement", format: "geotiff" }]
             });
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan(
-                {
-                    ...baseRequest,
-                    thread_id: "t".repeat(60),
-                    model_id: "m".repeat(120),
-                    publish: ["ckan", "stac"]
-                },
-                "Bearer user-token"
-            )) as any;
+            const plan = asPlan(
+                await service.createPlan(
+                    {
+                        ...baseRequest,
+                        thread_id: "t".repeat(60),
+                        model_id: "m".repeat(120),
+                        publish: ["ckan", "stac"]
+                    },
+                    "Bearer user-token"
+                )
+            );
             expect(plan.plan_id.length).toBeLessThan(2400);
             expect(plan.parameters).toHaveLength(2);
         });
@@ -2330,7 +2507,7 @@ describe("unifiedExecutionService", () => {
             // The response still carries the adapter's full definitions.
             expect(plan.parameters).toHaveLength(12);
             expect(JSON.stringify(plan.parameters).length).toBeGreaterThan(3000);
-            const read = (await service.getPlan(plan.plan_id)) as {
+            const read = (await service.getPlan(plan.plan_id)) as unknown as {
                 parameters: Array<Record<string, unknown>>;
             };
             expect(read.parameters.map((p) => p.name)).toEqual([
@@ -2364,10 +2541,7 @@ describe("unifiedExecutionService", () => {
                 .replace(/\+/g, "-")
                 .replace(/\//g, "_")
                 .replace(/=+$/, "");
-            const signature = require("crypto")
-                .createHmac("sha256", "test-secret")
-                .update(encoded)
-                .digest("hex");
+            const signature = createHmac("sha256", "test-secret").update(encoded).digest("hex");
             return `em_${encoded}.${signature}`;
         };
         const wacoPlan = (extra: Record<string, unknown> = {}) => ({
@@ -2409,7 +2583,7 @@ describe("unifiedExecutionService", () => {
                 model_result: { output_uri: "tapis://ls6/out/model" },
                 output_handoff: { data_object_id: "do-1", resource_uri: "tapis://ls6/out/model" },
                 ...set
-            } as any);
+            } as UnifiedExecutionRecord);
         const postModelChild = (extra: Record<string, unknown> = {}) => ({
             adapter_plan_id: "deferred-plan-1",
             model_io_id: "out-io",
@@ -2419,7 +2593,7 @@ describe("unifiedExecutionService", () => {
             execution_kind: "workflow",
             ...extra
         });
-        function stubRun(run: Record<string, unknown>, overrides: Record<string, any> = {}) {
+        function stubRun(run: Record<string, unknown>, overrides: Record<string, unknown> = {}) {
             (global.fetch as jest.Mock).mockImplementation(async (url: string) => {
                 const path = String(url).replace("http://adapter.local", "");
                 const respond = (status: number, json: unknown) => ({
@@ -2452,7 +2626,7 @@ describe("unifiedExecutionService", () => {
             await seed(store, { adapter_run_ids: [postModelChild()] });
             const service = createUnifiedExecutionService(legacy, { store });
 
-            const first = (await service.getRun("ue_parent-1", "Bearer user-token")) as any;
+            const first = asParent(await service.getRun("ue_parent-1", "Bearer user-token"));
             expect(first.status).toBe("completed");
             expect(first.output_handoff).toMatchObject({
                 data_object_id: "do-1",
@@ -2467,7 +2641,7 @@ describe("unifiedExecutionService", () => {
                 expect.objectContaining({ url: "tapis://ls6/out/model" })
             );
 
-            const second = (await service.getRun("ue_parent-1", "Bearer user-token")) as any;
+            const second = asParent(await service.getRun("ue_parent-1", "Bearer user-token"));
             expect(second.status).toBe("completed");
             expect(second.output_handoff.publication.status).toBe("failed");
             expect(calls("/workflows/submit")).toHaveLength(0);
@@ -2495,7 +2669,7 @@ describe("unifiedExecutionService", () => {
             await seed(store, { adapter_run_ids: [postModelChild()] });
             const service = createUnifiedExecutionService(legacy, { store });
 
-            const done = (await service.getRun("ue_parent-1", "Bearer user-token")) as any;
+            const done = asParent(await service.getRun("ue_parent-1", "Bearer user-token"));
             expect(done.status).toBe("completed");
             expect(done.output_handoff.publication).toEqual({
                 status: "published",
@@ -2519,7 +2693,7 @@ describe("unifiedExecutionService", () => {
                 await seed(store, { adapter_run_ids: [postModelChild()] });
                 const service = createUnifiedExecutionService(legacy, { store });
 
-                const done = (await service.getRun("ue_parent-1", "Bearer user-token")) as any;
+                const done = asParent(await service.getRun("ue_parent-1", "Bearer user-token"));
                 expect(done.status).toBe("completed");
                 expect(done.output_handoff).toMatchObject({
                     data_object_id: "do-1",
@@ -2533,7 +2707,7 @@ describe("unifiedExecutionService", () => {
                     expect(call[4]?.url).toBe("tapis://ls6/out/model");
                 }
                 // A later poll neither resubmits nor waits on the child.
-                const again = (await service.getRun("ue_parent-1", "Bearer user-token")) as any;
+                const again = asParent(await service.getRun("ue_parent-1", "Bearer user-token"));
                 expect(again.status).toBe("completed");
                 expect(calls("/workflows/submit")).toHaveLength(0);
             }
@@ -2551,7 +2725,7 @@ describe("unifiedExecutionService", () => {
             const store = fakeStore();
             await seed(store, { adapter_run_ids: [postModelChild()] });
             const service = createUnifiedExecutionService(legacy, { store });
-            const done = (await service.getRun("ue_parent-1", "Bearer user-token")) as any;
+            const done = asParent(await service.getRun("ue_parent-1", "Bearer user-token"));
             expect(done.output_handoff.publication.status).toBe("published");
         });
 
@@ -2590,7 +2764,7 @@ describe("unifiedExecutionService", () => {
             const store = fakeStore();
             await seed(store, { status: "model_succeeded" });
             const service = createUnifiedExecutionService(legacy, { store });
-            const run = (await service.getRun("ue_parent-1", "Bearer other")) as any;
+            const run = asParent(await service.getRun("ue_parent-1", "Bearer other"));
             expect(run.status).toBe("failed");
             expect(run.output_handoff?.publication).toBeUndefined();
         });
@@ -2598,10 +2772,12 @@ describe("unifiedExecutionService", () => {
         it("rejects a submitted value outside allowed_values and merges top-level with per-plan values", async () => {
             stubAdapter();
             const service = createUnifiedExecutionService(legacy, { store: fakeStore() });
-            const plan = (await service.createPlan(
-                { ...baseRequest, publish: ["ckan", "stac"] },
-                "Bearer user-token"
-            )) as any;
+            const plan = asPlan(
+                await service.createPlan(
+                    { ...baseRequest, publish: ["ckan", "stac"] },
+                    "Bearer user-token"
+                )
+            );
             legacy.tapis.buildCompositeWorkflowModelTask.mockResolvedValue({
                 execution_id: "model-child-1",
                 output_uri: "tapis://ls6/o",
@@ -2661,14 +2837,14 @@ describe("unifiedExecutionService", () => {
             await seed(store, { status: "model_succeeded" }, { publish: ["ckan", "stac"] });
             const service = createUnifiedExecutionService(legacy, { store });
 
-            const awaiting = (await service.getRun("ue_parent-1", "Bearer other-user")) as any;
+            const awaiting = asParent(await service.getRun("ue_parent-1", "Bearer other-user"));
             expect(awaiting.status).toBe("model_succeeded");
             expect(awaiting.status).not.toBe("failed");
             expect(awaiting.output_handoff.publication).toEqual({ status: "awaiting_owner" });
             expect(awaiting.failure_code ?? null).toBeNull();
 
             stubRun({});
-            const dispatched = (await service.getRun("ue_parent-1", "Bearer owner")) as any;
+            const dispatched = asParent(await service.getRun("ue_parent-1", "Bearer owner"));
             expect(dispatched.status).toBe("adapter_running");
             const submits = calls("/workflows/submit");
             expect(submits).toHaveLength(2);
@@ -2692,9 +2868,9 @@ describe("unifiedExecutionService", () => {
             await seed(store, { status: "model_succeeded" });
             const service = createUnifiedExecutionService(legacy, { store });
             const planId = secretSign(wacoPlan());
-            expect(((await service.getPlan(planId)) as any).publish).toBeUndefined();
+            expect(asPlan(await service.getPlan(planId)).publish).toBeUndefined();
 
-            const run = (await service.getRun("ue_parent-1", "Bearer owner")) as any;
+            const run = asParent(await service.getRun("ue_parent-1", "Bearer owner"));
             expect(run.status).toBe("adapter_running");
             expect(calls("/workflows/submit")).toHaveLength(1);
             expect(calls("/publishers?configuration_id=model-1")).toHaveLength(0);

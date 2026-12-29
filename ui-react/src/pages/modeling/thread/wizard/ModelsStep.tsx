@@ -1,32 +1,62 @@
 import { Search } from 'lucide-react';
+import { Target } from 'lucide-react';
 import { gql, useQuery } from '@apollo/client';
-import { useCallback, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 
+import { FlowBadge } from '@/components/common/FlowBadge';
 import { LoadingSpinner } from '@/components/common/LoadingSpinner';
-import {
-  WORKFLOW_CANVAS_WIDTH,
-  WORKFLOW_NODE_WIDTH,
-  WorkflowCanvas,
-  type WorkflowCanvasEdge,
-  type WorkflowCanvasPosition,
-} from '@/components/modeling/WorkflowCanvas';
 import {
   ModelConfigInfo,
   ModelSetupInfo,
   Thread,
   ThreadModel,
   extractModelIO,
-  getUserPermission,
   useGetModelTreeWithRegionsQuery,
-  useSetThreadModelsMutation,
 } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import { useAuth } from '@/lib/auth/useAuth';
-import { diffThreadModels } from '@/lib/thread-models';
+import { collectionInputsFromFlow } from '@/lib/thread-execution';
 import { slugFromUri } from '@/lib/uri';
+import type { ModelRow } from '@/lib/model-map';
+import { useRetiredConfigurationIds, type UpdateTarget } from '@/hooks/useRetiredConfigurationIds';
+import { useModelUpdates } from '@/hooks/useModelUpdates';
+import { UpdateModelButton } from '@/components/modeling/UpdateModelButton';
+import { withoutRetired } from '@/lib/retired-configurations';
+import { Button } from '@/components/ui/button';
+import { StatusBadge } from '@/components/ui/status-badge';
+import { Tooltip } from '@/components/ui/tooltip';
+import { useRemoveModel } from '@/components/modeling/useRemoveModel';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useDataCatalogVariableAvailability } from '@/hooks/useDataCatalog';
 import { useSemanticSearch } from '@/hooks/useSemanticSearch';
+import { useFlowAvailability } from '@/hooks/useFlowAvailability';
+import { useModelDescriptions } from '@/hooks/useModelDescriptions';
+import { flowUnavailableMessage } from '@/lib/flow-availability';
 import { useToast } from '@/components/ui/use-toast';
+import { getEnsembleManagerApiUrl } from '@/lib/config';
+import type { ThreadGraph } from '@/lib/ensemble-manager';
+import {
+  RUN_GRAPH_ONE_PLAIN_REASON,
+  RUN_GRAPH_PAUSES_REASON,
+  PAUSES_REASON,
+  addRefusal,
+  chosenKey,
+  fitLine,
+  inRun,
+  openInputCount,
+  openInputsText,
+} from '@/lib/run-map';
+import type {
+  ExecutionSummaryMap,
+  ModelEnsembleMap,
+  ThreadExecutionData,
+} from '@/graphql/generated/execution';
+import {
+  RUN_ACTIVE_REASON,
+  useRunEditor,
+  type ExecutionData,
+  type Problem,
+} from '@/hooks/useRunEditor';
 import { cn } from '@/lib/utils';
 import {
   inferReachableModelConfigurationIds,
@@ -35,18 +65,11 @@ import {
 } from '@/lib/modeling/outcome-driver-inference';
 import { StepShell } from './StepShell';
 import { FilteredByBanner } from './FilteredByBanner';
-
-interface ModelRow {
-  id: string;
-  searchIds: string[];
-  name: string;
-  description?: string | null;
-  region: string;
-  producesIds: string[];
-  producesLabels: string[];
-  outputContracts: { id: string; label?: string | null; format?: string | null }[];
-  needs: { name: string; varIds: string[]; varLabels: string[]; optional: boolean }[];
-}
+import { RunPrerequisitesNotice } from './RunPrerequisitesNotice';
+import { assignmentsFromBindings } from './DatasetsStep';
+import { saveProblemFor } from './graphRun';
+import { ThreadGraphSection } from './ThreadGraphSection';
+import { ioDisplayName, variableDisplayName } from '@/lib/variable-names';
 
 export const ModelOutcomeAdapterInferenceDocument = gql`
   query GetModelOutcomeAdapterInference {
@@ -87,13 +110,26 @@ interface ModelsStepProps {
   onBack?: () => void;
   /** Optional: jump back to the Variables step (banner edit link). */
   onEditIndicator?: () => void;
+  /** The run graph the editor last read or saved, so the rest of the page follows its edits. */
+  onGraphChange?: (graph: ThreadGraph | null) => void;
   /** Geometry selected in Problem Framing, used for data-feasibility filtering. */
   regionGeometry?: unknown;
+  /** What the Run map reads of the sub-task's runs, datasets and settings. */
+  execution?: {
+    summary?: ExecutionSummaryMap;
+    ensembles?: ModelEnsembleMap;
+    persistedData?: ThreadExecutionData['data'];
+    /** A run on the sub-task is not terminal. */
+    runActive?: boolean;
+  };
+  /** Read the execution data again, before a Remove counts what it would lose. */
+  refetchExecution?: () => Promise<ExecutionData | undefined>;
 }
 
 function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConfigInfo): ModelRow {
   const io = extractModelIO(cfg);
   const regions = cfg.regions.length > 0 ? cfg.regions : (parent?.regions ?? []);
+  const flow = ('flow' in cfg ? cfg.flow : null) ?? parent?.flow;
   return {
     id: cfg.id,
     searchIds: parent ? [cfg.id, parent.id] : [cfg.id],
@@ -102,35 +138,79 @@ function rowFromConfig(cfg: ModelConfigInfo | ModelSetupInfo, parent?: ModelConf
     region: regions.map((r) => r.region.label ?? r.region.id).join(', '),
     producesIds: io.producesVariableIds,
     producesLabels: io.outputs.flatMap((o) => o.variableLabels),
+    producesNames: io.outputs.flatMap((o) =>
+      o.variableLabels.map((variableLabel) => ioDisplayName({ label: o.name, variableLabel })),
+    ),
+    outputLabels: io.outputs.map((output) =>
+      ioDisplayName({ label: output.name, variableLabel: output.variableLabels[0] }),
+    ),
+    outputVarIds: io.outputs.map((output) => output.variableIds),
+    outputIds: io.outputs.map((output) => output.id),
     outputContracts: io.outputs.flatMap((output) => {
       const ids = output.variableIds.length > 0 ? output.variableIds : [''];
       return ids.map((id, index) => ({
         id,
-        label: output.variableLabels[index] ?? output.variableLabels[0] ?? output.name,
+        label: ioDisplayName({
+          label: output.name,
+          variableLabel: output.variableLabels[index] ?? output.variableLabels[0],
+        }),
         format: output.format,
       }));
     }),
     needs: io.inputs.map((i) => ({
+      id: i.id,
       name: i.name,
       varIds: i.variableIds,
       varLabels: i.variableLabels,
       optional: i.optional,
     })),
+    isFlow: Boolean(flow),
+    pauses: (flow?.steps ?? []).some((step) => step.pause_after === true),
+    takesCollection: collectionInputsFromFlow(flow).length > 0,
   };
+}
+
+type OutcomeMatch = 'produces' | 'transforms';
+
+/** The part of a standard-variable id or label that names it, lower-cased. */
+function outcomeName(value: string): string {
+  return slugFromUri(value.trim()).toLowerCase();
+}
+
+/**
+ * True when the row declares the outcome as one of its outputs. The id is
+ * compared first; the name (the URI slug or the label) bridges a flow whose
+ * output was registered under another namespace for the same variable.
+ */
+function rowProducesOutcome(
+  row: Pick<ModelRow, 'producesIds' | 'producesLabels'>,
+  outcome: string,
+  outcomeLabel?: string | null,
+): boolean {
+  if (row.producesIds.includes(outcome)) return true;
+  const names = new Set([outcomeName(outcome), outcomeLabel ? outcomeName(outcomeLabel) : '']);
+  names.delete('');
+  return [...row.producesIds, ...row.producesLabels].some(
+    (value) => value && names.has(outcomeName(value)),
+  );
 }
 
 function flattenToRows(
   data: ReturnType<typeof useGetModelTreeWithRegionsQuery>['data'],
+  retiredIds: ReadonlySet<string>,
+  keepIds: ReadonlySet<string>,
 ): ModelRow[] {
   if (!data) return [];
   const rows: ModelRow[] = [];
-  for (const sw of data.modelcatalog_software) {
+  for (const sw of withoutRetired(data, retiredIds, keepIds).modelcatalog_software) {
     for (const ver of sw.versions) {
       for (const cfg of ver.configurations) {
         if (cfg.child_configurations.length > 0) {
-          for (const setup of cfg.child_configurations) rows.push(rowFromConfig(setup, cfg));
+          for (const setup of cfg.child_configurations) {
+            rows.push({ ...rowFromConfig(setup, cfg), retired: retiredIds.has(setup.id) });
+          }
         } else {
-          rows.push(rowFromConfig(cfg));
+          rows.push({ ...rowFromConfig(cfg), retired: retiredIds.has(cfg.id) });
         }
       }
     }
@@ -138,44 +218,181 @@ function flattenToRows(
   return rows;
 }
 
+/** Why a run graph cannot take a model, or null when it can (or there is no saved graph). */
+function graphReason(
+  graph: ThreadGraph | null,
+  row: ModelRow,
+  models: readonly ModelRow[],
+): string | null {
+  const reason = addRefusal(graph, row, [...models.filter((m) => m.id !== row.id), row]);
+  if (!reason) return null;
+  return reason === PAUSES_REASON ? RUN_GRAPH_PAUSES_REASON : RUN_GRAPH_ONE_PLAIN_REASON;
+}
+
+/** The Remove button of a model in the run: the cards and the outcome alert gate it the same way. */
+function RemoveModelButton({
+  busy,
+  canEdit,
+  removeReason,
+  onRemove,
+  label,
+  children = 'Remove',
+  className,
+}: {
+  busy: boolean;
+  canEdit: boolean;
+  /** Why Remove is unavailable (a run is moving), or null. */
+  removeReason: string | null;
+  onRemove: () => void;
+  label: string;
+  children?: ReactNode;
+  className?: string;
+}) {
+  if (removeReason) {
+    return (
+      <Tooltip content={removeReason}>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className={className}
+          aria-disabled
+          aria-label={label}
+        >
+          {children}
+        </Button>
+      </Tooltip>
+    );
+  }
+  return (
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      className={className}
+      disabled={busy || !canEdit}
+      aria-label={label}
+      onClick={onRemove}
+    >
+      {children}
+    </Button>
+  );
+}
+
 function ModelCard({
   row,
-  checked,
-  onToggle,
+  onMap,
+  fit,
+  reason,
+  offGraph,
+  busy,
+  canEdit,
+  removeReason,
+  onAdd,
+  onRemove,
+  outcomeMatch,
+  outcomeLabel,
+  updateTarget = null,
+  onUpdate,
 }: {
   row: ModelRow;
-  checked: boolean;
-  onToggle: (id: string, checked: boolean) => void;
+  /** The model is on the sub-task, so it is on the map and in the run. */
+  onMap: boolean;
+  /** How the model would fit the map, for a model not on it. */
+  fit: string | null;
+  /** On a sub-task with a saved graph: why the graph cannot take the model. */
+  reason: string | null;
+  /** On the sub-task but not in the saved graph (§2a); "Not in the run graph yet". */
+  offGraph: boolean;
+  busy: boolean;
+  canEdit: boolean;
+  /** Why Remove is unavailable (a run is moving), or null. */
+  removeReason: string | null;
+  onAdd: (row: ModelRow) => void;
+  onRemove: (row: ModelRow) => void;
+  /** How the row reaches the chosen outcome, when one is chosen. */
+  outcomeMatch?: OutcomeMatch | null;
+  outcomeLabel?: string | null;
+  /** Where the update of a retired model on the sub-task leads. */
+  updateTarget?: UpdateTarget | null;
+  onUpdate?: () => void;
 }) {
+  // Asked only for a flow, and only once per flow per session. An unanswered or
+  // failed check leaves the card addable: plan and submit still refuse correctly.
+  const unavailable = flowUnavailableMessage(useFlowAvailability(row.isFlow ? row.id : null));
+  // A model already on the map can still be removed.
+  const blocked = unavailable !== null && !onMap;
+  const removeButton = (
+    <RemoveModelButton
+      busy={busy}
+      canEdit={canEdit}
+      removeReason={removeReason}
+      label={`Remove ${row.name} from the run`}
+      onRemove={() => onRemove(row)}
+    />
+  );
   return (
-    <label
+    <div
       className={cn(
-        'flex cursor-pointer gap-3 rounded border p-3 text-sm transition-colors',
-        checked ? 'border-blue-400 bg-blue-50' : 'hover:bg-gray-50',
+        'rounded border p-3 text-sm transition-colors',
+        unavailable !== null && 'opacity-60',
+        onMap ? 'border-info/50 bg-info/10' : blocked && 'bg-muted',
       )}
+      data-testid={`model-card-${row.id}`}
     >
-      <input
-        type="checkbox"
-        checked={checked}
-        onChange={(e) => onToggle(row.id, e.target.checked)}
-        aria-label={`Select ${row.name}`}
-        className="mt-1"
-      />
-      <div className="min-w-0 flex-1">
-        <div className="font-medium">{row.name}</div>
-        {row.region && <div className="text-xs text-gray-500">{row.region}</div>}
+      <div className="min-w-0">
+        <div className="flex items-center gap-2 font-medium">
+          {row.name}
+          {row.isFlow && <FlowBadge />}
+          {row.retired && <StatusBadge tone="warning">Retired</StatusBadge>}
+          {row.retired && onUpdate && (
+            <UpdateModelButton
+              name={row.name}
+              target={updateTarget}
+              disabled={busy || !canEdit}
+              onClick={onUpdate}
+              testId={`model-update-${row.id}`}
+            />
+          )}
+        </div>
+        {fit && (
+          <div className="text-xs font-medium text-foreground" data-testid="model-fit-line">
+            {fit}
+          </div>
+        )}
+        {outcomeMatch && outcomeLabel && (
+          <div
+            className={cn(
+              'text-xs font-medium',
+              outcomeMatch === 'produces' ? 'text-green-800' : 'text-blue-800',
+            )}
+            data-testid="outcome-reason"
+          >
+            {outcomeMatch === 'produces'
+              ? `Produces ${outcomeLabel}`
+              : `Can be transformed into ${outcomeLabel}`}
+          </div>
+        )}
+        {row.takesCollection && (
+          <div className="text-xs text-purple-800">Takes a set of files as one input</div>
+        )}
+        {unavailable && (
+          <div className="text-xs text-amber-800" data-testid="flow-unavailable">
+            {unavailable}
+          </div>
+        )}
+        {row.region && <div className="text-xs text-muted-foreground">{row.region}</div>}
         {row.description && (
-          <p className="mt-0.5 line-clamp-2 text-xs text-gray-500">{row.description}</p>
+          <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{row.description}</p>
         )}
         <div className="mt-1.5 flex flex-wrap gap-1">
           {row.producesLabels.length > 0 ? (
-            row.producesLabels.map((p, index) => (
-              <span
-                key={`${row.id}-produces-${index}`}
-                className="rounded bg-green-100 px-1.5 py-0.5 text-xs text-green-800"
-              >
-                Produces: {p}
-              </span>
+            row.producesLabels.map((code, index) => (
+              <Tooltip key={`${row.id}-produces-${index}`} content={code}>
+                <span className="rounded bg-green-100 px-1.5 py-0.5 text-xs text-green-800">
+                  Produces: {row.producesNames[index] ?? code}
+                </span>
+              </Tooltip>
             ))
           ) : (
             <span className="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600">
@@ -185,7 +402,9 @@ function ModelCard({
           {row.needs.length > 0 ? (
             <span className="rounded bg-blue-100 px-1.5 py-0.5 text-xs text-blue-800">
               Model inputs ({row.needs.length}):{' '}
-              {row.needs.map((n) => n.varLabels[0] ?? n.name).join(', ')}
+              {row.needs
+                .map((n) => ioDisplayName({ label: n.name, variableLabel: n.varLabels[0] }))
+                .join(', ')}
             </span>
           ) : (
             <span className="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600">
@@ -193,386 +412,36 @@ function ModelCard({
             </span>
           )}
         </div>
-      </div>
-    </label>
-  );
-}
-
-type ModelMapNodeKind = 'model' | 'etl';
-
-interface ModelMapNode {
-  id: string;
-  kind: ModelMapNodeKind;
-  label: string;
-  subtitle: string;
-  description?: string | null;
-  standardVariableUri?: string | null;
-  format?: string | null;
-  unit?: string | null;
-  model?: ModelRow;
-  transform?: ModelOutcomeAdapterInferenceData['adapterTransforms'][number];
-}
-
-function contractUri(contract: { standard_variable_uri?: string | null }): string {
-  return contract.standard_variable_uri?.trim().toLowerCase() ?? '';
-}
-
-function contractMatches(
-  current: { standard_variable_uri?: string | null; format?: string | null },
-  required: { standard_variable_uri?: string | null; format?: string | null },
-): boolean {
-  const currentUri = contractUri(current);
-  const requiredUri = contractUri(required);
-  if (currentUri && requiredUri) return currentUri === requiredUri;
-  return Boolean(current.format && required.format && current.format === required.format);
-}
-
-function displayVariable(
-  uri?: string | null,
-  label?: string | null,
-  format?: string | null,
-): string {
-  if (format === 'cbc-mf6' && !uri) return 'MODFLOW 6 CBC output';
-  if (label) return label;
-  if (uri) return slugFromUri(uri);
-  if (format) return format;
-  return 'Unlabeled SVO';
-}
-
-function findAdapterPath(
-  row: ModelRow,
-  transforms: ModelOutcomeAdapterInferenceData['adapterTransforms'],
-  outcome?: string | null,
-): Array<ModelOutcomeAdapterInferenceData['adapterTransforms'][number]> {
-  if (!outcome) return [];
-  const outputs = row.outputContracts.map((output) => ({
-    standard_variable_uri: output.id,
-    format: output.format,
-  }));
-  const queue: Array<{
-    contract: { standard_variable_uri?: string | null; format?: string | null };
-    path: Array<ModelOutcomeAdapterInferenceData['adapterTransforms'][number]>;
-  }> = outputs.map((contract) => ({ contract, path: [] }));
-  const visited = new Set<string>();
-  const target = { standard_variable_uri: outcome };
-
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (contractMatches(current.contract, target)) return current.path;
-    const signature = `${current.contract.standard_variable_uri ?? ''}|${current.contract.format ?? ''}`;
-    if (visited.has(signature) || current.path.length >= 6) continue;
-    visited.add(signature);
-
-    for (const transform of transforms) {
-      if (current.path.some((step) => step.id === transform.id)) continue;
-      const inputs = transform.contracts.filter((contract) => contract.role === 'input');
-      const outputs = transform.contracts.filter((contract) => contract.role === 'output');
-      if (!inputs.some((input) => contractMatches(current.contract, input))) continue;
-      for (const output of outputs) {
-        queue.push({
-          contract: output,
-          path: [...current.path, transform],
-        });
-      }
-    }
-  }
-  return [];
-}
-
-function mapNodesForModel(
-  row: ModelRow,
-  transforms: ModelOutcomeAdapterInferenceData['adapterTransforms'],
-  outcome: string | null,
-): ModelMapNode[] {
-  const nodes: ModelMapNode[] = [
-    {
-      id: `${row.id}-model`,
-      kind: 'model',
-      label: 'Model',
-      subtitle: `${row.name} · Model application`,
-      description: row.description,
-      model: row,
-    },
-  ];
-  const path = findAdapterPath(row, transforms, outcome);
-  path.forEach((transform, index) => {
-    const output = transform.contracts.find((contract) => contract.role === 'output');
-    nodes.push({
-      id: `${row.id}-etl-${index}`,
-      kind: 'etl',
-      label: transform.name ?? transform.id ?? `SVO ETL ${index + 1}`,
-      subtitle: 'Adapter transform',
-      description: transform.description,
-      standardVariableUri: output?.standard_variable_uri,
-      format: output?.format,
-      unit: output?.unit,
-      transform,
-      model: row,
-    });
-  });
-  return nodes;
-}
-
-function ModelMapNodeButton({
-  node,
-  selected,
-  onSelect,
-}: {
-  node: ModelMapNode;
-  selected: boolean;
-  onSelect: () => void;
-}) {
-  const kindLabel = node.kind === 'model' ? 'Model' : 'SVO ETL';
-  return (
-    <button
-      type="button"
-      onClick={onSelect}
-      aria-pressed={selected}
-      className={cn(
-        'h-[104px] w-full min-w-0 overflow-hidden rounded border px-3 py-2 text-left text-xs transition-colors 2xl:flex-1',
-        selected
-          ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-200'
-          : 'border-gray-200 bg-white hover:border-blue-300 hover:bg-blue-50/40',
-      )}
-      data-testid={`model-map-node-${node.id}`}
-    >
-      <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide text-gray-500">
-        <span>{kindLabel}</span>
-        {node.format && <span>{node.format}</span>}
-      </div>
-      <div className="mt-1 break-words font-medium text-gray-900">{node.label}</div>
-      <div className="mt-1 break-words text-[11px] text-gray-500">{node.subtitle}</div>
-      {node.unit && <div className="mt-1 text-[11px] text-gray-500">Unit: {node.unit}</div>}
-    </button>
-  );
-}
-
-function ModelMapDetails({ node }: { node: ModelMapNode }) {
-  const model = node.model;
-  return (
-    <aside
-      className="rounded border border-blue-200 bg-blue-50/50 p-3 text-xs"
-      data-testid="model-map-details"
-    >
-      <div className="font-semibold text-blue-950">{node.label}</div>
-      <div className="mt-1 text-blue-800">{node.subtitle}</div>
-      <details className="mt-3" open>
-        <summary className="cursor-pointer font-medium text-blue-900">Details</summary>
-        <div className="mt-2 space-y-2 text-gray-700">
-          {node.description && <p>{node.description}</p>}
-          {node.standardVariableUri && (
-            <div>
-              <div className="font-medium">Standard variable</div>
-              <code className="break-all text-[11px]">{node.standardVariableUri}</code>
-            </div>
-          )}
-          {node.format && (
-            <div>
-              <span className="font-medium">Format:</span> {node.format}
-            </div>
-          )}
-          {node.unit && (
-            <div>
-              <span className="font-medium">Unit:</span> {node.unit}
-            </div>
+        <div className="mt-2 flex flex-wrap items-center gap-2" data-testid="model-card-action">
+          {onMap ? (
+            <>
+              <span className="text-xs font-medium text-foreground">
+                {reason
+                  ? `Not in the run graph: ${reason}`
+                  : offGraph
+                    ? 'On the sub-task. Not in the run graph yet'
+                    : 'On the map, in the run'}
+              </span>
+              {removeButton}
+            </>
+          ) : reason ? (
+            <span className="text-xs text-muted-foreground" data-testid="model-card-reason">
+              {reason}
+            </span>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy || !canEdit || blocked}
+              aria-label={`Add ${row.name} to the run`}
+              onClick={() => onAdd(row)}
+            >
+              Add to run
+            </Button>
           )}
         </div>
-      </details>
-      {node.kind === 'model' && model && (
-        <details className="mt-3" open>
-          <summary className="cursor-pointer font-medium text-blue-900">Model ports</summary>
-          <div className="mt-2 space-y-2">
-            <div>
-              <div className="font-medium">Inputs</div>
-              <div className="mt-1 space-y-1">
-                {model.needs.map((input) => (
-                  <div key={input.name}>{input.varLabels[0] ?? input.name}</div>
-                ))}
-              </div>
-            </div>
-            <div>
-              <div className="font-medium">Outputs</div>
-              <div className="mt-1 space-y-1">
-                {model.outputContracts.map((output, index) => (
-                  <div key={`${output.id}-${index}`}>
-                    {displayVariable(output.id, output.label, output.format)}
-                    {output.format && <span className="text-gray-500"> · {output.format}</span>}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </details>
-      )}
-      {node.kind === 'etl' && node.transform && (
-        <details className="mt-3" open>
-          <summary className="cursor-pointer font-medium text-blue-900">ETL contracts</summary>
-          <div className="mt-2 space-y-1">
-            {node.transform.contracts.map((contract, index) => (
-              <div key={`${contract.role}-${contract.id ?? index}`}>
-                <span className="font-medium">{contract.role}:</span>{' '}
-                {displayVariable(contract.standard_variable_uri, null, contract.format)}
-                {contract.format && <span className="text-gray-500"> · {contract.format}</span>}
-                {contract.unit && <span className="text-gray-500"> · {contract.unit}</span>}
-              </div>
-            ))}
-          </div>
-        </details>
-      )}
-    </aside>
-  );
-}
-
-function modelMapCanvasLayout(
-  rowNodes: ModelMapNode[],
-  outcome: string | null,
-  outcomeLabel?: string | null,
-): {
-  positions: WorkflowCanvasPosition<ModelMapNode>[];
-  edges: WorkflowCanvasEdge[];
-  height: number;
-} {
-  const models = rowNodes.filter((node) => node.kind === 'model');
-  const branches = models.map((model) => [
-    model,
-    ...rowNodes.filter((node) => node.kind === 'etl' && node.model?.id === model.model?.id),
-  ]);
-  const branchPositions = branches.map((branch, branchIndex) =>
-    branch.map((node, nodeIndex) => ({
-      node,
-      x: 190 + nodeIndex * 230,
-      y: 56 + branchIndex * 176,
-      hasInputPort: nodeIndex > 0 || Boolean(node.model?.needs.length),
-      hasOutputPort: true,
-      inputPortSide: 'left' as const,
-      outputPortSide: 'right' as const,
-    })),
-  );
-  const positions = branchPositions.flat();
-  const positionById = new Map(positions.map((position) => [position.node.id, position]));
-  const edges: WorkflowCanvasEdge[] = branches.flatMap((branch) => {
-    const model = branch[0];
-    if (!model) return [];
-    const modelPosition = positionById.get(model.id);
-    if (!modelPosition) return [];
-    const inputLabels = model.model?.needs.map((input) => input.varLabels[0] ?? input.name) ?? [];
-    const inputStartY = Math.max(
-      28,
-      modelPosition.y + 52 - Math.max(0, inputLabels.length - 1) * 38,
-    );
-    const modelOutput = model.model?.outputContracts[0];
-    const modelOutputLabel = modelOutput
-      ? `${displayVariable(modelOutput.id, modelOutput.label, modelOutput.format)}${
-          modelOutput.format ? ` · ${modelOutput.format}` : ''
-        }`
-      : null;
-    const inputEdges = inputLabels.map((label, index) => ({
-      id: `input-${model.id}-${index + 1}`,
-      source: `input-${model.id}-${index + 1}`,
-      target: model.id,
-      from: { x: 8, y: inputStartY + index * 76 },
-      to: { x: modelPosition.x, y: modelPosition.y + 52 },
-      label,
-    }));
-    const flowEdges = branch.slice(0, -1).flatMap((node, index) => {
-      const next = branch[index + 1];
-      const position = positionById.get(node.id);
-      const nextPosition = next ? positionById.get(next.id) : undefined;
-      if (!next || !position || !nextPosition) return [];
-      const output = node.transform?.contracts.find((contract) => contract.role === 'output');
-      return {
-        id: `${node.id}-to-${next.id}`,
-        source: node.id,
-        target: next.id,
-        from: { x: position.x + WORKFLOW_NODE_WIDTH, y: position.y + 52 },
-        to: { x: nextPosition.x, y: nextPosition.y + 52 },
-        label:
-          index === 0
-            ? modelOutputLabel
-            : output
-              ? `${displayVariable(output.standard_variable_uri, null, output.format)}${
-                  output.format ? ` · ${output.format}` : ''
-                }`
-              : null,
-      };
-    });
-    const last = branch.at(-1);
-    const lastPosition = last ? positionById.get(last.id) : undefined;
-    if (!last || !lastPosition) return [...inputEdges, ...flowEdges];
-    const output = last.transform?.contracts.find((contract) => contract.role === 'output');
-    const finalLabel = output
-      ? `${displayVariable(output.standard_variable_uri, null, output.format)}${
-          output.format ? ` · ${output.format}` : ''
-        }`
-      : (modelOutputLabel ?? outcomeLabel ?? outcome);
-    return [
-      ...inputEdges,
-      ...flowEdges,
-      {
-        id: `${last.id}-to-${model.id}-outcome`,
-        source: last.id,
-        target: `outcome-${model.id}`,
-        from: { x: lastPosition.x + WORKFLOW_NODE_WIDTH, y: lastPosition.y + 52 },
-        to: { x: WORKFLOW_CANVAS_WIDTH - 16, y: lastPosition.y + 52 },
-        label: finalLabel,
-      },
-    ];
-  });
-  const height = Math.max(380, ...positions.map((position) => position.y + 150));
-  return { positions, edges, height };
-}
-
-function ModelMap({
-  rows,
-  transforms,
-  outcome,
-  outcomeLabel,
-}: {
-  rows: ModelRow[];
-  transforms: ModelOutcomeAdapterInferenceData['adapterTransforms'];
-  outcome: string | null;
-  outcomeLabel?: string | null;
-}) {
-  const mapRows = rows.filter(
-    (row) => row.producesIds.length > 0 || row.outputContracts.length > 0,
-  );
-  const mapNodes = useMemo(
-    () => mapRows.flatMap((row) => mapNodesForModel(row, transforms, outcome)),
-    [mapRows, outcome, transforms],
-  );
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const selectedNode = mapNodes.find((node) => node.id === selectedNodeId) ?? mapNodes[0];
-
-  if (mapRows.length === 0) return null;
-  const layout = modelMapCanvasLayout(mapNodes, outcome, outcomeLabel);
-
-  return (
-    <section className="mb-4 rounded border border-gray-200 bg-gray-50 p-3" data-testid="model-map">
-      <div className="mb-3">
-        <h3 className="text-sm font-semibold text-gray-900">Model map</h3>
-        <p className="text-xs text-gray-600">
-          Select a model or adapter stage to inspect its contract. SVOs are shown on the arrows.
-        </p>
       </div>
-      <div className="space-y-3 rounded border border-gray-200 bg-white p-2">
-        <WorkflowCanvas
-          positions={layout.positions}
-          edges={layout.edges}
-          selectedId={selectedNode?.id}
-          renderNode={(node, selected) => (
-            <ModelMapNodeButton
-              node={node}
-              selected={selected}
-              onSelect={() => setSelectedNodeId(node.id)}
-            />
-          )}
-          height={layout.height}
-          markerId="model-map-arrow-combined"
-          testId="model-map-canvas"
-        />
-        {selectedNode && <ModelMapDetails node={selectedNode} />}
-      </div>
-    </section>
+    </div>
   );
 }
 
@@ -582,33 +451,133 @@ export function ModelsStep({
   onContinue,
   onBack,
   onEditIndicator,
+  onGraphChange,
   regionGeometry,
+  execution,
+  refetchExecution,
 }: ModelsStepProps) {
   const { user } = useAuth();
   const { toast } = useToast();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   const [searchText, setSearchText] = useState('');
   const [showAllRegions, setShowAllRegions] = useState(false);
   const [showAllDataModels, setShowAllDataModels] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => {
-    const ids = new Set<string>();
-    (thread.thread_models ?? []).forEach((tm: ThreadModel) => {
-      if (tm.modelcatalog_configuration_id) ids.add(tm.modelcatalog_configuration_id);
-    });
-    return ids;
-  });
-
   const indicator = thread.response_variable_id ?? null;
   const { data, loading, error } = useGetModelTreeWithRegionsQuery();
   const adapterInferenceQ = useQuery<ModelOutcomeAdapterInferenceData>(
     ModelOutcomeAdapterInferenceDocument,
     { fetchPolicy: 'cache-first', skip: !indicator },
   );
-  const [setThreadModels] = useSetThreadModelsMutation();
 
-  const allRows = useMemo(() => flattenToRows(data), [data]);
+  const { retiredIds } = useRetiredConfigurationIds();
+  // Models already on the thread stay listed, marked Retired when they are.
+  const threadConfigurationIds = useMemo(
+    () =>
+      new Set(
+        (thread.thread_models ?? []).flatMap((tm: ThreadModel) =>
+          tm.modelcatalog_configuration_id ? [tm.modelcatalog_configuration_id] : [],
+        ),
+      ),
+    [thread.thread_models],
+  );
+  const allRows = useMemo(
+    () => flattenToRows(data, retiredIds, threadConfigurationIds),
+    [data, retiredIds, threadConfigurationIds],
+  );
+  // The models saved on the thread: what a graph's nodes must refer to.
+  const threadRows = useMemo(
+    () => allRows.filter((row) => threadConfigurationIds.has(row.id)),
+    [allRows, threadConfigurationIds],
+  );
+  // The same rows with what each model, input and output is: the Run map panel's help text.
+  const describedRows = useModelDescriptions(threadRows);
+  // Every catalog name, so a graph node whose model left the thread is still named.
+  const catalog = useMemo(() => {
+    const names: Record<string, { name: string; retired?: boolean }> = {};
+    for (const row of flattenToRows(data, new Set(), new Set())) {
+      names[row.id] = { name: row.name, retired: retiredIds.has(row.id) };
+    }
+    return names;
+  }, [data, retiredIds]);
+  // Inputs with a dataset chosen on the Inputs step: a link is never made into one.
+  // The dataset each of those inputs reads, so the map can tell when shared inputs differ.
+  const chosenDatasets = useMemo(() => {
+    const ids = new Map<string, string>();
+    const found = assignmentsFromBindings(
+      execution?.ensembles ?? {},
+      execution?.persistedData ?? {},
+    );
+    for (const [modelId, inputs] of Object.entries(found)) {
+      for (const [inputId, assignment] of Object.entries(inputs)) {
+        ids.set(chosenKey(modelId, inputId), assignment.datasetId);
+      }
+    }
+    return ids;
+  }, [execution?.ensembles, execution?.persistedData]);
+  const chosen = useMemo(() => {
+    const keys = new Set<string>();
+    const found = assignmentsFromBindings(
+      execution?.ensembles ?? {},
+      execution?.persistedData ?? {},
+    );
+    for (const [modelId, inputs] of Object.entries(found)) {
+      for (const inputId of Object.keys(inputs)) keys.add(chosenKey(modelId, inputId));
+    }
+    return keys;
+  }, [execution?.ensembles, execution?.persistedData]);
+  // Every write of the map goes through this one editor.
+  const editor = useRunEditor({
+    api: getEnsembleManagerApiUrl(),
+    threadId: thread.id,
+    userid: user?.username,
+    threadModels: thread.thread_models ?? [],
+    rows: threadRows,
+    execution: {
+      summary: execution?.summary,
+      ensembles: execution?.ensembles,
+      runActive: execution?.runActive,
+      chosen,
+    },
+    refetchExecution,
+    onUpdated,
+    describeError: saveProblemFor,
+  });
+  useEffect(() => {
+    if (editor.loaded) onGraphChange?.(editor.graph);
+  }, [editor.graph, editor.loaded, onGraphChange]);
+  // A graph whose nodes all point at models no longer on the sub-task (the last model was
+  // removed) is not one a new model must fit into: the next Add replaces it.
+  const liveGraph = useMemo(
+    () =>
+      editor.graph && editor.graph.nodes.some((node) => threadConfigurationIds.has(node.model_id))
+        ? editor.graph
+        : null,
+    [editor.graph, threadConfigurationIds],
+  );
+  const removeReason = execution?.runActive ? RUN_ACTIVE_REASON : null;
+  const report = (problem: Problem | null) => {
+    if (problem) {
+      toast({
+        title: problem.title,
+        description: problem.lines.join(' '),
+        variant: 'destructive',
+      });
+    }
+  };
+  const { removeModel, dialog: removeDialog } = useRemoveModel(editor, { onProblem: report });
+  const updates = useModelUpdates({
+    api: getEnsembleManagerApiUrl(),
+    threadId: thread.id,
+    threadModels: thread.thread_models ?? [],
+    nameOf: (configurationId) =>
+      threadRows.find((row) => row.id === configurationId)?.name ?? configurationId,
+    onUpdated: editor.afterUpdate,
+  });
+  async function addModel(row: ModelRow) {
+    const result = await editor.add(row);
+    if (!result.ok && !result.busy) report(result.problem ?? null);
+  }
   const totalCount = allRows.length;
   const candidateVariableNames = useMemo(
     () => [
@@ -637,6 +606,12 @@ export function ModelsStep({
   // prefer the label the relationship carries. A thread whose relationship did
   // not resolve falls back to the URI's trailing slug — never the whole URI.
   const indicatorLabel = thread.response_variable?.label ?? (indicator && slugFromUri(indicator));
+  // What a person reads: an output of a catalog model that carries the variable names it, else
+  // the code name in words. `indicatorLabel` stays the code name, for matching.
+  const indicatorName = useMemo(
+    () => (indicator ? variableDisplayName(indicator, allRows, indicatorLabel) : null),
+    [indicator, allRows, indicatorLabel],
+  );
   const debouncedSearchText = useDebouncedValue(searchText, 300);
   // Outcome compatibility is evaluated locally from model outputs and the
   // adapter graph. Applying the semantic endpoint's direct-output filter here
@@ -647,7 +622,10 @@ export function ModelsStep({
     limit: 100,
     filters: semanticFilters,
   });
-  const adapterTransformDetails = adapterInferenceQ.data?.adapterTransforms ?? [];
+  const adapterTransformDetails = useMemo(
+    () => adapterInferenceQ.data?.adapterTransforms ?? [],
+    [adapterInferenceQ.data],
+  );
   const adapterTransforms = useMemo<ContractTransform[]>(
     () =>
       (adapterInferenceQ.data?.adapterTransforms ?? []).map((process) => ({
@@ -681,9 +659,11 @@ export function ModelsStep({
   const indicatorRows = useMemo(
     () =>
       indicator
-        ? allRows.filter((r) => r.producesIds.includes(indicator) || inferredModelIds.has(r.id))
+        ? allRows.filter(
+            (r) => rowProducesOutcome(r, indicator, indicatorLabel) || inferredModelIds.has(r.id),
+          )
         : allRows,
-    [allRows, indicator, inferredModelIds],
+    [allRows, indicator, indicatorLabel, inferredModelIds],
   );
   const dataFeasibleRows = useMemo(() => {
     if (!hasRegionGeometry || availabilityLoading || availabilityError) return indicatorRows;
@@ -707,13 +687,13 @@ export function ModelsStep({
   const dataFilteredRows = useMemo(() => {
     if (showAllDataModels) return indicatorRows;
     const visible = new Map(dataFeasibleRows.map((row) => [row.id, row]));
-    // Keep an already-selected model visible so a scope change never hides the
-    // user's selection or makes it impossible to remove before continuing.
+    // Keep a model already on the map listed so a scope change never hides it or makes it
+    // impossible to remove.
     for (const row of indicatorRows) {
-      if (selectedIds.has(row.id)) visible.set(row.id, row);
+      if (threadConfigurationIds.has(row.id)) visible.set(row.id, row);
     }
     return [...visible.values()];
-  }, [dataFeasibleRows, indicatorRows, selectedIds, showAllDataModels]);
+  }, [dataFeasibleRows, indicatorRows, threadConfigurationIds, showAllDataModels]);
 
   const localSearchedRows = useMemo(() => {
     if (!searchText.trim()) return dataFilteredRows;
@@ -726,22 +706,46 @@ export function ModelsStep({
     );
   }, [dataFilteredRows, searchText]);
 
-  const searchedRows = useMemo(() => {
+  const matchedRows = useMemo(() => {
     if (!debouncedSearchText.trim() || !semanticSearch.results) return localSearchedRows;
     const rankById = new Map(semanticSearch.results.map((result, index) => [result.id, index]));
+    const semanticRank = (row: ModelRow) =>
+      Math.min(
+        Infinity,
+        ...row.searchIds
+          .map((id) => rankById.get(id))
+          .filter((rank): rank is number => rank !== undefined),
+      );
+    // The index may not carry a row (a flow's outputs, for one), so a row the
+    // plain text filter finds is kept and follows the semantic hits.
+    const found = new Set(localSearchedRows.map((row) => row.id));
     return dataFilteredRows
-      .map((row) => ({
-        row,
-        rank: Math.min(
-          ...row.searchIds
-            .map((id) => rankById.get(id))
-            .filter((rank): rank is number => rank !== undefined),
-        ),
-      }))
-      .filter((item) => Number.isFinite(item.rank))
-      .sort((a, b) => a.rank - b.rank)
+      .map((row) => ({ row, rank: semanticRank(row) }))
+      .filter((item) => Number.isFinite(item.rank) || found.has(item.row.id))
+      .sort((a, b) => (a.rank === b.rank ? 0 : a.rank < b.rank ? -1 : 1))
       .map((item) => item.row);
   }, [dataFilteredRows, debouncedSearchText, localSearchedRows, semanticSearch.results]);
+
+  // Rows that declare the outcome as an output come first, models and flows
+  // alike, whatever the search ranked them; then the rows reachable by a
+  // transform. The sort is stable, so each group keeps its own order.
+  const outcomeMatchById = useMemo(() => {
+    const matches = new Map<string, OutcomeMatch>();
+    if (!indicator) return matches;
+    for (const row of allRows) {
+      if (rowProducesOutcome(row, indicator, indicatorLabel)) matches.set(row.id, 'produces');
+      else if (inferredModelIds.has(row.id)) matches.set(row.id, 'transforms');
+    }
+    return matches;
+  }, [allRows, indicator, indicatorLabel, inferredModelIds]);
+  const searchedRows = useMemo(() => {
+    if (outcomeMatchById.size === 0) return matchedRows;
+    const tier = (row: ModelRow) => {
+      const match = outcomeMatchById.get(row.id);
+      return match === 'produces' ? 0 : match === 'transforms' ? 1 : 2;
+    };
+    return [...matchedRows].sort((a, b) => tier(a) - tier(b));
+  }, [matchedRows, outcomeMatchById]);
 
   const threadRegionId = thread.region_id ?? null;
   const { regionRows, otherRows } = useMemo(() => {
@@ -759,67 +763,26 @@ export function ModelsStep({
   const displayedRows = showAllRegions ? searchedRows : regionRows;
   const incompatibleSelectedRows = useMemo(() => {
     if (!indicator) return [];
-    const selected = new Set(selectedIds);
-    return allRows.filter(
-      (row) =>
-        selected.has(row.id) &&
-        !row.producesIds.includes(indicator) &&
-        !inferredModelIds.has(row.id),
+    return threadRows.filter(
+      (row) => !rowProducesOutcome(row, indicator, indicatorLabel) && !inferredModelIds.has(row.id),
     );
-  }, [allRows, indicator, inferredModelIds, selectedIds]);
+  }, [threadRows, indicator, indicatorLabel, inferredModelIds]);
 
-  const toggleModel = useCallback((id: string, checked: boolean) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (checked) next.add(id);
-      else next.delete(id);
-      return next;
-    });
-  }, []);
-
-  async function handleContinue() {
-    if (!user?.username || selectedIds.size === 0) return;
-
-    const changes = diffThreadModels(thread.id, thread.thread_models ?? [], selectedIds);
-    // Nothing to write: walking back through the step must not touch the
-    // bindings the later steps have already stored against these rows.
-    if (changes.unchanged) {
-      onContinue();
-      return;
-    }
-
-    setSaving(true);
-    try {
-      await setThreadModels({
-        variables: {
-          threadId: thread.id,
-          removedIds: changes.removedIds,
-          models: changes.added,
-          userid: user.username,
-          notes: null,
-        },
-      });
-      onUpdated();
-      onContinue();
-    } catch (err) {
-      toast({ title: 'Save failed', description: String(err), variant: 'destructive' });
-    } finally {
-      setSaving(false);
-    }
-  }
+  // A flow keeps its files in the user's scratch folder on the computing system.
+  const selectionIncludesFlow = useMemo(() => threadRows.some((row) => row.isFlow), [threadRows]);
 
   const banner = indicator
     ? {
         chips: [
           {
-            icon: '🎯',
+            icon: Target,
             label: 'Desired outcome',
             value:
               dataFilteredRows.length === totalCount
                 ? `all ${totalCount} models`
                 : `${dataFilteredRows.length} of ${totalCount} models`,
             source: indicatorLabel
-              ? `produces or transforms to ${indicatorLabel}`
+              ? `produces or transforms to ${indicatorName}`
               : 'compatible with available data',
           },
         ],
@@ -827,7 +790,7 @@ export function ModelsStep({
     : {
         chips: [
           {
-            icon: '🎯',
+            icon: Target,
             label: 'Desired outcome',
             value:
               dataFilteredRows.length === totalCount
@@ -838,23 +801,24 @@ export function ModelsStep({
         ],
       };
 
-  const canContinue =
-    selectedIds.size >= 1 && incompatibleSelectedRows.length === 0 && !saving && perm.write;
+  const canContinue = threadRows.length >= 1 && incompatibleSelectedRows.length === 0 && perm.write;
+  // Continue writes nothing: every Add and Remove saved as it happened.
+  const openText = openInputsText(openInputCount(editor.graph, threadRows, chosen));
 
   return (
     <StepShell
-      title="Models"
-      description="Choose one or more calibrated models. Each card shows what it produces and which inputs can become drivers and datasets."
+      title="Build the run"
+      description="Add the models to the run, then link outputs to inputs on the Run map. Nothing runs from this step: the run starts on Review & run."
       canContinue={canContinue}
       continueHint={
         incompatibleSelectedRows.length > 0
           ? `Remove ${incompatibleSelectedRows.length} model${incompatibleSelectedRows.length === 1 ? '' : 's'} that do not produce the desired outcome`
-          : selectedIds.size === 0
-            ? 'Select at least one model'
-            : `${selectedIds.size} selected`
+          : threadRows.length === 0
+            ? 'Add at least one model'
+            : (openText ?? `${threadRows.length} in the run · datasets to pick next`)
       }
-      continueLabel={saving ? 'Saving…' : 'Continue'}
-      onContinue={handleContinue}
+      continueLabel="Continue"
+      onContinue={onContinue}
       onBack={onBack}
     >
       <FilteredByBanner
@@ -863,152 +827,199 @@ export function ModelsStep({
         editLabel="edit outcome"
       />
 
-      <ModelMap
-        rows={allRows.filter((row) => selectedIds.has(row.id))}
-        transforms={adapterTransformDetails}
-        outcome={indicator}
-        outcomeLabel={indicatorLabel}
+      <RunPrerequisitesNotice
+        enabled={threadRows.length > 0}
+        needsRunFolder={selectionIncludesFlow}
+        className="mb-3"
       />
 
-      {!availabilityLoading && !availabilityError && unavailableModelCount > 0 && (
-        <div className="mb-3 rounded border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
-          {unavailableModelCount} model candidate{unavailableModelCount === 1 ? '' : 's'} have no
-          usable input data for this spatial scope.
-          <button
-            type="button"
-            onClick={() => setShowAllDataModels((value) => !value)}
-            className="ml-1 underline"
-          >
-            {showAllDataModels ? 'Show feasible models only' : 'Show all model candidates'}
-          </button>
-        </div>
-      )}
-      {availabilityLoading && (
-        <p className="mb-3 text-xs text-gray-500">
-          Checking data availability for this spatial scope…
-        </p>
-      )}
-      {availabilityError && (
-        <p className="mb-3 text-xs text-amber-700">
-          Data availability could not be checked; showing all compatible models.
-        </p>
-      )}
-
-      {indicator && !loading && !error && incompatibleSelectedRows.length > 0 && (
+      <div
+        className="flex flex-wrap items-start gap-4 lg:h-[calc(100dvh-7rem)] lg:min-h-[560px] lg:flex-nowrap lg:items-stretch"
+        data-testid="build-workspace"
+      >
         <div
-          className="mb-4 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
-          role="alert"
+          className="max-h-[60vh] w-full shrink-0 overflow-y-auto pr-1 lg:h-full lg:max-h-none lg:w-[300px]"
+          data-testid="build-catalog"
         >
-          <p className="font-medium">
-            {incompatibleSelectedRows.length === 1 ? 'One selected model' : 'Some selected models'}{' '}
-            {incompatibleSelectedRows.length === 1 ? 'does' : 'do'} not produce{' '}
-            {indicatorLabel ?? 'the desired outcome'}.
-          </p>
-          <p className="mt-1 text-xs">
-            Remove {incompatibleSelectedRows.length === 1 ? 'it' : 'them'} or choose a different
-            outcome before continuing.
-          </p>
-          <div className="mt-2 flex flex-wrap gap-2">
-            {incompatibleSelectedRows.map((row) => (
+          {!availabilityLoading && !availabilityError && unavailableModelCount > 0 && (
+            <div className="mb-3 rounded border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
+              {unavailableModelCount} model candidate{unavailableModelCount === 1 ? '' : 's'} have
+              no usable input data for this spatial scope.
               <button
-                key={row.id}
                 type="button"
-                className="rounded border border-amber-400 bg-white px-2 py-1 text-xs text-amber-900 hover:bg-amber-100"
-                onClick={() => toggleModel(row.id, false)}
-                aria-label={`Remove ${row.name}`}
+                onClick={() => setShowAllDataModels((value) => !value)}
+                className="ml-1 underline"
               >
-                Remove {row.name}
+                {showAllDataModels ? 'Show feasible models only' : 'Show all model candidates'}
               </button>
-            ))}
+            </div>
+          )}
+          {availabilityLoading && (
+            <p className="mb-3 text-xs text-gray-500">
+              Checking data availability for this spatial scope…
+            </p>
+          )}
+          {availabilityError && (
+            <p className="mb-3 text-xs text-amber-700">
+              Data availability could not be checked; showing all compatible models.
+            </p>
+          )}
+
+          {indicator && !loading && !error && incompatibleSelectedRows.length > 0 && (
+            <div
+              className="mb-4 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+              role="alert"
+            >
+              <p className="font-medium">
+                {incompatibleSelectedRows.length === 1
+                  ? 'One model in the run'
+                  : 'Some models in the run'}{' '}
+                {incompatibleSelectedRows.length === 1 ? 'does' : 'do'} not produce{' '}
+                {indicatorName ?? 'the desired outcome'}.
+              </p>
+              <p className="mt-1 text-xs">
+                Remove {incompatibleSelectedRows.length === 1 ? 'it' : 'them'} or choose a different
+                outcome before continuing.
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {incompatibleSelectedRows.map((row) => (
+                  <RemoveModelButton
+                    key={row.id}
+                    busy={editor.busy}
+                    canEdit={perm.write}
+                    removeReason={removeReason}
+                    label={`Remove ${row.name}`}
+                    onRemove={() => void removeModel(row.id)}
+                  >
+                    Remove {row.name}
+                  </RemoveModelButton>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {!indicator && !loading && !error && (
+            <p className="mb-4 text-xs text-gray-600" role="status">
+              No desired outcome selected — all models are available. Choose an outcome in Outcome &
+              drivers to narrow this list to models that produce it.
+            </p>
+          )}
+
+          <div className="relative mb-3">
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+            <input
+              type="text"
+              placeholder="Filter models by name, region or description…"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              className="w-full rounded border py-2 pl-9 pr-3 text-sm focus:outline-none focus:ring-1 focus:ring-blue-500"
+            />
           </div>
-        </div>
-      )}
 
-      {!indicator && !loading && !error && (
-        <p className="mb-4 text-xs text-gray-600" role="status">
-          No desired outcome selected — all models are available. Choose an outcome in Outcome &
-          drivers to narrow this list to models that produce it.
-        </p>
-      )}
+          {loading && (
+            <div className="flex justify-center py-8">
+              <LoadingSpinner />
+            </div>
+          )}
+          {error && (
+            <p className="text-sm text-destructive" role="alert">
+              Failed to load models: {error.message}
+            </p>
+          )}
 
-      <div className="relative mb-3">
-        <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-        <input
-          type="text"
-          placeholder="Filter models by name, region or description…"
-          value={searchText}
-          onChange={(e) => setSearchText(e.target.value)}
-          className="w-full rounded border py-2 pl-9 pr-3 text-sm focus:outline-none focus:ring-1 focus:ring-blue-500"
-        />
-      </div>
-
-      {loading && (
-        <div className="flex justify-center py-8">
-          <LoadingSpinner />
-        </div>
-      )}
-      {error && (
-        <p className="text-sm text-destructive" role="alert">
-          Failed to load models: {error.message}
-        </p>
-      )}
-
-      {!loading && !error && (
-        <div className="space-y-2">
-          {displayedRows.length === 0 ? (
-            <div className="py-6 text-center text-sm text-gray-400">
-              {searchText ? (
-                'No models match your search.'
-              ) : indicator && indicatorRows.length === 0 ? (
-                // The Variables step now offers only producible indicators, so
-                // this is reachable for a stored value alone — a thread saved
-                // before that rule, or one whose model lost its output. Say
-                // which choice empties the list, rather than a bare "none".
-                <>
-                  <p className="text-gray-600">
-                    No model produces or transforms to <strong>{indicatorLabel}</strong>.
-                  </p>
-                  <p className="mt-1 text-xs">
-                    This sub-task stores it as its indicator, but no configuration in the catalog
-                    carries it as an output.
-                  </p>
-                  {onEditIndicator && (
-                    <button
-                      type="button"
-                      onClick={onEditIndicator}
-                      className="mt-2 text-xs text-blue-600 underline"
-                    >
-                      Choose a different indicator
-                    </button>
+          {!loading && !error && (
+            <div className="space-y-2">
+              {displayedRows.length === 0 ? (
+                <div className="py-6 text-center text-sm text-muted-foreground">
+                  {searchText ? (
+                    'No models match your search.'
+                  ) : indicator && indicatorRows.length === 0 ? (
+                    // The Variables step now offers only producible indicators, so
+                    // this is reachable for a stored value alone — a thread saved
+                    // before that rule, or one whose model lost its output. Say
+                    // which choice empties the list, rather than a bare "none".
+                    <>
+                      <p className="text-gray-600">
+                        No model produces or transforms to <strong>{indicatorName}</strong>.
+                      </p>
+                      <p className="mt-1 text-xs">
+                        This sub-task stores it as its indicator, but no configuration in the
+                        catalog carries it as an output.
+                      </p>
+                      {onEditIndicator && (
+                        <button
+                          type="button"
+                          onClick={onEditIndicator}
+                          className="mt-2 text-xs text-blue-600 underline"
+                        >
+                          Choose a different indicator
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    'No models found.'
                   )}
-                </>
+                </div>
               ) : (
-                'No models found.'
+                displayedRows.map((row) => (
+                  <ModelCard
+                    key={row.id}
+                    row={row}
+                    onMap={threadConfigurationIds.has(row.id)}
+                    fit={fitLine(row, threadRows, liveGraph, indicator)}
+                    reason={graphReason(liveGraph, row, threadRows)}
+                    offGraph={
+                      liveGraph !== null &&
+                      threadConfigurationIds.has(row.id) &&
+                      !inRun(liveGraph, row.id)
+                    }
+                    busy={editor.busy}
+                    canEdit={perm.write}
+                    removeReason={removeReason}
+                    onAdd={(item) => void addModel(item)}
+                    onRemove={(item) => void removeModel(item.id)}
+                    outcomeMatch={outcomeMatchById.get(row.id) ?? null}
+                    outcomeLabel={indicatorName}
+                    updateTarget={updates.targetFor(row.id)}
+                    onUpdate={() => updates.open(row.id)}
+                  />
+                ))
+              )}
+
+              {!searchText && otherRows.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllRegions((v) => !v)}
+                  className="text-sm text-blue-600 underline hover:text-blue-800"
+                >
+                  {showAllRegions ? 'Hide' : 'Show'} {otherRows.length} model
+                  {otherRows.length !== 1 ? 's' : ''} calibrated for other regions
+                </button>
               )}
             </div>
-          ) : (
-            displayedRows.map((row) => (
-              <ModelCard
-                key={row.id}
-                row={row}
-                checked={selectedIds.has(row.id)}
-                onToggle={toggleModel}
-              />
-            ))
-          )}
-
-          {!searchText && otherRows.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setShowAllRegions((v) => !v)}
-              className="text-sm text-blue-600 underline hover:text-blue-800"
-            >
-              {showAllRegions ? 'Hide' : 'Show'} {otherRows.length} model
-              {otherRows.length !== 1 ? 's' : ''} calibrated for other regions
-            </button>
           )}
         </div>
-      )}
+        <div className="min-w-0 flex-1 basis-full lg:h-full lg:basis-0" data-testid="build-map">
+          {!loading && (
+            <ThreadGraphSection
+              editor={editor}
+              chosen={chosen}
+              chosenDatasets={chosenDatasets}
+              removeReason={removeReason}
+              rows={describedRows}
+              transforms={adapterTransformDetails}
+              outcome={indicator}
+              outcomeLabel={indicatorName}
+              canEdit={perm.write}
+              catalog={catalog}
+              settingValues={execution?.ensembles}
+              updates={updates}
+            />
+          )}
+        </div>
+      </div>
+      {removeDialog}
+      {perm.write && updates.dialog}
     </StepShell>
   );
 }

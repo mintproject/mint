@@ -20,57 +20,68 @@ function makeThread(overrides: Partial<Thread> = {}): Thread {
   };
 }
 
+const oneModel = [
+  {
+    __typename: 'thread_model' as const,
+    id: 'tm1',
+    thread_id: 't1',
+    modelcatalog_configuration_id: 'cfg1',
+  },
+];
+
 describe('deriveStepStates', () => {
-  it('locks Variables, Models and everything after when Goal is empty', () => {
+  it('locks every step after Framing when Goal is empty, and says why', () => {
     const s = deriveStepStates(makeThread({ name: '' }));
     expect(s.framing.locked).toBe(false);
-    expect(s.variables.locked).toBe(true);
     expect(s.models.locked).toBe(true);
+    expect(s.models.summary).toBe('Set a goal in Framing first');
     expect(s.datasets.locked).toBe(true);
-    expect(s.summary.locked).toBe(false); // always viewable
+    expect(s.review.locked).toBe(true);
+    expect(s.runs.locked).toBe(true);
   });
 
-  it('unlocks Models as soon as a Goal exists (Variables skippable)', () => {
+  it('unlocks Build the run as soon as a Goal exists', () => {
     const s = deriveStepStates(makeThread({ name: 'Flood extent' }));
     expect(s.framing.status).toBe('done');
     expect(s.models.locked).toBe(false);
-    expect(s.datasets.locked).toBe(true); // still needs >=1 model
+    expect(s.datasets.locked).toBe(true);
+    expect(s.datasets.summary).toBe('Add a model first');
   });
 
-  it('marks Models done and unlocks Datasets when >=1 model is selected', () => {
-    const s = deriveStepStates(
-      makeThread({
-        name: 'Flood extent',
-        thread_models: [
-          {
-            __typename: 'thread_model',
-            id: 'tm1',
-            thread_id: 't1',
-            modelcatalog_configuration_id: 'cfg1',
-          },
-        ],
-      }),
-    );
+  it('summarises the models step as models and saved links', () => {
+    const thread = makeThread({ name: 'X', thread_models: oneModel });
+    expect(deriveStepStates(thread).models.summary).toBe('1 model');
+    expect(deriveStepStates(thread, { graphLinks: 0 }).models.summary).toBe('1 model, 0 links');
+    expect(deriveStepStates(thread, { graphLinks: 2 }).models.summary).toBe('1 model, 2 links');
+  });
+
+  it('unlocks Inputs and Review & run when >=1 model is selected, and keeps Settings locked', () => {
+    const s = deriveStepStates(makeThread({ name: 'Flood extent', thread_models: oneModel }));
     expect(s.models.status).toBe('done');
     expect(s.datasets.locked).toBe(false);
     expect(s.datasets.status).toBe('upcoming');
+    // Review & run lists what is missing itself, so it opens before the inputs are done.
+    expect(s.review.locked).toBe(false);
+    expect(s.parameters.locked).toBe(true);
+    expect(s.parameters.summary).toBe('Give every input data first');
   });
 
-  it('uses opts.datasetsComplete to mark Datasets done and unlock Parameters', () => {
-    const thread = makeThread({
-      name: 'Flood extent',
-      thread_models: [
-        {
-          __typename: 'thread_model',
-          id: 'tm1',
-          thread_id: 't1',
-          modelcatalog_configuration_id: 'cfg1',
-        },
-      ],
-    });
+  it('uses opts.datasetsComplete to mark Inputs done and unlock Settings', () => {
+    const thread = makeThread({ name: 'Flood extent', thread_models: oneModel });
     const s = deriveStepStates(thread, { datasetsComplete: true });
     expect(s.datasets.status).toBe('done');
     expect(s.parameters.locked).toBe(false);
+  });
+
+  it('locks Monitor & results until a run starts, and marks Review & run done once one has', () => {
+    const thread = makeThread({ name: 'X', thread_models: oneModel });
+    const before = deriveStepStates(thread);
+    expect(before.runs.locked).toBe(true);
+    expect(before.runs.summary).toBe('Start a run in Review & run');
+    const after = deriveStepStates(thread, { runStarted: true });
+    expect(after.runs.locked).toBe(false);
+    expect(after.review.status).toBe('done');
+    expect(after.review.summary).toBe('Run started');
   });
 
   it('summarizes Framing as "<goal> · <region>" with "any region" when unset', () => {
@@ -83,17 +94,12 @@ describe('deriveStepStates', () => {
     ).toBe('Flood extent · Texas Gulf');
   });
 
-  it('summarizes Variables by indicator, or "No indicator" when unset', () => {
-    expect(deriveStepStates(makeThread({ name: 'X' })).variables.summary).toBe('No indicator');
-    expect(
-      deriveStepStates(makeThread({ name: 'X', response_variable_id: 'sv-flood' })).variables
-        .summary,
-    ).toBe('sv-flood');
-  });
-
   // #106: the stored id is a standard variable URI, which reads as noise in a
   // one-line step summary.
-  it('summarizes Variables by the standard variable label when there is one', () => {
+  it('adds the outcome to the Framing summary, by label when there is one', () => {
+    expect(
+      deriveStepStates(makeThread({ name: 'X', response_variable_id: 'sv-flood' })).framing.summary,
+    ).toBe('X · any region · sv-flood');
     expect(
       deriveStepStates(
         makeThread({
@@ -105,7 +111,64 @@ describe('deriveStepStates', () => {
             label: 'drawdown',
           },
         }),
-      ).variables.summary,
-    ).toBe('drawdown');
+      ).framing.summary,
+    ).toBe('X · any region · drawdown');
+  });
+
+  describe('Monitor & results with partly finished runs', () => {
+    const thread = makeThread({ name: 'X', thread_models: [{ id: 'tm' } as never] });
+    const base = { datasetsComplete: true, parametersComplete: true };
+
+    it('opens when one model has results, and says how far the runs are', () => {
+      const s = deriveStepStates(thread, {
+        ...base,
+        runsComplete: false,
+        resultsAvailable: true,
+        finishedModels: { finished: 2, total: 3 },
+      });
+      expect(s.runs.locked).toBe(false);
+      expect(s.runs.status).not.toBe('done');
+      expect(s.runs.summary).toBe('Results ready · 2 of 3 complete');
+    });
+
+    it('stays locked while nothing has started or finished', () => {
+      const s = deriveStepStates(thread, { ...base, finishedModels: { finished: 0, total: 3 } });
+      expect(s.runs.locked).toBe(true);
+    });
+  });
+
+  describe('Settings with required settings still empty', () => {
+    const thread = makeThread({ name: 'X', thread_models: oneModel });
+    const base = { datasetsComplete: true, parametersComplete: true };
+
+    it('is done when nothing is missing', () => {
+      const s = deriveStepStates(thread, { ...base, missingSettings: [] });
+      expect(s.parameters.status).toBe('done');
+      expect(s.parameters.summary).toBe('Configured');
+    });
+
+    it('is not done, and names the missing setting', () => {
+      const s = deriveStepStates(thread, {
+        ...base,
+        missingSettings: ['Formulation draft: problem statement'],
+      });
+      expect(s.parameters.status).toBe('upcoming');
+      expect(s.parameters.locked).toBe(false);
+      expect(s.parameters.summary).toBe('Needs a value: Formulation draft: problem statement');
+    });
+
+    it('says how many more when several are missing', () => {
+      const s = deriveStepStates(thread, {
+        ...base,
+        missingSettings: ['A: one', 'B: two', 'C: three'],
+      });
+      expect(s.parameters.summary).toBe('Needs a value: A: one +2 more');
+    });
+
+    it('stays locked, with the lock reason, when inputs are not done', () => {
+      const s = deriveStepStates(thread, { missingSettings: ['A: one'] });
+      expect(s.parameters.locked).toBe(true);
+      expect(s.parameters.summary).toBe('Give every input data first');
+    });
   });
 });

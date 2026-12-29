@@ -1,6 +1,7 @@
 // ./api/api-v1/paths/executionsLocal.ts
 
 import { Router } from "express";
+import { HttpError } from "@/classes/common/errors";
 import executionsLocalService from "@/api/api-v1/services/executionsLocalService";
 
 export default function (service: typeof executionsLocalService) {
@@ -52,13 +53,17 @@ export default function (service: typeof executionsLocalService) {
      */
     router.post("/", async (req, res) => {
         try {
-            const result = await service.submitExecution(req.body);
+            const result = await service.submitExecution(req.body, req.headers.authorization);
             if (result.result === "error") {
                 res.status(406).json(result);
             } else {
                 res.status(202).json(result);
             }
         } catch (error) {
+            if (error instanceof HttpError) {
+                res.status(error.statusCode).json({ result: "error", message: error.message });
+                return;
+            }
             res.status(500).json({ result: "error", message: error.message });
         }
     });
@@ -98,13 +103,17 @@ export default function (service: typeof executionsLocalService) {
      */
     router.delete("/", async (req, res) => {
         try {
-            const result = await service.deleteExecutionCache(req.body);
+            const result = await service.deleteExecutionCache(req.body, req.headers.authorization);
             if (result.result === "error") {
                 res.status(406).json(result);
             } else {
                 res.status(202).json(result);
             }
         } catch (error) {
+            if (error instanceof HttpError) {
+                res.status(error.statusCode).json({ result: "error", message: error.message });
+                return;
+            }
             res.status(500).json({ result: "error", message: error.message });
         }
     });

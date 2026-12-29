@@ -174,13 +174,17 @@ def _redacted(value: str) -> str:
     return "***"
 
 
+def _is_secret_env_name(key: str) -> bool:
+    upper = key.upper()
+    return upper in SECRET_KEYS or any(part in upper for part in ("SECRET", "PASSWORD", "TOKEN", "KEY"))
+
+
 def redact_spec(spec: dict[str, Any]) -> dict[str, Any]:
     clone = json.loads(json.dumps(spec))
     env = clone.get("environment_variables")
     if isinstance(env, dict):
         for key in list(env):
-            upper = key.upper()
-            if upper in SECRET_KEYS or any(part in upper for part in ("SECRET", "PASSWORD", "TOKEN", "KEY")):
+            if _is_secret_env_name(key):
                 env[key] = _redacted(str(env[key]))
     return clone
 
@@ -200,6 +204,11 @@ def _ensemble_config(urls: dict[str, str]) -> str:
         # Required to sign opaque legacy unified-plan IDs. Never reuse the
         # Hasura admin secret for this purpose.
         "unified_plan_secret": _env("UNIFIED_PLAN_SECRET", ""),
+        # Sent to the adapter as X-Ensemble-Manager-Secret. Its own credential,
+        # never the Hasura admin secret: the Ensemble Manager and the adapter no
+        # longer fall back to that. Applied by the config sync (managed).
+        **({"svo_adapter_internal_secret": _env("SVO_ADAPTER_INTERNAL_SERVICE_SECRET")}
+           if _env("SVO_ADAPTER_INTERNAL_SERVICE_SECRET") else {}),
         "tapis_webhook_base_url": urls["ensemble"],
         "graphql": {
             "endpoint": f"{urls['graphql']}/v1/graphql",
@@ -336,6 +345,9 @@ def build_specs(
                 "HASURA_ADMIN_SECRET": admin_secret,
                 # POST /flows asks the adapter whether a flow's pieces fit together.
                 "SVO_ADAPTER_API_URL": _env("SVO_ADAPTER_API_URL", urls["svo"]),
+                # Proves to the adapter that the flow check came through the catalog
+                # (the adapter's front door). Only present when set in the environment.
+                **_optional_env("SVO_ADAPTER_INTERNAL_SERVICE_SECRET"),
                 "TAPIS_JWKS_URI": _env("TAPIS_JWKS_URI", "https://portals.tapis.io/v3/tenants/portals"),
                 "TAPIS_TOKEN_ISSUER": _env("TAPIS_TOKEN_ISSUER", "https://portals.tapis.io/v3/tokens"),
                 "REGION_IMPORT_BODY_LIMIT": _env("REGION_IMPORT_BODY_LIMIT", "10485760"),
@@ -350,7 +362,20 @@ def build_specs(
             "pod_id": PODS["ensemble"],
             "image": image("ensemble"),
             "description": "MINT dev Ensemble Manager",
-            "networking": {"default": {"protocol": "http", "port": 3000}},
+            # The browser calls this pod directly, including PUT and DELETE
+            # (saved credentials, piece approvals), which a preflight blocks
+            # unless the methods are allowed. Applied when the pod is created
+            # or recreated; an ordinary update keeps the live networking.
+            "networking": {
+                "default": {
+                    "protocol": "http",
+                    "port": 3000,
+                    "cors_allow_origins": [urls["ui"]],
+                    "cors_allow_methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+                    "cors_allow_headers": ["Authorization", "Content-Type"],
+                    "cors_max_age": 100,
+                }
+            },
             "resources": {"cpu_request": 500, "cpu_limit": 2000, "mem_request": 1024, "mem_limit": 4096},
             "environment_variables": {
                 "REDIS_URL": _env("MINTDEV_REDIS_URL", f"redis://{PODS['redis']}:6379"),
@@ -378,6 +403,9 @@ def build_specs(
                 "SVO_ADAPTER_CKAN_URL": _env("SVO_ADAPTER_CKAN_URL", "https://ckan.tacc.utexas.edu"),
                 "SVO_ADAPTER_STAC_API_URL": _env("SVO_ADAPTER_STAC_API_URL", "https://stacapi.pods.portals.tapis.io/api/v1"),
                 "SVO_ADAPTER_GEO_ACTOR_ID": _env("SVO_ADAPTER_GEO_ACTOR_ID", ""),
+                # Browser origins that may call the adapter directly: the dev web
+                # app only. Without this no origin is allowed.
+                "SVO_ADAPTER_CORS_ORIGINS": _env("SVO_ADAPTER_CORS_ORIGINS", urls["ui"]),
                 # Run signals: the model task posts liveness back to this URL with
                 # a per-run HMAC token (svo-adapter-service/app/run_state.py).
                 # Empty secrets leave signalling and the staleness sweep off.
@@ -401,12 +429,22 @@ def build_specs(
                     # Operator credential for /admin/* and POST /transform-specs;
                     # unset = those routes answer 503.
                     "SVO_ADAPTER_ADMIN_ROUTE_SECRET",
+                    # The Ensemble Manager / catalog shared secret. Its own value, set
+                    # on all three pods; unset = the routes that need it answer 503.
+                    "SVO_ADAPTER_INTERNAL_SERVICE_SECRET",
+                    # Refuse user routes not called through the Ensemble Manager or
+                    # the catalog (off unless set to true; dev goes first).
+                    "SVO_ADAPTER_REQUIRE_FRONT_DOOR",
                     # Read the registry as the calling user (owner/visibility scoping).
                     "SVO_ADAPTER_REGISTRY_USER_SCOPED",
                     # Allow Python source stored with a piece to run.
                     "SVO_ADAPTER_STORED_SOURCE_ENABLED",
                     # CKAN org whose SVO-typed resources become adapter data objects.
                     "SVO_ADAPTER_CKAN_SYNC_ORG",
+                    # Workspace setup (POST /run-prerequisites/scratch-folder): off unless
+                    # set to true, and only after register_scratch_setup_app.py has shared
+                    # the setup app publicly. Its other settings keep their code defaults.
+                    "SVO_ADAPTER_SCRATCH_SETUP_ENABLED",
                 ),
             },
             "time_to_stop_default": -1,
@@ -419,6 +457,9 @@ def build_specs(
             "resources": {"cpu_request": 500, "cpu_limit": 2000, "mem_request": 1024, "mem_limit": 4096},
             "environment_variables": {
                 "DATABASE_URL": _database_url(base_url),
+                # Recommendations check, as the caller, that the problem
+                # statement is visible to them before reading it directly.
+                "HASURA_GRAPHQL_URL": graphql_endpoint,
                 "SVO_EMBEDDING_REFRESH_SECONDS": _env("SVO_EMBEDDING_REFRESH_SECONDS", "60"),
                 "SVO_CORS_ORIGINS": urls["ui"],
             },
@@ -1137,6 +1178,9 @@ def sync_svo_runtime(t: Any, spec: dict[str, Any], *, restart: bool = True) -> i
         "SVO_ADAPTER_SECRETS_ENCRYPTION_KEYS",
         "SVO_ADAPTER_SECRETS_ADMIN_SECRET",
         "SVO_ADAPTER_ADMIN_ROUTE_SECRET",
+        "SVO_ADAPTER_INTERNAL_SERVICE_SECRET",
+        "SVO_ADAPTER_REQUIRE_FRONT_DOOR",
+        "SVO_ADAPTER_CORS_ORIGINS",
         "SVO_ADAPTER_REGISTRY_USER_SCOPED",
         "SVO_ADAPTER_STORED_SOURCE_ENABLED",
         "SVO_ADAPTER_CKAN_SYNC_ORG",
@@ -1230,6 +1274,64 @@ def sync_ensemble_config(t: Any, spec: dict[str, Any], *, restart: bool = True) 
         raise RuntimeError(f"[{pid}] reported invalid Ensemble configuration after update") from exc
     if not isinstance(applied_config, dict) or applied_config.get("unified_plan_secret") != desired_config.get("unified_plan_secret"):
         raise RuntimeError(f"[{pid}] Ensemble signing configuration did not converge")
+    if not restart:
+        return 0
+
+    t.pods.restart_pod(pod_id=pid)
+    print(f"  [{pid}] restart requested")
+    wait_for_pod_restart(t, pid, current_image, previous_start)
+    return 0
+
+
+def sync_semantic_search_runtime(t: Any, spec: dict[str, Any], *, restart: bool = True) -> int:
+    """Apply the semantic-search spec's plain settings to the live pod.
+
+    The develop deploy updates images only, so a setting added to the spec reaches the pod
+    through this sync. Secret-named keys (DATABASE_URL carries the PostgreSQL password) and
+    empty values are never sent: the deploy job cannot rebuild them, and sending them would
+    clear the live value. The rest of the live environment is kept, nothing is sent when the
+    pod already matches, and values are never printed.
+    """
+    pid = spec["pod_id"]
+    spec_env = spec.get("environment_variables", {}) or {}
+    managed = {
+        key: value
+        for key, value in spec_env.items()
+        if value not in ("", None) and not _is_secret_env_name(key)
+    }
+    if not managed:
+        raise RuntimeError(f"[{pid}] the spec declares no managed environment; refusing to sync")
+
+    existing = _get_or_missing(t.pods.get_pod, pod_id=pid)
+    if existing is None:
+        raise RuntimeError(f"[{pid}] was not found; runtime sync will not create it")
+    current_image = _field(existing, "image")
+    if not current_image:
+        raise RuntimeError(f"[{pid}] reports no image; refusing to rewrite the runtime configuration")
+    environment = _plain_data(_field(existing, "environment_variables", {}))
+    if not isinstance(environment, dict):
+        raise RuntimeError(f"[{pid}] returned invalid environment data; refusing to rewrite the runtime configuration")
+    changed = sorted(key for key, value in managed.items() if environment.get(key) != value)
+    if not changed:
+        print(f"  [{pid}] semantic search runtime configuration is current")
+        return 0
+    previous_start = _field(_field(existing, "status_container", {}), "start_time")
+    if restart and not previous_start:
+        raise RuntimeError(f"[{pid}] reports no container start time; refusing to restart")
+
+    environment.update(managed)
+    print(f"  [{pid}] applying semantic search runtime configuration ({', '.join(changed)})")
+    t.pods.update_pod(
+        pod_id=pid,
+        image=current_image,
+        environment_variables=environment,
+    )
+
+    applied = _get_or_missing(t.pods.get_pod, pod_id=pid)
+    applied_environment = _plain_data(_field(applied or {}, "environment_variables", {}))
+    for key, value in managed.items():
+        if _field(applied_environment, key, "") != value:
+            raise RuntimeError(f"[{pid}] semantic search runtime configuration did not converge for {key}")
     if not restart:
         return 0
 
@@ -1357,6 +1459,11 @@ def main(argv: list[str] | None = None) -> int:
         help="push the managed Ensemble configuration and restart the pod with its current image",
     )
     parser.add_argument(
+        "--sync-semantic-search-runtime",
+        action="store_true",
+        help="push the semantic-search spec settings (not secrets) and restart the pod with its current image",
+    )
+    parser.add_argument(
         "--defer-ui-restart",
         action="store_true",
         help="apply the UI auth allowlist without restarting; a later batch handles it",
@@ -1370,6 +1477,11 @@ def main(argv: list[str] | None = None) -> int:
         "--defer-ensemble-restart",
         action="store_true",
         help="apply the Ensemble configuration without restarting; a later batch handles it",
+    )
+    parser.add_argument(
+        "--defer-semantic-search-restart",
+        action="store_true",
+        help="apply the semantic-search environment without restarting; a later batch handles it",
     )
     parser.add_argument("--no-start", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -1385,6 +1497,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.dry_run
         or args.sync_svo_runtime
         or args.sync_ensemble_config
+        or args.sync_semantic_search_runtime
     ):
         parser.error("--restart-existing-pods cannot be combined with image or lifecycle options")
     if args.update_images_only and (
@@ -1400,6 +1513,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.dry_run
         or args.sync_svo_runtime
         or args.sync_ensemble_config
+        or args.sync_semantic_search_runtime
     ):
         parser.error("--update-images-only cannot be combined with lifecycle or dry-run options")
     if args.require_all_owner_grants and not args.set_owners_only:
@@ -1418,6 +1532,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.dry_run
         or args.sync_svo_runtime
         or args.sync_ensemble_config
+        or args.sync_semantic_search_runtime
     ):
         parser.error("--migrate-hasura cannot be combined with pod lifecycle options")
     if args.set_owners_only and (
@@ -1431,6 +1546,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.dry_run
         or args.sync_svo_runtime
         or args.sync_ensemble_config
+        or args.sync_semantic_search_runtime
     ):
         parser.error("--set-owners-only cannot be combined with lifecycle or dry-run options")
     if args.sync_ui_auth and (
@@ -1445,6 +1561,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.dry_run
         or args.sync_svo_runtime
         or args.sync_ensemble_config
+        or args.sync_semantic_search_runtime
     ):
         parser.error("--sync-ui-auth cannot be combined with lifecycle or dry-run options")
     if args.defer_ui_restart and not args.sync_ui_auth:
@@ -1453,7 +1570,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--defer-svo-restart requires --sync-svo-runtime")
     if args.defer_ensemble_restart and not args.sync_ensemble_config:
         parser.error("--defer-ensemble-restart requires --sync-ensemble-config")
-    if sum(bool(flag) for flag in (args.sync_ui_auth, args.sync_svo_runtime, args.sync_ensemble_config)) > 1:
+    if args.defer_semantic_search_restart and not args.sync_semantic_search_runtime:
+        parser.error("--defer-semantic-search-restart requires --sync-semantic-search-runtime")
+    if sum(bool(flag) for flag in (
+        args.sync_ui_auth, args.sync_svo_runtime, args.sync_ensemble_config, args.sync_semantic_search_runtime
+    )) > 1:
         parser.error("runtime sync modes cannot be combined")
     if args.sync_svo_runtime and args.pods not in {"all", "svo"} and "svo" not in args.pods.split(","):
         parser.error("--sync-svo-runtime requires --pods svo")
@@ -1480,6 +1601,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--sync-svo-runtime requires --pods svo")
     if args.sync_ensemble_config and selected != ["ensemble"]:
         parser.error("--sync-ensemble-config requires --pods ensemble")
+    if args.sync_semantic_search_runtime and selected != ["semantic_search"]:
+        parser.error("--sync-semantic-search-runtime requires --pods semantic_search")
     if args.migrate_hasura and selected != ["graphql"]:
         parser.error("--migrate-hasura requires --pods graphql")
     if args.migrate_postgres_image and "postgres" not in selected:
@@ -1513,6 +1636,7 @@ def main(argv: list[str] | None = None) -> int:
         and not args.sync_ui_auth
         and not args.sync_svo_runtime
         and not args.sync_ensemble_config
+        and not args.sync_semantic_search_runtime
         and not args.migrate_hasura
     ):
         validate_live_requirements(selected)
@@ -1568,6 +1692,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.sync_ensemble_config:
         return sync_ensemble_config(t, specs["ensemble"], restart=not args.defer_ensemble_restart)
+
+    if args.sync_semantic_search_runtime:
+        return sync_semantic_search_runtime(
+            t, specs["semantic_search"], restart=not args.defer_semantic_search_restart
+        )
 
     previous_start = None
     postgres_restarted = False

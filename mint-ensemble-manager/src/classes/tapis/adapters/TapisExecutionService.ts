@@ -1,3 +1,4 @@
+import { Readable } from "stream";
 import { Apps, Files, Jobs } from "@tapis/tapis-typescript";
 import {
     Execution,
@@ -21,6 +22,7 @@ import errorDecoder from "@/classes/tapis/utils/errorDecoder";
 import { TapisJobSubscriptionService } from "@/classes/tapis/adapters/TapisJobSubscriptionService";
 import {
     BadRequestError,
+    HttpError,
     NoOutputsDeclaredError,
     NotFoundError,
     UnifiedExecutionError
@@ -53,6 +55,11 @@ import { matchTapisOutputsToMintOutputs } from "@/classes/tapis/jobs";
 import { Status } from "@/interfaces/IExecutionService";
 import { getConfiguration } from "@/classes/mint/mint-functions";
 import { TACC_CKAN_DataCatalog } from "@/classes/mint/data-catalog/TACC_CKAN_Datacatalog";
+
+/** `Readable.fromWeb`, which the installed Node typings do not declare. */
+interface ReadableWithFromWeb {
+    fromWeb(stream: unknown): Readable;
+}
 
 // Value rules for a model output's archived file (design 2026-11-07-output-file-binding):
 // a base name or glob in the archive root, never a path and never a Tapis job service file.
@@ -488,8 +495,7 @@ export class TapisExecutionService implements IExecutionService {
                     stack: error instanceof Error ? error.stack : undefined,
                     name: error instanceof Error ? error.name : "Error",
                     code: (error as Error & { code?: string })?.code,
-                    ...(error instanceof Error &&
-                        (error as any).cause && { cause: (error as any).cause })
+                    ...(error instanceof Error && error.cause && { cause: error.cause })
                 };
 
                 failedExecutions.push({ execution: seed.execution, error: serializableError });
@@ -921,6 +927,65 @@ export class TapisExecutionService implements IExecutionService {
     }
 
     /**
+     * Ask Tapis whether a path on a system is a folder, with the token of the
+     * caller. The name of a path cannot tell: a file can have no extension and a
+     * folder can hold a dot.
+     */
+    async isArchiveDirectory(systemId: string, path: string): Promise<boolean> {
+        const response = await errorDecoder<Files.FileStatInfoResponse>(() =>
+            this.filesClient.getStatInfo({ systemId, path })
+        );
+        return response.result?.dir === true;
+    }
+
+    /**
+     * Open the bytes of one file on a Tapis system, as a stream, with the token
+     * of the caller. The method never buffers the file. It does not follow a
+     * redirect to another host, and no error it throws carries the token or the
+     * body that Tapis answered.
+     */
+    async openArchiveFile(
+        systemId: string,
+        path: string
+    ): Promise<{ stream: Readable; contentType: string | null }> {
+        const encodedPath = path.split("/").map(encodeURIComponent).join("/");
+        const url = `${this.baseUrl.replace(/\/$/, "")}/v3/files/content/${encodeURIComponent(systemId)}/${encodedPath}`;
+        let response: Response;
+        try {
+            response = await fetch(url, {
+                headers: { "X-Tapis-Token": this.token },
+                redirect: "manual"
+            });
+        } catch {
+            throw new HttpError(502, "Tapis storage could not be reached.", "TAPIS_UNAVAILABLE");
+        }
+        if (response.status === 401 || response.status === 403) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new HttpError(
+                403,
+                "Your account cannot read this file in Tapis storage.",
+                "TAPIS_FORBIDDEN"
+            );
+        }
+        if (response.status === 404) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new HttpError(404, "Tapis storage has no such file.", "TAPIS_FILE_NOT_FOUND");
+        }
+        if (!response.ok || !response.body) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new HttpError(
+                502,
+                `Tapis storage answered an unexpected status (${response.status}).`,
+                "TAPIS_UNAVAILABLE"
+            );
+        }
+        return {
+            stream: (Readable as unknown as ReadableWithFromWeb).fromWeb(response.body),
+            contentType: response.headers.get("content-type")
+        };
+    }
+
+    /**
      * Find the provider job created by a composite workflow and list its
      * archive. The workflow's logical `tapis://` URI does not include the
      * provider-resolved `$WORK` prefix, while the Jobs API already knows that
@@ -1067,7 +1132,7 @@ export class TapisExecutionService implements IExecutionService {
 
     private async updateExecutionResultsFromJob(execution: Execution): Promise<Execution_Result[]> {
         await updateExecutionStatusAndResultsv2(execution);
-        return execution.results;
+        return execution.results as Execution_Result[];
     }
 
     getJobOutputList = async (
