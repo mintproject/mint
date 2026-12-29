@@ -1,0 +1,98 @@
+name: Acceptance
+
+# Runs the acceptance scenarios (acceptance/README.md) on a disposable stack that
+# is built from the pull request's own commit. The stack uses a fake Tapis key
+# server, so no secret is necessary.
+#
+# The path filter is safe here: this workflow publishes nothing, and no other
+# job needs it. The check is not required yet.
+on:
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - acceptance/**
+      - model-catalog-api/**
+      - graphql_engine/**
+      - docker/**
+      - compose/**
+      - compose.yaml
+      - .github/workflows/acceptance.yml
+  workflow_dispatch:
+
+concurrency:
+  group: acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    name: Scenarios
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # This job runs the pull request's code, so it gets a read-only token.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Unit tests (no Docker)
+        working-directory: acceptance
+        run: uv run pytest test_isolate.py test_report.py
+
+      - name: Run every scenario
+        run: uv run --project acceptance acceptance/run.py run
+
+      - name: Render the report
+        if: always()
+        run: |
+          mkdir -p .acceptance/runs
+          python3 acceptance/report.py .acceptance/runs \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            > .acceptance/comment.md
+          cat .acceptance/comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-runs
+          path: .acceptance/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+
+  comment:
+    name: Comment on the pull request
+    needs: acceptance
+    # Always, so a failure is reported too. Not on a fork: its token cannot write.
+    if: >-
+      always() && github.event_name == 'pull_request' &&
+      needs.acceptance.result != 'skipped' && needs.acceptance.result != 'cancelled' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    # This job runs no code from the pull request. It only posts the rendered file.
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: acceptance-runs
+          path: evidence
+
+      - name: Create or update the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- mint-acceptance -->"))) | .id' \
+            | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@evidence/comment.md > /dev/null
+            echo "updated comment $id"
+          else
+            gh pr comment "$PR" -R "$REPO" --body-file evidence/comment.md
+          fi

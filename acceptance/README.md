@@ -70,8 +70,22 @@ Rules for tests:
 
 ## Unit tests
 
-`test_isolate.py` covers each isolation rule. It needs no Docker.
+`test_isolate.py` covers each isolation rule. `test_report.py` covers the Markdown report. They
+need no Docker.
 
 ```sh
-cd acceptance && uv run pytest test_isolate.py
+cd acceptance && uv run pytest test_isolate.py test_report.py
 ```
+
+## CI
+
+`.github/workflows/acceptance.yml` runs every scenario on a pull request to `develop` or `main`
+that touches `acceptance/`, `model-catalog-api/`, `graphql_engine/`, `docker/`, `compose/` or
+`compose.yaml`. You can also start it by hand (`workflow_dispatch`).
+
+- The job uploads `.acceptance/` as the artifact `acceptance-runs` for 14 days.
+- `report.py` renders `result.json` as a table. The table goes to the job summary and to one
+  comment on the pull request. A new push updates that comment and does not add a new one.
+- The test job has a read-only token. A second job posts the comment and runs no code from the
+  pull request. A pull request from a fork gets no comment, because its token cannot write.
+- The check is not required yet.
