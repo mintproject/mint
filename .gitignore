@@ -69,3 +69,6 @@ uscd.yaml
 # Generated user documentation and local Python environment
 ui-react/docs/site/
 ui-react/docs/.venv/
+
+# Acceptance scenario runs (evidence, private keys)
+/.acceptance/
