@@ -6,8 +6,14 @@ import type {
   ThreadExecutionRow,
   ThreadModelRow,
 } from '@/graphql/generated/thread-execution';
+import { print } from 'graphql';
+import { UpdateThreadParametersDocument } from '@/graphql/generated/thread-execution';
 import {
+  anyResults,
   bindingsFromGQL,
+  changedParameterModelIds,
+  finishedModelCount,
+  collectionInputsFromFlow,
   datasetsComplete,
   executionFromGQL,
   hasUnfinishedRuns,
@@ -15,6 +21,7 @@ import {
   parametersComplete,
   runsComplete,
   threadExecutionFromGQL,
+  threadModelFromGQL,
   totalConfigs,
 } from '@/lib/thread-execution';
 
@@ -240,6 +247,12 @@ describe('datasetsComplete', () => {
     ).toBe(true);
   });
 
+  it('needs no dataset for an input a graph link feeds', () => {
+    const linked = { cfgA: { inA: { modelId: 'cfgB', output: 0 } } };
+    expect(datasetsComplete(execData())).toBe(false);
+    expect(datasetsComplete(execData(), linked)).toBe(true);
+  });
+
   it('is false with no models, not vacuously true', () => {
     expect(datasetsComplete(execData({ models: {} }))).toBe(false);
     expect(datasetsComplete(null)).toBe(false);
@@ -261,6 +274,56 @@ describe('parametersComplete', () => {
         }),
       ),
     ).toBe(true);
+  });
+
+  it("lets a flow's optional settings stay empty: Run checks the required ones", () => {
+    const base = execData();
+    const summary = {
+      cfgA: { total_runs: 1, submitted_runs: 0, failed_runs: 0, successful_runs: 0 },
+    };
+    const unbound = { cfgA: { id: 'tm-1', bindings: {} } };
+    // Seen on dev: a flow whose lexicon setting was left empty never unlocked Runs.
+    expect(
+      parametersComplete(execData({ model_ensembles: unbound, execution_summary: summary })),
+    ).toBe(false);
+    expect(
+      parametersComplete(
+        execData({
+          model_ensembles: unbound,
+          execution_summary: summary,
+          models: { cfgA: { ...base.models['cfgA']!, isFlow: true } },
+        }),
+      ),
+    ).toBe(true);
+    // Saving the step is still what opens Runs.
+    expect(
+      parametersComplete(
+        execData({
+          model_ensembles: unbound,
+          models: { cfgA: { ...base.models['cfgA']!, isFlow: true } },
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it('ignores secret rows: they never need a binding', () => {
+    const base = execData();
+    const withSecret = execData({
+      model_ensembles: bound,
+      execution_summary: {
+        cfgA: { total_runs: 1, submitted_runs: 0, failed_runs: 0, successful_runs: 0 },
+      },
+      models: {
+        cfgA: {
+          ...base.models['cfgA']!,
+          input_parameters: [
+            ...base.models['cfgA']!.input_parameters,
+            { id: 'pSecret', name: 'earthdata', parameter_type: 'secret' },
+          ],
+        },
+      },
+    });
+    expect(parametersComplete(withSecret)).toBe(true);
   });
 
   it('is false for a model with no adjustable parameters until the step has saved', () => {
@@ -342,6 +405,22 @@ describe('executionFromGQL', () => {
     expect(ex.results['outA']?.url).toBe('http://x/d.tif');
   });
 
+  it('keeps every resource when several rows bind one input (a collection)', () => {
+    const ex = executionFromGQL({
+      ...row,
+      data_bindings: [
+        { model_io_id: 'inA', resource: { id: 'r1', name: 'a.csv', url: 'http://x/a.csv' } },
+        { model_io_id: 'inA', resource: { id: 'r2', name: 'b.csv', url: 'http://x/b.csv' } },
+        { model_io_id: 'inB', resource: { id: 'r3', name: 'c.csv', url: 'http://x/c.csv' } },
+      ],
+    });
+    expect((ex.bindings['inA'] as { name: string }[]).map((r) => r.name)).toEqual([
+      'a.csv',
+      'b.csv',
+    ]);
+    expect((ex.bindings['inB'] as { name: string }).name).toBe('c.csv');
+  });
+
   it('falls back to WAITING when the engine has not set a status', () => {
     expect(executionFromGQL({ ...row, status: null }).status).toBe('WAITING');
   });
@@ -361,6 +440,19 @@ describe('totalConfigs', () => {
     ],
   };
   const data = { 'slice-1': { id: 'slice-1', selected_resources: 5 } };
+
+  it('excludes secret rows from the ensemble size', () => {
+    const withSecret = {
+      ...model,
+      input_parameters: [
+        ...model.input_parameters,
+        { id: 'pSecret', name: 'earthdata', parameter_type: 'secret' },
+      ],
+    };
+    expect(totalConfigs(withSecret, { inA: ['slice-1'], pAdj: ['0.1', '0.2', '0.3'] }, data)).toBe(
+      15,
+    );
+  });
 
   it('multiplies input resources by parameter values', () => {
     expect(totalConfigs(model, { inA: ['slice-1'], pAdj: ['0.1', '0.2', '0.3'] }, data)).toBe(15);
@@ -402,5 +494,161 @@ describe('inputResourceCount', () => {
     };
 
     expect(inputResourceCount(model, {})).toBe(0);
+  });
+});
+
+describe('collectionInputsFromFlow', () => {
+  it('reads the list of input ids', () => {
+    expect(collectionInputsFromFlow({ thread_bindings_json: { collections: ['inA'] } })).toEqual([
+      'inA',
+    ]);
+  });
+
+  it('ignores unknown keys and reads a JSON string', () => {
+    expect(
+      collectionInputsFromFlow({
+        thread_bindings_json: JSON.stringify({ region: { input: 'x' }, collections: ['a', 'b'] }),
+      }),
+    ).toEqual(['a', 'b']);
+  });
+
+  it('is empty when absent, malformed, or not a flow', () => {
+    expect(collectionInputsFromFlow(null)).toEqual([]);
+    expect(collectionInputsFromFlow({})).toEqual([]);
+    expect(collectionInputsFromFlow({ thread_bindings_json: null })).toEqual([]);
+    expect(collectionInputsFromFlow({ thread_bindings_json: { region: {} } })).toEqual([]);
+    expect(collectionInputsFromFlow({ thread_bindings_json: { collections: 'inA' } })).toEqual([]);
+    expect(collectionInputsFromFlow({ thread_bindings_json: { collections: ['a', 3] } })).toEqual(
+      [],
+    );
+    expect(collectionInputsFromFlow({ thread_bindings_json: '{not json' })).toEqual([]);
+  });
+
+  it('is carried onto the thread model of a flow only', () => {
+    const base = threadModel();
+    const cfg = base.modelcatalog_configuration!;
+    const flow = threadModelFromGQL({
+      ...base,
+      modelcatalog_configuration: {
+        ...cfg,
+        flow: { configuration_id: 'cfgA', thread_bindings_json: { collections: ['inA'] } },
+      },
+    });
+    expect(flow?.isFlow).toBe(true);
+    expect(flow?.collectionInputs).toEqual(['inA']);
+    expect(threadModelFromGQL(base)?.collectionInputs).toEqual([]);
+  });
+});
+
+describe('run counting with a collection input', () => {
+  const inputs = [
+    { id: 'inA', name: 'Files' },
+    { id: 'inB', name: 'Config' },
+  ];
+  const flow = {
+    id: 'f',
+    name: 'Flow',
+    isFlow: true,
+    input_files: inputs,
+    output_files: [],
+    input_parameters: [],
+  };
+  const data = {
+    s1: { id: 's1', selected_resources: 40 },
+    s2: { id: 's2', selected_resources: 1 },
+  };
+  const bindings = { inA: ['s1'], inB: ['s2'] };
+
+  it('is one run when the 40 files are a collection', () => {
+    expect(totalConfigs({ ...flow, collectionInputs: ['inA'] }, bindings, data)).toBe(1);
+    expect(inputResourceCount({ ...flow, collectionInputs: ['inA'] }, bindings)).toBe(1);
+  });
+
+  it('is 40 runs without the marker', () => {
+    expect(totalConfigs(flow, bindings, data)).toBe(40);
+  });
+
+  it('leaves a model that is not a flow unchanged', () => {
+    expect(totalConfigs({ ...flow, isFlow: false }, bindings, data)).toBe(40);
+  });
+});
+
+describe('results unlock and partial completion', () => {
+  const done = {
+    total_runs: 1,
+    submitted_runs: 1,
+    successful_runs: 1,
+    failed_runs: 0,
+    submitted_for_execution: true,
+  };
+  const unrun = { ...done, submitted_runs: 0, successful_runs: 0, submitted_for_execution: false };
+  const threeModels = (summary: ThreadExecutionData['execution_summary']) =>
+    execData({
+      models: {
+        a: { id: 'a', name: 'A', input_files: [], output_files: [], input_parameters: [] },
+        b: { id: 'b', name: 'B', input_files: [], output_files: [], input_parameters: [] },
+        c: { id: 'c', name: 'C', input_files: [], output_files: [], input_parameters: [] },
+      },
+      execution_summary: summary,
+    });
+
+  it('has results once one of three models has a successful run', () => {
+    const data = threeModels({ a: unrun, b: done, c: unrun });
+    expect(anyResults(data)).toBe(true);
+    expect(runsComplete(data)).toBe(false);
+    expect(finishedModelCount(data)).toEqual({ finished: 1, total: 3 });
+  });
+
+  it('has no results while nothing has succeeded', () => {
+    expect(anyResults(threeModels({ a: unrun, b: unrun, c: unrun }))).toBe(false);
+    expect(anyResults(null)).toBe(false);
+  });
+});
+
+describe('changedParameterModelIds', () => {
+  const finishedSummary = {
+    total_runs: 1,
+    submitted_runs: 1,
+    successful_runs: 1,
+    failed_runs: 0,
+    submitted_for_execution: true,
+  };
+  const noParams = { input_files: [], output_files: [], input_parameters: [] };
+  const data = execData({
+    models: {
+      old: { id: 'old', name: 'Old', ...noParams },
+      added: { id: 'added', name: 'Added', ...noParams },
+    },
+    model_ensembles: {
+      old: { id: 'tm-old', bindings: {} },
+      added: { id: 'tm-added', bindings: {} },
+    },
+    execution_summary: { old: finishedSummary },
+  });
+  const ensembles = {
+    old: { id: 'tm-old', bindings: {} },
+    added: { id: 'tm-added', bindings: {} },
+  };
+
+  it('resets only the newly added model, keeping a finished model untouched', () => {
+    const changed = changedParameterModelIds(data, ensembles, {
+      old: { total_runs: 1 },
+      added: { total_runs: 1 },
+    });
+    expect(changed).toEqual(['tm-added']);
+  });
+
+  it('resets a model whose run count changed', () => {
+    const changed = changedParameterModelIds(data, ensembles, {
+      old: { total_runs: 2 },
+      added: { total_runs: 1 },
+    });
+    expect(changed).toEqual(['tm-old', 'tm-added']);
+  });
+
+  it('scopes every delete in the save mutation to the changed models', () => {
+    const text = print(UpdateThreadParametersDocument);
+    expect(text).not.toMatch(/thread_id: \{ _eq/);
+    expect(text.match(/\$changedThreadModelIds/g)?.length).toBeGreaterThanOrEqual(4);
   });
 });

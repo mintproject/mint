@@ -180,4 +180,4 @@ Single-context: `CONTEXT.md` and `docs/adr/` at the repo root. See `docs/agents/
 
 ### Kubernetes dev instance
 
-Shared MicroK8s cluster: kubectl context `microk8s`, namespace `mint`, helm release `mint` (NOT `testing-mint`, despite the chart's own README). Every branch push builds a deployable image, so a branch can be tested before merge. Use the `test-on-k8s-dev` skill.
+Shared MicroK8s cluster: kubectl context `microk8s`, namespace `mint`, helm release `mint` (NOT `testing-mint`, despite the chart's own README). A push to `develop` or `main` publishes every image. A branch publishes its images when you run the `MINT Dev Images` workflow on it by hand, so a branch can be tested before merge. Use the `test-on-k8s-dev` skill.

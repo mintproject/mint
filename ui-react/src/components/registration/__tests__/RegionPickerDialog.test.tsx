@@ -179,6 +179,24 @@ describe('RegionPickerDialog', () => {
     expect(await screen.findByRole('option', { name: 'Texas' })).toBeInTheDocument();
   });
 
+  it('does not offer the dataset-area category', async () => {
+    renderWithProviders(
+      <RegionPickerDialog open onOpenChange={() => {}} selected={[]} onChange={() => {}} />,
+      {
+        apolloMocks: [
+          categoriesMockOf([
+            { id: 'agriculture', name: 'Agriculture' },
+            { id: 'dataset_area', name: 'Dataset area' },
+          ]),
+          agricultureRegionsMock,
+        ],
+      },
+    );
+
+    expect(await screen.findByRole('tab', { name: /agricultural regions/i })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /dataset area/i })).not.toBeInTheDocument();
+  });
+
   it('adds a region to the selection when its polygon is clicked', async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();

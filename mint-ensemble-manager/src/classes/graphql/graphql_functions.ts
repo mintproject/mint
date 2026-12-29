@@ -26,7 +26,10 @@ import getThreadGQL from "./queries/thread/get.graphql";
 import listProblemStatementsGQL from "./queries/problem-statement/list.graphql";
 
 import newProblemStatementGQL from "./queries/problem-statement/new.graphql";
+import newProblemStatementIfAbsentGQL from "./queries/problem-statement/new-if-absent.graphql";
 import newTaskGQL from "./queries/task/new.graphql";
+import newTaskIfAbsentGQL from "./queries/task/new-if-absent.graphql";
+import insertRegionIfAbsentGQL from "./queries/region/insert-if-absent.graphql";
 import newThreadGQL from "./queries/thread/new.graphql";
 import handleFailedConnectionEnsembleGQL from "./queries/execution/handle-failed-connection-ensemble.graphql";
 
@@ -47,6 +50,7 @@ import updateExecutionStatusResultsSummaryGQL from "./queries/execution/update-s
 import updateExecutionStatusGQL from "./queries/execution/update-status.graphql";
 import updateExecutionRunIdGQL from "./queries/execution/update-run-id.graphql";
 import deleteExecutionsGQL from "./queries/execution/delete.graphql";
+import addExecutionDataBindingGQL from "./queries/execution/add-data-binding.graphql";
 
 import getRegionDetailsGQL from "./queries/region/get.graphql";
 
@@ -89,18 +93,19 @@ import {
     getMd5Hash,
     regionFromGQL,
     eventToGQL,
-    modelFromGQL
+    modelFromGQL,
+    ExecutionRow
 } from "./graphql_adapter";
 
 // Minimal interfaces for functions that accept model catalog data shapes
 interface CatalogModelInput {
     id: string;
-    hasFixedResource?: any[];
+    hasFixedResource?: unknown[];
 }
 
 interface CatalogModelParameter {
     id: string;
-    hasFixedValue?: any[];
+    hasFixedValue?: unknown[];
 }
 
 interface CatalogModelSetup {
@@ -164,8 +169,11 @@ export const getProblemStatement = async (
         });
 };
 
-export const getTask = async (taskid: string): Promise<Task> => {
-    const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
+/** Reads a task. With access_token, as that user: a task they may not see reads as null. */
+export const getTask = async (taskid: string, access_token?: string): Promise<Task> => {
+    const APOLLO_CLIENT = access_token
+        ? GraphQL.instanceUsingAccessToken(access_token)
+        : GraphQL.instance(KeycloakAdapter.getUser());
     return APOLLO_CLIENT.query({
         query: getTaskGQL,
         variables: {
@@ -284,7 +292,7 @@ export const getTotalConfigurations = (
             // Expand a dataset to it's constituent resources
             // FIXME: Create a collection if the model input has dimensionality of 1
             if (bindings[io.id]) {
-                let nexecution: any[] = [];
+                let nexecution: DataResource[] = [];
                 bindings[io.id].map((dsid) => {
                     const ds = data[dsid];
                     let selected_resources = ds.resources.filter((res) => res.selected);
@@ -296,7 +304,7 @@ export const getTotalConfigurations = (
                 totalconfigs *= nexecution.length;
             }
         } else {
-            totalconfigs *= (io.hasFixedResource as any[]).length;
+            totalconfigs *= io.hasFixedResource.length;
         }
     });
 
@@ -309,16 +317,16 @@ export const getTotalConfigurations = (
     return totalconfigs;
 };
 
-const cartProd = (lists: any[]) => {
-    let ps: any[] = [],
-        acc: any[][] = [[]],
+const cartProd = <T>(lists: T[][]): T[][] => {
+    let ps: T[][] = [],
+        acc: T[][] = [[]],
         i = lists.length;
     while (i--) {
-        let subList = lists[i],
-            j = subList.length;
+        const subList = lists[i];
+        let j = subList.length;
         while (j--) {
-            let x = subList[j],
-                k = acc.length;
+            const x = subList[j];
+            let k = acc.length;
             while (k--) ps.push([x].concat(acc[k]));
         }
         acc = ps;
@@ -329,7 +337,7 @@ const cartProd = (lists: any[]) => {
 
 export const getModelInputConfigurations = (threadModel: ThreadModelMap, inputIds: string[]) => {
     const dataBindings = threadModel.bindings;
-    const inputBindings: any[] = [];
+    const inputBindings: string[][] = [];
     let totalproducts = 1;
     inputIds.map((inputid) => {
         inputBindings.push(dataBindings[inputid]);
@@ -348,7 +356,7 @@ export const getModelInputBindings = (model: Model, thread: Thread, region: Regi
         id: me.id,
         bindings: Object.assign({}, me.bindings)
     } as ThreadModelMap;
-    const inputIds: any[] = [];
+    const inputIds: string[] = [];
 
     model.input_files.map((io) => {
         inputIds.push(io.id);
@@ -356,7 +364,7 @@ export const getModelInputBindings = (model: Model, thread: Thread, region: Regi
             // Expand a dataset to it's constituent "selected" resources
             // FIXME: Create a collection if the model input has dimensionality of 1
             if (threadModel.bindings[io.id]) {
-                let nexecution: any[] = [];
+                let nexecution: DataResource[] = [];
                 threadModel.bindings[io.id].map((dsid) => {
                     const ds = thread.data[dsid];
                     let selected_resources = ds.resources.filter((res) => res.selected);
@@ -364,10 +372,10 @@ export const getModelInputBindings = (model: Model, thread: Thread, region: Regi
                     if (selected_resources.length == 0) selected_resources = ds.resources;
                     nexecution = nexecution.concat(selected_resources);
                 });
-                threadModel.bindings[io.id] = nexecution;
+                threadModel.bindings[io.id] = nexecution as unknown as string[];
             }
         } else {
-            threadModel.bindings[io.id] = io.value.resources as any[];
+            threadModel.bindings[io.id] = io.value.resources as unknown as string[];
         }
     });
 
@@ -444,7 +452,7 @@ export const getExecutions = (executionids: string[]): Promise<Execution[]> => {
                 console.log("ERROR");
                 console.log(result);
             } else {
-                return result.data.execution.map((ex: any) => executionFromGQL(ex));
+                return result.data.execution.map((ex: ExecutionRow) => executionFromGQL(ex));
             }
             return null;
         })
@@ -498,8 +506,8 @@ export const listExistingExecutionIdStatus = (
                 console.log("ERROR");
                 console.log(result);
             } else {
-                const idstatus = {};
-                result.data.execution.forEach((ex: any) => {
+                const idstatus: Record<string, string> = {};
+                result.data.execution.forEach((ex: { id: string; status: string }) => {
                     idstatus[ex["id"].replace(/-/g, "")] = ex["status"];
                 });
             }
@@ -526,7 +534,9 @@ export const listSuccessfulExecutionIds = (executionids: string[]): Promise<stri
                 console.log("ERROR");
                 console.log(result);
             } else {
-                return result.data.execution.map((ex: any) => ex["id"].replace(/-/g, ""));
+                return result.data.execution.map((ex: { id: string }) =>
+                    ex["id"].replace(/-/g, "")
+                );
             }
             return null;
         })
@@ -555,6 +565,39 @@ export const setExecutions = (executions: Execution[], thread_model_id: string) 
     });
 };
 
+/**
+ * Add an input to an execution that already exists, filing the file as one catalog
+ * resource per location (like a result). Used for a flow's edited file, which is
+ * known only when the run is resumed.
+ */
+export const addExecutionDataBinding = (
+    executionId: string,
+    modelIoId: string,
+    file: { url: string; name: string; dcid?: string | null }
+) => {
+    const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
+    return APOLLO_CLIENT.mutate({
+        mutation: addExecutionDataBindingGQL,
+        variables: {
+            bindings: [
+                {
+                    execution_id: executionId,
+                    model_io_id: modelIoId,
+                    resource: {
+                        data: {
+                            id: getMd5Hash(file.url),
+                            ...(file.dcid ? { dcid: file.dcid } : {}),
+                            name: file.name,
+                            url: file.url
+                        },
+                        on_conflict: { constraint: "resource_pkey", update_columns: ["name"] }
+                    }
+                }
+            ]
+        }
+    });
+};
+
 // Update Execution status and results only
 export const updateExecutionStatusAndResults = (execution: Execution) => {
     const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
@@ -565,7 +608,7 @@ export const updateExecutionStatusAndResults = (execution: Execution) => {
             end_time: execution.end_time,
             run_progress: execution.run_progress,
             status: execution.status,
-            results: executionResultsToGQL(execution.results).map((exres: any) => {
+            results: executionResultsToGQL(execution.results).map((exres) => {
                 exres["execution_id"] = execution.id;
                 return exres;
             })
@@ -590,11 +633,11 @@ export const updateExecutionStatusResultsAndSummary = (
     }
 ) => {
     const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
-    const results = executionResultsToGQL(execution.results).map((exres: any) => {
+    const results = executionResultsToGQL(execution.results).map((exres) => {
         exres["execution_id"] = execution.id;
         return exres;
     });
-    if (output && !results.some((result: any) => result.model_io_id === output.model_io_id)) {
+    if (output && !results.some((result) => result.model_io_id === output.model_io_id)) {
         results.push({
             execution_id: execution.id,
             model_io_id: output.model_io_id,
@@ -634,26 +677,26 @@ export const updateExecutionStatusAndResultsv2 = (execution: Execution) => {
     The main difference is that it uses the typing from the `execution.results` (Execution_Result[])
     */
     const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
-    const resultsData: Execution_Result_Insert_Input[] = execution.results.map(
-        (result: Execution_Result) => {
-            const resource: Execution_Result_Insert_Input = {
-                execution_id: execution.id,
-                resource: {
-                    data: {
-                        id: result.resource.id,
-                        name: result.resource.name,
-                        url: result.resource.url
-                    },
-                    on_conflict: {
-                        constraint: Resource_Constraint.ResourcePkey,
-                        update_columns: [Resource_Update_Column.Name, Resource_Update_Column.Url]
-                    }
+    const resultsData: Execution_Result_Insert_Input[] = (
+        execution.results as Execution_Result[]
+    ).map((result) => {
+        const resource: Execution_Result_Insert_Input = {
+            execution_id: execution.id,
+            resource: {
+                data: {
+                    id: result.resource.id,
+                    name: result.resource.name,
+                    url: result.resource.url
                 },
-                model_io_id: result.model_io?.id
-            };
-            return resource;
-        }
-    );
+                on_conflict: {
+                    constraint: Resource_Constraint.ResourcePkey,
+                    update_columns: [Resource_Update_Column.Name, Resource_Update_Column.Url]
+                }
+            },
+            model_io_id: result.model_io?.id
+        };
+        return resource;
+    });
 
     const variables = {
         id: execution.id,
@@ -708,7 +751,9 @@ export const getThreadModelExecutionIds = async (thread_model_id: string): Promi
                 console.log("ERROR");
                 console.log(result);
             } else {
-                return result.data.thread_model_by_pk.executions.map((ex: any) => ex.execution_id);
+                return result.data.thread_model_by_pk.executions.map(
+                    (ex: { execution_id: string }) => ex.execution_id
+                );
             }
             return null;
         })
@@ -897,108 +942,94 @@ export const incrementThreadModelRegisteredRunsByExecutionId = (
 };
 
 /* Update Functions */
+
+/**
+ * Options for creating a problem statement or task with a caller-chosen id.
+ * With `ifAbsent` the insert is `ON CONFLICT DO NOTHING` on the primary key, so
+ * a repeat (or a concurrent twin) returns the same id and writes nothing.
+ */
+export interface InsertOptions {
+    id?: string;
+    ifAbsent?: boolean;
+}
+
+/**
+ * Hasura cannot insert the nested events and permission rows of a parent whose
+ * own insert hit `ON CONFLICT DO NOTHING`: it fails with "cannot proceed to
+ * insert array relations since insert to table ... affects zero rows". For an
+ * `ifAbsent` insert that error means the row is already there, which is the
+ * outcome the caller asked for, so it is not a failure.
+ */
+export const isAlreadyPresent = (error: unknown): boolean => {
+    const failure = error as { message?: string; graphQLErrors?: { message?: string }[] };
+    const messages = [failure?.message, ...(failure?.graphQLErrors || []).map((e) => e?.message)];
+    return messages.some(
+        (message) => typeof message === "string" && /affects\s*zero\s*rows/i.test(message)
+    );
+};
+
+// A GraphQL write that fails is logged in full; the caller gets a generic
+// message, because Hasura's text names tables, constraints and columns.
+const graphqlWriteError = (what: string, error: unknown): InternalServerError => {
+    console.error(`Error adding ${what}:`, error);
+    return new InternalServerError(`Error adding ${what}`);
+};
+
 // Add ProblemStatement
-export const addProblemStatement = (
+export const addProblemStatement = async (
     problem_statement: ProblemStatementInfo,
-    access_token?: string
+    access_token?: string,
+    options: InsertOptions = {}
 ): Promise<string> => {
     const APOLLO_CLIENT = access_token
         ? GraphQL.instanceUsingAccessToken(access_token)
         : GraphQL.instance(KeycloakAdapter.getUser());
     const problemobj = problemStatementToGQL(problem_statement);
-    return APOLLO_CLIENT.mutate({
-        mutation: newProblemStatementGQL,
-        variables: {
-            object: problemobj
-        }
-    })
-        .then((result) => {
-            if (!result || (result.errors && result.errors.length > 0)) {
-                console.log("ERROR");
-                console.log(result);
-            } else {
-                return result.data.insert_problem_statement.returning[0].id;
-            }
-            return null;
-        })
-        .catch((e) => {
-            console.log("ERROR");
-            console.log(e);
-            return null;
+    if (options.id) problemobj.id = options.id;
+    try {
+        const result = await APOLLO_CLIENT.mutate({
+            mutation: options.ifAbsent ? newProblemStatementIfAbsentGQL : newProblemStatementGQL,
+            variables: { object: problemobj }
         });
+        if (!result || (result.errors && result.errors.length > 0)) {
+            throw new Error(result?.errors?.[0]?.message || "empty GraphQL result");
+        }
+        return result.data.insert_problem_statement.returning[0]?.id ?? options.id ?? null;
+    } catch (e) {
+        if (options.ifAbsent && options.id && isAlreadyPresent(e)) return options.id;
+        throw graphqlWriteError("problem statement", e);
+    }
 };
 
 // Add Task
-export const addTask = (
+export const addTask = async (
     problem_statement: ProblemStatementInfo,
     task: Task,
-    access_token?: string
+    access_token?: string,
+    options: InsertOptions = {}
 ): Promise<string> => {
     const APOLLO_CLIENT = access_token
         ? GraphQL.instanceUsingAccessToken(access_token)
         : GraphQL.instance(KeycloakAdapter.getUser());
     const taskobj = taskToGQL(task, problem_statement);
-    return APOLLO_CLIENT.mutate({
-        mutation: newTaskGQL,
-        variables: {
-            object: taskobj
-        }
-    })
-        .then((result) => {
-            if (!result || (result.errors && result.errors.length > 0)) {
-                console.log("ERROR");
-                console.log(result);
-            } else {
-                return result.data.insert_task.returning[0].id;
-            }
-            return null;
-        })
-        .catch((e) => {
-            console.log("ERROR");
-            console.log(e);
-            return null;
+    if (options.id) taskobj.id = options.id;
+    try {
+        const result = await APOLLO_CLIENT.mutate({
+            mutation: options.ifAbsent ? newTaskIfAbsentGQL : newTaskGQL,
+            variables: { object: taskobj }
         });
-};
-
-// Add Task
-export const addTaskWithThread = (
-    problem_statement: ProblemStatementInfo,
-    task: Task,
-    thread: ThreadInfo
-): Promise<string[]> => {
-    const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
-    const taskobj = taskToGQL(task, problem_statement);
-    const threadobj = threadInfoToGQL(thread, task.id, task.regionid);
-    taskobj["threads"] = {
-        data: [threadobj]
-    };
-    return APOLLO_CLIENT.mutate({
-        mutation: newTaskGQL,
-        variables: {
-            object: taskobj
+        if (!result || (result.errors && result.errors.length > 0)) {
+            throw new Error(result?.errors?.[0]?.message || "empty GraphQL result");
         }
-    })
-        .then((result) => {
-            if (!result || (result.errors && result.errors.length > 0)) {
-                console.log("ERROR");
-                console.log(result);
-            } else {
-                return [
-                    result.data.insert_task.returning[0].id,
-                    result.data.insert_task.returning[0].threads[0].id
-                ];
-            }
-            return null;
-        })
-        .catch((e) => {
-            console.log("ERROR");
-            console.log(e);
-            return null;
-        });
+        return result.data.insert_task.returning[0]?.id ?? options.id ?? null;
+    } catch (e) {
+        if (options.ifAbsent && options.id && isAlreadyPresent(e)) return options.id;
+        throw graphqlWriteError("task", e);
+    }
 };
 
 // Add Thread
-export const addThread = (
+export const addThread = async (
     task: Task,
     thread: ThreadInfo,
     access_token?: string
@@ -1007,27 +1038,41 @@ export const addThread = (
         ? GraphQL.instanceUsingAccessToken(access_token)
         : GraphQL.instance(KeycloakAdapter.getUser());
     const threadobj = threadInfoToGQL(thread, task.id, task.regionid);
-    //console.log(threadobj);
-    return APOLLO_CLIENT.mutate({
-        mutation: newThreadGQL,
-        variables: {
-            object: threadobj
-        }
-    })
-        .then((result) => {
-            if (!result || (result.errors && result.errors.length > 0)) {
-                console.log("ERROR");
-                console.log(result);
-            } else {
-                return result.data.insert_thread.returning[0].id;
-            }
-            return null;
-        })
-        .catch((e) => {
-            console.log("ERROR");
-            console.log(e);
-            return null;
+    try {
+        const result = await APOLLO_CLIENT.mutate({
+            mutation: newThreadGQL,
+            variables: { object: threadobj }
         });
+        if (!result || (result.errors && result.errors.length > 0)) {
+            throw new Error(result?.errors?.[0]?.message || "empty GraphQL result");
+        }
+        return result.data.insert_thread.returning[0].id;
+    } catch (e) {
+        throw graphqlWriteError("thread", e);
+    }
+};
+
+/**
+ * Insert a region (with its geometries) unless a region with this id exists.
+ * Returns true when a row was written. Uses the service credentials: region
+ * writes are not granted to user sessions.
+ */
+export const insertRegionIfAbsent = async (regionObject: Record<string, unknown>) => {
+    const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
+    try {
+        const result = await APOLLO_CLIENT.mutate({
+            mutation: insertRegionIfAbsentGQL,
+            variables: { object: regionObject }
+        });
+        if (!result || (result.errors && result.errors.length > 0)) {
+            throw new Error(result?.errors?.[0]?.message || "empty GraphQL result");
+        }
+        return (result.data.insert_region.affected_rows as number) > 0;
+    } catch (e) {
+        // The region (and its geometry row) already exists: nothing to write.
+        if (isAlreadyPresent(e)) return false;
+        throw graphqlWriteError("region", e);
+    }
 };
 
 // Update ProblemStatement
@@ -1065,11 +1110,7 @@ export const updateThreadInformation = (threadinfo: ThreadInfo) => {
     });
 };
 
-export const setThreadModels = (
-    models: Array<{ id: string }>,
-    notes: string,
-    thread: Thread
-) => {
+export const setThreadModels = (models: Array<{ id: string }>, notes: string, thread: Thread) => {
     const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
     const threadmodelsobj = models.map((model) => {
         return {
@@ -1168,7 +1209,7 @@ export const getRegionDetails = (regionid: string) => {
                     reject();
                 } else {
                     const region = regionFromGQL(result.data.region_by_pk);
-                    region.bounding_box = _calculateBoundingBox(region.geometries);
+                    region.bounding_box = _calculateBoundingBox(region.geometries as BoxGeometry[]);
                     resolve(region);
                 }
             })
@@ -1194,8 +1235,11 @@ export const mapHasuraOutputsToModelOutputs = (
     if (!Array.isArray(outputs)) return [];
     return outputs
         .filter(
-            (entry): entry is HasuraConfigurationOutputEntry & { output: NonNullable<HasuraConfigurationOutputEntry["output"]> } =>
-                !!entry && !!entry.output
+            (
+                entry
+            ): entry is HasuraConfigurationOutputEntry & {
+                output: NonNullable<HasuraConfigurationOutputEntry["output"]>;
+            } => !!entry && !!entry.output
         )
         .map((entry, index) => ({
             position: index + 1,
@@ -1234,19 +1278,25 @@ export const getModelOutputsByModelId = async (modelId: string): Promise<ModelOu
     return mapHasuraOutputsToModelOutputs(model.outputs);
 };
 
-const _calculateBoundingBox = (geometries: any[]) => {
+/** A GeoJSON polygon or multipolygon, as far as the bounding box reads it. */
+interface BoxGeometry {
+    type: string;
+    coordinates: number[][][] | number[][][][];
+}
+
+const _calculateBoundingBox = (geometries: BoxGeometry[]) => {
     let xmin = 99999,
         ymin = 99999,
         xmax = -99999,
         ymax = -99999;
     geometries.forEach((geometry) => {
-        let coords_list = geometry.coordinates;
+        let coords_list = geometry.coordinates as number[][][];
         if (geometry.type == "MultiPolygon") {
-            coords_list = coords_list.flat(1);
+            coords_list = (coords_list as unknown as number[][][][]).flat(1);
         }
 
-        coords_list.map((coords: any) => {
-            coords.map((c: any) => {
+        coords_list.map((coords) => {
+            coords.map((c) => {
                 if (c[0] < xmin) xmin = c[0];
                 if (c[1] < ymin) ymin = c[1];
                 if (c[0] > xmax) xmax = c[0];

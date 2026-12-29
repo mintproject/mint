@@ -160,6 +160,7 @@ is treated as unset):
 | `MODEL_CATALOG_API` | `http://api.models.mint.local/v2.0.0` (version prefix included; serves the Tapis application proxy) |
 | `EXECUTION_ENGINE` | `localex` (`tapis` / `localex` / `wings` — the backend that Ensemble Manager runs) |
 | `BRANDING` | `none` (`tacc` shows the TACC + UT Austin strip; the preset lives in `src/lib/branding.ts`) |
+| `SUPPORT_CONTACT` | `dso@tacc.utexas.edu` (the email address a user is told to ask for catalog upload access) |
 | `AUTH_CALLBACK_ORIGIN` | omitted when unset |
 | `AUTH_PREVIEW_ORIGIN_ALLOWLIST` | omitted when unset |
 | `WELCOME_MESSAGE` | omitted when unset |
@@ -173,6 +174,61 @@ indicator selections remain hard filters. If the service is unavailable, the
 dataset browse page falls back to CKAN name search. Dataset results are then
 matched against exact MINT Standard Variable annotations on CKAN resources.
 Unit lookup remains local and exact.
+
+## Access
+
+**Access** (`/admin/access`, in the sidebar) is one page for the people who manage who
+can use DYNAMO. The old `/datasets/access` address redirects to it. The sidebar link
+shows only to someone who manages a catalog organisation (an admin or a CKAN sysadmin)
+or is an owner or admin of the run group; a background check decides, a failed check is
+retried when the window regains focus, and the page itself still explains itself when
+opened directly. A person with neither sees "You do not manage catalog access or run
+access." The page shows only the sections the person can act on.
+
+### Catalog access
+
+Lets a catalog organisation admin see who is in their organisation and give people the
+Editor role (can upload and edit datasets) or the Member role (can read the
+organisation's private datasets). It can also change an editor's or member's role and
+remove them.
+
+- Who can use it: CKAN organisation admins, and CKAN sysadmins (who see every
+  organisation). An admin of a parent organisation also manages the organisations
+  under it (CKAN's rule).
+- Every call goes from the browser to the catalog (CKAN) with the signed-in
+  person's own token, and CKAN enforces every change. DYNAMO stores nothing.
+- Admins are managed in CKAN: the page lists them read-only and cannot give the
+  Admin role. The signed-in person's own row is read-only too.
+- A person can be added only once they have a catalog account, which they get by
+  opening Datasets, Upload in DYNAMO.
+- DYNAMO's pages send `frame-ancestors 'self'` and `X-Frame-Options: SAMEORIGIN`
+  (`docker/nginx.conf`, `vercel.json`) so no other site can frame this page.
+
+### Run access
+
+Lets a run group admin choose who may run workflows. That is membership of the Tapis
+Workflows group the adapter submits under; the group name comes from the server.
+
+- Who can use it: the group's owner and admins (the Ensemble Manager's
+  `GET /admin/run-group` reports the role). Before that route is deployed the section
+  says "Run access is not available on this deployment yet".
+- The page lists members as Owner, Run admin or Member. Owner, admin and the signed-in
+  person's own rows have no actions. A member can be removed, after a confirmation.
+- **Add member** checks the username (lower case letters, numbers, dots, hyphens and
+  underscores, up to 64) before sending, and asks to confirm. A name with no Tapis
+  account is refused. If the Ensemble Manager's check is switched off, the page warns to
+  check the spelling instead.
+- **Candidates** are CKAN sysadmins who are not run admins yet, each with **Make run
+  admin** (after a confirmation). The list is read from CKAN as the signed-in person; if
+  CKAN does not say, it shows "Candidate list unavailable". It is a guard rail only; the
+  Ensemble Manager checks it too.
+- Changes go to the Ensemble Manager (`/admin/run-group/...`) with the person's own
+  token, which forwards them to Tapis. Tapis enforces every change; the rules on the
+  page are guard rails, not access controls. The page shows plain messages for each
+  refusal, never the server's own text.
+- Separately, the run check before a run (`run_group` in the adapter's
+  `/run-prerequisites`) tells someone who is not in the group: "You cannot run workflows
+  yet", with the group name and the support contact.
 
 ## Previous runs and provenance
 
@@ -211,3 +267,9 @@ npm run codegen
 
 [MIT](https://opensource.org/license/mit). Copyright (c) 2026 MINT.
 See [LICENSE](LICENSE).
+
+## DYNAMO user guide
+
+The UI container bundles the role-based Material for MkDocs guide at `/docs/`.
+See [documentation development](docs/README.md) for local preview/build commands
+and content status. Vite and Vercel previews do not bundle this guide.

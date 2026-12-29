@@ -241,6 +241,8 @@ async def test_ckan_sync_reconciles_variables_and_deletes_stale_objects(monkeypa
         async def execute(self, query, variables):
             operation = query.split()[1].split("(")[0]
             self.operations.append(operation)
+            if operation == "CatalogStandardVariables":
+                return {"modelcatalog_standard_variable": []}
             if operation == "ExistingCkanDataObjects":
                 return {"adapter_data_object": [{"id": "ckan-stale"}]}
             if operation == "ReconcileCkanDataObject":
@@ -263,6 +265,7 @@ async def test_ckan_sync_reconciles_variables_and_deletes_stale_objects(monkeypa
     assert result.skipped == 1
     assert result.warnings == []
     assert hasura.operations == [
+        "CatalogStandardVariables",
         "ExistingCkanDataObjects",
         "ReconcileCkanDataObject",
         "DeleteCkanDataObject",

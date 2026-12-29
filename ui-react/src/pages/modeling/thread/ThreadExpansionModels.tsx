@@ -5,7 +5,8 @@
  * Wraps MintModels inside the ThreadExpansion collapsible container and
  * wires up the expand/collapse lifecycle.
  */
-import { Thread, getUserPermission, getLatestEventOfType } from '@/graphql/generated/modeling';
+import { Thread, getLatestEventOfType } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import { useAuth } from '@/lib/auth/useAuth';
 
 import { ThreadExpansion, type ExpansionStatus } from './ThreadExpansion';
@@ -23,7 +24,7 @@ export function ThreadExpansionModels({
   onContinue,
 }: ThreadExpansionModelsProps) {
   const { user } = useAuth();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   const hasModels = (thread.thread_models?.length ?? 0) > 0;
 

@@ -8,7 +8,10 @@ import { KeycloakAdapter } from "@/config/keycloak-adapter";
 import listTasksByProblemStatementGQL from "./queries/task/listTasksByProblemStatement.graphql";
 import getThreadGQL from "./queries/thread/get.graphql";
 import listExecutionHistoryGQL from "./queries/execution/list-history.graphql";
+import getExecutionThreadIdsGQL from "./queries/execution/get-thread-ids.graphql";
 import checkVariableByIdGQL from "./queries/variable/check-by-id.graphql";
+import getRegionGQL from "./queries/region/get.graphql";
+import getRegionCategoryGQL from "./queries/region/get-category.graphql";
 import checkRegionByIdGQL from "./queries/region/check-by-id.graphql";
 
 export const getProblemStatements = async (access_token: string): Promise<Problem_Statement[]> => {
@@ -90,22 +93,55 @@ export const getThread = async (thread_id: string, access_token?: string): Promi
 };
 
 /**
+ * The ids of the threads an execution belongs to (thread_model_execution, then
+ * thread_model.thread_id). Read with the service client, not the caller's token: the
+ * caller's row-level view of these links is the very thing a thread check decides, so the
+ * check is made on the thread itself (getThread with the caller's token). Empty for an
+ * execution that no thread owns.
+ */
+export const getExecutionThreadIds = async (executionId: string): Promise<string[]> => {
+    const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
+    const result: ApolloQueryResult<{
+        thread_model_execution: Array<{ thread_model?: { thread_id?: string } | null }>;
+    }> = await APOLLO_CLIENT.query({
+        query: getExecutionThreadIdsGQL,
+        variables: { id: executionId },
+        fetchPolicy: "no-cache"
+    });
+    if (!result || (result.errors && result.errors.length > 0)) {
+        throw new InternalServerError(
+            "Error getting execution threads " + (result?.errors?.[0]?.message || "unknown error")
+        );
+    }
+    const ids = result.data.thread_model_execution
+        .map((link) => link.thread_model?.thread_id)
+        .filter((id): id is string => Boolean(id));
+    return [...new Set(ids)];
+};
+
+/**
  * Read the durable execution rows for one thread model through the caller's
  * Hasura token. The history API uses this instead of the admin client so the
  * thread's existing row-level authorization is applied before provenance is
  * assembled.
  */
+/** A thread model's executions, as the history query returns them. */
+export interface ExecutionHistoryRow {
+    executions?: Array<{ execution?: object | null }>;
+}
+
 export const getExecutionHistory = async (
     threadModelId: string,
     access_token: string,
     limit: number
-): Promise<any> => {
+): Promise<ExecutionHistoryRow | null> => {
     const APOLLO_CLIENT = GraphQL.instanceUsingAccessToken(access_token);
-    const result: ApolloQueryResult<any> = await APOLLO_CLIENT.query({
-        query: listExecutionHistoryGQL,
-        variables: { threadModelId, limit },
-        fetchPolicy: "no-cache"
-    });
+    const result: ApolloQueryResult<{ thread_model_by_pk: ExecutionHistoryRow | null }> =
+        await APOLLO_CLIENT.query({
+            query: listExecutionHistoryGQL,
+            variables: { threadModelId, limit },
+            fetchPolicy: "no-cache"
+        });
     if (!result || (result.errors && result.errors.length > 0)) {
         throw new InternalServerError(
             "Error getting execution history " + (result?.errors?.[0]?.message || "unknown error")
@@ -154,4 +190,35 @@ export const checkRegionExistsById = async (
     }
 
     return result.data.region_by_pk !== null;
+};
+
+/** Region name and geometries, read with the service credentials. */
+export const getRegionWithGeometries = async (
+    regionId: string
+): Promise<{ id: string; name: string; geometries: { geometry: unknown }[] } | null> => {
+    const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
+    const result = await APOLLO_CLIENT.query({
+        query: getRegionGQL,
+        variables: { id: regionId },
+        fetchPolicy: "no-cache"
+    });
+    if (!result || (result.errors && result.errors.length > 0)) {
+        throw new InternalServerError("Error reading region " + result?.errors?.[0]?.message);
+    }
+    return result.data.region_by_pk ?? null;
+};
+
+/** The category of a region, read with the service credentials; null when the region is absent. */
+export const getRegionCategoryId = async (regionId: string): Promise<string | null | undefined> => {
+    const APOLLO_CLIENT = GraphQL.instance(KeycloakAdapter.getUser());
+    const result = await APOLLO_CLIENT.query({
+        query: getRegionCategoryGQL,
+        variables: { id: regionId },
+        fetchPolicy: "no-cache"
+    });
+    if (!result || (result.errors && result.errors.length > 0)) {
+        throw new InternalServerError("Error reading region " + result?.errors?.[0]?.message);
+    }
+    const row = result.data.region_by_pk;
+    return row ? (row.category_id ?? null) : undefined;
 };

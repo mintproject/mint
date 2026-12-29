@@ -24,7 +24,10 @@ from .models import (
     ReadinessResult,
     ReadinessStatus,
 )
+from . import app_approval, flow_settings
 from .etl_contract import canonical_key, normalize_env_from_args
+from .step_secrets import declared_secrets, declared_sends_data_to
+from .stored_source import annotate_step, stored_entrypoint, stored_source
 
 
 def _normalize_unit(u: str | None) -> str | None:
@@ -47,6 +50,57 @@ def _eq(a: str | None, b: str | None) -> bool:
         # Unspecified on either side = no constraint to violate.
         return True
     return a.strip().lower() == b.strip().lower()
+
+
+# One canonical name per file format. Contracts arrive spelled three ways: the
+# adapter's short names ("geotiff"), the MINT catalog's MIME types
+# ("image/tiff;application=geotiff") and CKAN's resource formats ("GeoTIFF").
+# The planner compares canonical names so a model output recorded by the
+# catalog sync can reach a hosted piece registered with the short name.
+FORMAT_ALIASES: dict[str, str] = {
+    "geotiff": "geotiff", "tif": "geotiff", "tiff": "geotiff", "cog": "geotiff",
+    "image/tiff": "geotiff", "image/tiff;application=geotiff": "geotiff",
+    "image/geotiff": "geotiff", "image/tiff; application=geotiff": "geotiff",
+    "netcdf": "netcdf", "nc": "netcdf", "application/x-netcdf": "netcdf",
+    "application/netcdf": "netcdf",
+    "geojson": "geojson", "application/geo+json": "geojson",
+    "json": "json", "application/json": "json",
+    "csv": "csv", "text/csv": "csv",
+    "png": "png", "image/png": "png",
+    # A piece output that is a folder of files and a piece input that takes one are the
+    # same shape, whichever word the author used.
+    "directory": "directory", "folder": "directory", "dir": "directory",
+}
+
+
+def normalize_format(value: str | None) -> str | None:
+    """Canonical format name for comparisons; unknown formats are lower-cased."""
+    if value is None:
+        return None
+    key = "".join(value.split()).lower()
+    return FORMAT_ALIASES.get(key) or FORMAT_ALIASES.get(key.split(";", 1)[0]) or key
+
+
+def known_formats() -> list[str]:
+    """The canonical format names, sorted."""
+    return sorted(set(FORMAT_ALIASES.values()))
+
+
+def is_known_format(value: str | None) -> bool:
+    """Does `value` normalize to a canonical format name?"""
+    return normalize_format(value) in set(FORMAT_ALIASES.values())
+
+
+def format_warning(declared: str | None, role: str) -> str | None:
+    """A registration warning for a contract whose format is not a known name.
+
+    Not an error: an unknown format still links to an output that says exactly
+    the same thing, and repository sync must keep working."""
+    if not declared or is_known_format(declared):
+        return None
+    return (f"format {declared!r} on {role} contract is not a known format; "
+            f"known formats: {', '.join(known_formats())}. A piece whose input says "
+            f"{declared!r} links only to an output that says exactly {declared!r}.")
 
 
 # ---------------------------------------------------------------------------
@@ -73,12 +127,17 @@ def _check_semantic(src: DataObjectContract, tgt: DataObjectContract) -> Dimensi
     )
 
 
+def _pair(source: Any, target: Any) -> str:
+    """Both declared values, so a refusal that is only a wording clash shows it."""
+    return f"source {source if source is not None else 'none'!r}, target {target if target is not None else 'none'!r}"
+
+
 def _check_unit(src: DataObjectContract, tgt: DataObjectContract) -> DimensionResult:
     ok = _eq(_normalize_unit(src.unit), _normalize_unit(tgt.unit))
     return DimensionResult(
         dimension=CompatibilityDimension.unit,
         compatible=ok,
-        detail="units equal" if ok else "unit conversion required",
+        detail="units equal" if ok else f"unit conversion required ({_pair(src.unit, tgt.unit)})",
         source=src.unit,
         target=tgt.unit,
     )
@@ -88,18 +147,20 @@ def _check_spatial(src: DataObjectContract, tgt: DataObjectContract) -> Dimensio
     crs_ok = _eq(src.crs, tgt.crs)
     grid_ok = _eq(src.spatial_type, tgt.spatial_type) and _eq(src.grid_id, tgt.grid_id)
     ok = crs_ok and grid_ok
+    source = f"{src.spatial_type}/{src.crs}/{src.grid_id}"
+    target = f"{tgt.spatial_type}/{tgt.crs}/{tgt.grid_id}"
     if ok:
         detail = "CRS and grid compatible"
     elif not crs_ok:
-        detail = "reprojection required"
+        detail = f"reprojection required ({_pair(src.crs, tgt.crs)})"
     else:
-        detail = "regrid / interpolation required"
+        detail = f"regrid / interpolation required ({_pair(source, target)})"
     return DimensionResult(
         dimension=CompatibilityDimension.spatial,
         compatible=ok,
         detail=detail,
-        source=f"{src.spatial_type}/{src.crs}/{src.grid_id}",
-        target=f"{tgt.spatial_type}/{tgt.crs}/{tgt.grid_id}",
+        source=source,
+        target=target,
     )
 
 
@@ -108,7 +169,8 @@ def _check_temporal(src: DataObjectContract, tgt: DataObjectContract) -> Dimensi
     return DimensionResult(
         dimension=CompatibilityDimension.temporal,
         compatible=ok,
-        detail="temporal resolution matches" if ok else "temporal aggregation/resampling required",
+        detail=("temporal resolution matches" if ok else
+                f"temporal aggregation/resampling required ({_pair(src.temporal_resolution, tgt.temporal_resolution)})"),
         source=src.temporal_resolution,
         target=tgt.temporal_resolution,
     )
@@ -122,11 +184,12 @@ def _check_format(src: DataObjectContract, tgt: DataObjectContract) -> Dimension
     if tgt.format is None:
         ok = True
     else:
-        ok = src.format is not None and _eq(src.format, tgt.format)
+        ok = src.format is not None and normalize_format(src.format) == normalize_format(tgt.format)
     return DimensionResult(
         dimension=CompatibilityDimension.format,
         compatible=ok,
-        detail="format/schema compatible" if ok else "format conversion required",
+        detail=("format/schema compatible" if ok else
+                f"format conversion required ({_pair(src.format, tgt.format)})"),
         source=src.format,
         target=tgt.format,
     )
@@ -144,9 +207,13 @@ def _check_accessibility(src: DataObjectContract, tgt: DataObjectContract) -> Di
 
 
 def _catalogs(value: str | None) -> set[str]:
-    """Split a catalog spec ("ckan+stac", "ckan, stac") into a set of catalog ids."""
+    """Split a catalog spec ("ckan+stac", "ckan, stac") into a set of catalog ids.
+
+    A trailing ":<org>" scope ("ckan+stac:stac-datasets", as qaqc writes it) is
+    dropped: the requirement is the catalogs, not the organisation."""
     if not value:
         return set()
+    value = value.split(":", 1)[0]
     return {tok.strip().lower() for tok in value.replace("/", "+").replace(",", "+").split("+") if tok.strip()}
 
 
@@ -256,8 +323,11 @@ def find_path(
 
     When `edge_map` is provided (built by edges.build_edge_map), subsequent BFS
     steps after the first transform use the pre-indexed output→input pairs instead
-    of scanning the whole registry. Correctness is preserved: _transform_accepts is
-    still called on every candidate so stale edges are silently skipped.
+    of scanning the whole registry. _transform_accepts is still called on every
+    candidate, so an edge that no longer holds is skipped. An output with no
+    entry in the map is scanned against the whole registry instead: the map is
+    a cache, and one written before a piece was registered or re-synced knows
+    nothing about that piece's contracts.
     """
     if compatibility(source, target).status == ReadinessStatus.ready:
         return []
@@ -277,7 +347,7 @@ def find_path(
         # have precomputed edges, only check the pre-filtered candidates. Fall back
         # to the full registry for the first step or when no edge_map is available.
         if edge_map is not None and last_out_id is not None:
-            candidates = edge_map.get(last_out_id, [])
+            candidates = edge_map.get(last_out_id) or registry
         else:
             candidates = registry
 
@@ -299,6 +369,29 @@ def find_path(
             if compatibility(nxt, target).status == ReadinessStatus.ready:
                 return new_path
             queue.append((nxt, new_path, new_out_id))
+    return None
+
+
+def first_misfit(
+    source: DataObjectContract,
+    target: DataObjectContract,
+    specs: list[dict[str, Any]],
+) -> tuple[int, str] | None:
+    """Check a NAMED chain instead of searching for one. Returns None when it
+    fits, else ``(position, reason)`` for the first step that does not;
+    ``position == len(specs)`` means every step fits but the result does not
+    meet ``target``.
+
+    Fit is what the search itself uses: a step is accepted when one of its
+    inputs matches the state, and only its first output is handed on.
+    """
+    state = source
+    for position, spec in enumerate(specs):
+        if not _transform_accepts(spec, state):
+            return position, "no input of this piece accepts what the previous step hands on"
+        state = _apply_transform(spec, state)
+    if compatibility(state, target).status != ReadinessStatus.ready:
+        return len(specs), "the last piece's output does not meet the target"
     return None
 
 
@@ -352,6 +445,42 @@ def reachable_variables(
     return list(reached.values())
 
 
+_JOB_HINTS = ("app_version", "stage", "env_from_args", "file_inputs", "app_args", "max_minutes_arg", "constants")
+
+
+def _carry_job_hints(step: dict[str, Any], spec: dict[str, Any]) -> None:
+    """Carry the Tapis job-shaping hints a registered transform declares through to workflow
+    generation: app version, STAGE selector, how the app's env vars, app arguments and file inputs
+    bind to pipeline run args. Read by ``app_approval.job_hint``, the one resolver, so an empty
+    string never wins over the value packed under ``parameters_schema_json.tapis``."""
+    for key in _JOB_HINTS:
+        val = app_approval.job_hint(spec, key)
+        if val is not None:
+            step[key] = normalize_env_from_args(val) if key == "env_from_args" else val
+
+
+def _carry_stored_source(step: dict[str, Any], spec: dict[str, Any]) -> None:
+    """Copy a piece's stored Python source onto its plan step, with the record
+    the submit-time check needs."""
+    source = stored_source(spec)
+    if source:
+        annotate_step(step, spec, source)
+        entrypoint = stored_entrypoint(spec)
+        if entrypoint:
+            step["python_entrypoint"] = entrypoint
+
+
+def _carry_secret_declarations(step: dict[str, Any], spec: dict[str, Any]) -> None:
+    """Copy a piece's declared secrets and its statement of where it sends data onto
+    its plan step. An invalid declaration refuses the plan (fail closed)."""
+    secrets = declared_secrets(spec)
+    if secrets:
+        step["secrets"] = secrets
+    sends = declared_sends_data_to(spec)
+    if sends:
+        step["sends_data_to"] = sends
+
+
 def build_plan_json(path: list[dict[str, Any]]) -> dict[str, Any]:
     """Serialize a transform path into the stored plan_json DAG."""
     steps = []
@@ -372,24 +501,12 @@ def build_plan_json(path: list[dict[str, Any]]) -> dict[str, Any]:
         # Hints may be top-level (fixtures) or packed under
         # parameters_schema_json.tapis (how they round-trip through Hasura, which
         # has no dedicated columns for them).
-        hints = (spec.get("parameters_schema_json") or {}).get("tapis") or {}
-        for key in ("app_version", "stage", "env_from_args", "file_inputs"):
-            val = spec.get(key)
-            if val is None:
-                val = hints.get(key)
-            if val is not None:
-                if key == "env_from_args":
-                    val = normalize_env_from_args(val)
-                step[key] = val
+        _carry_job_hints(step, spec)
         schema = spec.get("parameters_schema_json") or {}
         if isinstance(schema, dict) and schema.get("properties"):
             step["parameters_schema_json"] = schema
-        metadata = (spec.get("parameters_schema_json") or {}).get("metadata") or {}
-        source = metadata.get("source")
-        if isinstance(source, dict) and isinstance(source.get("code"), str):
-            step["python_source"] = source["code"]
-            if source.get("entrypoint"):
-                step["python_entrypoint"] = source["entrypoint"]
+        _carry_stored_source(step, spec)
+        _carry_secret_declarations(step, spec)
         steps.append(step)
     return {
         "steps": steps,
@@ -398,9 +515,31 @@ def build_plan_json(path: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+# These values are supplied by the service/coordinator, never by a modeler.
+# Keep source_uri in the immutable plan contract so the workflow generator
+# can wire it, but mark it managed so clients do not render it as an input.
+MANAGED_PARAMS = {
+    "allocation": "adapter_service",
+    "budget_drain_package_candidates": "adapter_service",
+    "budget_river_package_candidates": "adapter_service",
+    "geo_actor_id": "adapter_service",
+    "source_uri": "execution_handoff",
+    # A catalog_register step: bound by the adapter from settings and the run.
+    "stac_url": "adapter_service",
+    "ckan_url": "adapter_service",
+    "stac_item_id": "execution_handoff",
+    "execution_id": "execution_handoff",
+    "product_pattern": "adapter_service",
+    "catalogs": "adapter_service",
+    "tapis_base_url": "adapter_service",
+    "tapis_token": "authorization",
+}
+
+
 def parameter_definitions(
     steps: list[dict[str, Any]],
     standard_params: dict[str, dict[str, Any]] | None = None,
+    framing_params: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return the typed, plan-scoped arguments required by a transform path.
 
@@ -412,19 +551,7 @@ def parameter_definitions(
     represented alongside transform-specific arguments.
     """
     definitions: dict[str, dict[str, Any]] = {}
-
-    # These values are supplied by the service/coordinator, never by a modeler.
-    # Keep source_uri in the immutable plan contract so the workflow generator
-    # can wire it, but mark it managed so clients do not render it as an input.
-    managed_params = {
-        "allocation": "adapter_service",
-        "budget_drain_package_candidates": "adapter_service",
-        "budget_river_package_candidates": "adapter_service",
-        "geo_actor_id": "adapter_service",
-        "source_uri": "execution_handoff",
-        "tapis_base_url": "adapter_service",
-        "tapis_token": "authorization",
-    }
+    managed_params = MANAGED_PARAMS
 
     def add(name: str, definition: dict[str, Any], transform: dict[str, Any]) -> None:
         if name == "tapis_token":
@@ -454,14 +581,20 @@ def parameter_definitions(
                 name = canonical_key(str(raw_name)) or str(raw_name)
                 if not isinstance(prop, dict):
                     prop = {}
+                choices = flow_settings.choices_of(prop)
                 definition = {
                     "type": prop.get("type", "string"),
                     "required": name in required,
                     "description": prop.get("description"),
                     "default": prop.get("default"),
-                    "allowed_values": prop.get("enum"),
+                    "allowed_values": [c["value"] for c in choices] or None,
                     "minimum": prop.get("minimum"),
                     "maximum": prop.get("maximum"),
+                    # How a form shows the setting: a readable name, the explained
+                    # choices, and whether it belongs under "advanced".
+                    "title": prop.get("title"),
+                    "choices": choices if any(len(c) > 1 for c in choices) else None,
+                    "advanced": True if prop.get("x-advanced") is True else None,
                 }
                 add(name, definition, step)
 
@@ -481,10 +614,27 @@ def parameter_definitions(
         if name in definitions:
             definitions[name].update({
                 k: v for k, v in definition.items()
-                if k in {"type", "required", "default", "description"} and v is not None
+                if k in {"type", "required", "default", "description", "allowed_values"}
+                and v is not None
             })
         elif name == "allocation":
             add(name, definition, {"name": "workflow"})
+
+    # Framing arguments are always offered, so a caller can say what a run is
+    # about even when no piece reads them; they are required only when one does.
+    for name, kind in (framing_params or {}).items():
+        base = (standard_params or {}).get(name) or {}
+        if name not in definitions:
+            definitions[name] = {
+                "name": name,
+                "type": base.get("type", "string"),
+                "required": False,
+                "description": base.get("description"),
+                "used_by_plan": False,
+            }
+        else:
+            definitions[name]["used_by_plan"] = True
+        definitions[name]["framing"] = kind
 
     return [definitions[name] for name in sorted(definitions)]
 
@@ -506,22 +656,12 @@ def _step_from_spec(idx: int, spec: dict[str, Any], depends_on: list[int]) -> di
         "tapis_app_id": spec.get("tapis_app_id"),
         "depends_on": depends_on,
     }
-    hints = (spec.get("parameters_schema_json") or {}).get("tapis") or {}
-    for key in ("app_version", "stage", "env_from_args", "file_inputs"):
-        val = spec.get(key) if spec.get(key) is not None else hints.get(key)
-        if val is not None:
-            if key == "env_from_args":
-                val = normalize_env_from_args(val)
-            step[key] = val
+    _carry_job_hints(step, spec)
     schema = spec.get("parameters_schema_json") or {}
     if isinstance(schema, dict) and schema.get("properties"):
         step["parameters_schema_json"] = schema
-    metadata = (spec.get("parameters_schema_json") or {}).get("metadata") or {}
-    source = metadata.get("source")
-    if isinstance(source, dict) and isinstance(source.get("code"), str):
-        step["python_source"] = source["code"]
-        if source.get("entrypoint"):
-            step["python_entrypoint"] = source["entrypoint"]
+    _carry_stored_source(step, spec)
+    _carry_secret_declarations(step, spec)
     return step
 
 

@@ -1,0 +1,2 @@
+title: Only the owner of a model can change it
+services: [model-catalog-api]   # Compose starts what these depend on

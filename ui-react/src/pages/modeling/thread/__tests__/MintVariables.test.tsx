@@ -17,7 +17,6 @@ const baseThread: Thread = {
   region_id: 'Ethiopia',
   driving_variable_id: null,
   response_variable_id: null,
-  // 'testuser' created this thread — they get write permission
   events: [
     {
       __typename: 'thread_provenance',
@@ -28,6 +27,19 @@ const baseThread: Thread = {
     },
   ],
   permissions: [],
+  // Access comes from the statement's owner, not from the CREATE event.
+  owner_username: 'testuser',
+  task: {
+    id: 'task1',
+    problem_statement_id: 'ps1',
+    owner_username: 'testuser',
+    permissions: [],
+    problem_statement: {
+      id: 'ps1',
+      owner_username: 'testuser',
+      permissions: [],
+    },
+  },
 };
 
 describe('MintVariables', () => {
@@ -98,5 +110,48 @@ describe('MintVariables', () => {
     // Click edit icon to enter edit mode
     fireEvent.click(screen.getByRole('button', { name: /edit variables/i }));
     expect(screen.getByRole('button', { name: /cancel/i })).toBeInTheDocument();
+  });
+
+  it('gives a problem-statement editor edit controls on a thread they neither own nor created', () => {
+    const thread: Thread = {
+      ...baseThread,
+      response_variable_id: 'cycles__crop_production',
+      owner_username: 'olive',
+      events: [],
+      task: {
+        id: 'task1',
+        problem_statement_id: 'ps1',
+        owner_username: 'olive',
+        permissions: [],
+        problem_statement: {
+          id: 'ps1',
+          owner_username: 'olive',
+          permissions: [{ user_id: 'testuser', read: true, write: true }],
+        },
+      },
+    };
+    renderWithProviders(<MintVariables thread={thread} onContinue={vi.fn()} />);
+    expect(screen.getByRole('button', { name: /edit variables/i })).toBeInTheDocument();
+  });
+
+  it('gives a problem-statement viewer no edit controls', () => {
+    const thread: Thread = {
+      ...baseThread,
+      response_variable_id: 'cycles__crop_production',
+      owner_username: 'testuser',
+      task: {
+        id: 'task1',
+        problem_statement_id: 'ps1',
+        owner_username: 'testuser',
+        permissions: [],
+        problem_statement: {
+          id: 'ps1',
+          owner_username: 'olive',
+          permissions: [{ user_id: 'testuser', read: true, write: false }],
+        },
+      },
+    };
+    renderWithProviders(<MintVariables thread={thread} onContinue={vi.fn()} />);
+    expect(screen.queryByRole('button', { name: /edit variables/i })).not.toBeInTheDocument();
   });
 });

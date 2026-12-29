@@ -41,6 +41,13 @@ export class ForbiddenError extends HttpError {
     }
 }
 
+export class ConflictError extends HttpError {
+    constructor(message: string = "Conflict", code?: string) {
+        super(409, message, code);
+        this.name = "ConflictError";
+    }
+}
+
 export class UnprocessableEntityError extends HttpError {
     constructor(message: string = "Unprocessable entity", code?: string) {
         super(422, message, code);
@@ -69,5 +76,21 @@ export class InternalServerError extends HttpError {
     constructor(message: string = "Internal server error") {
         super(500, message);
         this.name = "InternalServerError";
+    }
+}
+
+/**
+ * A failure the unified execution API reports to the client with a stable
+ * machine-readable code (and optional structured details).
+ */
+export class UnifiedExecutionError extends Error {
+    constructor(
+        public statusCode: number,
+        message: string,
+        public code?: string,
+        public details?: unknown
+    ) {
+        super(message);
+        this.name = "UnifiedExecutionError";
     }
 }

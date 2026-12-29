@@ -10,5 +10,11 @@ fragment thread_info on thread {
     driving_variable_id
     response_variable_id
     dataset_id
+    owner_username
     ...thread_events
+    permissions {
+        user_id
+        read
+        write
+    }
 }

@@ -15,6 +15,7 @@ export class TapisJobService {
     private static readonly ALLOCATION = "PT2050-DataX";
     private static readonly SYSTEM_LOGICAL_QUEUE = "development";
     private static readonly SYSTEM_ID = "ls6";
+    private static readonly DEFAULT_MAX_MINUTES = 60;
 
     constructor(
         private jobsClient: Jobs.JobsApi,
@@ -38,14 +39,15 @@ export class TapisJobService {
         model: Model,
         name: string,
         description: string,
-        maxMinutes = 60
+        maxMinutes?: number,
+        logicalQueue?: string
     ): Jobs.ReqSubmitJob => {
         const jobFileInputs = this.createJobFileInputsFromSeed(seed, app, model);
         const jobParameterSet: Jobs.JobParameterSet = {
             appArgs: this.getAppArgs(seed, app, model),
             containerArgs: [],
             schedulerOptions: this.getSchedulerOptions(app),
-            envVariables: []
+            envVariables: this.getEnvVariables(seed, app, model)
         };
 
         const request: Jobs.ReqSubmitJob = {
@@ -56,14 +58,18 @@ export class TapisJobService {
             fileInputs: jobFileInputs,
             nodeCount: app.jobAttributes?.nodeCount || 1,
             coresPerNode: app.jobAttributes?.coresPerNode || 1,
-            maxMinutes,
+            maxMinutes:
+                maxMinutes ?? app.jobAttributes?.maxMinutes ?? TapisJobService.DEFAULT_MAX_MINUTES,
+            ...(app.jobAttributes?.memoryMB ? { memoryMB: app.jobAttributes.memoryMB } : {}),
             archiveSystemId: "ls6",
             archiveSystemDir:
                 "HOST_EVAL($WORK)/tapis-jobs-archive/${JobCreateDate}/${JobName}-${JobUUID}",
             archiveOnAppError: true,
             execSystemId: app.jobAttributes?.execSystemId || TapisJobService.SYSTEM_ID,
             execSystemLogicalQueue:
-                app.jobAttributes?.execSystemLogicalQueue || TapisJobService.SYSTEM_LOGICAL_QUEUE,
+                logicalQueue ||
+                app.jobAttributes?.execSystemLogicalQueue ||
+                TapisJobService.SYSTEM_LOGICAL_QUEUE,
             parameterSet: jobParameterSet
         };
 
@@ -106,13 +112,29 @@ export class TapisJobService {
         };
     }
 
+    /**
+     * Env keys owned by the adapter's secret injection. They must never be
+     * emitted by the ordinary parameter mapping, so injection cannot create a
+     * duplicate key.
+     */
+    private reservedSecretEnvKeys(model: Model): Set<string> {
+        return new Set(
+            (model.required_secrets || []).flatMap((secret) => Object.values(secret.env))
+        );
+    }
+
     public getAppArgs(
         seed: TapisComponentSeed,
         app: Apps.TapisApp,
         model: Model
     ): Jobs.JobArgSpec[] {
         const jobArgs = app.jobAttributes;
+        const reserved = this.reservedSecretEnvKeys(model);
         return jobArgs.parameterSet.appArgs.flatMap((parameterSet) => {
+            if (reserved.has(parameterSet.name)) {
+                // Secrets are injected by the adapter, never sent as app args.
+                return [];
+            }
             if (parameterSet.inputMode === Apps.ArgInputModeEnum.Fixed) {
                 // FIXED app arguments are owned by the Tapis application
                 // definition. Sending them in a job request is interpreted as
@@ -137,9 +159,49 @@ export class TapisJobService {
         });
     }
 
-    private findModelInput(fileInputName: string, model: Model) {
+    /**
+     * Map model parameters onto the app's declared environment variables
+     * (jobAttributes.parameterSet.envVariables). Entries with no matching
+     * model parameter keep the app default; blank values are never sent.
+     */
+    public getEnvVariables(
+        seed: TapisComponentSeed,
+        app: Apps.TapisApp,
+        model: Model
+    ): Jobs.KeyValuePair[] {
+        const declared = app.jobAttributes?.parameterSet?.envVariables || [];
+        const reserved = this.reservedSecretEnvKeys(model);
+        return declared.flatMap((entry) => {
+            if (reserved.has(entry.key)) {
+                return [];
+            }
+            if (entry.inputMode === Apps.KeyValueInputModeEnum.Fixed) {
+                // FIXED env variables are owned by the Tapis app definition.
+                return [];
+            }
+            const modelParameter = model.input_parameters.find(
+                (parameter) => parameter.name === entry.key
+            );
+            if (!modelParameter) {
+                return [];
+            }
+            const value = seed.parameters[modelParameter.id];
+            if (value === undefined || value === null || String(value).trim() === "") {
+                return [];
+            }
+            return [{ key: entry.key, value: String(value) }];
+        });
+    }
+
+    public findModelInput(fileInputName: string, model: Model) {
+        // The explicit catalog binding wins; label matching is the fallback for
+        // configurations registered before the binding existed.
+        const boundInput = model.input_files.find(
+            (input) => input.app_input_name === fileInputName
+        );
+        if (boundInput) return boundInput;
         const exactInput = model.input_files.find((input) => input.name === fileInputName);
-        const appInputName = fileInputName.toLowerCase();
+        const loweredName = fileInputName.toLowerCase();
         const semanticInputNames = new Set([
             "mf6-simulation-archive",
             "mf6-wel",
@@ -151,7 +213,7 @@ export class TapisJobService {
             "mf2005-wel",
             "mf2005-rch"
         ]);
-        if (exactInput || !semanticInputNames.has(appInputName)) {
+        if (exactInput || !semanticInputNames.has(loweredName)) {
             return exactInput;
         }
 
@@ -162,7 +224,7 @@ export class TapisJobService {
             const packageName = (value: string) =>
                 new RegExp(`(^|[^a-z])${value}([^a-z]|$)`).test(inputName);
 
-            if (appInputName.endsWith("-simulation-archive")) {
+            if (loweredName.endsWith("-simulation-archive")) {
                 return (
                     inputFormat === "zip" ||
                     inputName.includes("simulation archive") ||
@@ -171,7 +233,7 @@ export class TapisJobService {
                 );
             }
 
-            if (appInputName.endsWith("-wel")) {
+            if (loweredName.endsWith("-wel")) {
                 return (
                     inputFormat === "wel" ||
                     packageName("wel") ||
@@ -182,7 +244,7 @@ export class TapisJobService {
                 );
             }
 
-            if (appInputName.endsWith("-rch")) {
+            if (loweredName.endsWith("-rch")) {
                 return (
                     (inputFormat === "rch" &&
                         !inputName.includes("rcha") &&
@@ -197,6 +259,21 @@ export class TapisJobService {
 
             return false;
         });
+    }
+
+    /**
+     * OPTIONAL app file inputs that no model input feeds, by binding or by
+     * label. createJobFileInputsFromSeed skips them silently, so the plan
+     * reports them instead of letting a missing file surface at run time.
+     */
+    public findUnmatchedOptionalInputs(app: Apps.TapisApp, model: Model): string[] {
+        return (app.jobAttributes?.fileInputs || [])
+            .filter(
+                (fileInput) =>
+                    fileInput.inputMode === Apps.FileInputModeEnum.Optional &&
+                    !this.findModelInput(fileInput.name, model)
+            )
+            .map((fileInput) => fileInput.name);
     }
 
     public createJobFileInputsFromSeed(
@@ -236,9 +313,7 @@ export class TapisJobService {
 
                 if (datasets.length === 0 && modelInput.is_optional) {
                     // Skip optional input — no datasets bound, safe to omit from Tapis submission
-                    console.info(
-                        `Skipping optional input ${modelInput.name} — no datasets bound`
-                    );
+                    console.info(`Skipping optional input ${modelInput.name} — no datasets bound`);
                     return [];
                 }
 

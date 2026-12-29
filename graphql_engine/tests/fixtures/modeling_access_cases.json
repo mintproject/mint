@@ -1,0 +1,161 @@
+{
+  "description": "Who may read, write, delete and share a problem statement, its task and its thread. One problem statement holds one task, which holds one thread. Run by graphql_engine/tests/test_modeling_access_rules.py against metadata/tables.yaml, by the ensemble manager's modelingAccess tests and by the UI's access tests. docs/design/2026-12-07-problem-statement-sharing.md, section 2.",
+  "cases": [
+    {
+      "name": "the owner may do everything",
+      "actor": "olive",
+      "problem_statement": {"owner": "olive", "grants": []},
+      "task": {"owner": "olive", "grants": []},
+      "thread": {"owner": "olive", "grants": []},
+      "expect": {
+        "problem_statement": {"read": true, "write": true, "delete": true, "share": true},
+        "task": {"read": true, "write": true, "delete": true},
+        "thread": {"read": true, "write": true, "delete": true}
+      }
+    },
+    {
+      "name": "a stranger may do nothing",
+      "actor": "mallory",
+      "problem_statement": {"owner": "olive", "grants": []},
+      "task": {"owner": "olive", "grants": []},
+      "thread": {"owner": "olive", "grants": []},
+      "expect": {
+        "problem_statement": {"read": false, "write": false, "delete": false, "share": false},
+        "task": {"read": false, "write": false, "delete": false},
+        "thread": {"read": false, "write": false, "delete": false}
+      }
+    },
+    {
+      "name": "a View share reaches the task and the thread, read only",
+      "actor": "alice",
+      "problem_statement": {"owner": "olive", "grants": [{"user_id": "alice", "read": true, "write": false}]},
+      "task": {"owner": "olive", "grants": []},
+      "thread": {"owner": "olive", "grants": []},
+      "expect": {
+        "problem_statement": {"read": true, "write": false, "delete": false, "share": false},
+        "task": {"read": true, "write": false, "delete": false},
+        "thread": {"read": true, "write": false, "delete": false}
+      }
+    },
+    {
+      "name": "an Edit share writes everything but deletes and shares nothing of the owner's",
+      "actor": "alice",
+      "problem_statement": {"owner": "olive", "grants": [{"user_id": "alice", "read": true, "write": true}]},
+      "task": {"owner": "olive", "grants": []},
+      "thread": {"owner": "olive", "grants": []},
+      "expect": {
+        "problem_statement": {"read": true, "write": true, "delete": false, "share": false},
+        "task": {"read": true, "write": true, "delete": false},
+        "thread": {"read": true, "write": true, "delete": false}
+      }
+    },
+    {
+      "name": "an editor may delete the thread they created",
+      "actor": "alice",
+      "problem_statement": {"owner": "olive", "grants": [{"user_id": "alice", "read": true, "write": true}]},
+      "task": {"owner": "olive", "grants": []},
+      "thread": {"owner": "alice", "grants": []},
+      "expect": {
+        "problem_statement": {"read": true, "write": true, "delete": false, "share": false},
+        "task": {"read": true, "write": true, "delete": false},
+        "thread": {"read": true, "write": true, "delete": true}
+      }
+    },
+    {
+      "name": "a revoked editor keeps nothing, not even what they created",
+      "actor": "alice",
+      "problem_statement": {"owner": "olive", "grants": []},
+      "task": {"owner": "alice", "grants": []},
+      "thread": {"owner": "alice", "grants": []},
+      "expect": {
+        "problem_statement": {"read": false, "write": false, "delete": false, "share": false},
+        "task": {"read": false, "write": false, "delete": false},
+        "thread": {"read": false, "write": false, "delete": false}
+      }
+    },
+    {
+      "name": "the owner may delete a colleague's thread",
+      "actor": "olive",
+      "problem_statement": {"owner": "olive", "grants": [{"user_id": "alice", "read": true, "write": true}]},
+      "task": {"owner": "alice", "grants": []},
+      "thread": {"owner": "alice", "grants": []},
+      "expect": {
+        "problem_statement": {"read": true, "write": true, "delete": true, "share": true},
+        "task": {"read": true, "write": true, "delete": true},
+        "thread": {"read": true, "write": true, "delete": true}
+      }
+    },
+    {
+      "name": "everyone signed in may view",
+      "actor": "mallory",
+      "problem_statement": {"owner": "olive", "grants": [{"user_id": "*", "read": true, "write": false}]},
+      "task": {"owner": "olive", "grants": []},
+      "thread": {"owner": "olive", "grants": []},
+      "expect": {
+        "problem_statement": {"read": true, "write": false, "delete": false, "share": false},
+        "task": {"read": true, "write": false, "delete": false},
+        "thread": {"read": true, "write": false, "delete": false}
+      }
+    },
+    {
+      "name": "a standing statement: no owner, everyone writes, each deletes only their own run",
+      "actor": "mallory",
+      "problem_statement": {"owner": null, "grants": [{"user_id": "*", "read": true, "write": true}]},
+      "task": {"owner": "mallory", "grants": []},
+      "thread": {"owner": "alice", "grants": []},
+      "expect": {
+        "problem_statement": {"read": true, "write": true, "delete": false, "share": false},
+        "task": {"read": true, "write": true, "delete": true},
+        "thread": {"read": true, "write": true, "delete": false}
+      }
+    },
+    {
+      "name": "a problem statement with no owner and no grant is nobody's",
+      "actor": "olive",
+      "problem_statement": {"owner": null, "grants": []},
+      "task": {"owner": null, "grants": []},
+      "thread": {"owner": null, "grants": []},
+      "expect": {
+        "problem_statement": {"read": false, "write": false, "delete": false, "share": false},
+        "task": {"read": false, "write": false, "delete": false},
+        "thread": {"read": false, "write": false, "delete": false}
+      }
+    },
+    {
+      "name": "a legacy grant on a thread shows only that thread",
+      "actor": "mallory",
+      "problem_statement": {"owner": "olive", "grants": []},
+      "task": {"owner": "olive", "grants": []},
+      "thread": {"owner": "olive", "grants": [{"user_id": "*", "read": true, "write": false}]},
+      "expect": {
+        "problem_statement": {"read": false, "write": false, "delete": false, "share": false},
+        "task": {"read": false, "write": false, "delete": false},
+        "thread": {"read": true, "write": false, "delete": false}
+      }
+    },
+    {
+      "name": "a legacy grant on a task reaches its thread",
+      "actor": "mallory",
+      "problem_statement": {"owner": "olive", "grants": []},
+      "task": {"owner": "olive", "grants": [{"user_id": "mallory", "read": true, "write": true}]},
+      "thread": {"owner": "olive", "grants": []},
+      "expect": {
+        "problem_statement": {"read": false, "write": false, "delete": false, "share": false},
+        "task": {"read": true, "write": true, "delete": false},
+        "thread": {"read": true, "write": true, "delete": false}
+      }
+    },
+    {
+      "name": "someone else's grant gives nothing",
+      "actor": "mallory",
+      "problem_statement": {"owner": "olive", "grants": [{"user_id": "alice", "read": true, "write": true}]},
+      "task": {"owner": "olive", "grants": []},
+      "thread": {"owner": "olive", "grants": []},
+      "expect": {
+        "problem_statement": {"read": false, "write": false, "delete": false, "share": false},
+        "task": {"read": false, "write": false, "delete": false},
+        "thread": {"read": false, "write": false, "delete": false}
+      }
+    }
+  ]
+}

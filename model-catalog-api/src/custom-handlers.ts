@@ -17,12 +17,14 @@
 import { readClient, gql } from './hasura/client.js';
 import { transformRow, transformList } from './mappers/response.js';
 import { getResourceConfig } from './mappers/resource-registry.js';
+import { NOT_RETIRED_WHERE, todayUtc } from './retired.js';
 import { Apps } from '@tapis/tapis-typescript';
 import {
   custom_regions_import_access_get,
   custom_regions_import_post,
 } from './region-import.js';
 import { custom_regions_categories_post } from './region-category.js';
+import { custom_flows_post, custom_flows_id_availability_get, custom_flows_id_settings_get } from './flows.js';
 
 /**
  * Resolve an incoming {id} path/query value to a full resource URI.
@@ -67,7 +69,7 @@ const SETUP_FIELDS = `
   id label description
   has_component_location has_implementation_script_location has_software_image
   tapis_app_id tapis_app_version has_region
-  author_id calibration_interval calibration_method parameter_assignment_method valid_until
+  author_id calibration_interval calibration_method parameter_assignment_method valid_until replaced_by
   model_configuration_id
   author { id label }
   parent_configuration {
@@ -384,8 +386,8 @@ async function custom_modelconfigurationsetups_variable_get(
   const { username: _username, label } = req.query || {};
 
   const queryStr = `
-    query CustomSetupsVariable {
-      modelcatalog_configuration(limit: 500 offset: 0) {
+    query CustomSetupsVariable($today: String!) {
+      modelcatalog_configuration(where: { ${NOT_RETIRED_WHERE} }, limit: 500 offset: 0) {
         id label description
         parent_configuration { id label }
         inputs { input { id label } }
@@ -399,6 +401,8 @@ async function custom_modelconfigurationsetups_variable_get(
       query: gql`
         ${queryStr}
       `,
+      // Retired configurations are left out, as in the plain lists (service.ts).
+      variables: { today: todayUtc() },
     });
     const data = result.data as Record<string, unknown>;
     let rows = (data['modelcatalog_configuration'] ?? []) as Record<
@@ -896,5 +900,8 @@ export const customHandlers: Record<
   custom_regions_import_access_get,
   custom_regions_import_post,
   custom_regions_categories_post,
+  custom_flows_post,
+  custom_flows_id_availability_get,
+  custom_flows_id_settings_get,
   user_login_post,
 };

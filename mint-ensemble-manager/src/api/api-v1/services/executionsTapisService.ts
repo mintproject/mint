@@ -1,4 +1,5 @@
 import { ModelThread } from "@/classes/api";
+import { Execution, ModelSecretDeclaration, Region } from "@/classes/mint/mint-types";
 import { TapisExecutionService } from "@/classes/tapis/adapters/TapisExecutionService";
 import { ExecutionCreation } from "@/classes/common/ExecutionCreation";
 import { getConfiguration } from "@/classes/mint/mint-functions";
@@ -10,12 +11,16 @@ import {
     getExecution as getExecutionById,
     updateExecutionStatusResultsAndSummary
 } from "@/classes/graphql/graphql_functions";
-import { SubmissionResult } from "@/interfaces/IExecutionService";
+import { ExecutionJob, SubmissionResult } from "@/interfaces/IExecutionService";
 import { applyExecutionInputOverrides } from "@/classes/common/execution-input-overrides";
+import { requireThreadAccess } from "./threadAccess";
+
+const RUN_REFUSAL = "You may not run models in this thread";
 
 type AdapterAwareModelThread = ModelThread & {
     adapter_resource_overrides?: Parameters<typeof applyExecutionInputOverrides>[2];
     max_minutes?: number;
+    queue?: string;
     output_name?: string;
 };
 
@@ -27,10 +32,24 @@ export interface ExecutionsTapisService {
         authorization: string
     ): Promise<{
         execution_id: string;
+        configuration_id: string;
+        required_secrets: Pick<ModelSecretDeclaration, "name" | "env" | "source">[];
         output_uri: string;
         output_name: string;
         output_format?: string;
+        output_file?: string;
         job_definition: unknown;
+    }>;
+    compositeModelContext(
+        threadmodel: { thread_id: string; model_id: string },
+        authorization: string
+    ): Promise<{
+        configuration_id: string;
+        region: Region | null;
+        has_bound_inputs: boolean;
+        filled_app_inputs: string[];
+        outputs: { id: string; name: string; format?: string }[];
+        unmatched_optional_inputs: string[];
     }>;
     resolveCompositeWorkflowOutput(
         executionId: string,
@@ -50,8 +69,8 @@ export interface ExecutionsTapisService {
             url: string;
         }
     ): Promise<void>;
-    getExecution(executionId: string, token: string): Promise<any>;
-    getJobStatus(jobId: string, token: string): Promise<any>;
+    getExecution(executionId: string, token: string): Promise<Execution>;
+    getJobStatus(jobId: string, token: string): Promise<ExecutionJob>;
 }
 
 const compositeFinalizationInFlight = new Map<string, Promise<void>>();
@@ -107,12 +126,12 @@ const executionsTapisService = {
             }
         }
     },
-    async getExecution(executionId: string, _authorization: string): Promise<any> {
+    async getExecution(executionId: string): Promise<Execution> {
         const execution = await getExecutionById(executionId);
         if (!execution) throw new NotFoundError("Execution not found");
         return execution;
     },
-    async getJobStatus(jobId: string, authorization: string): Promise<any> {
+    async getJobStatus(jobId: string, authorization: string): Promise<ExecutionJob> {
         const token = getTokenFromAuthorizationHeader(authorization);
         if (!token) throw new Error("Unauthorized");
         const prefs = getConfiguration();
@@ -135,10 +154,14 @@ const executionsTapisService = {
         threadmodel: AdapterAwareModelThread,
         authorization: string
     ): Promise<SubmissionResult> {
-        const token = getTokenFromAuthorizationHeader(authorization);
-        if (!token) {
-            throw new Error("Unauthorized");
-        }
+        // Run records are written with the service's credentials below: only a
+        // caller who may change the thread may start a run in it.
+        const { token } = await requireThreadAccess(
+            threadmodel.thread_id,
+            authorization,
+            "write",
+            RUN_REFUSAL
+        );
         const prefs = getConfiguration();
         const TapisExecution = new TapisExecutionService(token, prefs.tapis.basePath);
         const threadResponse = await getThread(threadmodel.thread_id);
@@ -158,7 +181,8 @@ const executionsTapisService = {
             await executionCreation.prepareExecutions();
             // Find the thread model id for the given model id
             const threadModelId = threadResponse.thread_models.find(
-                (thread_model) => thread_model.modelcatalog_configuration_id === threadmodel.model_id
+                (thread_model) =>
+                    thread_model.modelcatalog_configuration_id === threadmodel.model_id
             )?.id;
             if (!threadModelId) {
                 throw new NotFoundError("Thread model not found");
@@ -172,7 +196,8 @@ const executionsTapisService = {
                     executionCreation.component,
                     thread.id,
                     threadModelId,
-                    threadmodel.max_minutes
+                    threadmodel.max_minutes,
+                    threadmodel.queue
                 );
                 if (submissionResult.failedExecutions.length > 0) {
                     console.warn(
@@ -193,21 +218,33 @@ const executionsTapisService = {
             throw new NotFoundError("Thread not found");
         }
     },
+    async compositeModelContext(
+        threadmodel: { thread_id: string; model_id: string },
+        authorization: string
+    ) {
+        const { token } = await requireThreadAccess(threadmodel.thread_id, authorization, "read");
+        const prefs = getConfiguration();
+        const tapisExecution = new TapisExecutionService(token, prefs.tapis.basePath);
+        return tapisExecution.compositeModelContext(threadmodel);
+    },
     async buildCompositeWorkflowModelTask(
         threadmodel: AdapterAwareModelThread,
         workflowPath: string,
         authorization: string
     ) {
-        const token = getTokenFromAuthorizationHeader(authorization);
-        if (!token) {
-            throw new Error("Unauthorized");
-        }
+        const { token } = await requireThreadAccess(
+            threadmodel.thread_id,
+            authorization,
+            "write",
+            RUN_REFUSAL
+        );
         const prefs = getConfiguration();
         const tapisExecution = new TapisExecutionService(token, prefs.tapis.basePath);
         return tapisExecution.buildCompositeWorkflowModelTask(
             threadmodel,
             workflowPath,
-            threadmodel.max_minutes
+            threadmodel.max_minutes,
+            threadmodel.queue
         );
     }
 };

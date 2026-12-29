@@ -99,6 +99,7 @@ function configToFormData(config: ConfigurationFieldsFragment): ConfigurationFor
       hasDimensionality: ds.has_dimensionality ?? undefined,
       position: ds.position ?? i,
       isOptional: inp.is_optional ?? false,
+      appInputName: inp.app_input_name ?? null,
       presentations: toPresentationList(vp),
     };
   });
@@ -131,6 +132,7 @@ function configToFormData(config: ConfigurationFieldsFragment): ConfigurationFor
       hasFixedValue: p.has_fixed_value ?? '',
       hasAcceptedValues: (p.has_accepted_values as string[] | null) ?? [],
       position: p.position ?? i,
+      parameterType: p.parameter_type ?? undefined,
     };
   });
 
@@ -301,6 +303,8 @@ export function ConfigurationForm({ configurationId, onSaved, onCancel }: Config
               configurationId,
               inputId: row.existingId!,
               isOptional: row.isOptional,
+              // Replacing the row must keep the binding the registration wrote.
+              appInputName: originalInput.appInputName ?? null,
             },
           });
         }
@@ -373,6 +377,7 @@ export function ConfigurationForm({ configurationId, onSaved, onCancel }: Config
             hasFixedValue: row.hasFixedValue ?? null,
             hasAcceptedValues: toPgTextArray(row.hasAcceptedValues),
             position: row.position,
+            parameterType: row.parameterType ?? null,
           },
         });
       }

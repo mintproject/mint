@@ -13,7 +13,12 @@ import { transformRow, transformList } from './mappers/response.js'
 import { buildTree } from './mappers/nested-tree.js'
 import { compilePost, compilePut } from './mappers/mutation-compiler.js'
 import { readClient, getWriteClient, gql } from './hasura/client.js'
+
+const NOT_PERMITTED =
+  'Not permitted: only the owner or an admin can change this resource, and an owner cannot ' +
+  "delete a resource that holds other users' resources"
 import { getFieldSelection } from './hasura/field-maps.js'
+import { NOT_RETIRED_WHERE, todayUtc } from './retired.js'
 import { customHandlers } from './custom-handlers.js'
 
 const ID_PREFIX = 'https://w3id.org/okn/i/mint/'
@@ -145,6 +150,7 @@ class CatalogServiceImpl {
       label,
       label_contains,
       enable_ckan,
+      include_retired,
       page = 1,
       per_page = 25,
     } = req.query || {}
@@ -168,6 +174,15 @@ class CatalogServiceImpl {
       variables['labelContains'] = `%${escapeLikeWildcards(String(label_contains))}%`
     }
 
+    // Retired configurations are left out of a list unless asked for. Get-by-id is not
+    // filtered: an old run or a saved thread still finds the configuration it used.
+    const leaveRetiredOut =
+      resourceConfig.hasuraTable === 'modelcatalog_configuration' && !isTruthyFlag(include_retired)
+    if (leaveRetiredOut) {
+      whereConditions.push(NOT_RETIRED_WHERE)
+      variables['today'] = todayUtc()
+    }
+
     // Software subtype filter
     const typeFilter = getSoftwareTypeFilter(resource)
     if (typeFilter) {
@@ -189,6 +204,7 @@ class CatalogServiceImpl {
     let varDecls = '$limit: Int!, $offset: Int!'
     if (label) varDecls += ', $label: String!'
     if (label_contains) varDecls += ', $labelContains: String!'
+    if (leaveRetiredOut) varDecls += ', $today: String!'
     if (typeFilter) {
       varDecls += Array.isArray(typeFilter) ? ', $typeFilter: [String!]!' : ', $typeFilter: String!'
     }
@@ -386,14 +402,24 @@ class CatalogServiceImpl {
 
     try {
       const writeClient = getWriteClient(authHeader)
-      await writeClient.mutate({
+      const result = await writeClient.mutate({
         mutation: gql`${mutation}`,
         variables,
       })
-      reply.code(200).send({ id: fullId })
+      const updateKey = `update_${resourceConfig.hasuraTable}_by_pk`
+      if (await this.replyIfNoRowWritten(result?.data, updateKey, resourceConfig.hasuraTable, fullId, reply)) {
+        return
+      }
+      const warning = await this.retiredWithoutReplacement(resourceConfig.hasuraTable, tree.columns, fullId)
+      reply.code(200).send({ id: fullId, ...warning })
     } catch (err: any) {
       req.log.error({ err }, 'GraphQL update mutation failed')
       const msg = err?.message || ''
+      if (msg.includes('check constraint of an insert/update permission has failed')) {
+        // A nested link or child write was refused. Hasura rolled the whole mutation back.
+        reply.code(403).send({ error: NOT_PERMITTED })
+        return
+      }
       if (msg.includes('Foreign key violation')) {
         reply.code(400).send({
           error: 'FK violation — id may target wrong resource type',
@@ -407,6 +433,79 @@ class CatalogServiceImpl {
       }
       reply.code(500).send({ error: 'Internal server error', details: err?.message })
     }
+  }
+
+  /**
+   * A configuration retired with no replacement named leaves the threads that use it with a
+   * Retired badge and no Update button. The write stands; the reply says how many threads
+   * that is, so whoever retired it can name a replacement. Only the count is read, and a
+   * failed read never fails the write.
+   */
+  private async retiredWithoutReplacement(
+    table: string,
+    columns: Record<string, unknown>,
+    id: string,
+  ): Promise<{ warning?: string; threads_using?: number }> {
+    if (table !== 'modelcatalog_configuration') return {}
+    if (columns.valid_until === undefined || columns.valid_until === null || columns.valid_until === '') return {}
+    if (columns.replaced_by) return {}
+    try {
+      const result = await readClient.query({
+        query: gql`
+          query RetiredConfigurationUse($id: String!) {
+            modelcatalog_configuration_by_pk(id: $id) { replaced_by }
+            thread_model_aggregate(where: { modelcatalog_configuration_id: { _eq: $id } }) {
+              aggregate { count }
+            }
+          }
+        `,
+        variables: { id },
+        fetchPolicy: 'no-cache',
+      })
+      const data = result?.data as any
+      if (data?.modelcatalog_configuration_by_pk?.replaced_by) return {}
+      const count = Number(data?.thread_model_aggregate?.aggregate?.count ?? 0)
+      if (!count) return {}
+      const threads = count === 1 ? '1 thread still uses it' : `${count} threads still use it`
+      return {
+        warning: `Retired with no replacement named: ${threads} and will not be offered an update. Set replacedBy to offer one.`,
+        threads_using: count,
+      }
+    } catch {
+      return {}
+    }
+  }
+
+  /**
+   * Hasura does not raise an error when a permission filter excludes the row of an
+   * update or delete by primary key: it returns null for that field. Report that as
+   * 403, or 404 when the row does not exist, instead of as success.
+   *
+   * Returns true when it has sent the reply.
+   */
+  private async replyIfNoRowWritten(
+    data: unknown,
+    mutationKey: string,
+    hasuraTable: string,
+    id: string,
+    reply: any,
+  ): Promise<boolean> {
+    const fields = (data ?? {}) as Record<string, unknown>
+    if (!(mutationKey in fields) || fields[mutationKey] !== null) {
+      return false
+    }
+    const existsKey = `${hasuraTable}_by_pk`
+    const exists = await readClient.query({
+      query: gql`query RowExists($id: String!) { ${existsKey}(id: $id) { id } }`,
+      variables: { id },
+      fetchPolicy: 'no-cache',
+    })
+    if ((exists.data as Record<string, unknown>)?.[existsKey]) {
+      reply.code(403).send({ error: NOT_PERMITTED })
+    } else {
+      reply.code(404).send({ error: 'Not found' })
+    }
+    return true
   }
 
   /**
@@ -442,10 +541,14 @@ class CatalogServiceImpl {
 
     try {
       const writeClient = getWriteClient(authHeader)
-      await writeClient.mutate({
+      const result = await writeClient.mutate({
         mutation: gql`${mutationStr}`,
         variables: { id: fullId },
       })
+      const deleteKey = `delete_${resourceConfig.hasuraTable}_by_pk`
+      if (await this.replyIfNoRowWritten(result?.data, deleteKey, resourceConfig.hasuraTable, fullId, reply)) {
+        return
+      }
       reply.code(202).send({ deleted: fullId })
     } catch (err: any) {
       req.log.error({ err }, 'GraphQL delete mutation failed')

@@ -2,9 +2,10 @@ import {
     executionToGQL,
     executionFromGQL,
     executionResultsToGQL,
-    modelIOFromCatalogGQL
+    modelIOFromCatalogGQL,
+    modelFromGQL
 } from "@/classes/graphql/graphql_adapter";
-import { Execution } from "@/classes/mint/mint-types";
+import { DataResource, Execution } from "@/classes/mint/mint-types";
 
 const makeExecution = (overrides: Partial<Execution> = {}): Execution => ({
     id: "abc123",
@@ -22,7 +23,9 @@ describe("executionToGQL", () => {
     it("maps modelid to modelcatalog_configuration_id", () => {
         const ex = makeExecution({ modelid: "https://w3id.org/okn/i/mint/test-config" });
         const result = executionToGQL(ex);
-        expect(result.modelcatalog_configuration_id).toBe("https://w3id.org/okn/i/mint/test-config");
+        expect(result.modelcatalog_configuration_id).toBe(
+            "https://w3id.org/okn/i/mint/test-config"
+        );
         expect(result).not.toHaveProperty("model_id");
     });
 
@@ -64,7 +67,9 @@ describe("modelIOFromCatalogGQL", () => {
 });
 
 describe("executionFromGQL", () => {
-    const makeGQLExecution = (overrides: Record<string, any> = {}) => ({
+    const makeGQLExecution = (
+        overrides: Record<string, unknown> = {}
+    ): Parameters<typeof executionFromGQL>[0] => ({
         id: "abc-123",
         modelcatalog_configuration_id: "https://w3id.org/okn/i/mint/test-config",
         status: "SUCCESS",
@@ -80,7 +85,9 @@ describe("executionFromGQL", () => {
     });
 
     it("reads modelcatalog_configuration_id into Execution.modelid", () => {
-        const gqlEx = makeGQLExecution({ modelcatalog_configuration_id: "https://w3id.org/okn/i/mint/test-config" });
+        const gqlEx = makeGQLExecution({
+            modelcatalog_configuration_id: "https://w3id.org/okn/i/mint/test-config"
+        });
         const result = executionFromGQL(gqlEx);
         expect(result.modelid).toBe("https://w3id.org/okn/i/mint/test-config");
     });
@@ -95,21 +102,93 @@ describe("executionFromGQL", () => {
 
 describe("executionResultsToGQL", () => {
     it("serializes results whose resource has no time period", () => {
-        expect(executionResultsToGQL({
-            "output-1": {
-                id: "resource-1",
-                name: "model output",
-                url: "tapis://ls6/output-1"
-            }
-        })).toMatchObject([{
-            model_io_id: "output-1",
-            resource: {
-                data: {
-                    dcid: "resource-1",
+        expect(
+            executionResultsToGQL({
+                "output-1": {
+                    id: "resource-1",
                     name: "model output",
                     url: "tapis://ls6/output-1"
                 }
+            })
+        ).toMatchObject([
+            {
+                model_io_id: "output-1",
+                resource: {
+                    data: {
+                        dcid: "resource-1",
+                        name: "model output",
+                        url: "tapis://ls6/output-1"
+                    }
+                }
             }
-        }]);
+        ]);
+    });
+});
+
+describe("output junction archived_file and declaration order", () => {
+    const outputRow = (id: string, position: number, archived_file?: string | null) => ({
+        archived_file,
+        output: { id, label: id, has_format: "tif", position }
+    });
+
+    it("reads archived_file from the output junction row", () => {
+        expect(modelIOFromCatalogGQL(outputRow("o1", 1, "*.tif"), "output").archived_file).toBe(
+            "*.tif"
+        );
+        expect(
+            modelIOFromCatalogGQL(outputRow("o2", 1, null), "output").archived_file
+        ).toBeUndefined();
+    });
+
+    it("orders outputs by position regardless of row order, ties by id", () => {
+        const rows = [outputRow("d", 4), outputRow("c", 2), outputRow("b", 2), outputRow("a", 1)];
+        const model = modelFromGQL({ id: "cfg", label: "Cfg", outputs: rows });
+        expect(model.output_files.map((o) => o.id)).toEqual(["a", "b", "c", "d"]);
+        expect(rows.map((r) => r.output.id)).toEqual(["d", "c", "b", "a"]);
+    });
+
+    it("orders inputs by position without mutating the rows", () => {
+        const rows = [
+            { input: { id: "i2", label: "i2", position: 3 } },
+            { input: { id: "i1", label: "i1", position: 1 } }
+        ];
+        const model = modelFromGQL({ id: "cfg", label: "Cfg", inputs: rows });
+        expect(model.input_files.map((i) => i.id)).toEqual(["i1", "i2"]);
+    });
+});
+
+describe("a collection input on an execution", () => {
+    it("is written as one data binding per resource and read back as all of them", () => {
+        const written = executionToGQL(
+            makeExecution({
+                bindings: {
+                    "in-corpus": [
+                        { id: "r1", name: "a" },
+                        { id: "r2", name: "b" }
+                    ] as unknown as DataResource[],
+                    "in-one": { id: "r3", name: "c" } as unknown as DataResource
+                }
+            })
+        );
+        expect(written.data_bindings.data).toEqual([
+            { model_io_id: "in-corpus", resource_id: "r1" },
+            { model_io_id: "in-corpus", resource_id: "r2" },
+            { model_io_id: "in-one", resource_id: "r3" }
+        ]);
+        const read = executionFromGQL({
+            id: "11111111-1111-1111-1111-111111111111",
+            status: "SUCCESS",
+            start_time: "2026-11-20T00:00:00",
+            parameter_bindings: [],
+            results: [],
+            data_bindings: written.data_bindings.data.map(
+                (row: { model_io_id: string; resource_id: string }) => ({
+                    model_io_id: row.model_io_id,
+                    resource: { id: row.resource_id }
+                })
+            )
+        });
+        expect(read.bindings["in-corpus"]).toEqual([{ id: "r1" }, { id: "r2" }]);
+        expect(read.bindings["in-one"]).toEqual({ id: "r3" });
     });
 });

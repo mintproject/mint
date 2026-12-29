@@ -59,9 +59,16 @@ dynamo/
 metalearn/
 
 # Dependencies and build caches
-node_modules/
+node_modules
 
 # MINT chart: local deploy files that can hold secrets (from mintproject/mint)
 kubeconfig
 dynamo-values.yaml
 uscd.yaml
+
+# Generated user documentation and local Python environment
+ui-react/docs/site/
+ui-react/docs/.venv/
+
+# Acceptance scenario runs (evidence, private keys)
+/.acceptance/

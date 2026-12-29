@@ -7,8 +7,7 @@
  */
 import React from 'react';
 
-import { Thread, ThreadProvenance, getUserPermission } from '@/graphql/generated/modeling';
-import { useAuth } from '@/lib/auth/useAuth';
+import { Thread, ThreadProvenance } from '@/graphql/generated/modeling';
 
 interface MintSummaryProps {
   thread: Thread;
@@ -36,10 +35,6 @@ function SummaryRow({ label, value }: { label: string; value: React.ReactNode })
 }
 
 export function MintSummary({ thread, taskName, problemStatementName }: MintSummaryProps) {
-  const { user } = useAuth();
-  // perm is available for future use (e.g. edit controls)
-  getUserPermission(thread.permissions, thread.events, user?.username ?? null);
-
   const createEvent = getLatestEventOfType(['CREATE'], thread.events);
   const updateEvent = getLatestEventOfType(['UPDATE'], thread.events);
   const latestEvent = updateEvent ?? createEvent;

@@ -3,7 +3,8 @@
  *
  * Wraps components in all required providers:
  *  - MemoryRouter (react-router-dom)
- *  - MockedProvider (Apollo Client)
+ *  - MockedProvider (Apollo Client), which also answers "no retired configurations"
+ *    unless the test passes its own `makeRetiredConfigurationsMock(rows)`
  *  - AuthContext.Provider (auth state)
  *
  * Usage:
@@ -23,6 +24,7 @@ import { MemoryRouter } from 'react-router-dom';
 
 import { AuthContext, type AuthState } from '@/lib/auth/AuthProvider';
 
+import { makeRetiredConfigurationsMock } from './apollo-mocks';
 import { mockAuthState } from './auth-mocks';
 
 export interface RenderWithProvidersOptions extends Omit<RenderOptions, 'wrapper'> {
@@ -53,7 +55,7 @@ export function renderWithProviders(
         initialEntries={initialEntries}
         future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
       >
-        <MockedProvider mocks={apolloMocks}>
+        <MockedProvider mocks={[...apolloMocks, makeRetiredConfigurationsMock()]}>
           <AuthContext.Provider value={authState}>{children}</AuthContext.Provider>
         </MockedProvider>
       </MemoryRouter>

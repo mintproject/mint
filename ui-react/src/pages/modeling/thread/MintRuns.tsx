@@ -8,7 +8,10 @@
  * Legacy: ui/src/screens/modeling/thread/mint-runs.ts
  */
 import { ExternalLink, FolderOpen, RefreshCw, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { StatusBadge } from '@/components/ui/status-badge';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 
 import {
@@ -23,25 +26,58 @@ import {
   type WorkflowCanvasEdge,
   type WorkflowCanvasPosition,
 } from '@/components/modeling/WorkflowCanvas';
-import { RunConfigurationSummary } from '@/components/modeling/runs/RunConfigurationSummary';
+import { CollapsibleCard } from '@/components/common/CollapsibleCard';
+import { EarlierVersionBadge } from '@/components/modeling/EarlierVersionBadge';
 import { RunAnswerCard } from '@/components/modeling/runs/RunAnswerCard';
+import { RunFailureNotice } from '@/components/modeling/runs/RunFailureNotice';
 import { RunStageTimeline } from '@/components/modeling/runs/RunStageTimeline';
-import { RunStatusSummary } from '@/components/modeling/runs/RunStatusSummary';
-import { fetchExecutionLog, type UnifiedRunSnapshot } from '@/lib/ensemble-manager';
+import { SameForEveryRun } from '@/components/modeling/runs/SameForEveryRun';
+import { SettingsUsed } from '@/components/modeling/runs/SettingsUsed';
+import {
+  fetchExecutionLog,
+  fetchPlanPublishers,
+  type PlanPublisher,
+  type UnifiedPublication,
+  type UnifiedRunSnapshot,
+} from '@/lib/ensemble-manager';
 import { adapterParametersComplete, type ThreadAdapterPlan } from '@/lib/adapter-execution';
-import { aggregateRunStatus, stageStatusFromLegacyState } from '@/lib/modeling/run-status';
+import {
+  aggregateRunStatus,
+  displayStatusLabel,
+  formatDateValue,
+  normalizeRunStatus,
+  stageStatusFromLegacyState,
+  statusPillClasses,
+  type RunDisplayStatus,
+} from '@/lib/modeling/run-status';
+import {
+  DEFAULT_MAX_MINUTES,
+  humanizeName,
+  runDuration,
+  runParamValue,
+  splitRunParams,
+} from '@/lib/modeling/run-settings';
+import { flowErrorMessage, runGroupRefusal, type FlowErrorMessage } from '@/lib/flow-errors';
 import { inputResourceCount } from '@/lib/thread-execution';
+import { secretErrorMessage, userParameters } from '@/lib/secret-parameters';
 import { ExecutionFilesDialog } from './ExecutionFilesDialog';
+import { FlowRunPanel } from './FlowRunPanel';
+import { findGraphRun } from '@/lib/thread-graph';
+import { ThreadGraphRunPanel } from './ThreadGraphRunPanel';
+import { runMapModelFromThreadModel } from '@/lib/run-map';
+import { PublishOutputsControl } from './PublishOutputsControl';
+import { RestartRun, type RestartOptions } from './RestartRun';
+import {
+  publishRequestFor,
+  type PublishRequest,
+  type PublishSelection,
+} from '@/lib/publish-outputs';
+import { formatDateTime, serverTimeMs } from '@/lib/datetime';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function toDateTimeString(ts: string | null | undefined): string {
-  if (!ts) return '—';
-  try {
-    return new Date(ts).toLocaleString();
-  } catch {
-    return ts;
-  }
+  return formatDateTime(ts);
 }
 
 function getResourceUrl(res: {
@@ -172,12 +208,18 @@ function isWorkflowSuccess(status?: string | null): boolean {
   return ['completed', 'success', 'model_succeeded'].includes(String(status ?? '').toLowerCase());
 }
 
-function workflowStageState(status?: string | null): WorkflowStageState {
+function workflowStageState(status?: string | null, isFlow = false): WorkflowStageState {
   const normalized = String(status ?? '').toLowerCase();
   if (isWorkflowFailure(normalized)) return 'failure';
   if (['succeeded', 'completed', 'success', 'model_succeeded'].includes(normalized))
     return 'success';
-  if (['running', 'submitting'].includes(normalized)) return 'running';
+  // A flow's run reads `adapter_running` while its steps work. Other runs keep
+  // their existing reading of it.
+  if (
+    ['running', 'submitting'].includes(normalized) ||
+    (isFlow && normalized === 'adapter_running')
+  )
+    return 'running';
   return 'pending';
 }
 
@@ -227,6 +269,91 @@ function adapterPlanSourceContract(plan: ThreadAdapterPlan): unknown {
   return planJson?.source_contract;
 }
 
+/** The step a plan marks `publishes: true`, wherever the plan nests its steps. */
+function publishingStep(plan: ThreadAdapterPlan): Record<string, unknown> | null {
+  const planJson = plan.plan_json as Record<string, unknown> | undefined;
+  const deferred = planJson?.post_model_adapter as Record<string, unknown> | undefined;
+  for (const holder of [deferred, planJson]) {
+    const steps = holder?.steps;
+    if (!Array.isArray(steps)) continue;
+    const found = steps.find(
+      (step) =>
+        step && typeof step === 'object' && (step as { publishes?: unknown }).publishes === true,
+    );
+    if (found) return found as Record<string, unknown>;
+  }
+  return null;
+}
+
+function publicationState(publication?: UnifiedPublication | null): WorkflowStageState {
+  if (!publication) return 'pending';
+  if (publication.status === 'published') return 'success';
+  if (publication.status === 'failed') return 'failure';
+  return 'pending';
+}
+
+function PublicationSummary({ publication }: { publication: UnifiedPublication }) {
+  if (publication.status === 'published') {
+    return (
+      <div
+        className="rounded border border-green-200 bg-green-50 px-2 py-2 text-green-900"
+        data-testid="publication-published"
+      >
+        <div className="font-medium">Published</div>
+        <ul className="mt-1 space-y-1">
+          {publication.ckan_dataset && (
+            <li>
+              <a
+                href={publication.ckan_dataset}
+                target="_blank"
+                rel="noreferrer"
+                className="text-blue-700 underline"
+              >
+                CKAN dataset
+              </a>
+            </li>
+          )}
+          {publication.stac_item && (
+            <li>
+              <a
+                href={publication.stac_item}
+                target="_blank"
+                rel="noreferrer"
+                className="text-blue-700 underline"
+              >
+                STAC item
+              </a>
+            </li>
+          )}
+        </ul>
+      </div>
+    );
+  }
+  if (publication.status === 'failed') {
+    return (
+      <div
+        className="rounded border border-red-200 bg-red-50 px-2 py-2 text-red-800"
+        data-testid="publication-failed"
+      >
+        <div className="font-medium">Publishing failed</div>
+        {publication.error && <div>{publication.error}</div>}
+        <div className="mt-1 text-red-700">The model output is still available.</div>
+      </div>
+    );
+  }
+  if (publication.status === 'awaiting_owner') {
+    return (
+      <div
+        className="rounded border border-amber-200 bg-amber-50 px-2 py-2 text-amber-800"
+        data-testid="publication-awaiting-owner"
+      >
+        Waiting for the run&apos;s owner to publish
+      </div>
+    );
+  }
+  return null;
+}
+
 interface WorkflowGraphNode {
   id: string;
   label: string;
@@ -258,12 +385,12 @@ function WorkflowGraphNodeView({
       aria-current={node.state === 'running' ? 'step' : undefined}
       aria-label={`${kindLabel}: ${node.label}`}
     >
-      <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10px] font-semibold uppercase tracking-wide opacity-70">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs font-semibold uppercase tracking-wide opacity-70">
         <span>{kindLabel}</span>
         <span>{workflowStageLabel(node.state)}</span>
       </div>
       <div className="break-words font-semibold">{node.label}</div>
-      <div className="mt-1 break-words text-[11px] opacity-80">{node.detail}</div>
+      <div className="mt-1 break-words text-xs opacity-80">{node.detail}</div>
     </button>
   );
 }
@@ -286,7 +413,7 @@ function WorkflowGraphDetails({ node }: { node: WorkflowGraphNode }) {
           {node.contract && (
             <div>
               <div className="font-medium">SVO contract</div>
-              <code className="break-all text-[11px]">{node.contract}</code>
+              <code className="break-all text-xs">{node.contract}</code>
             </div>
           )}
         </div>
@@ -310,7 +437,10 @@ function WorkflowGraph({
       const providerState = modelProviderState(run);
       if (providerState) return providerState;
     }
-    return workflowStageState(stages.find((stage) => stage.stage_id === id)?.status ?? fallback);
+    return workflowStageState(
+      stages.find((stage) => stage.stage_id === id)?.status ?? fallback,
+      run.adapter_stage === 'flow',
+    );
   };
   const prePlans = adapterPlans.filter(
     (plan) =>
@@ -361,6 +491,25 @@ function WorkflowGraph({
     };
   });
 
+  const publication = run.output_handoff?.publication;
+  const planPublishStep = postPlans.map(publishingStep).find(Boolean) ?? null;
+  const publishCatalog =
+    (typeof planPublishStep?.catalog === 'string' ? planPublishStep.catalog : null) ??
+    contractValue(postPlans[0] ? adapterPlanTargetContract(postPlans[0]) : undefined, 'catalog');
+  const publishNodes: WorkflowGraphNode[] =
+    planPublishStep || publication
+      ? [
+          {
+            id: 'publish',
+            label: 'publish',
+            detail: publishCatalog ? `Publish to ${publishCatalog}` : 'Publish model output',
+            state: modelStage === 'failure' ? 'failure' : publicationState(publication),
+            kind: 'etl',
+            contract: publishCatalog,
+          },
+        ]
+      : [];
+
   const modelNode: WorkflowGraphNode = {
     id: 'model',
     label: modelName || 'Model application',
@@ -376,12 +525,15 @@ function WorkflowGraph({
     kind: 'handoff',
   };
   const showHandoff =
-    postNodes.length > 0 || stages.some((stage) => stage.type === 'output_handoff');
+    postNodes.length > 0 ||
+    publishNodes.length > 0 ||
+    stages.some((stage) => stage.type === 'output_handoff');
   const currentNode = [
     ...preNodes,
     modelNode,
     ...(showHandoff ? [handoffNode] : []),
     ...postNodes,
+    ...publishNodes,
   ].find((node) => node.state === 'running');
   const sourceContract = postPlans[0]
     ? contractValue(
@@ -400,14 +552,25 @@ function WorkflowGraph({
       )
     : null;
 
-  const graphNodes = [...preNodes, modelNode, ...(showHandoff ? [handoffNode] : []), ...postNodes];
+  const graphNodes = [
+    ...preNodes,
+    modelNode,
+    ...(showHandoff ? [handoffNode] : []),
+    ...postNodes,
+    ...publishNodes,
+  ];
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const selectedNode =
     graphNodes.find((node) => node.id === selectedNodeId) ?? currentNode ?? modelNode;
   const workflowLayoutOptions = useMemo(() => ({ nodeHeight: 128 }), []);
   const flowX = preNodes.length > 0 ? 260 : 24;
   const flowStartY = Math.max(24, 24 + Math.max(0, preNodes.length - 1) * 48);
-  const flowNodes = [modelNode, ...(showHandoff ? [handoffNode] : []), ...postNodes];
+  const flowNodes = [
+    modelNode,
+    ...(showHandoff ? [handoffNode] : []),
+    ...postNodes,
+    ...publishNodes,
+  ];
   const prePositions: WorkflowCanvasPosition<WorkflowGraphNode>[] = preNodes.map((node, index) => ({
     node,
     x: 24,
@@ -460,11 +623,11 @@ function WorkflowGraph({
       <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
         <div>
           <div className="font-semibold text-blue-950">Execution graph</div>
-          <div className="text-[11px] text-blue-700">
+          <div className="text-xs text-blue-700">
             SVO contracts label the arrows between the model, handoff, and ETL stages.
           </div>
         </div>
-        <div className="text-[11px] text-blue-800">
+        <div className="text-xs text-blue-800">
           Current step:{' '}
           <span className="font-semibold">
             {currentNode
@@ -493,7 +656,7 @@ function WorkflowGraph({
         {selectedNode && <WorkflowGraphDetails node={selectedNode} />}
       </div>
       {sourceContract || targetContract ? (
-        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-dashed border-blue-200 pt-2 text-[11px] text-blue-800">
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-dashed border-blue-200 pt-2 text-xs text-blue-800">
           <span className="font-semibold">SVO contract path</span>
           {sourceContract && (
             <code className="rounded bg-blue-50 px-1.5 py-1">
@@ -519,6 +682,41 @@ interface UnifiedExecutionPanelProps {
   onRefresh?: () => Promise<void>;
   refreshing?: boolean;
   refreshError?: string;
+  onCancel?: () => Promise<void>;
+  cancelling?: boolean;
+  /** The control that sends the model again, once it failed or was cancelled. */
+  restartControl?: ReactNode;
+}
+
+/**
+ * The adapter's liveness verdict for the run, independent of lifecycle status.
+ * `stalled`: the model task never reported in after dispatch. `reported_failed`:
+ * the task said it failed and Tapis has not confirmed yet.
+ */
+function runHealth(run: UnifiedRunSnapshot): {
+  state: 'stalled' | 'reported_failed' | null;
+  message: string | null;
+} {
+  const child = (run.adapter_runs ?? []).find(
+    (candidate) => candidate.health === 'stalled' || candidate.health === 'reported_failed',
+  );
+  if (run.failure_code === 'COMPOSITE_WORKFLOW_STALLED' || child?.health === 'stalled') {
+    return { state: 'stalled', message: child?.error_message ?? run.error_message ?? null };
+  }
+  if (run.failure_code === 'MODEL_FAILURE_REPORTED' || child?.health === 'reported_failed') {
+    return { state: 'reported_failed', message: child?.error_message ?? run.error_message ?? null };
+  }
+  return { state: null, message: null };
+}
+
+function elapsedSince(iso: string | null | undefined, now = Date.now()): string | null {
+  if (!iso) return null;
+  const started = serverTimeMs(iso);
+  if (Number.isNaN(started)) return null;
+  const minutes = Math.max(0, Math.floor((now - started) / 60000));
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours} h ${String(minutes % 60).padStart(2, '0')} min`;
 }
 
 function UnifiedExecutionPanel({
@@ -528,8 +726,15 @@ function UnifiedExecutionPanel({
   onRefresh,
   refreshing = false,
   refreshError,
+  onCancel,
+  cancelling = false,
+  restartControl,
 }: UnifiedExecutionPanelProps) {
   const adapterRuns = run.adapter_runs ?? [];
+  const health = runHealth(run);
+  const compositeChild = adapterRuns.find((child) => child.model_job_id || child.started_at);
+  const runIsTerminal = ['completed', 'failed', 'cancelled'].includes(String(run.status ?? ''));
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
   const isPostModelAdapter = run.adapter_stage === 'post_model';
   const isPipeline =
     run.execution_mode === 'workflow_pipeline' || isPostModelAdapter || adapterRuns.length > 0;
@@ -674,6 +879,71 @@ function UnifiedExecutionPanel({
           status: stageStatusFromLegacyState(stage.state),
         }))}
       />
+      {health.state && !runIsTerminal && (
+        <div
+          role="alert"
+          className={`space-y-2 rounded border px-3 py-2 ${
+            health.state === 'stalled'
+              ? 'border-red-200 bg-red-50 text-red-900'
+              : 'border-amber-200 bg-amber-50 text-amber-900'
+          }`}
+          data-testid="workflow-health"
+        >
+          <p className="font-semibold">
+            {health.state === 'stalled'
+              ? 'This run appears to be stuck.'
+              : 'The model task reported a failure; waiting for Tapis to confirm.'}
+          </p>
+          {health.message && <p>{health.message}</p>}
+          {onCancel &&
+            (confirmingCancel ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <span>Cancel this run in Tapis? This cannot be undone.</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmingCancel(false);
+                    void onCancel();
+                  }}
+                  disabled={cancelling}
+                  className="rounded border border-red-400 bg-red-600 px-2 py-1 text-white hover:bg-red-700 disabled:opacity-50"
+                  data-testid="confirm-cancel-workflow"
+                >
+                  {cancelling ? 'Cancelling…' : 'Yes, cancel run'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingCancel(false)}
+                  className="rounded border border-gray-300 bg-white px-2 py-1 text-gray-800 hover:bg-gray-100"
+                >
+                  Keep waiting
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmingCancel(true)}
+                disabled={cancelling}
+                className="rounded border border-red-300 bg-white px-2 py-1 text-red-800 hover:bg-red-100 disabled:opacity-50"
+                data-testid="cancel-workflow"
+              >
+                Cancel run
+              </button>
+            ))}
+        </div>
+      )}
+      {!health.state && compositeChild?.model_job_id && !runIsTerminal && (
+        <p className="text-blue-900" data-testid="workflow-queue-status">
+          Model job <code>{compositeChild.model_job_id}</code>
+          {compositeChild.started_at
+            ? ` submitted ${elapsedSince(compositeChild.started_at)} ago; `
+            : ' submitted; '}
+          queue waits on ls6 have ranged from 20 minutes to 18 hours.
+        </p>
+      )}
+      {run.output_handoff?.publication && (
+        <PublicationSummary publication={run.output_handoff.publication} />
+      )}
       <RunAnswerCard
         result={(run.output_handoff as { result?: unknown } | null | undefined)?.result}
         label="Modeled spring flow"
@@ -742,20 +1012,18 @@ function UnifiedExecutionPanel({
           <WorkflowGraph run={run} modelName={modelName} adapterPlans={adapterPlans} />
         </div>
       </details>
-      {(run.failure_code || run.error_message) && (
-        <div className="rounded border border-red-200 bg-red-50 px-2 py-2 text-red-800">
-          {run.failure_code && <div className="font-medium">Failure: {run.failure_code}</div>}
-          {run.error_message && <div>{run.error_message}</div>}
-        </div>
+      {(run.failure_code || run.error_message || restartControl) && (
+        <RunFailureNotice
+          run={run}
+          cancelled={normalizeRunStatus(run.status) === 'cancelled'}
+          actions={restartControl}
+        />
       )}
       {refreshError && (
         <div className="rounded border border-amber-200 bg-amber-50 px-2 py-2 text-amber-800">
           Showing the last saved workflow state. Refresh failed: {refreshError}
         </div>
       )}
-      <p className="text-[11px] text-blue-700">
-        Application logs and files remain available from the run records below.
-      </p>
     </div>
   );
 }
@@ -773,9 +1041,31 @@ interface MintRunsProps {
   onRefreshWorkflow?: (modelId: string) => Promise<void>;
   workflowRefreshErrors?: Record<string, string>;
   workflowRefreshing?: Record<string, boolean>;
-  onContinue: () => void;
+  onCancelWorkflow?: (modelId: string) => Promise<void>;
+  /** Send a flow run's edited file on and continue it. */
+  onResumeWorkflow?: (
+    modelId: string,
+    edit: { url: string; dataset_id: string; resource_id: string },
+  ) => Promise<void>;
+  currentUsername?: string;
+  workflowCancelling?: Record<string, boolean>;
+  onContinue?: () => void;
   onFetchRuns: (modelId: string, page: number, pageSize: number) => void;
-  onSubmitRuns: (modelId: string, maxMinutes: number) => Promise<void>;
+  onSubmitRuns: (
+    modelId: string,
+    maxMinutes: number,
+    publish?: PublishRequest,
+  ) => Promise<void | boolean>;
+  /**
+   * Send a model again after it failed. MintThread owns it so a send started
+   * from either step shows as in flight in both. Without it, Restart sends
+   * through `onSubmitRuns`.
+   */
+  onRestartRuns?: (modelId: string, options: RestartOptions) => Promise<void>;
+  /** Models whose restart is in flight, in either step. */
+  restartingModels?: Record<string, boolean>;
+  /** Follow a flow run that is already in progress (`FLOW_ALREADY_RUNNING`). */
+  onOpenFlowRun?: (modelId: string, runId: string) => Promise<void>;
   onExecutionSummaryChanged?: (summary: ExecutionSummaryMap) => void;
   /**
    * Publish one execution. Absent means publishing is not available, and the
@@ -787,11 +1077,271 @@ interface MintRunsProps {
   /** Adapter plan discovery must finish before a run can be submitted. */
   adapterPlansLoading?: boolean;
   adapterPlanError?: string | null;
+  /**
+   * 'submit': only the send controls, for Review & run on a sub-task without a Run map.
+   * 'monitor': no send controls; a run starts from Review & run. 'all' (default): both.
+   */
+  mode?: 'all' | 'submit' | 'monitor';
+  /** Models on the saved Run map: in 'monitor' they may still be run alone, after a confirm. */
+  graphModelIds?: string[];
+  /** Open Review & run, from a model that has not started yet. */
+  onOpenReview?: () => void;
 }
 
 // ─── Component ───────────────────────────────────────────────────────────────
 
 const PAGE_SIZE = 100;
+
+// ─── Run card pieces ──────────────────────────────────────────────────────────
+
+/** A model's card opens by itself when it needs attention, or when it is the only one. */
+function defaultCardOpen(status: RunDisplayStatus | null, modelCount: number): boolean {
+  return modelCount === 1 || status !== 'completed';
+}
+
+/** Why the last send of a model was refused. */
+function SubmitProblems({
+  modelId,
+  refusal,
+  error,
+  onOpenFlowRun,
+}: {
+  modelId: string;
+  refusal?: FlowErrorMessage;
+  error?: string;
+  onOpenFlowRun?: (modelId: string, runId: string) => Promise<void>;
+}) {
+  if (!refusal && !error) return null;
+  return (
+    <>
+      {refusal && (
+        <div className="space-y-1 text-xs text-red-700" data-testid={`flow-refusal-${modelId}`}>
+          <p className="font-medium">{refusal.title}</p>
+          <ul className="list-disc pl-4">
+            {refusal.lines.map((line, index) => (
+              <li key={index}>{line}</li>
+            ))}
+          </ul>
+          {refusal.detail && (
+            <details data-testid={`flow-refusal-detail-${modelId}`}>
+              <summary className="cursor-pointer">Details</summary>
+              <p className="mt-1 break-words font-mono">{refusal.detail}</p>
+            </details>
+          )}
+          {refusal.runId && onOpenFlowRun && (
+            <button
+              type="button"
+              className="text-blue-700 underline"
+              onClick={() => void onOpenFlowRun(modelId, refusal.runId!)}
+            >
+              Open the run in progress
+            </button>
+          )}
+          {refusal.action && (
+            <Link
+              to={refusal.action.to}
+              className="block text-foreground underline"
+              data-testid={`flow-refusal-action-${modelId}`}
+            >
+              {refusal.action.label}
+            </Link>
+          )}
+        </div>
+      )}
+      {error && <p className="text-xs text-red-600">{error}</p>}
+    </>
+  );
+}
+
+/** The runs of a model that ran more than once: one row each. */
+function RunsTable({
+  modelId,
+  isFlow,
+  loading,
+  executions,
+  inputs,
+  params,
+  onViewLog,
+  onViewFiles,
+}: {
+  modelId: string;
+  isFlow: boolean;
+  loading: boolean;
+  executions: Execution[];
+  inputs: Array<{ id: string; name?: string | null }>;
+  params: Array<{ id?: string | null; name?: string | null; default?: string | null }>;
+  onViewLog: (executionId: string) => void;
+  onViewFiles: (executionId: string) => void;
+}) {
+  const fixedColumns = 5;
+  return (
+    <div className="overflow-x-auto border border-gray-200">
+      {loading ? (
+        <div className="flex items-center justify-center py-8">
+          <span className="h-6 w-6 animate-spin rounded-full border-2 border-blue-600 border-t-transparent" />
+        </div>
+      ) : (
+        <table className="w-full border-collapse text-xs" data-testid={`runs-table-${modelId}`}>
+          <thead className="bg-gray-100">
+            <tr>
+              <th colSpan={fixedColumns} className="px-2 py-1 text-left font-semibold">
+                Run
+              </th>
+              {inputs.length > 0 && (
+                <th colSpan={inputs.length} className="px-2 py-1 text-left font-semibold">
+                  Inputs
+                </th>
+              )}
+              {params.length > 0 && (
+                <th colSpan={params.length} className="px-2 py-1 text-left font-semibold">
+                  Parameters
+                </th>
+              )}
+            </tr>
+            <tr>
+              <th className="px-2 py-1 font-medium">Status</th>
+              <th className="px-2 py-1 font-medium">Start</th>
+              <th className="px-2 py-1 font-medium">End</th>
+              <th className="px-2 py-1 font-medium">Log</th>
+              <th className="px-2 py-1 font-medium">Files</th>
+              {inputs.length + params.length === 0 && <th className="px-2 py-1" />}
+              {inputs.map((f) => (
+                <th key={f.id} className="px-2 py-1 font-medium">
+                  {humanizeName(f.name)}
+                </th>
+              ))}
+              {params.map((p) => (
+                <th key={p.id} className="px-2 py-1 font-medium">
+                  {humanizeName(p.name)}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {executions.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={fixedColumns + inputs.length + params.length}
+                  className="px-2 py-4 text-center text-muted-foreground"
+                >
+                  {isFlow ? (
+                    <span data-testid={`no-run-records-${modelId}`}>
+                      No run records yet. Use Reload once the run has started.
+                    </span>
+                  ) : (
+                    <div className="flex items-center justify-center gap-2">
+                      <span className="h-4 w-4 animate-spin rounded-full border-2 border-blue-400 border-t-transparent" />
+                      Loading run records…
+                    </div>
+                  )}
+                </td>
+              </tr>
+            ) : (
+              executions.map((execution) => (
+                <tr key={execution.id} className="odd:bg-white even:bg-gray-50">
+                  <td className="px-2 py-1">
+                    <StatusBar status={execution.status} progress={execution.run_progress} />
+                    <EarlierVersionBadge
+                      executionModelId={execution.modelid}
+                      currentModelId={modelId}
+                    />
+                  </td>
+                  <td className="px-2 py-1 text-gray-500">
+                    {toDateTimeString(execution.start_time)}
+                  </td>
+                  <td className="px-2 py-1 text-gray-500">
+                    {toDateTimeString(execution.end_time)}
+                  </td>
+                  <td className="px-2 py-1">
+                    <button
+                      type="button"
+                      onClick={() => onViewLog(execution.id)}
+                      className="flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs hover:bg-gray-50"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      Log
+                    </button>
+                  </td>
+                  <td className="px-2 py-1">
+                    <button
+                      type="button"
+                      data-testid={`view-files-${execution.id}`}
+                      onClick={() => onViewFiles(execution.id)}
+                      className="flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs hover:bg-gray-50"
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      Files
+                    </button>
+                  </td>
+                  {inputs.length + params.length === 0 && (
+                    <td className="px-2 py-1 text-muted-foreground">No inputs or parameters</td>
+                  )}
+                  {inputs.map((input) => {
+                    const res = execution.bindings[input.id] as {
+                      name?: string;
+                      url?: string;
+                      location?: string;
+                    } | null;
+                    const url = res ? getResourceUrl(res) : '';
+                    return (
+                      <td key={input.id} className="px-2 py-1">
+                        {res && url ? (
+                          <a
+                            href={url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-blue-600 hover:underline"
+                          >
+                            {res.name ?? url}
+                          </a>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                    );
+                  })}
+                  {params.map((param) => (
+                    <td key={param.id} className="px-2 py-1">
+                      {runParamValue(param, execution)}
+                    </td>
+                  ))}
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
+/** One line of counters for a model that ran more than once. */
+function RunCounters({
+  testId,
+  total,
+  successful,
+  failed,
+  running,
+  pending,
+}: {
+  testId: string;
+  total: number;
+  successful: number;
+  failed: number;
+  running: number;
+  pending: number;
+}) {
+  return (
+    <p className="text-xs text-gray-700" data-testid={testId}>
+      <span className="font-medium text-gray-900">
+        {successful} of {total} completed
+      </span>
+      {failed > 0 && <span className="text-red-700"> · {failed} failed</span>}
+      {running > 0 && <span> · {running} running</span>}
+      {pending > 0 && <span> · {pending} waiting</span>}
+    </p>
+  );
+}
 
 export function MintRuns({
   threadId,
@@ -804,15 +1354,36 @@ export function MintRuns({
   onRefreshWorkflow,
   workflowRefreshErrors,
   workflowRefreshing,
+  onCancelWorkflow,
+  onResumeWorkflow,
+  currentUsername,
+  workflowCancelling,
   onContinue,
   onFetchRuns,
   onSubmitRuns,
+  onRestartRuns,
+  restartingModels,
+  onOpenFlowRun,
   onPublishExecution,
   onOutputsChanged,
   adapterPlansLoading = false,
   adapterPlanError,
+  mode = 'all',
+  graphModelIds = [],
+  onOpenReview,
 }: MintRunsProps) {
+  // In 'monitor', a model on the Run map may be run alone: confirm first, then send controls.
+  const [aloneAsked, setAloneAsked] = useState<Record<string, boolean>>({});
+  const [aloneConfirmed, setAloneConfirmed] = useState<Record<string, boolean>>({});
   const modelIds = Object.keys(threadData.execution_summary ?? {});
+  // A run of the thread's model graph is one run of several models.
+  const graphRunId = findGraphRun(unifiedRuns)?.run_id;
+  // A model in the graph run is followed on the run's map, not on a card of its own: its card
+  // would show the whole run's steps under its name, beside a status of an older run.
+  const cardModelIds =
+    graphRunId && mode !== 'submit'
+      ? modelIds.filter((mid) => !graphModelIds.includes(mid))
+      : modelIds;
 
   // Determine if params are done: every model has at least one ensemble binding
   const paramsDone =
@@ -821,9 +1392,10 @@ export function MintRuns({
     modelIds.length > 0 &&
     modelIds.every((mid) => {
       const model = threadData.models[mid];
-      if (!model) return true;
+      // A flow's optional settings may be empty; Run checks the required ones.
+      if (!model || model.isFlow) return true;
       const bindings = threadData.model_ensembles[mid]?.bindings ?? {};
-      return model.input_parameters
+      return userParameters(model)
         .filter((p) => !p.value)
         .every((p) => (bindings[p.id ?? ''] ?? []).length > 0);
     }) &&
@@ -842,6 +1414,14 @@ export function MintRuns({
   const [waiting, setWaiting] = useState<Record<string, boolean>>({});
   const [maxMinutes, setMaxMinutes] = useState<Record<string, string>>({});
   const [runtimeErrors, setRuntimeErrors] = useState<Record<string, string>>({});
+  const [flowRefusals, setFlowRefusals] = useState<Record<string, FlowErrorMessage>>({});
+  const [publishers, setPublishers] = useState<Record<string, PlanPublisher[]>>({});
+  const [publishSelections, setPublishSelections] = useState<
+    Record<string, PublishSelection | null>
+  >({});
+  // A card the user opened or closed keeps that choice; until then it follows
+  // its model's state (see `defaultCardOpen`).
+  const [cardOpen, setCardOpen] = useState<Record<string, boolean>>({});
   const [logDialogOpen, setLogDialogOpen] = useState(false);
   const [logContent, setLogContent] = useState<string | null>(null);
   const logAbortRef = useRef<AbortController | null>(null);
@@ -858,9 +1438,51 @@ export function MintRuns({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modelIds.join(',')]);
 
+  // A flow's run records are written when the run is submitted and updated when
+  // it finishes, and the mount fetch above runs before either. Read them again
+  // whenever a flow's run appears or changes state, and after it is sent.
+  const flowRunKey = modelIds
+    .filter((mid) => threadData.models[mid]?.isFlow)
+    .map((mid) => `${mid}:${unifiedRuns?.[mid]?.run_id ?? ''}:${unifiedRuns?.[mid]?.status ?? ''}`)
+    .join('|');
+  const flowRunKeySeen = useRef(flowRunKey);
+  useEffect(() => {
+    if (flowRunKeySeen.current === flowRunKey) return;
+    flowRunKeySeen.current = flowRunKey;
+    for (const mid of modelIds) {
+      if (threadData.models[mid]?.isFlow && unifiedRuns?.[mid]) {
+        onFetchRuns(mid, pages[mid] ?? 1, PAGE_SIZE);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flowRunKey]);
+
+  // Which catalogs each model's output can be published to. A failed lookup
+  // just hides the control: publishing is optional and must not block a run.
+  const canSubmitRuns = canExecute && canWrite;
+  // A flow's outputs are not published through a plan publisher, so none is asked for.
+  const unsubmittedIds = modelIds.filter((mid) => {
+    if (threadData.models[mid]?.isFlow) return false;
+    const summary = threadData.execution_summary[mid];
+    return !(summary?.submitted_for_execution || summary?.submission_time);
+  });
+  useEffect(() => {
+    if (!canSubmitRuns || !ensembleManagerApi) return;
+    const controller = new AbortController();
+    for (const mid of unsubmittedIds) {
+      fetchPlanPublishers(ensembleManagerApi, mid, controller.signal)
+        .then((response) =>
+          setPublishers((current) => ({ ...current, [mid]: response.publishers ?? [] })),
+        )
+        .catch(() => undefined);
+    }
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [unsubmittedIds.join(','), ensembleManagerApi, canSubmitRuns]);
+
   const handleSubmit = useCallback(
     async (mid: string) => {
-      const minutes = Number(maxMinutes[mid] ?? '60');
+      const minutes = Number(maxMinutes[mid] ?? String(DEFAULT_MAX_MINUTES));
       if (!Number.isInteger(minutes) || minutes < 1) {
         setRuntimeErrors((errors) => ({
           ...errors,
@@ -873,19 +1495,43 @@ export function MintRuns({
         delete next[mid];
         return next;
       });
+      setFlowRefusals((refusals) => {
+        const next = { ...refusals };
+        delete next[mid];
+        return next;
+      });
       setWaiting((w) => ({ ...w, [mid]: true }));
       try {
-        await onSubmitRuns(mid, minutes);
+        const publish = publishRequestFor(publishers[mid] ?? [], publishSelections[mid]);
+        if (publish) await onSubmitRuns(mid, minutes, publish);
+        else await onSubmitRuns(mid, minutes);
+        if (threadData.models[mid]?.isFlow) onFetchRuns(mid, pages[mid] ?? 1, PAGE_SIZE);
       } catch (error) {
-        setRuntimeErrors((errors) => ({
-          ...errors,
-          [mid]: error instanceof Error ? error.message : String(error),
-        }));
+        const refusal = threadData.models[mid]?.isFlow
+          ? flowErrorMessage(error)
+          : runGroupRefusal(error);
+        if (refusal) {
+          setFlowRefusals((refusals) => ({ ...refusals, [mid]: refusal }));
+        } else {
+          setRuntimeErrors((errors) => ({
+            ...errors,
+            [mid]:
+              secretErrorMessage(error) ?? (error instanceof Error ? error.message : String(error)),
+          }));
+        }
       } finally {
         setWaiting((w) => ({ ...w, [mid]: false }));
       }
     },
-    [maxMinutes, onSubmitRuns],
+    [
+      maxMinutes,
+      onFetchRuns,
+      onSubmitRuns,
+      pages,
+      publishers,
+      publishSelections,
+      threadData.models,
+    ],
   );
 
   const handleNextPage = useCallback(
@@ -941,8 +1587,12 @@ export function MintRuns({
   return (
     <div data-testid="mint-runs">
       <div className="mb-4 flex items-center justify-between gap-3">
-        <p className="text-sm text-gray-600">This step is for monitoring model runs.</p>
-        {threadId && (
+        <p className="text-sm text-muted-foreground">
+          {mode === 'submit'
+            ? 'Each model is sent on its own.'
+            : 'This step is for monitoring model runs.'}
+        </p>
+        {threadId && mode !== 'submit' && (
           <Link
             to={`/modeling/thread/${encodeURIComponent(threadId)}/runs`}
             className="rounded border border-blue-200 px-3 py-1.5 text-sm text-blue-700 hover:bg-blue-50"
@@ -951,10 +1601,26 @@ export function MintRuns({
           </Link>
         )}
       </div>
-      <h3 className="mb-3 text-sm font-semibold">Runs</h3>
 
-      <ul className="space-y-4">
-        {modelIds.map((mid) => {
+      {graphRunId && threadId && mode !== 'submit' && (
+        <div className="mb-4 rounded border border-gray-200 bg-gray-50 p-3" data-testid="graph-run">
+          <ThreadGraphRunPanel
+            ensembleManagerApi={ensembleManagerApi}
+            threadId={threadId}
+            runId={graphRunId}
+            currentModelIds={graphModelIds}
+            canEdit={canWrite}
+            username={currentUsername}
+            names={Object.fromEntries(
+              Object.entries(threadData.models).map(([id, model]) => [id, model.name ?? id]),
+            )}
+            models={Object.values(threadData.models).map(runMapModelFromThreadModel)}
+          />
+        </div>
+      )}
+
+      <ul className="space-y-3">
+        {cardModelIds.map((mid) => {
           const summary = threadData.execution_summary[mid]!;
           const model = threadData.models[mid];
           if (!model) return null;
@@ -988,19 +1654,44 @@ export function MintRuns({
             failedRuns,
             fallbackStatus: workflowRun?.status,
           });
+          const isFlowRun = Boolean(model.isFlow) || workflowRun?.adapter_stage === 'flow';
+          const isSingleRun = summary.total_runs <= 1;
+          const ended = displayStatus === 'failed' || displayStatus === 'cancelled';
+          // Restart only once every run of the model is over: a failed run next to
+          // runs still going would be sent again on top of them.
+          const anyActive = grouped.executions.some((e) =>
+            ['RUNNING', 'WAITING'].includes(e.status.toUpperCase()),
+          );
+          const allOver = !anyActive && (isSingleRun || finishedRuns >= summary.total_runs);
           const nextAction =
-            displayStatus === 'failed'
-              ? 'Review the failed run and its diagnostics before trying again.'
-              : displayStatus === 'completed'
-                ? 'The model run is complete. Continue to review or publish its results.'
-                : displayStatus === 'completing'
-                  ? 'The model finished and its output is being prepared for the next stage.'
-                  : displayStatus === 'running'
-                    ? 'The model is running. Results will appear when it completes.'
-                    : 'The run is waiting to start.';
+            ended && !allOver
+              ? 'Some runs have failed. Restart is offered when the others have finished.'
+              : displayStatus === 'failed'
+                ? canSubmitRuns
+                  ? 'The run failed. Read the reason below, then restart it.'
+                  : 'The run failed. Read the reason below and open its log.'
+                : displayStatus === 'cancelled'
+                  ? canSubmitRuns
+                    ? 'The run was cancelled. Restart it to run it again.'
+                    : 'The run was cancelled.'
+                  : displayStatus === 'completed'
+                    ? isFlowRun
+                      ? 'The flow run is complete. Continue to review its results.'
+                      : 'The model run is complete. Continue to review or publish its results.'
+                    : displayStatus === 'paused'
+                      ? 'The flow is paused for your edit. Download the file, change it, upload your copy and resume.'
+                      : displayStatus === 'completing'
+                        ? isFlowRun
+                          ? 'The flow finished and its outputs are being prepared.'
+                          : 'The model finished and its output is being prepared for the next stage.'
+                        : displayStatus === 'running'
+                          ? isFlowRun
+                            ? 'The flow is running. Results will appear when it completes.'
+                            : 'The model is running. Results will appear when it completes.'
+                          : 'The run is waiting to start.';
 
           // ── count inputs × params for display ──────────────────────────
-          const nParameters = model.input_parameters
+          const nParameters = userParameters(model)
             .map((p) => (threadData.model_ensembles[mid]?.bindings[p.id ?? ''] ?? [0]).length)
             .reduce((a, b) => a * b, 1);
 
@@ -1011,326 +1702,413 @@ export function MintRuns({
 
           // ── adjustable inputs / params for column headers ─────────────
           const adjustableInputs = model.input_files.filter((f) => !f.value);
-          const adjustableParams = model.input_parameters.filter((p) => !p.value);
+          const settableParams = userParameters(model).filter((p) => !p.value);
+          const { varying: adjustableParams, common: sameParams } = splitRunParams(
+            settableParams,
+            grouped.executions,
+          );
+
+          // ── the card's header ─────────────────────────────────────────
+          const startedAt =
+            latestExecution?.start_time ?? (typeof submitted === 'string' ? submitted : undefined);
+          const finishedAt = grouped.executions
+            .map((execution) => execution.end_time)
+            .filter((time): time is string => Boolean(time))
+            .sort()
+            .at(-1);
+          const took =
+            displayStatus === 'completed' || ended ? runDuration(startedAt, finishedAt) : null;
+          const headerStatus: RunDisplayStatus | null = submitted ? displayStatus : null;
+          const open = cardOpen[mid] ?? defaultCardOpen(headerStatus, modelIds.length);
+
+          // ── Restart: send this model again, only once every run is over ──
+          const restartControl =
+            canSubmitRuns && submitted && ended && allOver ? (
+              <RestartRun
+                modelId={mid}
+                model={model}
+                run={workflowRun}
+                totalRuns={summary.total_runs}
+                successfulRuns={successfulRuns}
+                ensembleManagerApi={ensembleManagerApi}
+                inFlight={Boolean(waiting[mid] || restartingModels?.[mid])}
+                onRestart={
+                  onRestartRuns ??
+                  (async (modelId, options) => {
+                    if (options.publish)
+                      await onSubmitRuns(modelId, options.maxMinutes, options.publish);
+                    else await onSubmitRuns(modelId, options.maxMinutes);
+                  })
+                }
+                onOpenFlowRun={onOpenFlowRun}
+              />
+            ) : undefined;
+          const problems = (
+            <SubmitProblems
+              modelId={mid}
+              refusal={flowRefusals[mid]}
+              error={runtimeErrors[mid]}
+              onOpenFlowRun={onOpenFlowRun}
+            />
+          );
+          const refreshRun =
+            onRefreshWorkflow &&
+            (Boolean(unifiedRuns?.[mid]) || workflowRun?.run_id?.startsWith('ue_'))
+              ? async () => {
+                  await onRefreshWorkflow(mid);
+                  onFetchRuns(mid, currentPage, PAGE_SIZE);
+                }
+              : undefined;
+          const cancelRun =
+            onCancelWorkflow && workflowRun?.run_id?.startsWith('ue_')
+              ? () => onCancelWorkflow(mid)
+              : undefined;
+          // A model run many times with no run of its own record is just its table.
+          const showPanel =
+            Boolean(workflowRun) &&
+            (isSingleRun ||
+              isFlowRun ||
+              Boolean(unifiedRuns?.[mid]) ||
+              Boolean(workflowRun?.run_id?.startsWith('ue_')));
 
           return (
             <li key={mid}>
-              {summary.total_runs > 0 && submitted && (
-                <RunStatusSummary
-                  modelName={model.name ?? mid}
-                  status={displayStatus}
-                  totalRuns={summary.total_runs}
-                  submittedRuns={submittedRuns}
-                  successfulRuns={successfulRuns}
-                  failedRuns={failedRuns}
-                  runningRuns={runningRuns}
-                  pendingRuns={pendingRuns}
-                  startedAt={
-                    latestExecution?.start_time ??
-                    (typeof submitted === 'string' ? submitted : undefined)
-                  }
-                  nextAction={nextAction}
-                  context={
-                    <RunConfigurationSummary
-                      inputResources={nInputs}
-                      parameterCombinations={nParameters}
-                      outputsPerRun={model.output_files.length}
-                    />
-                  }
-                />
-              )}
-
-              {!summary.total_runs ? (
-                <div className="text-sm text-orange-600">
-                  🚨 No runs configured. Please go back to the Data and Parameters steps.
-                </div>
-              ) : !submitted ? (
-                <div className="space-y-2">
-                  <div className="text-sm font-medium">{model.name ?? mid}</div>
-                  <p className="text-sm text-gray-600">
-                    The parameter settings require {summary.total_runs} runs ({nInputs} input
-                    resources × {nParameters} parameters).{' '}
-                    {model.output_files.length * summary.total_runs} output files will be generated.
-                  </p>
-                  {!paramsDone ? (
-                    <p className="text-xs text-orange-600">
-                      {adapterPlanError
-                        ? 'SVO adapter plan discovery failed; return to Parameters and retry.'
-                        : adapterPlansLoading
-                          ? 'Waiting for SVO adapter plan discovery to finish.'
-                          : 'Complete the required model and SVO adapter parameters before sending runs.'}
-                    </p>
-                  ) : canExecute && canWrite ? (
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-end gap-3">
-                        <label className="flex flex-col gap-1 text-xs text-gray-700">
-                          <span>Maximum run time (minutes)</span>
-                          <input
-                            aria-label={`Maximum run time for ${model.name}`}
-                            data-testid={`max-runtime-${mid}`}
-                            type="number"
-                            min="1"
-                            step="1"
-                            value={maxMinutes[mid] ?? '60'}
-                            onChange={(event) =>
-                              setMaxMinutes((values) => ({ ...values, [mid]: event.target.value }))
-                            }
-                            className="w-32 rounded border border-gray-300 px-2 py-1.5 text-sm"
-                          />
-                        </label>
-                        <button
-                          type="button"
-                          data-testid={`submit-runs-${mid}`}
-                          onClick={() => void handleSubmit(mid)}
-                          disabled={waiting[mid]}
-                          className="rounded bg-blue-600 px-4 py-2 text-sm text-white hover:bg-blue-700 disabled:opacity-50"
-                        >
-                          {waiting[mid] ? (
-                            <>
-                              Submitting…{' '}
-                              <span className="inline-block h-3 w-3 animate-spin rounded border-2 border-white border-t-transparent" />
-                            </>
-                          ) : (
-                            'Send Runs'
-                          )}
-                        </button>
-                      </div>
-                      {runtimeErrors[mid] && (
-                        <p className="text-xs text-red-600">{runtimeErrors[mid]}</p>
-                      )}
-                    </div>
-                  ) : (
-                    <p className="text-xs text-gray-500">
-                      You don&apos;t have permission to send runs on this sub-task.
-                    </p>
-                  )}
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {workflowRun ? (
-                    <UnifiedExecutionPanel
-                      run={workflowRun}
-                      modelName={model.name}
-                      adapterPlans={threadData.adapter_plans?.[mid] ?? []}
-                      onRefresh={
-                        onRefreshWorkflow &&
-                        (Boolean(unifiedRuns?.[mid]) || workflowRun.run_id?.startsWith('ue_'))
-                          ? () => onRefreshWorkflow(mid)
-                          : undefined
-                      }
-                      refreshing={workflowRefreshing?.[mid]}
-                      refreshError={workflowRefreshErrors?.[mid]}
-                    />
-                  ) : null}
-
-                  {/* Pagination + Reload bar */}
-                  <div className="flex items-center gap-2 border border-gray-200 px-2 py-1 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => handleNextPage(mid, -1)}
-                      disabled={currentPage <= 1}
-                      className="rounded border px-2 py-0.5 hover:bg-gray-50 disabled:opacity-40"
-                    >
-                      Back
-                    </button>
-                    <span>
-                      Page {currentPage} of {totalPages}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleNextPage(mid, 1)}
-                      disabled={currentPage >= totalPages}
-                      className="rounded border px-2 py-0.5 hover:bg-gray-50 disabled:opacity-40"
-                    >
-                      Next
-                    </button>
-                    <div className="ml-auto flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => onFetchRuns(mid, currentPage, PAGE_SIZE)}
-                        className="flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-gray-50"
-                        title="Reload"
+              <CollapsibleCard
+                testId={`run-card-${mid}`}
+                open={open}
+                onOpenChange={(next) => setCardOpen((current) => ({ ...current, [mid]: next }))}
+                title={model.name ?? mid}
+                summary={
+                  <>
+                    {headerStatus ? (
+                      <span
+                        className={`rounded px-2 py-0.5 ${statusPillClasses(headerStatus)}`}
+                        data-testid={`run-status-${mid}`}
                       >
-                        <RefreshCw className="h-3 w-3" />
-                        Reload
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Runs table */}
-                  <div className="max-h-96 overflow-auto border border-gray-200">
-                    {grouped.loading ? (
-                      <div className="flex items-center justify-center py-8">
-                        <span className="h-6 w-6 animate-spin rounded-full border-2 border-blue-600 border-t-transparent" />
+                        {displayStatusLabel(headerStatus)}
+                      </span>
+                    ) : graphRunId && graphModelIds.includes(mid) ? (
+                      <StatusBadge tone="info" data-testid={`run-in-graph-${mid}`}>
+                        In the graph run
+                      </StatusBadge>
+                    ) : (
+                      summary.total_runs > 0 && (
+                        <span className="rounded bg-gray-100 px-2 py-0.5 text-gray-700">
+                          Not sent yet
+                        </span>
+                      )
+                    )}
+                    {took ? (
+                      <span>took {took}</span>
+                    ) : startedAt && submitted ? (
+                      <span>Started {formatDateValue(startedAt)}</span>
+                    ) : null}
+                  </>
+                }
+              >
+                {!summary.total_runs ? (
+                  <Alert variant="warning" title="No runs configured">
+                    Go back to the Datasets and Settings steps.
+                  </Alert>
+                ) : !submitted ? (
+                  <div className="space-y-2">
+                    <p className="text-sm text-gray-600">
+                      The parameter settings require {summary.total_runs} runs ({nInputs} input
+                      resources × {nParameters} parameters).{' '}
+                      {model.output_files.length * summary.total_runs} output files will be
+                      generated.
+                    </p>
+                    {!paramsDone ? (
+                      <p className="text-xs text-orange-600">
+                        {adapterPlanError
+                          ? 'SVO adapter plan discovery failed; return to Parameters and retry.'
+                          : adapterPlansLoading
+                            ? 'Waiting for SVO adapter plan discovery to finish.'
+                            : 'Complete the required model and SVO adapter parameters before sending runs.'}
+                      </p>
+                    ) : mode === 'monitor' && !aloneConfirmed[mid] ? (
+                      graphModelIds.includes(mid) ? (
+                        <div className="space-y-2" data-testid={`run-alone-${mid}`}>
+                          <p className="text-sm text-muted-foreground">
+                            {graphRunId
+                              ? 'This model runs as part of the graph run above; follow it there.'
+                              : 'This model runs as part of the Run map. Start it from Review & run.'}
+                          </p>
+                          {canExecute && canWrite && !aloneAsked[mid] && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setAloneAsked((c) => ({ ...c, [mid]: true }))}
+                              data-testid={`run-alone-ask-${mid}`}
+                            >
+                              Run this model alone (ignores links)
+                            </Button>
+                          )}
+                          {aloneAsked[mid] && (
+                            <Alert variant="warning" title="Run this model alone?">
+                              <p>
+                                Its links are ignored: an input another model feeds needs its own
+                                dataset, and the models after it do not run.
+                              </p>
+                              <div className="mt-2 flex gap-2">
+                                <Button
+                                  size="sm"
+                                  onClick={() => setAloneConfirmed((c) => ({ ...c, [mid]: true }))}
+                                  data-testid={`run-alone-confirm-${mid}`}
+                                >
+                                  Run alone
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => setAloneAsked((c) => ({ ...c, [mid]: false }))}
+                                >
+                                  Cancel
+                                </Button>
+                              </div>
+                            </Alert>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-3">
+                          <p className="text-sm text-muted-foreground">Not started yet.</p>
+                          {onOpenReview && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={onOpenReview}
+                              data-testid={`open-review-${mid}`}
+                            >
+                              Go to Review &amp; run
+                            </Button>
+                          )}
+                        </div>
+                      )
+                    ) : canExecute && canWrite ? (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-end gap-3">
+                          {!model.isFlow && (
+                            <label className="flex flex-col gap-1 text-xs text-gray-700">
+                              <span>Maximum run time (minutes)</span>
+                              <input
+                                aria-label={`Maximum run time for ${model.name}`}
+                                data-testid={`max-runtime-${mid}`}
+                                type="number"
+                                min="1"
+                                step="1"
+                                value={maxMinutes[mid] ?? String(DEFAULT_MAX_MINUTES)}
+                                onChange={(event) =>
+                                  setMaxMinutes((values) => ({
+                                    ...values,
+                                    [mid]: event.target.value,
+                                  }))
+                                }
+                                className="w-32 rounded border border-gray-300 px-2 py-1.5 text-sm"
+                              />
+                            </label>
+                          )}
+                          <button
+                            type="button"
+                            data-testid={`submit-runs-${mid}`}
+                            onClick={() => void handleSubmit(mid)}
+                            disabled={waiting[mid]}
+                            className="rounded bg-blue-600 px-4 py-2 text-sm text-white hover:bg-blue-700 disabled:opacity-50"
+                          >
+                            {waiting[mid] ? (
+                              <>
+                                Submitting…{' '}
+                                <span className="inline-block h-3 w-3 animate-spin rounded border-2 border-white border-t-transparent" />
+                              </>
+                            ) : (
+                              'Send Runs'
+                            )}
+                          </button>
+                        </div>
+                        {!model.isFlow && (
+                          <PublishOutputsControl
+                            modelId={mid}
+                            publishers={publishers[mid] ?? []}
+                            outputs={model.output_files}
+                            selection={publishSelections[mid] ?? null}
+                            disabled={waiting[mid]}
+                            onChange={(selection) =>
+                              setPublishSelections((current) => ({ ...current, [mid]: selection }))
+                            }
+                          />
+                        )}
+                        {problems}
                       </div>
                     ) : (
-                      <table
-                        className="w-full border-collapse text-xs"
-                        data-testid={`runs-table-${mid}`}
-                      >
-                        <thead className="sticky top-0 bg-gray-100">
-                          <tr>
-                            <th colSpan={5} className="px-2 py-1 text-left font-semibold">
-                              Run
-                            </th>
-                            {adjustableInputs.length > 0 && (
-                              <th
-                                colSpan={adjustableInputs.length}
-                                className="px-2 py-1 text-left font-semibold"
-                              >
-                                Inputs
-                              </th>
-                            )}
-                            {adjustableParams.length > 0 && (
-                              <th
-                                colSpan={adjustableParams.length}
-                                className="px-2 py-1 text-left font-semibold"
-                              >
-                                Parameters
-                              </th>
-                            )}
-                          </tr>
-                          <tr>
-                            <th className="px-2 py-1 font-medium">Status</th>
-                            <th className="px-2 py-1 font-medium">Start</th>
-                            <th className="px-2 py-1 font-medium">End</th>
-                            <th className="px-2 py-1 font-medium">Log</th>
-                            <th className="px-2 py-1 font-medium">Files</th>
-                            {adjustableInputs.length + adjustableParams.length === 0 && (
-                              <th className="px-2 py-1" />
-                            )}
-                            {adjustableInputs.map((f) => (
-                              <th key={f.id} className="px-2 py-1 font-medium">
-                                {(f.name ?? '').replace(/[-_]/g, ' ')}
-                              </th>
-                            ))}
-                            {adjustableParams.map((p) => (
-                              <th key={p.id} className="px-2 py-1 font-medium">
-                                {(p.name ?? '').replace(/[-_]/g, ' ')}
-                              </th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {grouped.executions.length === 0 ? (
-                            <tr>
-                              <td
-                                colSpan={5 + adjustableInputs.length + adjustableParams.length}
-                                className="px-2 py-4 text-center text-gray-400"
-                              >
-                                <div className="flex items-center justify-center gap-2">
-                                  <span className="h-4 w-4 animate-spin rounded-full border-2 border-blue-400 border-t-transparent" />
-                                  Loading run records…
-                                </div>
-                              </td>
-                            </tr>
-                          ) : (
-                            grouped.executions.map((execution: Execution) => {
-                              const paramDefaults: Record<string, string | null | undefined> = {};
-                              model.input_parameters.forEach(
-                                (p) => (paramDefaults[p.id ?? ''] = p.default ?? null),
-                              );
-                              return (
-                                <tr key={execution.id} className="odd:bg-white even:bg-gray-50">
-                                  <td className="px-2 py-1">
-                                    <StatusBar
-                                      status={execution.status}
-                                      progress={execution.run_progress}
-                                    />
-                                  </td>
-                                  <td className="px-2 py-1 text-gray-500">
-                                    {toDateTimeString(execution.start_time)}
-                                  </td>
-                                  <td className="px-2 py-1 text-gray-500">
-                                    {toDateTimeString(execution.end_time)}
-                                  </td>
-                                  <td className="px-2 py-1">
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleViewLog(execution.id)}
-                                      className="flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs hover:bg-gray-50"
-                                    >
-                                      <ExternalLink className="h-3 w-3" />
-                                      View Log
-                                    </button>
-                                  </td>
-                                  <td className="px-2 py-1">
-                                    <button
-                                      type="button"
-                                      data-testid={`view-files-${execution.id}`}
-                                      onClick={() =>
-                                        setFilesFor({ executionId: execution.id, modelId: mid })
-                                      }
-                                      className="flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs hover:bg-gray-50"
-                                    >
-                                      <FolderOpen className="h-3 w-3" />
-                                      Files
-                                    </button>
-                                  </td>
-                                  {adjustableInputs.length + adjustableParams.length === 0 && (
-                                    <td className="px-2 py-1 text-gray-400">
-                                      No inputs or parameters
-                                    </td>
-                                  )}
-                                  {adjustableInputs.map((input) => {
-                                    const res = execution.bindings[input.id ?? ''] as {
-                                      name?: string;
-                                      url?: string;
-                                      location?: string;
-                                    } | null;
-                                    const url = res ? getResourceUrl(res) : '';
-                                    return (
-                                      <td key={input.id} className="px-2 py-1">
-                                        {res && url ? (
-                                          <a
-                                            href={url}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="text-blue-600 hover:underline"
-                                          >
-                                            {res.name ?? url}
-                                          </a>
-                                        ) : (
-                                          '—'
-                                        )}
-                                      </td>
-                                    );
-                                  })}
-                                  {adjustableParams.map((param) => {
-                                    let pval = execution.bindings[param.id ?? ''] as
-                                      | string
-                                      | null
-                                      | undefined;
-                                    if (pval == null) pval = paramDefaults[param.id ?? ''];
-                                    if (
-                                      typeof pval === 'string' &&
-                                      pval.startsWith('__region_geojson')
-                                    ) {
-                                      pval = 'Region GeoJSON';
-                                    }
-                                    return (
-                                      <td key={param.id} className="px-2 py-1">
-                                        {pval ?? '—'}
-                                      </td>
-                                    );
-                                  })}
-                                </tr>
-                              );
-                            })
-                          )}
-                        </tbody>
-                      </table>
+                      <p className="text-xs text-gray-500">
+                        You don&apos;t have permission to send runs on this sub-task.
+                      </p>
                     )}
                   </div>
-                </div>
-              )}
+                ) : (
+                  <>
+                    <p className="text-sm text-gray-700">{nextAction}</p>
+
+                    {!isSingleRun && (
+                      <RunCounters
+                        testId={`run-counters-${mid}`}
+                        total={summary.total_runs}
+                        successful={successfulRuns}
+                        failed={failedRuns}
+                        running={runningRuns}
+                        pending={pendingRuns}
+                      />
+                    )}
+
+                    {showPanel && workflowRun && isFlowRun ? (
+                      <FlowRunPanel
+                        run={workflowRun}
+                        onRefresh={refreshRun}
+                        refreshing={workflowRefreshing?.[mid]}
+                        refreshError={workflowRefreshErrors?.[mid]}
+                        onCancel={cancelRun}
+                        cancelling={workflowCancelling?.[mid]}
+                        ensembleManagerApi={ensembleManagerApi}
+                        username={currentUsername}
+                        onResume={
+                          onResumeWorkflow && workflowRun.run_id?.startsWith('ue_')
+                            ? (edit) => onResumeWorkflow(mid, edit)
+                            : undefined
+                        }
+                        restartControl={restartControl}
+                      />
+                    ) : showPanel && workflowRun ? (
+                      <UnifiedExecutionPanel
+                        run={workflowRun}
+                        modelName={model.name}
+                        adapterPlans={threadData.adapter_plans?.[mid] ?? []}
+                        onRefresh={refreshRun}
+                        refreshing={workflowRefreshing?.[mid]}
+                        refreshError={workflowRefreshErrors?.[mid]}
+                        onCancel={cancelRun}
+                        cancelling={workflowCancelling?.[mid]}
+                        restartControl={restartControl}
+                      />
+                    ) : ended ? (
+                      <RunFailureNotice
+                        cancelled={displayStatus === 'cancelled'}
+                        stepErrors={[
+                          `${failedRuns} of ${summary.total_runs} runs failed. Open a run's log below for why.`,
+                        ]}
+                        actions={restartControl}
+                      />
+                    ) : null}
+
+                    {isSingleRun ? (
+                      <div className="space-y-2" data-testid={`single-run-${mid}`}>
+                        {latestExecution ? (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              data-testid={`view-log-${latestExecution.id}`}
+                              onClick={() => void handleViewLog(latestExecution.id)}
+                              className="flex items-center gap-1 rounded border px-2 py-1 text-xs hover:bg-gray-50"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              Log
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`view-files-${latestExecution.id}`}
+                              onClick={() =>
+                                setFilesFor({ executionId: latestExecution.id, modelId: mid })
+                              }
+                              className="flex items-center gap-1 rounded border px-2 py-1 text-xs hover:bg-gray-50"
+                            >
+                              <FolderOpen className="h-3 w-3" />
+                              Files
+                            </button>
+                            <EarlierVersionBadge
+                              executionModelId={latestExecution.modelid}
+                              currentModelId={mid}
+                            />
+                          </div>
+                        ) : grouped.loading ? (
+                          <span className="inline-flex items-center gap-2 text-xs text-gray-500">
+                            <span className="h-4 w-4 animate-spin rounded-full border-2 border-blue-400 border-t-transparent" />
+                            Loading run records…
+                          </span>
+                        ) : (
+                          <span
+                            className="text-xs text-gray-500"
+                            data-testid={`no-run-records-${mid}`}
+                          >
+                            No run records yet. Refresh once the run has started.
+                          </span>
+                        )}
+                        <SettingsUsed
+                          params={settableParams}
+                          execution={latestExecution}
+                          testId={`settings-used-${mid}`}
+                        />
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {/* Reload, and a pager only when there is more than one page. */}
+                        <div className="flex items-center gap-2 text-xs">
+                          {totalPages > 1 && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleNextPage(mid, -1)}
+                                disabled={currentPage <= 1}
+                                className="rounded border px-2 py-0.5 hover:bg-gray-50 disabled:opacity-40"
+                              >
+                                Back
+                              </button>
+                              <span>
+                                Page {currentPage} of {totalPages}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleNextPage(mid, 1)}
+                                disabled={currentPage >= totalPages}
+                                className="rounded border px-2 py-0.5 hover:bg-gray-50 disabled:opacity-40"
+                              >
+                                Next
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onFetchRuns(mid, currentPage, PAGE_SIZE)}
+                            className="ml-auto flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-gray-50"
+                            title="Reload"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            Reload
+                          </button>
+                        </div>
+
+                        {/* Runs table: paged, so it grows with the step pane instead of
+                            adding a scroll box of its own. */}
+                        <SameForEveryRun items={sameParams} testId={`same-for-every-run-${mid}`} />
+                        <RunsTable
+                          modelId={mid}
+                          isFlow={Boolean(model.isFlow)}
+                          loading={grouped.loading}
+                          executions={grouped.executions}
+                          inputs={adjustableInputs}
+                          params={adjustableParams}
+                          onViewLog={(id) => void handleViewLog(id)}
+                          onViewFiles={(id) => setFilesFor({ executionId: id, modelId: mid })}
+                        />
+                      </div>
+                    )}
+                  </>
+                )}
+              </CollapsibleCard>
             </li>
           );
         })}
       </ul>
 
       {/* Continue button */}
-      {allDone && (
+      {allDone && onContinue && (
         <div className="mt-4 flex justify-end">
           <button
             type="button"

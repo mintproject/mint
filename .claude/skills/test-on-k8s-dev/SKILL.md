@@ -51,11 +51,19 @@ Read-only, safe on a shared cluster, and enough to characterise current behaviou
 
 ## Deploying a branch build
 
-CI in `mintproject/monorepo` builds **all four services on every branch push**, with no path filter, so one commit gives you a whole consistent system. A branch image exists as soon as its `publish` job is green — you do not need to merge to test:
+CI publishes images on its own only for pushes to `develop` and `main`. A push to another branch publishes nothing. To get images for a branch, run the image workflow on it by hand. You do not need to merge to test:
 
-- `ghcr.io/mintproject/<image>:<full-commit-sha>`
-- `ghcr.io/mintproject/<image>:<branch-name-with-slashes-as-dashes>`
+```bash
+gh workflow run "MINT Dev Images" --ref <branch>
+```
+
+That run builds the services the branch changed since `develop` and retags the rest from the `develop` merge-base, so all seven images carry the same tag:
+
+- `ghcr.io/mintproject/<image>:sha-<7-char-commit>`: one tag names the whole system for that commit.
+- `ghcr.io/mintproject/<image>:<branch-name-with-slashes-as-dashes>`: only on the images the run built.
 - `:latest` is only republished on the default branch.
+
+On `develop` and `main` the per-service workflows also publish `<full-commit-sha>` tags for `graphql-engine`, `model-catalog-api`, `ensemble-manager` and `ui`. Branches do not get those.
 
 Confirm the image is really in the registry before deploying it:
 

@@ -46,6 +46,10 @@ class StorageTests(unittest.TestCase):
             "https://mintdevui.pods.portals.tapis.io",
         )
         self.assertEqual(
+            semantic["environment_variables"]["HASURA_GRAPHQL_URL"],
+            "https://mintdevgraphql.pods.portals.tapis.io/v1/graphql",
+        )
+        self.assertEqual(
             ui["environment_variables"]["SEMANTIC_SEARCH_API"],
             "https://mintdevsemanticsearch.pods.portals.tapis.io",
         )
@@ -73,6 +77,41 @@ class StorageTests(unittest.TestCase):
         config = json.loads(specs["ensemble"]["environment_variables"]["ENSEMBLE_MANAGER_CONFIG_JSON"])
         self.assertEqual(config["unified_plan_secret"], "test-signing-secret")
 
+    def test_the_service_secret_is_set_only_from_the_environment_and_never_the_hasura_secret(self):
+        env = {"HASURA_GRAPHQL_ADMIN_SECRET": "hasura-admin"}
+        with patch.dict(os.environ, env, clear=True):
+            specs = deploy.build_specs("mintproject", "develop", "https://portals.tapis.io")
+        config = json.loads(specs["ensemble"]["environment_variables"]["ENSEMBLE_MANAGER_CONFIG_JSON"])
+        self.assertNotIn("svo_adapter_internal_secret", config)
+        self.assertNotIn("SVO_ADAPTER_INTERNAL_SERVICE_SECRET", specs["svo"]["environment_variables"])
+        self.assertNotIn("SVO_ADAPTER_INTERNAL_SERVICE_SECRET", specs["api"]["environment_variables"])
+
+        env["SVO_ADAPTER_INTERNAL_SERVICE_SECRET"] = "service-only"
+        with patch.dict(os.environ, env, clear=True):
+            specs = deploy.build_specs("mintproject", "develop", "https://portals.tapis.io")
+        config = json.loads(specs["ensemble"]["environment_variables"]["ENSEMBLE_MANAGER_CONFIG_JSON"])
+        self.assertEqual(config["svo_adapter_internal_secret"], "service-only")
+        for pod in ("svo", "api"):
+            self.assertEqual(
+                specs[pod]["environment_variables"]["SVO_ADAPTER_INTERNAL_SERVICE_SECRET"], "service-only")
+        redacted = deploy.redact_spec(specs["svo"])["environment_variables"]
+        self.assertEqual(redacted["SVO_ADAPTER_INTERNAL_SERVICE_SECRET"], "***")
+
+    def test_svo_allows_only_the_dev_web_app_origin_and_leaves_the_front_door_off(self):
+        with patch.dict(os.environ, {}, clear=True):
+            svo = deploy.build_specs("mintproject", "develop", "https://portals.tapis.io")["svo"]
+        self.assertEqual(
+            svo["environment_variables"]["SVO_ADAPTER_CORS_ORIGINS"],
+            "https://mintdevui.pods.portals.tapis.io",
+        )
+        self.assertNotIn("SVO_ADAPTER_REQUIRE_FRONT_DOOR", svo["environment_variables"])
+        self.assertNotIn("SVO_ADAPTER_SCRATCH_SETUP_ENABLED", svo["environment_variables"])
+
+    def test_svo_turns_on_workspace_setup_only_when_told(self):
+        with patch.dict(os.environ, {"SVO_ADAPTER_SCRATCH_SETUP_ENABLED": "true"}, clear=True):
+            svo = deploy.build_specs("mintproject", "develop", "https://portals.tapis.io")["svo"]
+        self.assertEqual(svo["environment_variables"]["SVO_ADAPTER_SCRATCH_SETUP_ENABLED"], "true")
+
     def test_svo_uses_configured_geo_actor_id(self):
         with patch.dict(
             os.environ,
@@ -93,6 +132,22 @@ class StorageTests(unittest.TestCase):
             {"default": {"protocol": "http", "port": 8080}},
         )
         self.assertNotIn("cors_allow_origins", graphql["networking"]["default"])
+
+    def test_ensemble_networking_allows_the_browser_methods_the_ui_uses(self):
+        ensemble = deploy.build_specs("mintproject", "develop", "https://portals.tapis.io")["ensemble"]
+        default = ensemble["networking"]["default"]
+        self.assertEqual(default["cors_allow_methods"], ["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+        self.assertEqual(default["cors_allow_headers"], ["Authorization", "Content-Type"])
+        self.assertEqual(default["cors_allow_origins"], ["https://mintdevui.pods.portals.tapis.io"])
+        self.assertEqual(default["cors_max_age"], 100)
+
+    def test_ensemble_update_still_does_not_resubmit_networking(self):
+        spec = deploy.build_specs("mintproject", "develop", "https://portals.tapis.io")["ensemble"]
+        t = Mock()
+        t.pods.get_pod.return_value = dict(spec, networking={"default": {"cors_allow_methods": ["GET"]}})
+        with patch.object(deploy, "wait_for_pod_image", return_value=spec):
+            deploy.upsert_pod(t, spec, recreate=False, start=False, restart=False)
+        self.assertNotIn("networking", t.pods.update_pod.call_args.kwargs)
 
     def test_graphql_live_deploy_requires_auth_configuration(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -166,6 +221,15 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(specs["graphql"]["image"], "ghcr.io/mintproject/graphql-engine:sha-abc1234")
         self.assertEqual(specs["ui"]["image"], "ghcr.io/mintproject/ui:sha-def5678")
         self.assertEqual(specs["api"]["image"], "ghcr.io/mintproject/model-catalog-api:develop")
+
+    def test_the_model_catalog_api_is_told_where_the_adapter_is(self):
+        # POST /flows asks the adapter whether a flow's pieces fit together. Set by the
+        # deploy, not by hand on the pod, so that a redeploy keeps it.
+        specs = deploy.build_specs("mintproject", "develop", "https://portals.tapis.io", {})
+        self.assertEqual(
+            specs["api"]["environment_variables"]["SVO_ADAPTER_API_URL"],
+            "https://mintdevsvo.pods.portals.tapis.io",
+        )
 
     def test_manifest_image_map_rejects_wrong_repository(self):
         with self.assertRaises(SystemExit):
@@ -1110,6 +1174,77 @@ class SvoRuntimeSyncTests(unittest.TestCase):
             deploy.sync_svo_runtime(t, spec)
         t.pods.update_pod.assert_not_called()
 
+    def test_sync_manages_run_signal_wiring_when_the_spec_declares_it(self):
+        # An empty secret is applied too: that is how the feature is switched off
+        # on the live pod without a full re-registration.
+        spec = {
+            "pod_id": deploy.PODS["svo"],
+            "environment_variables": {
+                "SVO_ADAPTER_GEO_ACTOR_ID": "z8LGLpm7lVqrK",
+                "SVO_ADAPTER_PUBLIC_URL": "https://mintdevsvo.pods.portals.tapis.io",
+                "SVO_ADAPTER_RUN_SIGNAL_SECRETS": "",
+            },
+        }
+        running = {
+            "image": "ghcr.io/mintproject/svo-adapter:develop",
+            "status_container": {"start_time": "old-start"},
+            "environment_variables": {"SVO_ADAPTER_GEO_ACTOR_ID": "old",
+                                      "SVO_ADAPTER_RUN_SIGNAL_SECRETS": "rotated-out"},
+        }
+        applied = {"environment_variables": {
+            "SVO_ADAPTER_GEO_ACTOR_ID": "z8LGLpm7lVqrK",
+            "SVO_ADAPTER_PUBLIC_URL": "https://mintdevsvo.pods.portals.tapis.io",
+            "SVO_ADAPTER_RUN_SIGNAL_SECRETS": "",
+        }}
+        t = Mock()
+        t.pods.get_pod.side_effect = [running, applied]
+        rc = deploy.sync_svo_runtime(t, spec, restart=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            t.pods.update_pod.call_args.kwargs["environment_variables"],
+            applied["environment_variables"],
+        )
+
+    def test_sync_resends_the_service_secret_front_door_and_cors_settings(self):
+        # A runtime sync only resends managed keys, so these must be in that list.
+        wanted = {
+            "SVO_ADAPTER_GEO_ACTOR_ID": "z8LGLpm7lVqrK",
+            "SVO_ADAPTER_INTERNAL_SERVICE_SECRET": "service-only",
+            "SVO_ADAPTER_REQUIRE_FRONT_DOOR": "true",
+            "SVO_ADAPTER_CORS_ORIGINS": "https://mintdevui.pods.portals.tapis.io",
+        }
+        spec = {"pod_id": deploy.PODS["svo"], "environment_variables": dict(wanted)}
+        running = {
+            "image": "ghcr.io/mintproject/svo-adapter:develop",
+            "status_container": {"start_time": "old-start"},
+            "environment_variables": {"KEEP_ME": "yes"},
+        }
+        t = Mock()
+        t.pods.get_pod.side_effect = [running, {"environment_variables": {"KEEP_ME": "yes", **wanted}}]
+        self.assertEqual(deploy.sync_svo_runtime(t, spec, restart=False), 0)
+        self.assertEqual(
+            t.pods.update_pod.call_args.kwargs["environment_variables"], {"KEEP_ME": "yes", **wanted})
+
+    def test_sync_fails_when_signal_wiring_does_not_converge(self):
+        spec = {
+            "pod_id": deploy.PODS["svo"],
+            "environment_variables": {"SVO_ADAPTER_GEO_ACTOR_ID": "z8LGLpm7lVqrK",
+                                      "SVO_ADAPTER_RUN_SIGNAL_SECRETS": "new"},
+        }
+        running = {
+            "image": "ghcr.io/mintproject/svo-adapter:develop",
+            "status_container": {"start_time": "old-start"},
+            "environment_variables": {},
+        }
+        applied = {"environment_variables": {"SVO_ADAPTER_GEO_ACTOR_ID": "z8LGLpm7lVqrK",
+                                             "SVO_ADAPTER_RUN_SIGNAL_SECRETS": "old"}}
+        t = Mock()
+        t.pods.get_pod.side_effect = [running, applied]
+        with self.assertRaises(RuntimeError) as ctx:
+            deploy.sync_svo_runtime(t, spec, restart=False)
+        self.assertIn("SVO_ADAPTER_RUN_SIGNAL_SECRETS", str(ctx.exception))
+        self.assertNotIn("new", str(ctx.exception).replace("SVO_ADAPTER_RUN_SIGNAL_SECRETS", ""))
+
 
 class EnsembleConfigSyncTests(unittest.TestCase):
     def setUp(self):
@@ -1173,6 +1308,140 @@ class EnsembleConfigSyncTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "UNIFIED_PLAN_SECRET"):
             deploy.sync_ensemble_config(t, spec)
         t.pods.get_pod.assert_not_called()
+
+
+class SemanticSearchRuntimeSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, {}, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.spec = deploy.build_specs("mintproject", "sha-new", "https://portals.tapis.io")["semantic_search"]
+        self.managed = {
+            key: value
+            for key, value in self.spec["environment_variables"].items()
+            if key != "DATABASE_URL"
+        }
+        self.image = "ghcr.io/mintproject/semantic-search:develop"
+
+    def _running(self, environment):
+        return {
+            "image": self.image,
+            "status_container": {"start_time": "old-start"},
+            "environment_variables": environment,
+        }
+
+    def test_the_spec_settings_are_plain_apart_from_the_database_url(self):
+        self.assertIn("HASURA_GRAPHQL_URL", self.managed)
+        self.assertNotIn("DATABASE_URL", self.managed)
+        self.assertIn("DATABASE_URL", self.spec["environment_variables"])
+
+    def test_sync_adds_a_new_spec_variable_and_keeps_the_live_database_url(self):
+        live = {key: value for key, value in self.managed.items() if key != "HASURA_GRAPHQL_URL"}
+        live.update({"DATABASE_URL": "postgres://live", "KEEP_ME": "yes"})
+        wanted = {**live, "HASURA_GRAPHQL_URL": self.managed["HASURA_GRAPHQL_URL"]}
+        ready = {"image": self.image, "status": "AVAILABLE", "status_container": {"start_time": "new-start"}}
+        t = Mock()
+        t.pods.get_pod.side_effect = [self._running(dict(live)), {"environment_variables": wanted}, ready]
+        with patch.object(deploy.time, "sleep"):
+            rc = deploy.sync_semantic_search_runtime(t, self.spec)
+        self.assertEqual(rc, 0)
+        t.pods.update_pod.assert_called_once_with(
+            pod_id=deploy.PODS["semantic_search"],
+            image=self.image,
+            environment_variables=wanted,
+        )
+        self.assertEqual(
+            t.pods.update_pod.call_args.kwargs["environment_variables"]["DATABASE_URL"], "postgres://live"
+        )
+        t.pods.restart_pod.assert_called_once_with(pod_id=deploy.PODS["semantic_search"])
+
+    def test_sync_never_sends_a_secret_named_or_empty_setting(self):
+        spec = dict(self.spec)
+        spec["environment_variables"] = {
+            **self.spec["environment_variables"],
+            "SVO_SEARCH_API_KEY": "from-ci",
+            "SVO_OPTIONAL_SETTING": "",
+        }
+        live = {"DATABASE_URL": "postgres://live", "SVO_SEARCH_API_KEY": "live-key", "SVO_OPTIONAL_SETTING": "live"}
+        t = Mock()
+        t.pods.get_pod.side_effect = [self._running(dict(live)), {"environment_variables": {**live, **self.managed}}]
+        rc = deploy.sync_semantic_search_runtime(t, spec, restart=False)
+        self.assertEqual(rc, 0)
+        sent = t.pods.update_pod.call_args.kwargs["environment_variables"]
+        self.assertEqual(sent["DATABASE_URL"], "postgres://live")
+        self.assertEqual(sent["SVO_SEARCH_API_KEY"], "live-key")
+        self.assertEqual(sent["SVO_OPTIONAL_SETTING"], "live")
+        self.assertEqual(sent["HASURA_GRAPHQL_URL"], self.managed["HASURA_GRAPHQL_URL"])
+
+    def test_sync_sends_nothing_when_the_pod_already_matches(self):
+        t = Mock()
+        t.pods.get_pod.return_value = self._running({**self.managed, "DATABASE_URL": "postgres://live"})
+        rc = deploy.sync_semantic_search_runtime(t, self.spec)
+        self.assertEqual(rc, 0)
+        t.pods.update_pod.assert_not_called()
+        t.pods.restart_pod.assert_not_called()
+
+    def test_sync_can_defer_restart(self):
+        t = Mock()
+        t.pods.get_pod.side_effect = [self._running({}), {"environment_variables": dict(self.managed)}]
+        rc = deploy.sync_semantic_search_runtime(t, self.spec, restart=False)
+        self.assertEqual(rc, 0)
+        t.pods.update_pod.assert_called_once()
+        t.pods.restart_pod.assert_not_called()
+
+    def test_sync_fails_when_a_value_does_not_converge(self):
+        t = Mock()
+        t.pods.get_pod.side_effect = [self._running({}), {"environment_variables": {}}]
+        with self.assertRaisesRegex(RuntimeError, "did not converge"):
+            deploy.sync_semantic_search_runtime(t, self.spec, restart=False)
+        t.pods.restart_pod.assert_not_called()
+
+    def test_sync_refuses_a_missing_pod(self):
+        t = Mock()
+        with patch.object(deploy, "_get_or_missing", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "not found"):
+                deploy.sync_semantic_search_runtime(t, self.spec)
+        t.pods.update_pod.assert_not_called()
+
+    def test_cli_requires_the_semantic_search_pod_and_rejects_other_modes(self):
+        for argv in (
+            ["--sync-semantic-search-runtime", "--pods", "svo"],
+            ["--sync-semantic-search-runtime"],
+            ["--defer-semantic-search-restart", "--pods", "semantic_search"],
+            ["--sync-semantic-search-runtime", "--sync-svo-runtime", "--pods", "semantic_search"],
+            ["--sync-semantic-search-runtime", "--update-images-only", "--pods", "semantic_search"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit):
+                    deploy.main(argv)
+
+    def test_cli_dispatches_without_deploy_secrets(self):
+        with patch.object(deploy, "validate_live_requirements") as gate, patch.object(
+            deploy, "sync_semantic_search_runtime", return_value=0
+        ) as sync, patch.dict(
+            os.environ, {"TAPIS_USERNAME": "mosorio", "TAPIS_PASSWORD": "x"}, clear=True
+        ), patch.dict(
+            "sys.modules", {"tapipy": Mock(), "tapipy.tapis": Mock()}
+        ):
+            rc = deploy.main([
+                "--sync-semantic-search-runtime", "--defer-semantic-search-restart", "--pods", "semantic_search",
+            ])
+        self.assertEqual(rc, 0)
+        gate.assert_not_called()
+        self.assertEqual(sync.call_args.args[1]["pod_id"], deploy.PODS["semantic_search"])
+        self.assertEqual(sync.call_args.kwargs, {"restart": False})
+
+    def test_dev_deploy_syncs_semantic_search_before_the_restart_step(self):
+        workflow = (
+            deploy.REPO_ROOT / ".github" / "workflows" / "deploy-mint-dev-pods.yml"
+        ).read_text(encoding="utf-8")
+        sync = workflow.index("- name: Apply Semantic Search runtime configuration")
+        restart = workflow.index("- name: Restart affected application pods")
+        self.assertLess(sync, restart)
+        step = workflow[sync:restart]
+        self.assertIn("--sync-semantic-search-runtime", step)
+        self.assertIn("--defer-semantic-search-restart", step)
+        self.assertIn("contains(needs.plan.outputs.restart_services, 'semantic_search')", step)
 
 
 if __name__ == "__main__":

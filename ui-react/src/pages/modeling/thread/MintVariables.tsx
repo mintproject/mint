@@ -9,10 +9,10 @@ import React, { useEffect, useState } from 'react';
 
 import {
   Thread,
-  getUserPermission,
   useUpdateThreadMutation,
   useInsertThreadProvenanceMutation,
 } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import { useAuth } from '@/lib/auth/useAuth';
 import { useToast } from '@/components/ui/use-toast';
 import {
@@ -30,7 +30,7 @@ interface MintVariablesProps {
 export function MintVariables({ thread, onContinue, onThreadUpdated }: MintVariablesProps) {
   const { user } = useAuth();
   const { toast } = useToast();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   const [editMode, setEditMode] = useState(!thread.response_variable_id);
   const [responseVarId, setResponseVarId] = useState(thread.response_variable_id ?? '');

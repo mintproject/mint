@@ -1,6 +1,10 @@
-fastapi>=0.110
+# fastapi and pydantic are pinned: openapi.json is their render of the app, and
+# tests/test_openapi_snapshot.py compares it byte for byte. To upgrade, change both pins and
+# run python scripts/export_openapi.py.
+fastapi==0.170.1
 uvicorn[standard]>=0.29
 httpx>=0.27
-pydantic>=2.6
+pydantic==2.14.4
 pydantic-settings>=2.2
 tapipy==1.8.5
+cryptography>=42

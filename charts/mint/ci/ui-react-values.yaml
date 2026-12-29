@@ -21,3 +21,5 @@ components:
       # Set explicitly so the rendered ConfigMap must show this value rather
       # than the one derived from components.data_catalog.ingress.
       data_catalog_api: https://data-catalog.example.test/override
+      # Set so the optional SUPPORT_CONTACT key is rendered as well.
+      support_contact: access@example.test

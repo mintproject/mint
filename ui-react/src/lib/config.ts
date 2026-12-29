@@ -24,6 +24,7 @@ export function getRuntimeConfig() {
       MODEL_CATALOG_API: import.meta.env.VITE_MODEL_CATALOG_API ?? 'http://localhost:3002/v2.0.0',
       SEMANTIC_SEARCH_API: import.meta.env.VITE_SEMANTIC_SEARCH_API ?? 'http://localhost:8091',
       SVO_ADAPTER_API: import.meta.env.VITE_SVO_ADAPTER_API ?? '',
+      SUPPORT_CONTACT: import.meta.env.VITE_SUPPORT_CONTACT ?? 'dso@tacc.utexas.edu',
     }
   );
 }
@@ -62,7 +63,19 @@ export function getSemanticSearchApiUrl(): string {
   return url.replace(/\/$/, '');
 }
 
-/** Returns the SVO adapter API base URL used by the spatial-layer catalog. */
+/**
+ * Returns the Ensemble Manager API base URL, version prefix included and no
+ * trailing slash (e.g. http://localhost:3001/v1). Empty when none is configured.
+ */
+export function getEnsembleManagerApiUrl(): string {
+  const url = window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? '';
+  return url.replace(/\/$/, '');
+}
+
+/**
+ * Returns the SVO adapter API base URL. The adapter is an internal engine behind
+ * the Ensemble Manager and the catalog API; the browser no longer calls it.
+ */
 export function getSvoAdapterApiUrl(): string {
   const url = getRuntimeConfig().SVO_ADAPTER_API ?? '';
   return url.replace(/\/$/, '');
@@ -83,4 +96,12 @@ export function getDataCatalogBrowseUrl(): string {
     getRuntimeConfig().DATA_CATALOG_API ??
     'https://ckan.tacc.utexas.edu';
   return url.replace(/\/$/, '');
+}
+
+/**
+ * Returns the email address a user is told to ask for catalog access (an upload
+ * organisation). Falls back to the DSO team's mailbox when the key is unset.
+ */
+export function getSupportContact(): string {
+  return getRuntimeConfig().SUPPORT_CONTACT || 'dso@tacc.utexas.edu';
 }

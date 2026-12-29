@@ -1,5 +1,14 @@
+import { Readable } from "stream";
 import { Apps, Files, Jobs } from "@tapis/tapis-typescript";
-import { Execution, Execution_Result, Model, Region } from "@/classes/mint/mint-types";
+import {
+    Execution,
+    Execution_Result,
+    Model,
+    ModelIO,
+    ModelParameter,
+    ModelSecretDeclaration,
+    Region
+} from "@/classes/mint/mint-types";
 import { TapisComponent, TapisComponentSeed } from "@/classes/tapis/typing";
 import { IExecutionService, ExecutionJob, SubmissionResult } from "@/interfaces/IExecutionService";
 import apiGenerator from "@/classes/tapis/utils/apiGenerator";
@@ -11,7 +20,13 @@ import {
 } from "@/classes/tapis/adapters/TapisJobService";
 import errorDecoder from "@/classes/tapis/utils/errorDecoder";
 import { TapisJobSubscriptionService } from "@/classes/tapis/adapters/TapisJobSubscriptionService";
-import { BadRequestError, NoOutputsDeclaredError, NotFoundError } from "@/classes/common/errors";
+import {
+    BadRequestError,
+    HttpError,
+    NoOutputsDeclaredError,
+    NotFoundError,
+    UnifiedExecutionError
+} from "@/classes/common/errors";
 import { ExecutionCreation } from "@/classes/common/ExecutionCreation";
 import { applyExecutionInputOverrides } from "@/classes/common/execution-input-overrides";
 import { threadFromGQL } from "@/classes/graphql/graphql_adapter";
@@ -40,6 +55,76 @@ import { matchTapisOutputsToMintOutputs } from "@/classes/tapis/jobs";
 import { Status } from "@/interfaces/IExecutionService";
 import { getConfiguration } from "@/classes/mint/mint-functions";
 import { TACC_CKAN_DataCatalog } from "@/classes/mint/data-catalog/TACC_CKAN_Datacatalog";
+
+/** `Readable.fromWeb`, which the installed Node typings do not declare. */
+interface ReadableWithFromWeb {
+    fromWeb(stream: unknown): Readable;
+}
+
+// Value rules for a model output's archived file (design 2026-11-07-output-file-binding):
+// a base name or glob in the archive root, never a path and never a Tapis job service file.
+const OUTPUT_FILE_PATTERN = /^[A-Za-z0-9._\-*?[\]{}:]{1,255}$/;
+const OUTPUT_FILE_PARAM_REF = /^\{param:([^}]+)\}$/;
+
+const outputFileUnresolved = (message: string) =>
+    new UnifiedExecutionError(422, message, "MODEL_OUTPUT_FILE_UNRESOLVED");
+
+const isValidOutputFile = (value: string) =>
+    OUTPUT_FILE_PATTERN.test(value) &&
+    value !== "." &&
+    value !== ".." &&
+    !value.toLowerCase().startsWith("tapisjob") &&
+    // A reference is the whole value or nothing; anything else with {param: is malformed.
+    !value.includes("{param:");
+
+/**
+ * The archived file the bridge should select for a model output: the junction's
+ * `archived_file`, with a `{param:<id>}` reference replaced by that parameter's
+ * effective value for this run (the seed execution's value, else the default).
+ * Undefined when the output is not bound.
+ *
+ * @param seedParameters the per-execution parameter map the job is built from
+ */
+export function resolveOutputFile(
+    output: ModelIO,
+    parameters: ModelParameter[],
+    seedParameters: Record<string, unknown>
+): string | undefined {
+    const bound = output.archived_file?.trim();
+    if (!bound) return undefined;
+    let value = bound;
+    const reference = OUTPUT_FILE_PARAM_REF.exec(bound);
+    if (reference) {
+        const wanted = reference[1];
+        const parameter = parameters.find(
+            (candidate) =>
+                candidate.id === wanted ||
+                candidate.id.split(/[/#]/).pop() === wanted.split(/[/#]/).pop()
+        );
+        if (!parameter) {
+            throw outputFileUnresolved(
+                `output ${output.name || output.id} is bound to unknown parameter ${wanted}`
+            );
+        }
+        const seeded = seedParameters[parameter.id];
+        const effective =
+            seeded !== undefined && seeded !== null && String(seeded).trim() !== ""
+                ? String(seeded)
+                : parameter.default;
+        value = effective === undefined || effective === null ? "" : String(effective).trim();
+        if (!value) {
+            throw outputFileUnresolved(
+                `parameter ${parameter.id} bound to output ${output.name || output.id} has no value`
+            );
+        }
+    }
+    if (!isValidOutputFile(value)) {
+        throw outputFileUnresolved(
+            `output ${output.name || output.id} resolves to an invalid archived file "${value}"`
+        );
+    }
+    return value;
+}
 
 export class TapisExecutionService implements IExecutionService {
     private readonly LOG_PATH = "tapisjob.out";
@@ -98,7 +183,8 @@ export class TapisExecutionService implements IExecutionService {
         component: TapisComponent,
         threadId: string,
         threadModelId: string,
-        maxMinutes = 60
+        maxMinutes?: number,
+        logicalQueue?: string
     ): Promise<SubmissionResult> {
         this.seeds = [];
         try {
@@ -112,7 +198,8 @@ export class TapisExecutionService implements IExecutionService {
                 model,
                 threadId,
                 threadModelId,
-                maxMinutes
+                maxMinutes,
+                logicalQueue
             );
 
             this.handleSubmissionResults(failedExecutions);
@@ -139,70 +226,28 @@ export class TapisExecutionService implements IExecutionService {
             adapter_resource_overrides?: Parameters<typeof applyExecutionInputOverrides>[2];
         },
         workflowPath: string,
-        maxMinutes = 60
+        maxMinutes?: number,
+        logicalQueue?: string
     ): Promise<{
         execution_id: string;
+        configuration_id: string;
+        required_secrets: Pick<ModelSecretDeclaration, "name" | "env" | "source">[];
         output_uri: string;
         output_name: string;
         output_format?: string;
+        output_file?: string;
         job_definition: Jobs.ReqSubmitJob;
     }> {
-        if (!threadmodel.model_id) throw new NotFoundError("Model configuration not found");
-        const threadResponse = await getThread(threadmodel.thread_id);
-        const thread = threadFromGQL(threadResponse);
-        if (!thread) throw new NotFoundError("Thread not found");
-        applyExecutionInputOverrides(
-            thread,
-            threadmodel.model_id,
-            threadmodel.adapter_resource_overrides || []
-        );
-
-        const executionCreation = new ExecutionCreation(
-            thread,
-            threadmodel.model_id,
-            this,
-            this.token
-        );
-        await executionCreation.prepareExecutions();
-        if (executionCreation.executionToBeRun.length !== 1) {
-            const error = new Error(
-                "Composite workflow execution requires exactly one model execution"
-            ) as Error & { code?: string };
-            error.code = "MODEL_FANOUT_UNSUPPORTED";
-            throw error;
-        }
-        if (!executionCreation.model.output_files?.length) {
-            const error = new Error("Composite workflow model declares no outputs") as Error & {
-                code?: string;
-            };
-            error.code = "NO_OUTPUTS_DECLARED";
-            throw error;
-        }
-
-        const app = await this.loadTapisApp(executionCreation.component);
-        const seed = this.seedExecutions(
-            executionCreation.executionToBeRun,
-            executionCreation.model,
-            executionCreation.threadRegion,
-            executionCreation.component
-        )[0];
-        const execution = executionCreation.executionToBeRun[0];
-        const jobDefinition = this.jobService.createJobRequest(
-            app,
-            seed,
-            executionCreation.model,
-            `mint-workflow-model-${execution.id}`,
-            `Composite workflow model execution ${execution.id}`,
-            maxMinutes
-        );
+        const thread = await this.loadCompositeThread(threadmodel);
+        const { executionCreation, requiredSecrets, execution, jobDefinition, seed } =
+            await this.buildCompositeJob(thread, threadmodel, true, maxMinutes, logicalQueue);
 
         // A deterministic, run-owned archive path gives downstream workflow
         // tasks a durable handoff URI without exposing the provider job UUID.
         // Tapis Jobs accepts these fields when omitted, but Tapis Workflows
         // validates the embedded job definition strictly and rejects null
         // execution directories.
-        jobDefinition.execSystemInputDir =
-            jobDefinition.execSystemInputDir || "${JobWorkingDir}";
+        jobDefinition.execSystemInputDir = jobDefinition.execSystemInputDir || "${JobWorkingDir}";
         jobDefinition.execSystemOutputDir =
             jobDefinition.execSystemOutputDir || "${JobWorkingDir}/output";
         const archivePath = `mint-workflow-output/${workflowPath}/model`;
@@ -222,13 +267,193 @@ export class TapisExecutionService implements IExecutionService {
             throw error;
         }
         const outputName = output.name || output.id;
+        const outputFile = resolveOutputFile(
+            output,
+            executionCreation.model.input_parameters || [],
+            seed.parameters
+        );
         return {
             execution_id: execution.id,
+            // Catalog configuration id (modelcatalog_configuration.id): the
+            // adapter re-reads the configuration's secret parameters by it.
+            configuration_id: executionCreation.model.id,
+            required_secrets: requiredSecrets.map(({ name, env, source }) => ({
+                name,
+                env,
+                source
+            })),
             output_name: outputName,
             output_format: output.format || "",
+            ...(outputFile === undefined ? {} : { output_file: outputFile }),
             output_uri: `tapis://${jobDefinition.archiveSystemId}/${archivePath}/${outputName}`,
             job_definition: jobDefinition
         };
+    }
+
+    /**
+     * Load the thread a composite model task is built from, with any adapter
+     * input overrides applied.
+     */
+    private async loadCompositeThread(threadmodel: {
+        thread_id: string;
+        model_id?: string;
+        adapter_resource_overrides?: Parameters<typeof applyExecutionInputOverrides>[2];
+    }) {
+        if (!threadmodel.model_id) throw new NotFoundError("Model configuration not found");
+        const threadResponse = await getThread(threadmodel.thread_id);
+        const thread = threadFromGQL(threadResponse);
+        if (!thread) throw new NotFoundError("Thread not found");
+        applyExecutionInputOverrides(
+            thread,
+            threadmodel.model_id,
+            threadmodel.adapter_resource_overrides || []
+        );
+        return thread;
+    }
+
+    /**
+     * Build the Tapis job request for a composite model task. Shared by the
+     * submit path (`persist` true: creates the execution rows) and by planning
+     * (`persist` false: resolves the same job in memory with no writes).
+     */
+    private async buildCompositeJob(
+        thread: NonNullable<ReturnType<typeof threadFromGQL>>,
+        threadmodel: { model_id?: string },
+        persist: boolean,
+        maxMinutes?: number,
+        logicalQueue?: string
+    ) {
+        const executionCreation = new ExecutionCreation(
+            thread,
+            threadmodel.model_id,
+            this,
+            this.token
+        );
+        if (persist) {
+            await executionCreation.prepareExecutions();
+        } else {
+            await executionCreation.previewExecutions();
+        }
+        if (executionCreation.executionToBeRun.length !== 1) {
+            const error = new Error(
+                "Composite workflow execution requires exactly one model execution"
+            ) as Error & { code?: string };
+            error.code = "MODEL_FANOUT_UNSUPPORTED";
+            throw error;
+        }
+        if (!executionCreation.model.output_files?.length) {
+            const error = new Error("Composite workflow model declares no outputs") as Error & {
+                code?: string;
+            };
+            error.code = "NO_OUTPUTS_DECLARED";
+            throw error;
+        }
+
+        const app = await this.loadTapisApp(executionCreation.component);
+        const requiredSecrets = executionCreation.model.required_secrets || [];
+        this.assertSecretEnvKeysDeclared(app, requiredSecrets);
+        const seed = this.seedExecutions(
+            executionCreation.executionToBeRun,
+            executionCreation.model,
+            executionCreation.threadRegion,
+            executionCreation.component
+        )[0];
+        const execution = executionCreation.executionToBeRun[0];
+        const jobDefinition = this.jobService.createJobRequest(
+            app,
+            seed,
+            executionCreation.model,
+            `mint-workflow-model-${execution.id}`,
+            `Composite workflow model execution ${execution.id}`,
+            maxMinutes,
+            logicalQueue
+        );
+        return { executionCreation, app, requiredSecrets, execution, jobDefinition, seed };
+    }
+
+    /**
+     * What the bridge needs to plan input ETL for a composite model: the
+     * catalog configuration, the thread region, and the app file inputs the
+     * job already fills (bound datasets in the in-memory job definition, plus
+     * FIXED inputs that Tapis injects). Builds the job in memory with no
+     * database writes so the answer matches what submit builds. A model with
+     * no bound input returns early without touching Tapis.
+     */
+    async compositeModelContext(threadmodel: { thread_id: string; model_id?: string }): Promise<{
+        configuration_id: string;
+        region: Region | null;
+        // Whether any model input carries an app_input_name; when false the
+        // bridge has nothing to plan and the caller skips it.
+        has_bound_inputs: boolean;
+        filled_app_inputs: string[];
+        outputs: { id: string; name: string; format?: string }[];
+        unmatched_optional_inputs: string[];
+    }> {
+        const thread = await this.loadCompositeThread(threadmodel);
+        const model = thread.models[threadmodel.model_id];
+        const hasBoundInputs = !!model?.input_files?.some((input) => input.app_input_name);
+        if (!hasBoundInputs) {
+            return {
+                configuration_id: threadmodel.model_id,
+                region: null,
+                has_bound_inputs: false,
+                filled_app_inputs: [],
+                outputs: [],
+                unmatched_optional_inputs: []
+            };
+        }
+
+        const { executionCreation, app, jobDefinition } = await this.buildCompositeJob(
+            thread,
+            threadmodel,
+            false
+        );
+        const filled = new Set((jobDefinition.fileInputs || []).map((input) => input.name));
+        for (const fileInput of app.jobAttributes?.fileInputs || []) {
+            if (fileInput.inputMode === Apps.FileInputModeEnum.Fixed) filled.add(fileInput.name);
+        }
+        const outputs = executionCreation.model.output_files.map((output) => ({
+            id: output.id,
+            name: output.name || output.id,
+            format: output.format
+        }));
+        return {
+            configuration_id: executionCreation.model.id,
+            region: executionCreation.threadRegion,
+            has_bound_inputs: true,
+            filled_app_inputs: Array.from(filled),
+            outputs,
+            unmatched_optional_inputs: this.jobService.findUnmatchedOptionalInputs(
+                app,
+                executionCreation.model
+            )
+        };
+    }
+
+    /**
+     * The adapter must never receive a secret-to-env mapping the Tapis app
+     * cannot accept: every env key has to be a declared, non-FIXED envVariable.
+     */
+    private assertSecretEnvKeysDeclared(
+        app: Apps.TapisApp,
+        requiredSecrets: ModelSecretDeclaration[]
+    ) {
+        const settable = new Set(
+            (app.jobAttributes?.parameterSet?.envVariables || [])
+                .filter((entry) => entry.inputMode !== Apps.KeyValueInputModeEnum.Fixed)
+                .map((entry) => entry.key)
+        );
+        for (const secret of requiredSecrets) {
+            for (const key of Object.values(secret.env)) {
+                if (!settable.has(key)) {
+                    throw new UnifiedExecutionError(
+                        422,
+                        `Secret "${secret.name}" maps to env key ${key}, which Tapis app ${app.id}/${app.version} does not declare as a non-FIXED envVariable`,
+                        "SECRET_ENV_UNDECLARED"
+                    );
+                }
+            }
+        }
     }
 
     private async processExecutionSeeds(
@@ -236,7 +461,8 @@ export class TapisExecutionService implements IExecutionService {
         model: Model,
         threadId: string,
         threadModelId: string,
-        maxMinutes: number
+        maxMinutes: number | undefined,
+        logicalQueue?: string
     ): Promise<{
         submittedExecutions: { execution: Execution; jobId: string }[];
         failedExecutions: { execution: Execution; error: Error }[];
@@ -247,10 +473,20 @@ export class TapisExecutionService implements IExecutionService {
         for (const seed of this.seeds) {
             console.log("Processing seed", JSON.stringify(seed));
             try {
-                const jobId = await this.submitSingleExecution(app, seed, model, threadId, maxMinutes);
+                const jobId = await this.submitSingleExecution(
+                    app,
+                    seed,
+                    model,
+                    threadId,
+                    maxMinutes,
+                    logicalQueue
+                );
                 submittedExecutions.push({ execution: seed.execution, jobId });
             } catch (error) {
-                console.error("Error submitting single execution:", error instanceof Error ? error.message : String(error));
+                console.error(
+                    "Error submitting single execution:",
+                    error instanceof Error ? error.message : String(error)
+                );
                 console.error("Full error details:", error);
                 await this.handleSingleExecutionFailure(seed, error, threadModelId);
 
@@ -259,8 +495,7 @@ export class TapisExecutionService implements IExecutionService {
                     stack: error instanceof Error ? error.stack : undefined,
                     name: error instanceof Error ? error.name : "Error",
                     code: (error as Error & { code?: string })?.code,
-                    ...(error instanceof Error &&
-                        (error as any).cause && { cause: (error as any).cause })
+                    ...(error instanceof Error && error.cause && { cause: error.cause })
                 };
 
                 failedExecutions.push({ execution: seed.execution, error: serializableError });
@@ -275,7 +510,8 @@ export class TapisExecutionService implements IExecutionService {
         seed: TapisComponentSeed,
         model: Model,
         threadId: string,
-        maxMinutes: number
+        maxMinutes: number | undefined,
+        logicalQueue?: string
     ): Promise<string> {
         const name = this.generateValidJobName(app, seed.execution.id);
         const description = "Job for " + model.name + " execution " + seed.execution.id;
@@ -285,7 +521,8 @@ export class TapisExecutionService implements IExecutionService {
             model,
             name,
             description,
-            maxMinutes
+            maxMinutes,
+            logicalQueue
         );
 
         console.log("Job request", JSON.stringify(jobRequest));
@@ -341,7 +578,12 @@ export class TapisExecutionService implements IExecutionService {
                 failedExecutions.forEach((fe) => {
                     const errorMsg = `Execution ${fe.execution.id} failed: ${fe.error.message}`;
                     console.error(errorMsg);
-                    console.error("Full error details for execution", fe.execution.id, ":", fe.error);
+                    console.error(
+                        "Full error details for execution",
+                        fe.execution.id,
+                        ":",
+                        fe.error
+                    );
                     errorMessages.push(fe.error.message);
                 });
                 const contractFailure = failedExecutions.find(
@@ -357,7 +599,12 @@ export class TapisExecutionService implements IExecutionService {
                 console.warn("Some jobs failed to submit:");
                 failedExecutions.forEach((fe) => {
                     console.warn(`Execution ${fe.execution.id} failed: ${fe.error.message}`);
-                    console.warn("Full error details for execution", fe.execution.id, ":", fe.error);
+                    console.warn(
+                        "Full error details for execution",
+                        fe.execution.id,
+                        ":",
+                        fe.error
+                    );
                 });
             }
         }
@@ -676,9 +923,66 @@ export class TapisExecutionService implements IExecutionService {
         const response = await errorDecoder<Files.FileListingResponse>(() =>
             this.filesClient.listFiles({ systemId, path, recurse: false })
         );
-        return (response.result ?? []).filter(
-            (file) => file.type !== Files.FileTypeEnum.Dir
+        return (response.result ?? []).filter((file) => file.type !== Files.FileTypeEnum.Dir);
+    }
+
+    /**
+     * Ask Tapis whether a path on a system is a folder, with the token of the
+     * caller. The name of a path cannot tell: a file can have no extension and a
+     * folder can hold a dot.
+     */
+    async isArchiveDirectory(systemId: string, path: string): Promise<boolean> {
+        const response = await errorDecoder<Files.FileStatInfoResponse>(() =>
+            this.filesClient.getStatInfo({ systemId, path })
         );
+        return response.result?.dir === true;
+    }
+
+    /**
+     * Open the bytes of one file on a Tapis system, as a stream, with the token
+     * of the caller. The method never buffers the file. It does not follow a
+     * redirect to another host, and no error it throws carries the token or the
+     * body that Tapis answered.
+     */
+    async openArchiveFile(
+        systemId: string,
+        path: string
+    ): Promise<{ stream: Readable; contentType: string | null }> {
+        const encodedPath = path.split("/").map(encodeURIComponent).join("/");
+        const url = `${this.baseUrl.replace(/\/$/, "")}/v3/files/content/${encodeURIComponent(systemId)}/${encodedPath}`;
+        let response: Response;
+        try {
+            response = await fetch(url, {
+                headers: { "X-Tapis-Token": this.token },
+                redirect: "manual"
+            });
+        } catch {
+            throw new HttpError(502, "Tapis storage could not be reached.", "TAPIS_UNAVAILABLE");
+        }
+        if (response.status === 401 || response.status === 403) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new HttpError(
+                403,
+                "Your account cannot read this file in Tapis storage.",
+                "TAPIS_FORBIDDEN"
+            );
+        }
+        if (response.status === 404) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new HttpError(404, "Tapis storage has no such file.", "TAPIS_FILE_NOT_FOUND");
+        }
+        if (!response.ok || !response.body) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new HttpError(
+                502,
+                `Tapis storage answered an unexpected status (${response.status}).`,
+                "TAPIS_UNAVAILABLE"
+            );
+        }
+        return {
+            stream: (Readable as unknown as ReadableWithFromWeb).fromWeb(response.body),
+            contentType: response.headers.get("content-type")
+        };
     }
 
     /**
@@ -828,7 +1132,7 @@ export class TapisExecutionService implements IExecutionService {
 
     private async updateExecutionResultsFromJob(execution: Execution): Promise<Execution_Result[]> {
         await updateExecutionStatusAndResultsv2(execution);
-        return execution.results;
+        return execution.results as Execution_Result[];
     }
 
     getJobOutputList = async (

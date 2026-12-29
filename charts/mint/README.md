@@ -249,7 +249,7 @@ A Helm chart for MINT
 | components.semantic_search.environment.webhook_url | string | `""` | Webhook URL that the Hasura event triggers call. Defaults to internal service DNS (http://<prefix>-semantic-search:8091/events/catalog) |
 | components.semantic_search.image.pullPolicy | string | `"Always"` | Image pull policy for the semantic search service |
 | components.semantic_search.image.repository | string | `"ghcr.io/mintproject/semantic-search"` | Docker image repository for the semantic search service |
-| components.semantic_search.image.tag | string | `"sha-5009a52"` | Docker image tag for the semantic search service. This image has no 40-character SHA tag, so `global.imageTag` cannot name it. CI builds this image only when `semantic-search-service` changes. `sha-5009a52` is the newest develop build, and its source matches `global.imageTag`. |
+| components.semantic_search.image.tag | string | `"sha-5c471e5"` | Docker image tag for the semantic search service. This image has no 40-character SHA tag, so `global.imageTag` cannot name it. CI builds this image only when `semantic-search-service` changes. `sha-5c471e5` is the newest develop build (mintproject/mint#519). Its saved-statement recommendations check access through Hasura (`HASURA_GRAPHQL_URL`). |
 | components.semantic_search.resources | object | `{}` | Resource specifications for the semantic search service |
 | components.ui.config.airflow_api | string | `""` |  |
 | components.ui.config.airflow_dag_download_thread_id | string | `""` |  |
@@ -277,6 +277,7 @@ A Helm chart for MINT
 | components.ui_react.config.execution_engine | string | `""` | Overrides the execution engine the React UI submits runs to. Leave empty to inherit `components.ensemble_manager.config.execution_engine.type`, which is the engine this chart configures the Ensemble Manager to run and the same value the legacy UI is given. Set this only to point the React UI at a different engine than this chart's Ensemble Manager. |
 | components.ui_react.config.hasura_endpoint | string | `""` | Overrides the Hasura GraphQL endpoint URL |
 | components.ui_react.config.model_catalog_api | string | `""` | Overrides the model catalog API URL. The React UI reads the catalog itself through Hasura, so this base serves only the routes Hasura cannot -- today the Tapis application proxy behind the component location picker. |
+| components.ui_react.config.support_contact | string | `""` | Email address the React UI tells a user to ask for catalog upload access: shown in the upload notice and used as its `mailto:` link. Leave empty to inherit the image's own default, `dso@tacc.utexas.edu`. |
 | components.ui_react.enabled | bool | `true` | Enable or disable the React UI. Deployed alongside the legacy `ui` component rather than replacing it; the cutover is a separate decision. |
 | components.ui_react.image.pullPolicy | string | `"Always"` | Image pull policy for the React UI |
 | components.ui_react.image.repository | string | `"ghcr.io/mintproject/mint-ui-react"` | Docker image repository for the React UI |

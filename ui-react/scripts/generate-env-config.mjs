@@ -41,7 +41,8 @@ export function buildEnvConfig(env = process.env) {
   // adding a key here means adding it there — but not the values.
   const config = /** @type {Record<string, string | undefined>} */ ({
     HASURA_ENDPOINT:
-      pick(env, 'HASURA_ENDPOINT', 'VITE_HASURA_ENDPOINT') ?? 'http://graphql.mint.local/v1/graphql',
+      pick(env, 'HASURA_ENDPOINT', 'VITE_HASURA_ENDPOINT') ??
+      'http://graphql.mint.local/v1/graphql',
     AUTH_SERVER: pick(env, 'AUTH_SERVER', 'VITE_AUTH_SERVER') ?? 'https://portals.tapis.io',
     AUTH_CLIENT_ID: pick(env, 'AUTH_CLIENT_ID', 'VITE_AUTH_CLIENT_ID') ?? 'mint-localhost-3000',
     AUTH_REALM: pick(env, 'AUTH_REALM', 'VITE_AUTH_REALM') ?? '',
@@ -90,6 +91,10 @@ export function buildEnvConfig(env = process.env) {
     // every other deployment gets it wrong by forgetting to opt out — so the
     // opt-in is the one that must be written down.
     BRANDING: pick(env, 'BRANDING', 'VITE_BRANDING') ?? 'none',
+    // Who a user asks for catalog access (an organisation to upload into). Shown
+    // in the upload notice, as text and as a mailto: link, so it must be an email
+    // address. The default is the DSO team's mailbox.
+    SUPPORT_CONTACT: pick(env, 'SUPPORT_CONTACT', 'VITE_SUPPORT_CONTACT') ?? 'dso@tacc.utexas.edu',
   });
 
   // No sensible default — the ensemble manager is deployment-specific, and the
@@ -106,7 +111,11 @@ export function buildEnvConfig(env = process.env) {
   const callbackOrigin = pick(env, 'AUTH_CALLBACK_ORIGIN', 'VITE_AUTH_CALLBACK_ORIGIN');
   if (callbackOrigin) config.AUTH_CALLBACK_ORIGIN = callbackOrigin;
 
-  const allowlist = pick(env, 'AUTH_PREVIEW_ORIGIN_ALLOWLIST', 'VITE_AUTH_PREVIEW_ORIGIN_ALLOWLIST');
+  const allowlist = pick(
+    env,
+    'AUTH_PREVIEW_ORIGIN_ALLOWLIST',
+    'VITE_AUTH_PREVIEW_ORIGIN_ALLOWLIST',
+  );
   if (allowlist) config.AUTH_PREVIEW_ORIGIN_ALLOWLIST = allowlist;
 
   const welcome = pick(env, 'WELCOME_MESSAGE', 'VITE_WELCOME_MESSAGE');

@@ -1,4 +1,4 @@
-import { env } from "process";
+import type { ComponentArgument } from "@/classes/localex/local-execution-types";
 
 export type Scalars = {
     ID: { input: string; output: string };
@@ -6,16 +6,16 @@ export type Scalars = {
     Boolean: { input: boolean; output: boolean };
     Int: { input: number; output: number };
     Float: { input: number; output: number };
-    date: { input: any; output: any };
-    float8: { input: any; output: any };
-    geography: { input: any; output: any };
-    geometry: { input: any; output: any };
-    problem_statement_events: { input: any; output: any };
-    task_events: { input: any; output: any };
-    thread_events: { input: any; output: any };
-    timestamp: { input: any; output: any };
-    timestamptz: { input: any; output: any };
-    uuid: { input: any; output: any };
+    date: { input: string; output: string };
+    float8: { input: number; output: number };
+    geography: { input: unknown; output: unknown };
+    geometry: { input: unknown; output: unknown };
+    problem_statement_events: { input: unknown; output: unknown };
+    task_events: { input: unknown; output: unknown };
+    thread_events: { input: unknown; output: unknown };
+    timestamp: { input: string; output: string };
+    timestamptz: { input: string; output: string };
+    uuid: { input: string; output: string };
 };
 
 export interface IdMap<T> {
@@ -117,6 +117,12 @@ export interface MintPreferences {
     // Tapis Preferences
     tapis?: TapisConfig;
 
+    /** Run-group access page (the Tapis Workflows group the adapter submits under). */
+    run_group?: {
+        /** Look a new username up in Tapis before adding it. On unless set to false. */
+        verify_usernames?: boolean;
+    };
+
     // Remove unused fields
     wings_api?: string;
     google_maps_key?: string;
@@ -181,7 +187,7 @@ export interface Region extends IdNameObject {
     bounding_box?: BoundingBox;
     model_catalog_uri?: string;
     category_id: string;
-    geometries: any[];
+    geometries: unknown[];
 }
 
 export interface RegionsState {
@@ -220,12 +226,12 @@ export interface Dataset extends IdNameObject {
     source: Source;
     categories?: string[];
     is_cached?: boolean;
-    resource_repr?: any;
-    dataset_repr?: any;
+    resource_repr?: unknown;
+    dataset_repr?: unknown;
     resources?: DataResource[];
     resources_loaded?: boolean;
     resource_count?: number;
-    spatial_coverage?: any;
+    spatial_coverage?: string;
 }
 
 export interface Dataslice extends IdNameObject {
@@ -235,13 +241,13 @@ export interface Dataslice extends IdNameObject {
     resources: DataResource[];
     resources_loaded?: boolean;
     time_period?: DateRange;
-    spatial_coverage?: any;
+    spatial_coverage?: string;
 }
 
 export interface DataResource extends IdNameObject {
     url: string;
     time_period?: DateRange;
-    spatial_coverage?: any;
+    spatial_coverage?: string;
     selected?: boolean;
     type?: string;
 }
@@ -282,6 +288,18 @@ export interface DatasetWithStatus {
 export type ModelInputDatasets = Map<string, DatasetsWithStatus[]>;
 export type ModelDatasets = Map<string, ModelInputDatasets>;
 
+export type ModelSecretSource = "owner_only" | "user_then_owner" | "user_only";
+
+// A credential a model needs at run time. Declared in the catalog as a
+// parameter row with parameter_type "secret"; never part of input_parameters.
+export interface ModelSecretDeclaration {
+    name: string;
+    // field name -> app environment variable key
+    env: Record<string, string>;
+    source: ModelSecretSource;
+    description?: string;
+}
+
 export interface Model extends IdNameObject {
     localname?: string;
     region_name: string;
@@ -289,6 +307,7 @@ export interface Model extends IdNameObject {
     category: string;
     input_files: ModelIO[];
     input_parameters: ModelParameter[];
+    required_secrets?: ModelSecretDeclaration[];
     output_files: ModelIO[];
     code_url?: string;
     model_type?: string;
@@ -306,7 +325,7 @@ export interface Model extends IdNameObject {
     output_time_interval?: string;
     usage_notes?: string;
     indicators?: string;
-    hasRegion?: any;
+    hasRegion?: unknown;
 }
 
 const getLastPart = (s: string) => {
@@ -340,6 +359,14 @@ export interface ModelIO extends IdNameObject {
     position?: number;
     format?: string;
     is_optional?: boolean;
+    // Tapis app file input this input feeds (catalog junction binding).
+    app_input_name?: string;
+    // Outputs only: file name or fnmatch glob of this output in the job archive
+    // (catalog junction binding), or a "{param:<parameter id>}" reference.
+    archived_file?: string;
+    // Standard variable IRIs from the catalog presentations of this input's
+    // dataset specification (has_standard_variable). Empty when untyped.
+    standard_variables?: string[];
 }
 
 export interface ModelOutput {
@@ -442,7 +469,7 @@ export interface ThreadEvent extends MintEvent {
 export interface ProblemStatementList {
     problem_statement_ids: string[];
     problem_statements: IdMap<ProblemStatementInfo>;
-    unsubscribe?: Function;
+    unsubscribe?: () => void;
 }
 
 export interface ProblemStatementInfo extends IdNameObject {
@@ -451,6 +478,10 @@ export interface ProblemStatementInfo extends IdNameObject {
     events?: ProblemStatementEvent[];
     permissions?: MintPermission[];
     preview?: string[];
+    // The owner_username column: preset by the database from the creating session. Null
+    // for rows created with the service's own credentials (the unified run API's standing
+    // problem statements and tasks) and for older rows with no single creator.
+    owner?: string | null;
 }
 
 export interface DateRange {
@@ -461,7 +492,7 @@ export interface DateRange {
 export interface ProblemStatement extends ProblemStatementInfo {
     tasks: Task[];
     changed?: boolean;
-    unsubscribe?: Function;
+    unsubscribe?: () => void;
 }
 
 export interface ThreadInfo extends IdNameObject {
@@ -473,12 +504,16 @@ export interface ThreadInfo extends IdNameObject {
     events?: ThreadEvent[];
     permissions?: MintPermission[];
     dataset_id?: string;
+    // The owner_username column: preset by the database from the creating session. Null
+    // for rows created with the service's own credentials (the unified run API's standing
+    // problem statements and tasks) and for older rows with no single creator.
+    owner?: string | null;
 }
 
 export interface ThreadList {
     thread_ids: string[];
     threads: IdMap<ThreadInfo>;
-    unsubscribe?: Function;
+    unsubscribe?: () => void;
 }
 
 export interface Thread extends ThreadInfo {
@@ -492,7 +527,7 @@ export interface Thread extends ThreadInfo {
     events: ThreadEvent[];
     changed?: boolean;
     refresh?: boolean;
-    unsubscribe?: Function;
+    unsubscribe?: () => void;
 }
 
 export interface Visualization {
@@ -502,7 +537,7 @@ export interface Visualization {
 
 export interface ComparisonFeature {
     name: string;
-    fn: Function;
+    fn: (...args: unknown[]) => unknown;
 }
 
 export type ModelMap = IdMap<Model>;
@@ -512,7 +547,7 @@ export type DataMap = IdMap<Dataslice>;
 export interface TaskList {
     task_ids: string[];
     tasks: IdMap<Task>;
-    unsubscribe?: Function;
+    unsubscribe?: () => void;
 }
 
 export interface Task extends IdNameObject {
@@ -524,7 +559,11 @@ export interface Task extends IdNameObject {
     threads?: IdMap<ThreadInfo>;
     events?: TaskEvent[];
     permissions?: MintPermission[];
-    unsubscribe?: Function;
+    unsubscribe?: () => void;
+    // The owner_username column: preset by the database from the creating session. Null
+    // for rows created with the service's own credentials (the unified run API's standing
+    // problem statements and tasks) and for older rows with no single creator.
+    owner?: string | null;
 }
 
 // Mapping of model id to data ensembles
@@ -545,7 +584,7 @@ export interface ModelIOBindings {
 export interface ExecutionSummary {
     workflow_name?: string;
     changed?: boolean;
-    unsubscribe?: Function;
+    unsubscribe?: () => void;
 
     submitted_for_execution: boolean;
     submission_time: Date;
@@ -575,7 +614,7 @@ export interface Execution {
     execution_engine?: "wings" | "localex" | "tapis";
     status: "FAILURE" | "SUCCESS" | "RUNNING" | "WAITING";
     run_progress?: number; // 0 to 100 (percentage done)
-    results: any[]; // Chosen results after completed run
+    results: unknown[] | Record<string, unknown>; // Chosen results after completed run
     selected: boolean;
 }
 
@@ -586,7 +625,8 @@ export type Execution_Result = {
 };
 
 export interface InputBindings {
-    [input: string]: string | DataResource;
+    // A flow input that takes a collection holds one resource per file.
+    [input: string]: string | DataResource | DataResource[];
 }
 
 export type VariableMap = IdMap<Variable>;
@@ -608,7 +648,7 @@ export interface VariablesState {
 }
 
 export interface Wcm {
-    wings: any;
+    wings: { inputs: ComponentArgument[]; outputs: ComponentArgument[] };
 }
 
 export interface WingsWcm {

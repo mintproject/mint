@@ -1,10 +1,9 @@
 import bodyParser from "body-parser";
-import express, { Request, Response, ErrorRequestHandler } from "express";
+import express from "express";
 import cors from "cors";
 import { createBullBoard } from "@bull-board/api";
 import { BullAdapter } from "@bull-board/api/bullAdapter";
 import { ExpressAdapter } from "@bull-board/express";
-import swaggerJSDoc from "swagger-jsdoc";
 import swaggerUi from "swagger-ui-express";
 
 import v1ExecutionsService from "@/api/api-v1/services/executionsService";
@@ -30,18 +29,41 @@ import modelCacheRoutes from "@/api/api-v1/paths/modelCache";
 import monitorsRoutes from "@/api/api-v1/paths/monitors";
 import registrationRoutes from "@/api/api-v1/paths/registration";
 import threadsRoutes from "@/api/api-v1/paths/threads";
-import apiDocComponents from "@/api/api-doc";
+import {
+    assertValidOpenApiSpec,
+    buildOpenApiSpec,
+    openApiErrorHandler,
+    openApiValidator
+} from "@/api/openapi";
 import tapisRouter from "@/api/api-v1/paths/tapis";
 import executionEnginesRouter from "@/api/api-v1/paths/executionEngines/tapis";
 import problemStatementsRouter from "@/api/api-v1/paths/problemStatements";
 import unifiedExecutionRouter from "@/api/api-v1/paths/unifiedExecution";
+import regionsRouter from "@/api/api-v1/paths/regions";
+import adminRunGroupRouter from "@/api/api-v1/paths/adminRunGroup";
+import {
+    adapterForwardRouter,
+    pieceSecretsRouter,
+    piecesRouter,
+    secretsRouter,
+    spatialRouter
+} from "@/api/api-v1/paths/adapterFront";
+import { warnIfAdapterSecretMissing } from "@/api/api-v1/services/adapterConfig";
+import { createAdapterFrontService } from "@/api/api-v1/services/adapterFrontService";
+import regionsService from "@/api/api-v1/services/regionsService";
+import runGroupService from "@/api/api-v1/services/runGroupService";
+import { createScenarioService, defaultScenarioDeps } from "@/api/api-v1/services/scenarioService";
+import { createHasuraUnifiedExecutionStore } from "@/api/api-v1/services/unifiedExecutionStore";
 import executionsTapisService from "@/api/api-v1/services/executionsTapisService";
 import { getConfiguration } from "./classes/mint/mint-functions";
 import { modelBindingsRouter } from "./api/api-v1/paths/modelBindings";
+import executionsFlowService from "@/api/api-v1/services/executionsFlowService";
+import { createHasuraThreadGraphStore } from "@/api/api-v1/services/threadGraphStore";
+import threadGraphRouter from "@/api/api-v1/paths/threads/graph";
+import threadUpdateRouter from "@/api/api-v1/paths/threads/update";
+import { createHasuraThreadModelUpdateStore } from "@/api/api-v1/services/threadModelUpdateStore";
 import { createUnifiedExecutionService } from "@/api/api-v1/services/unifiedExecutionService";
 import runHistoryService from "@/api/api-v1/services/runHistoryService";
-import * as OpenApiValidator from "express-openapi-validator";
-import fs from "fs";
 
 // Main Express Server
 const app = express();
@@ -50,43 +72,17 @@ const version = VERSION;
 const dashboard_url = "/admin/queues";
 const CONFIG_SERVERS = getConfiguration().openapi?.servers || [];
 
-// Swagger-jsdoc setup
-const swaggerOptions = {
-    definition: {
-        openapi: "3.0.0",
-        info: {
-            title: "Mint Ensemble Manager API",
-            version: "1.0.0",
-            license: {
-                name: "MIT",
-                url: "https://opensource.org/license/mit"
-            }
-        },
-        servers: CONFIG_SERVERS,
-        components: apiDocComponents.components
-    },
-    apis: ["./src/api/api-v1/paths/*.ts", "./src/api/api-v1/paths/**/*.ts", "./src/api/api-doc.ts"]
-};
-const swaggerSpec = swaggerJSDoc(swaggerOptions);
-fs.writeFileSync("./swagger.json", JSON.stringify(swaggerSpec, null, 2));
+const swaggerSpec = buildOpenApiSpec(CONFIG_SERVERS);
+// A spec the validator cannot read stops the server. The validator itself fails only on the
+// first request, and then answers 500 to every route.
+assertValidOpenApiSpec(swaggerSpec);
 app.use(`/${version}/ui`, swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
 // Setup API
 app.use(bodyParser.json());
 app.use(cors());
 
-try {
-    const validator = OpenApiValidator.middleware({
-        apiSpec: "./swagger.json",
-        validateRequests: true, // (default)
-        validateResponses: true // false by default
-    });
-    app.use(validator);
-} catch (error) {
-    console.error(error);
-}
-
-// Apply OpenAPI validator middleware to all routes
+app.use(openApiValidator(swaggerSpec));
 
 // Register routes
 app.use(`/${version}/problemStatements`, problemStatementsRouter());
@@ -101,26 +97,40 @@ app.use(`/${version}/threads`, threadsRoutes(v1ThreadsService, runHistoryService
 app.use(`/${version}/executionEngines`, executionEnginesRouter());
 app.use(`/${version}/modelBindings`, modelBindingsRouter());
 app.use(`/${version}/tapis`, tapisRouter());
+app.use(`/${version}/regions`, regionsRouter(regionsService));
+app.use(`/${version}/admin/run-group`, adminRunGroupRouter(runGroupService));
+warnIfAdapterSecretMissing(console);
+const adapterFrontService = createAdapterFrontService();
+app.use(`/${version}/spatial`, spatialRouter(adapterFrontService));
+app.use(`/${version}/secrets`, secretsRouter(adapterFrontService));
+app.use(`/${version}/piece-secrets`, pieceSecretsRouter(adapterFrontService));
+app.use(`/${version}/etl-pieces`, piecesRouter(adapterFrontService));
+app.use(`/${version}/adapter`, adapterForwardRouter(adapterFrontService));
+const unifiedExecutionStore = createHasuraUnifiedExecutionStore();
+const unifiedExecutionService = createUnifiedExecutionService(
+    {
+        local: v1ExecutionsLocalService,
+        wings: v1ExecutionsService,
+        tapis: executionsTapisService
+    },
+    {
+        store: unifiedExecutionStore,
+        flows: executionsFlowService,
+        graphs: createHasuraThreadGraphStore(),
+        modelUpdates: createHasuraThreadModelUpdateStore()
+    }
+);
+app.use(`/${version}/threads`, threadGraphRouter(unifiedExecutionService));
+app.use(`/${version}/threads`, threadUpdateRouter(unifiedExecutionService));
 app.use(
     `/${version}/plans`,
     unifiedExecutionRouter(
-        createUnifiedExecutionService({
-            local: v1ExecutionsLocalService,
-            wings: v1ExecutionsService,
-            tapis: executionsTapisService
-        })
+        unifiedExecutionService,
+        createScenarioService(defaultScenarioDeps(unifiedExecutionService, unifiedExecutionStore))
     )
 );
 
-// Setup Error Handler
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-app.use((err, req, res, next) => {
-    // format error
-    res.status(err.status || 500).json({
-        message: err.message,
-        errors: err.errors
-    });
-});
+app.use(openApiErrorHandler);
 
 // Setup Queue
 const executionQueue = new Queue(EXECUTION_QUEUE_NAME, REDIS_URL);

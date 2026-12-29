@@ -7,6 +7,7 @@ to receive ``GMA_ID`` while its workflow argument is ``spatial_scope_id``.
 """
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 from typing import Any, Iterable
 
@@ -102,6 +103,37 @@ def normalize_env_from_args(mapping: dict[str, Any] | None) -> dict[str, Any] | 
         else:
             normalized[env_key] = canonical_key(arg_name)
     return normalized
+
+
+_CONSTANT_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_CONSTANT_MAX_CHARS = 4000
+# Task inputs a constant may never set: credentials, the adapter's own wiring, and the
+# inputs that carry a step's data (a registered step cannot name its own sources).
+_CONSTANT_REFUSED = re.compile(
+    r"^(TAPIS_|SOURCE_|SIGNAL_|CREDENTIALS_|TOKEN_|SVO_|OUTPUT_FOLDER$|OUTPUT_STEP$|GEO_ACTOR_ID$)|"
+    r"TOKEN|SECRET|PASSWORD|CREDENTIAL|API_?KEY")
+
+
+def normalize_constants(constants: Any) -> dict[str, str]:
+    """The fixed task inputs a registered transform carries (``runtime.constants``), checked.
+
+    Names are upper-case identifiers, values are strings, and nothing that looks like a
+    credential or an input the adapter wires itself may be set this way. Raises ValueError.
+    """
+    if constants in (None, {}):
+        return {}
+    if not isinstance(constants, dict):
+        raise ValueError("constants must be an object of name: string")
+    out: dict[str, str] = {}
+    for name, value in constants.items():
+        if not isinstance(name, str) or not _CONSTANT_NAME.match(name):
+            raise ValueError(f"constant name {name!r} must be an upper-case identifier")
+        if _CONSTANT_REFUSED.search(name):
+            raise ValueError(f"constant {name} may not be set this way")
+        if not isinstance(value, str) or len(value) > _CONSTANT_MAX_CHARS:
+            raise ValueError(f"constant {name} must be a string of at most {_CONSTANT_MAX_CHARS} characters")
+        out[name] = value
+    return out
 
 
 def _value(value: Any) -> Any:

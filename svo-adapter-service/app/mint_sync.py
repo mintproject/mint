@@ -23,7 +23,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import settings
-from .etl_contract import mint_label_mapping
+from . import step_secrets
+from .etl_contract import mint_label_mapping, normalize_constants
+from .planner import normalize_format
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +103,22 @@ class MintCatalogClient:
             offset += limit
         return results
 
+    async def flow_configuration_ids(self) -> set[str]:
+        """Ids of the configurations that are flows.
+
+        A catalog from before flows existed has no such table. That is not a
+        reason to fail the whole sync: it then has no flows.
+        """
+        from .hasura import LIST_FLOW_CONFIGURATION_IDS_QUERY
+
+        try:
+            data = await self._hasura.execute(LIST_FLOW_CONFIGURATION_IDS_QUERY)
+        except Exception as error:  # noqa: BLE001
+            log.warning("mint_sync: could not list flow configurations: %s", error)
+            return set()
+        return {str(row["configuration_id"]) for row in (data or {}).get("modelcatalog_configuration_flow") or []
+                if isinstance(row, dict) and row.get("configuration_id")}
+
     async def list_all_etl_processes(self) -> list[dict[str, Any]]:
         """Paginate through first-class ETL processes in the MINT catalog."""
         from .hasura import LIST_MINT_ETL_PROCESSES_QUERY
@@ -149,6 +167,8 @@ def _build_env_from_args(
             continue
         if p.get("has_fixed_value"):
             continue
+        if p.get("parameter_type") == "secret":
+            continue  # delivered by the secrets store, never an env_from_args mapping
         convention = mint_label_mapping(label) or _PARAM_CONVENTION.get(label)
         if convention is None:
             warnings.append(
@@ -177,8 +197,14 @@ def _build_contracts(
     config_id: str,
     warnings: list[str],
 ) -> list[dict[str, Any]]:
-    """One contract per (DatasetSpecification, VariablePresentation) pair (D6)."""
+    """One contract per (DatasetSpecification, VariablePresentation) pair (D6).
+
+    Input contracts carry the junction's binding in ``metadata_json`` so the
+    bridge can plan which Tapis file input each dataset specification feeds.
+    Every presentation of one specification gets the same binding.
+    """
     contracts: list[dict[str, Any]] = []
+    bound_by: dict[str, str] = {}
     for spec_wrapper in io_specs:
         spec = spec_wrapper.get("input") or spec_wrapper.get("output") or spec_wrapper
         spec_id = spec.get("id", "")
@@ -189,19 +215,47 @@ def _build_contracts(
                 f"{config_id}: spec {spec_id!r} has no presentations — skipped."
             )
             continue
+        metadata: dict[str, Any] | None = None
+        if role == "input":
+            app_input_name = spec_wrapper.get("app_input_name") or None
+            metadata = {
+                "app_input_name": app_input_name,
+                "is_optional": bool(spec_wrapper.get("is_optional")),
+                "dataset_specification_id": spec_id,
+            }
+            if app_input_name:
+                other = bound_by.setdefault(app_input_name, spec_id)
+                if other != spec_id:
+                    warnings.append(
+                        f"{config_id}: dataset specifications {other!r} and {spec_id!r} "
+                        f"both bind app input {app_input_name!r}."
+                    )
         for pres_wrapper in presentations:
             pres = pres_wrapper.get("presentation") or pres_wrapper
             sv = pres.get("standard_variable") or {}
             sv_uri = _normalise_uri(sv.get("id") or pres.get("has_standard_variable"))
             unit_obj = pres.get("unit") or {}
             unit = unit_obj.get("id") or pres.get("uses_unit")
-            contracts.append({
+            contract: dict[str, Any] = {
                 "role": role,
                 "standard_variable_uri": sv_uri,
-                "format": has_format,
+                "format": normalize_format(has_format),
                 "unit": unit,
-            })
+            }
+            # A readable name for the flow form: the presentation's label, else the
+            # dataset specification's. Not all inputs or outputs name a variable.
+            name = _text(pres.get("label")) or _text(spec.get("label"))
+            if metadata is not None or name:
+                contract["metadata_json"] = {**(metadata or {}), **({"label": name} if name else {})}
+            contracts.append(contract)
     return contracts
+
+
+def _text(value: Any) -> str | None:
+    if isinstance(value, list):
+        value = value[0] if value else None
+    text = str(value).strip() if value is not None else ""
+    return text or None
 
 
 def mint_config_to_spec_row(
@@ -271,13 +325,27 @@ def etl_process_to_spec_row(
         warnings.append(f"{process_id}: ETL process requires input and output contracts — skipped.")
         return None
     runtime = process.get("runtime_json") or {}
+    try:
+        # The catalog row's secret declarations travel inside the runtime that the
+        # row keeps whole (metadata.runtime). A malformed one is not synced: the
+        # piece then cannot be planned, rather than running without its secret.
+        declared = (step_secrets.parse_secrets(runtime.get("secrets"), process_id),
+                    step_secrets.parse_sends_data_to(runtime.get("sends_data_to"), process_id))
+    except step_secrets.StepSecretError as error:
+        warnings.append(f"{process_id}: {error.detail['message']} — skipped.")
+        return None
     app_id = runtime.get("tapis_app_id")
     app_version = runtime.get("tapis_app_version")
+    visibility = process.get("visibility")
+    if visibility not in ("private", "shared", "public"):
+        visibility = "private"
     metadata = {
         "mint_etl_process_id": process_id,
         "visibility": process.get("visibility"),
         "runtime_kind": process.get("runtime_kind"),
-        "runtime": runtime,
+        "runtime": {**runtime,
+                    **({"secrets": declared[0]} if declared[0] else {}),
+                    **({"sends_data_to": declared[1]} if declared[1] else {})},
     }
     # MINT's ETL contract includes catalog ordering (`position`), while the
     # adapter contract table stores only execution-relevant fields. Normalize
@@ -301,23 +369,64 @@ def etl_process_to_spec_row(
             for key in contract_fields
             if key in contract
         }
+        metadata_json = {}
         if contract.get("position") is not None:
-            normalized["metadata_json"] = {
-                "mint_position": contract["position"],
-            }
+            metadata_json["mint_position"] = contract["position"]
+        # The ETL contract table has no catalog column; the marker rides in
+        # schema_requirement_json["_svo"] (see register_existing_etl_pieces).
+        # Lift it into metadata_json and keep it out of the forwarded schema.
+        schema = normalized.get("schema_requirement_json")
+        if isinstance(schema, dict) and "_svo" in schema:
+            schema = dict(schema)
+            svo_marker = schema.pop("_svo") or {}
+            if isinstance(svo_marker, dict) and svo_marker.get("catalog"):
+                metadata_json["catalog"] = svo_marker["catalog"]
+            normalized["schema_requirement_json"] = schema or None
+        if metadata_json:
+            normalized["metadata_json"] = metadata_json
+        if "format" in normalized:
+            normalized["format"] = normalize_format(normalized["format"])
         normalized_contracts.append(normalized)
-    return {
+    # A hosted adapter piece (registered by scripts/register_existing_etl_pieces)
+    # records its adapter transform_type and job-shaping hints in runtime_json,
+    # so the round trip through the catalog keeps it runnable. Catalog-authored
+    # processes carry none of these and stay generic "etl_process" rows.
+    schema = runtime.get("parameters_schema_json")
+    row = {
         "id": process_id,
         "name": process.get("label") or process_id,
         "version": process.get("version"),
         "description": process.get("description") or "",
-        "transform_type": "etl_process",
+        "transform_type": runtime.get("adapter_transform_type") or "etl_process",
         "method": "tapis_job" if app_id else "tapis_function",
         "tapis_app_id": app_id,
         "app_version": app_version,
-        "parameters_schema_json": {"metadata": metadata},
+        "parameters_schema_json": {**(schema if isinstance(schema, dict) else {}), "metadata": metadata},
+        # Who may see and run the piece. A process with no stated visibility is
+        # treated as private, the catalog's own default.
+        "owner_username": process.get("owner_username"),
+        "visibility": visibility,
+        "mint_etl_process_id": process_id,
         "contracts": {"data": normalized_contracts},
     }
+    for key in ("stage", "env_from_args", "file_inputs"):
+        if runtime.get(key) is not None:
+            row[key] = runtime[key]
+    if runtime.get("constants") is not None:
+        # adapter.transform_spec has no constants column: like POST /transform-specs,
+        # keep them under parameters_schema_json.tapis, where app_approval.job_hint
+        # reads them. Invalid ones are not synced: the piece then cannot be planned,
+        # rather than running without its OPERATION.
+        try:
+            constants = normalize_constants(runtime["constants"])
+        except ValueError as error:
+            warnings.append(f"{process_id}: {error} — skipped.")
+            return None
+        if constants:
+            tapis = dict(row["parameters_schema_json"].get("tapis") or {})
+            tapis["constants"] = constants
+            row["parameters_schema_json"]["tapis"] = tapis
+    return row
 
 
 def _infer_transform_type(config: dict[str, Any]) -> str:
@@ -338,6 +447,37 @@ def _infer_transform_type(config: dict[str, Any]) -> str:
     return "transform"
 
 
+class SpecIdCollision(ValueError):
+    """The id belongs to a registry spec that is not the catalog piece."""
+
+
+async def sync_one_etl_process(hasura_client: Any, process: dict[str, Any]) -> dict[str, Any] | None:
+    """Put one catalog ETL process into the adapter's registry now, as the full
+    sync would, instead of at its next run. Returns the registry row, or None
+    when the process cannot be a registry row. ``hasura_client`` is the adapter's
+    own (admin) client: it writes the adapter schema. An approval already
+    recorded for the piece is kept; it still has to match the piece to count."""
+    from .hasura import GET_APPROVAL_SPEC_QUERY, REPLACE_ETL_TRANSFORM_SPEC_MUTATION
+
+    row = etl_process_to_spec_row(process, [])
+    if row is None:
+        return None
+    # The registry row's id is the process id. Never replace a row that is some
+    # other spec (a MINT configuration's, or one registered by hand).
+    existing = (await hasura_client.execute(GET_APPROVAL_SPEC_QUERY, {"id": row["id"]})
+                ).get("adapter_transform_spec_by_pk")
+    if existing and existing.get("mint_etl_process_id") != row["id"]:
+        raise SpecIdCollision(f"a registry spec with id {row['id']} already exists and is not this piece")
+    contracts = row.pop("contracts", None)
+    row["mint_synced_at"] = "now()"
+    if contracts:
+        row["contracts"] = contracts
+    # The old contracts go in the same transaction as the upsert (see
+    # REPLACE_ETL_TRANSFORM_SPEC_MUTATION), so the piece is never seen without them.
+    await hasura_client.execute(REPLACE_ETL_TRANSFORM_SPEC_MUTATION, {"ids": [row["id"]], "obj": row})
+    return row
+
+
 async def sync_mint_to_adapter(
     hasura_client: Any,
     mint_client: MintCatalogClient | None = None,
@@ -354,9 +494,10 @@ async def sync_mint_to_adapter(
     5. Return a SyncResult with counts + warnings
     """
     from .hasura import (
-        UPSERT_TRANSFORM_SPEC_MUTATION,
-        UPSERT_ETL_TRANSFORM_SPEC_MUTATION,
+        REPLACE_TRANSFORM_SPEC_MUTATION,
+        REPLACE_ETL_TRANSFORM_SPEC_MUTATION,
         DELETE_OBSOLETE_MINT_SPECS_MUTATION,
+        DELETE_OBSOLETE_ETL_SPECS_MUTATION,
         GET_MINT_SPEC_IDS_QUERY,
     )
 
@@ -373,8 +514,16 @@ async def sync_mint_to_adapter(
 
     rows_to_upsert: list[dict[str, Any]] = []
     live_mint_ids: list[str] = []
+    live_etl_ids: list[str] = []
 
+    flow_ids = await mint_client.flow_configuration_ids()
     for cfg in configs:
+        if cfg.get("id") in flow_ids:
+            # A flow has inputs and outputs like a model, but it is a graph of
+            # pieces. Registered as one piece it would be offered to the planner
+            # as a single step with nothing to run.
+            result.skipped += 1
+            continue
         row = mint_config_to_spec_row(cfg, warnings)
         if row is None:
             result.skipped += 1
@@ -389,6 +538,7 @@ async def sync_mint_to_adapter(
         if row is None:
             result.skipped += 1
             continue
+        live_etl_ids.append(row["mint_etl_process_id"])
         rows_to_upsert.append(row)
 
     result.warnings = warnings
@@ -403,23 +553,29 @@ async def sync_mint_to_adapter(
 
     # Get existing mint-synced spec IDs to distinguish create vs update
     existing_data = await hasura_client.execute(GET_MINT_SPEC_IDS_QUERY)
-    existing_ids = {
-        r["mint_model_config_id"]
+    spec_id_by_config = {
+        r["mint_model_config_id"]: r.get("id")
         for r in (existing_data.get("adapter_transform_spec") or [])
         if r.get("mint_model_config_id")
     }
+    existing_ids = set(spec_id_by_config)
 
     for row in rows_to_upsert:
         contracts = row.pop("contracts", None)
         is_etl = "mint_model_config_id" not in row
         is_update = row.get("mint_model_config_id") in existing_ids if not is_etl else False
-        # Upsert on mint_model_config_id: if the row exists, update all fields;
-        # contracts are deleted and re-inserted via the nested mutation.
+        # Replace, don't append: a row whose contracts are re-inserted has its old
+        # ones deleted in the same transaction as the upsert, so no reader ever
+        # sees the row without contracts. A row synced without contracts keeps
+        # the ones it has.
+        spec_id = (str(row["id"]) if is_etl
+                   else str(spec_id_by_config.get(row["mint_model_config_id"]) or ""))
+        replace_ids = [spec_id] if contracts and spec_id else []
         row["mint_synced_at"] = "now()"
         if contracts:
             row["contracts"] = contracts
-        mutation = UPSERT_ETL_TRANSFORM_SPEC_MUTATION if is_etl else UPSERT_TRANSFORM_SPEC_MUTATION
-        await hasura_client.execute(mutation, {"obj": row})
+        mutation = REPLACE_ETL_TRANSFORM_SPEC_MUTATION if is_etl else REPLACE_TRANSFORM_SPEC_MUTATION
+        await hasura_client.execute(mutation, {"ids": replace_ids, "obj": row})
         if is_update:
             result.updated += 1
         else:
@@ -433,6 +589,18 @@ async def sync_mint_to_adapter(
             {"live_ids": live_mint_ids},
         )
         result.deleted = (
+            del_data.get("delete_adapter_transform_spec", {}).get("affected_rows", 0)
+        )
+
+    # Same for ETL processes removed from the catalog. Skipped when the catalog
+    # lists none, like the configuration case above, so an empty or failed
+    # listing can never empty the registry.
+    if live_etl_ids:
+        del_data = await hasura_client.execute(
+            DELETE_OBSOLETE_ETL_SPECS_MUTATION,
+            {"live_ids": live_etl_ids},
+        )
+        result.deleted += (
             del_data.get("delete_adapter_transform_spec", {}).get("affected_rows", 0)
         )
 

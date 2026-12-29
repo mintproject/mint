@@ -1,5 +1,6 @@
 import { getThread, getExecutionHistory } from "@/classes/graphql/graphql_functions_v2";
 import { getConfiguration } from "@/classes/mint/mint-functions";
+import { adapterFetch, adapterInternalSecret } from "./adapterConfig";
 import { getTokenFromAuthorizationHeader } from "@/utils/authUtils";
 import { BadRequestError, NotFoundError } from "@/classes/common/errors";
 import {
@@ -26,6 +27,22 @@ type LegacyExecution = {
     data_bindings?: Array<{ model_io_id: string; resource?: { id: string; name: string } | null }>;
     results?: Array<{ model_io_id: string; resource?: { id: string; name: string } | null }>;
 };
+
+/** A thread as the thread query returns it: its thread models and their catalog configuration. */
+interface ThreadRows {
+    thread_models?: Array<{
+        id: string;
+        modelcatalog_configuration_id: string;
+        modelcatalog_configuration?: { label?: string } | null;
+    }>;
+}
+
+/** A run signal as the adapter lists it. */
+interface SignalEvent {
+    event_type?: string;
+    created_at?: string;
+    data_object_id?: string;
+}
 
 type ModelHistory = {
     id: string;
@@ -167,17 +184,16 @@ function completenessFor(
     return "complete";
 }
 
-function tapisWorkflowFor(
-    unified?: UnifiedExecutionRecord
-): RunHistorySummary["tapis_workflow"] {
+function tapisWorkflowFor(unified?: UnifiedExecutionRecord): RunHistorySummary["tapis_workflow"] {
     if (!unified) return null;
     const workflows = (unified.adapter_run_ids || [])
-        .filter((child): child is Record<string, unknown> => Boolean(child && typeof child === "object"))
+        .filter((child): child is Record<string, unknown> =>
+            Boolean(child && typeof child === "object")
+        )
         .map((child) => ({
             workflow_id:
                 typeof child.tapis_workflow_id === "string" ? child.tapis_workflow_id : null,
-            run_id:
-                typeof child.tapis_run_id === "string" ? child.tapis_run_id : null
+            run_id: typeof child.tapis_run_id === "string" ? child.tapis_run_id : null
         }))
         .filter((workflow) => workflow.workflow_id || workflow.run_id);
     const primary = workflows.length === 1 ? workflows[0] : null;
@@ -271,20 +287,20 @@ async function loadModels(
     token: string,
     modelId?: string
 ): Promise<ModelHistory[]> {
-    const thread: any = await getThread(threadId, token);
+    const thread = (await getThread(threadId, token)) as unknown as ThreadRows | null;
     if (!thread) throw new NotFoundError("Subtask not found");
     const modelRows = (thread.thread_models || []).filter(
-        (row: any) => !modelId || row.modelcatalog_configuration_id === modelId
+        (row) => !modelId || row.modelcatalog_configuration_id === modelId
     );
     return Promise.all(
-        modelRows.map(async (row: any) => {
+        modelRows.map(async (row) => {
             const history = await getExecutionHistory(row.id, token, EXECUTION_FETCH_LIMIT);
             return {
                 id: row.id,
                 modelId: row.modelcatalog_configuration_id,
                 modelName: row.modelcatalog_configuration?.label || null,
                 executions: (history?.executions || [])
-                    .map((entry: any) => entry.execution)
+                    .map((entry) => entry.execution as LegacyExecution)
                     .filter(Boolean)
             } as ModelHistory;
         })
@@ -384,8 +400,6 @@ async function loadWorkflowEvents(
     }
     const config = getConfiguration() as {
         svo_adapter_api?: string;
-        svo_adapter_internal_secret?: string;
-        graphql?: { secret?: string };
     };
     const base = (config.svo_adapter_api || process.env.SVO_ADAPTER_API || "").replace(/\/$/, "");
     if (!base) {
@@ -393,15 +407,18 @@ async function loadWorkflowEvents(
             { type: "workflow_provenance_events", availability: "unavailable", captured_at: null }
         ];
     }
-    const secret =
-        process.env.SVO_ADAPTER_INTERNAL_SERVICE_SECRET ||
-        config.svo_adapter_internal_secret ||
-        config.graphql?.secret;
+    // The Ensemble Manager acting for itself, with the EM's own header and no user
+    // token: `assemble` has already read this thread with the caller's own Hasura token
+    // (`loadModels` -> `getThread`, refused when the thread is not theirs), and `runIds`
+    // are the run ids of that thread's records. A thread's runs may have been submitted
+    // by a collaborator, so the adapter's per-submitter check would hide them.
+    const secret = adapterInternalSecret();
     const responses = await Promise.all(
         runIds.map(async (runId) => {
             try {
-                const response = await fetch(
-                    base + "/runs/" + encodeURIComponent(runId) + "/provenance",
+                const response = await adapterFetch(
+                    base,
+                    "/runs/" + encodeURIComponent(runId) + "/provenance",
                     {
                         headers: {
                             ...(secret ? { "X-Ensemble-Manager-Secret": secret } : {})
@@ -410,7 +427,7 @@ async function loadWorkflowEvents(
                 );
                 if (!response.ok) return [];
                 const body = await response.json().catch(() => ({}));
-                return (body.events || []).map((event: any) => ({
+                return ((body.events || []) as SignalEvent[]).map((event) => ({
                     type: String(event.event_type || "unknown"),
                     availability: "available" as const,
                     captured_at: event.created_at || null,

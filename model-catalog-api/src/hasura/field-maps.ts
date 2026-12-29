@@ -162,7 +162,7 @@ authors {
   //          has_software_image, tapis_app_id, tapis_app_version,
   //          has_model_result_table, author_id
   // Columns from setup: model_configuration_id, has_region, calibration_interval,
-  //          calibration_method, parameter_assignment_method, valid_until
+  //          calibration_method, parameter_assignment_method, valid_until, replaced_by
   // Object relationships: software_version -> modelcatalog_software_version
   //                       author           -> modelcatalog_person
   //                       parent_configuration -> modelcatalog_configuration (self-referential)
@@ -199,6 +199,7 @@ calibration_interval
 calibration_method
 parameter_assignment_method
 valid_until
+replaced_by
 software_version {
   id
   label
@@ -218,6 +219,7 @@ child_configurations {
 }
 inputs {
   is_optional
+  app_input_name
   input {
     id
     label
@@ -228,6 +230,7 @@ inputs {
   }
 }
 outputs {
+  archived_file
   output {
     id
     label
@@ -600,6 +603,7 @@ calibration_interval
 calibration_method
 parameter_assignment_method
 valid_until
+replaced_by
 software_version {
   id
   label
@@ -619,6 +623,7 @@ child_configurations {
 }
 inputs {
   is_optional
+  app_input_name
   input {
     id
     label
@@ -638,6 +643,7 @@ inputs {
   }
 }
 outputs {
+  archived_file
   output {
     id
     label

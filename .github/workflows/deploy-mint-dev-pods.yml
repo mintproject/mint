@@ -250,6 +250,25 @@ jobs:
           TAPIS_ID: ${{ secrets.TAPIS_ID }}
           TAPIS_PASSWORD: ${{ secrets.TAPIS_PASSWORD }}
           SVO_ADAPTER_GEO_ACTOR_ID: ${{ vars.SVO_ADAPTER_GEO_ACTOR_ID }}
+          SVO_ADAPTER_RUN_SIGNAL_SECRETS: ${{ secrets.SVO_ADAPTER_RUN_SIGNAL_SECRETS }}
+          # Per-run token lifetime and the token keeper (see
+          # svo-adapter-service/app/run_tokens.py). Each value is applied to the
+          # pod only when the variable/secret is set; an unset one leaves the
+          # pod's current value alone (register_mint_stack._optional_env).
+          SVO_ADAPTER_RUN_TOKEN_ENABLED: ${{ vars.SVO_ADAPTER_RUN_TOKEN_ENABLED }}
+          SVO_ADAPTER_RUN_TOKEN_TTL_SECONDS: ${{ vars.SVO_ADAPTER_RUN_TOKEN_TTL_SECONDS }}
+          SVO_ADAPTER_RUN_TOKEN_KEEPER_ENABLED: ${{ vars.SVO_ADAPTER_RUN_TOKEN_KEEPER_ENABLED }}
+          SVO_ADAPTER_RUN_TOKEN_ENCRYPTION_KEYS: ${{ secrets.SVO_ADAPTER_RUN_TOKEN_ENCRYPTION_KEYS }}
+          SVO_ADAPTER_RUN_TOKEN_KEEPER_SWEEP_ENABLED: ${{ vars.SVO_ADAPTER_RUN_TOKEN_KEEPER_SWEEP_ENABLED }}
+          # Secrets store (svo-adapter-service/app/secrets.py) and CKAN sync org.
+          SVO_ADAPTER_SECRETS_ENCRYPTION_KEYS: ${{ secrets.SVO_ADAPTER_SECRETS_ENCRYPTION_KEYS }}
+          SVO_ADAPTER_SECRETS_ADMIN_SECRET: ${{ secrets.SVO_ADAPTER_SECRETS_ADMIN_SECRET }}
+          # Operator credential for /admin/* and POST /transform-specs.
+          SVO_ADAPTER_ADMIN_ROUTE_SECRET: ${{ secrets.SVO_ADAPTER_ADMIN_ROUTE_SECRET }}
+          # Registry reads as the calling user; unset leaves the pod as it is.
+          SVO_ADAPTER_REGISTRY_USER_SCOPED: ${{ vars.SVO_ADAPTER_REGISTRY_USER_SCOPED }}
+          SVO_ADAPTER_STORED_SOURCE_ENABLED: ${{ vars.SVO_ADAPTER_STORED_SOURCE_ENABLED }}
+          SVO_ADAPTER_CKAN_SYNC_ORG: ${{ vars.SVO_ADAPTER_CKAN_SYNC_ORG }}
         run: |
           set -euo pipefail
           python deploy/tapis/register_mint_stack.py \
@@ -270,6 +289,23 @@ jobs:
             --sync-ensemble-config \
             --defer-ensemble-restart \
             --pods ensemble
+
+      - name: Apply Semantic Search runtime configuration
+        # The image step never changes a pod's environment. This sends the
+        # semantic-search spec's plain settings (never secrets such as
+        # DATABASE_URL, never empty values) when they differ from the pod's;
+        # the restart step below restarts it.
+        if: contains(needs.plan.outputs.restart_services, 'semantic_search')
+        env:
+          TAPIS_USERNAME: ${{ secrets.TAPIS_USERNAME }}
+          TAPIS_ID: ${{ secrets.TAPIS_ID }}
+          TAPIS_PASSWORD: ${{ secrets.TAPIS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python deploy/tapis/register_mint_stack.py \
+            --sync-semantic-search-runtime \
+            --defer-semantic-search-restart \
+            --pods semantic_search
 
       - name: Restart affected application pods
         env:
@@ -295,6 +331,36 @@ jobs:
           else
             echo "No application pod restarts required"
           fi
+
+      # Read-only checks of the deployed Ensemble Manager (mint-ensemble-manager/scripts/smoke.sh):
+      # the server and its OpenAPI validator answer, and it reaches the SVO adapter with a
+      # caller's token. It runs on every deploy, since a restart of any pod can break the path.
+      - name: Smoke-test the Ensemble Manager
+        env:
+          TAPIS_USERNAME: ${{ secrets.TAPIS_USERNAME }}
+          TAPIS_ID: ${{ secrets.TAPIS_ID }}
+          TAPIS_PASSWORD: ${{ secrets.TAPIS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # The token never goes to stdout or into an argument: Python writes the header
+          # into a mode-600 file, and curl reads it from there (-H @file).
+          HEADER_FILE="$RUNNER_TEMP/em-auth-header"
+          trap 'rm -f "$HEADER_FILE"' EXIT
+          HEADER_FILE="$HEADER_FILE" python - <<'PY'
+          import os
+          from tapipy.tapis import Tapis
+          t = Tapis(
+              base_url=os.environ.get("TAPIS_BASE_URL", "https://portals.tapis.io"),
+              username=os.environ.get("TAPIS_USERNAME") or os.environ["TAPIS_ID"],
+              password=os.environ["TAPIS_PASSWORD"],
+          )
+          t.get_tokens()
+          fd = os.open(os.environ["HEADER_FILE"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w") as f:
+              f.write("Authorization: Bearer " + t.access_token.access_token + "\n")
+          PY
+          EM_URL="$(python -c 'import sys; sys.path.insert(0, "deploy/tapis"); import register_mint_stack as r; print(r.pod_urls("https://portals.tapis.io")["ensemble"])')"
+          EM_URL="$EM_URL" EM_AUTH_HEADER_FILE="$HEADER_FILE" SMOKE_WAIT=600 mint-ensemble-manager/scripts/smoke.sh
 
       - name: Summary
         run: |

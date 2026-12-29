@@ -4091,6 +4091,7 @@ export enum Modelcatalog_Configuration_Constraint {
 /** columns and relationships of "modelcatalog_configuration_input" */
 export type Modelcatalog_Configuration_Input = {
   __typename?: 'modelcatalog_configuration_input';
+  app_input_name?: Maybe<Scalars['String']['output']>;
   /** An object relationship */
   configuration: Modelcatalog_Configuration;
   configuration_id: Scalars['String']['output'];
@@ -4439,6 +4440,7 @@ export type Modelcatalog_Configuration_Order_By = {
 /** columns and relationships of "modelcatalog_configuration_output" */
 export type Modelcatalog_Configuration_Output = {
   __typename?: 'modelcatalog_configuration_output';
+  archived_file?: Maybe<Scalars['String']['output']>;
   /** An object relationship */
   configuration: Modelcatalog_Configuration;
   configuration_id: Scalars['String']['output'];

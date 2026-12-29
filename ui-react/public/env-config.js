@@ -76,4 +76,6 @@ window.__MINT_CONFIG__ = {
   // scripts/generate-env-config.mjs. Set it to "none" to see the unbranded
   // chrome.
   BRANDING: "tacc",
+  // Who the upload page tells a user to ask for access to a catalog organisation.
+  SUPPORT_CONTACT: "dso@tacc.utexas.edu",
 };

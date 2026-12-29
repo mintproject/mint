@@ -8,7 +8,7 @@
  * Legacy: ui/src/screens/modeling/thread/mint-parameters.ts
  */
 import { ChevronDown, Edit2 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import {
   ExecutionSummaryMap,
@@ -18,6 +18,12 @@ import {
 } from '@/graphql/generated/execution';
 import { parametersComplete, totalConfigs } from '@/lib/thread-execution';
 import {
+  SECRET_READINESS_HELP,
+  SECRET_READINESS_LABEL,
+  hasSecretParameters,
+  userParameters,
+} from '@/lib/secret-parameters';
+import {
   adapterParameterKey,
   adapterPlanIsTransformRequired,
   adapterPlanParameters,
@@ -25,6 +31,21 @@ import {
   type ThreadAdapterPlan,
 } from '@/lib/adapter-execution';
 import type { UnifiedParameterDefinition } from '@/lib/ensemble-manager';
+import type { MissingRunSetting } from '@/lib/flow-errors';
+import { SettingInput } from '@/components/common/SettingInput';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { StatusBadge } from '@/components/ui/status-badge';
+import { useFlowSettings } from '@/hooks/useFlowSettings';
+import {
+  settingText,
+  choiceText,
+  settingInputKind,
+  settingTitle,
+  type FlowSettings,
+  type SettingDetails,
+  type Visibility,
+} from '@/lib/flow-settings';
 import type { SpatialSelection } from './SpatialScopeMap';
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
@@ -98,6 +119,51 @@ function spatialParameterOverride(
   }
 }
 
+/** What a flow's setting is, for the form: how to describe it, and who sees it. */
+interface FlowSettingView {
+  details: SettingDetails;
+  visibility: Visibility;
+  fixed: boolean;
+  /** The value a run starts from, as text. Empty when nothing gives one. */
+  defaultText: string;
+  /** The text of the fixed value, when the author fixed it. */
+  fixedText: string;
+}
+
+/**
+ * A flow setting as the form shows it. The adapter's description (titles, explained
+ * choices, the author's visibility and fixed flag) is used when it was read; without it
+ * the flow's parameter row still carries the type, default, choices and bounds, so a
+ * setting is never less than a text box.
+ */
+function flowSettingView(parameter: ModelParameter, settings: FlowSettings | undefined) {
+  const found = settings?.settings.find((setting) => setting.parameter_id === parameter.id);
+  const fromRow: SettingDetails = {
+    ...(parameter.type ? { type: parameter.type } : {}),
+    ...(parameter.description ? { description: parameter.description } : {}),
+    ...(parameter.default != null ? { default: parameter.default } : {}),
+    ...(parameter.accepted_values?.length
+      ? { choices: parameter.accepted_values.map((value) => ({ value })) }
+      : {}),
+    ...(parameter.min != null && Number.isFinite(Number(parameter.min))
+      ? { minimum: Number(parameter.min) }
+      : {}),
+    ...(parameter.max != null && Number.isFinite(Number(parameter.max))
+      ? { maximum: Number(parameter.max) }
+      : {}),
+  };
+  const details: SettingDetails = found ? { ...fromRow, ...found } : fromRow;
+  const fixedText = parameter.value ?? (found?.fixed ? settingText(found.default) : '');
+  const view: FlowSettingView = {
+    details,
+    visibility: found?.visibility ?? 'shown',
+    fixed: Boolean(parameter.value) || found?.fixed === true,
+    defaultText: settingText(details.default),
+    fixedText,
+  };
+  return view;
+}
+
 // ─── Props ────────────────────────────────────────────────────────────────────
 
 interface MintParametersProps {
@@ -118,7 +184,22 @@ interface MintParametersProps {
   spatialScopeName?: string | null;
   spatialScopeId?: string | null;
   spatialSelection?: SpatialSelection | null;
+  /**
+   * The thread's problem statement, offered as the value of a flow's `problem_statement`
+   * setting by a button. Without it, no button is shown.
+   */
+  problemStatementText?: string | null;
+  /**
+   * Required flow settings the last prepared run found empty. Each is listed at the top
+   * and marked on its own field, so the person sees what to fill, not only that something is missing.
+   */
+  missingSettings?: MissingRunSetting[];
 }
+
+const missingKey = (modelId: string, setting: string) => `${modelId}\u0000${setting}`;
+
+/** The flow setting that holds the problem statement, which the person may fill from the thread. */
+const PROBLEM_STATEMENT_SETTING = 'problem_statement';
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
@@ -134,18 +215,42 @@ export function MintParameters({
   spatialScopeName,
   spatialScopeId,
   spatialSelection,
+  problemStatementText,
+  missingSettings = [],
 }: MintParametersProps) {
   const modelIds = Object.keys(threadData.models ?? {});
   const isConfigured = modelIds.length > 0;
+  const flowSettings = useFlowSettings(modelIds.filter((id) => threadData.models[id]?.isFlow));
 
   // Shared with the wizard rail. Note it also requires an execution summary: a
   // model with no adjustable parameters would otherwise read as done before the
   // step had written anything, and the Runs step would have nothing to submit.
   const isDone = parametersComplete(threadData);
 
-  const [editMode, setEditMode] = useState(!isDone);
+  // A missing value opens the form, so the marked field can be filled at once.
+  const [editMode, setEditMode] = useState(!isDone || missingSettings.length > 0);
+  const missingSet = new Set(missingSettings.map((item) => missingKey(item.modelId, item.setting)));
+  const missingRows = useRef(new Map<string, HTMLTableRowElement | null>());
+  const showMissing = (key: string) => {
+    const row = missingRows.current.get(key);
+    // An advanced setting sits in a closed section: open it first.
+    const section = row?.closest('details');
+    if (section) section.open = true;
+    row?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+    row?.querySelector<HTMLElement>('input, select, textarea')?.focus({ preventScroll: true });
+  };
+  const firstMissing = missingSettings[0]
+    ? missingKey(missingSettings[0].modelId, missingSettings[0].setting)
+    : null;
+  useEffect(() => {
+    if (firstMissing) showMissing(firstMissing);
+    // Once, when the step opens with something to fill.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [waiting, setWaiting] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
+  // Text put in a setting's box by "Use my problem statement"; `n` remounts the box so it shows.
+  const [fills, setFills] = useState<Record<string, { text: string; n: number }>>({});
   const formRefs = useRef<Record<string, HTMLFormElement | null>>({});
   const notesRef = useRef<HTMLTextAreaElement>(null);
 
@@ -157,11 +262,11 @@ export function MintParameters({
         if (!param.accepted_values.includes(v)) {
           return `Accepted values: ${param.accepted_values.join(', ')}`;
         }
-      } else if (param.type === 'int') {
+      } else if (param.type === 'int' || param.type === 'integer') {
         const n = parseInt(v, 10);
         if (param.min != null && n < parseInt(param.min, 10)) return `Min is ${param.min}`;
         if (param.max != null && n > parseInt(param.max, 10)) return `Max is ${param.max}`;
-      } else if (param.type === 'float') {
+      } else if (param.type === 'float' || param.type === 'number') {
         const n = parseFloat(v);
         if (param.min != null && n < parseFloat(param.min)) return `Min is ${param.min}`;
         if (param.max != null && n > parseFloat(param.max)) return `Max is ${param.max}`;
@@ -170,11 +275,59 @@ export function MintParameters({
     return null;
   }
 
+  // ─ Which of a model's parameters are fixed, hidden, or the runner's to set ──────
+  // A flow's author may fix a setting (it shows as read-only) or hide it (it does not
+  // show). The adapter refuses a runner's value for either, so a value bound earlier for
+  // one that has since been fixed or hidden is dropped on save rather than sent.
+  function partitionParameters(mid: string, model: ThreadExecutionData['models'][string]) {
+    const rows = userParameters(model).sort((a, b) => {
+      if (a.position != null && b.position != null) return a.position - b.position;
+      return (a.name ?? '').localeCompare(b.name ?? '');
+    });
+    if (!model.isFlow) {
+      return {
+        fixed: rows.filter((p) => !!p.value),
+        adjustable: rows.filter((p) => !p.value),
+        withheld: [] as ModelParameter[],
+      };
+    }
+    const viewOf = (p: ModelParameter) => flowSettingView(p, flowSettings[mid]);
+    const hidden = rows.filter((p) => viewOf(p).visibility === 'hidden');
+    const fixed = rows.filter((p) => !hidden.includes(p) && viewOf(p).fixed);
+    return {
+      fixed,
+      adjustable: rows.filter((p) => !hidden.includes(p) && !fixed.includes(p)),
+      withheld: [...hidden, ...fixed],
+    };
+  }
+
   // ─ Parse values from the form for a parameter ─────────────────────────────
-  function getParamValues(modelId: string, param: ModelParameter): string[] {
+  function getParamValues(
+    modelId: string,
+    param: ModelParameter,
+    isFlow = false,
+    flowDefault = '',
+  ): string[] {
     const form = formRefs.current[modelId];
     if (!form) return [];
-    const el = form.elements.namedItem(param.id ?? '') as HTMLInputElement | null;
+    const el = form.elements.namedItem(param.id ?? '') as
+      | HTMLInputElement
+      | HTMLSelectElement
+      | null;
+    if (el instanceof HTMLSelectElement && el.multiple) {
+      // A model parameter with accepted values: every selected value is a run.
+      return Array.from(el.selectedOptions).map((option) => option.value);
+    }
+    if (isFlow) {
+      // A flow's setting is one value: a comma belongs to the value (a title, a
+      // list the flow parses itself), it does not start a sweep. A value left at the
+      // flow's default is not bound: the run then uses the default as the author's,
+      // which the runner accepts before it starts.
+      const checkbox = el instanceof HTMLInputElement && el.type === 'checkbox';
+      const text = checkbox ? String(el.checked) : (el?.value ?? '').trim();
+      if (checkbox && !el.checked && flowDefault === '') return [];
+      return text && text !== flowDefault ? [text] : [];
+    }
     const raw = el?.value ?? param.default ?? '';
     return raw
       .split(/\s*,\s*/)
@@ -246,8 +399,9 @@ export function MintParameters({
 
     for (const mid of modelIds) {
       const model = threadData.models[mid]!;
-      const adjustable = model.input_parameters.filter((p) => !p.value);
+      const { adjustable, withheld } = partitionParameters(mid, model);
       const bindings = newEnsembles[mid]?.bindings ?? {};
+      for (const p of withheld) delete bindings[p.id ?? ''];
       const adapterPlans = threadData.adapter_plans?.[mid] ?? [];
       const adapterParameters = new Map<string, UnifiedParameterDefinition>();
       for (const plan of adapterPlans) {
@@ -303,7 +457,12 @@ export function MintParameters({
         // If not in edit mode and already bound, keep existing
         if (!editMode && current && current.length > 0) continue;
 
-        const vals = getParamValues(mid, param);
+        const vals = getParamValues(
+          mid,
+          param,
+          model.isFlow,
+          model.isFlow ? flowSettingView(param, flowSettings[mid]).defaultText : '',
+        );
         const err = validateValues(param, vals);
         if (err) {
           newErrors[`${mid}::${param.id}`] = err;
@@ -338,6 +497,8 @@ export function MintParameters({
     setWaiting(true);
     try {
       await onSave(newEnsembles, newSummary, notesRef.current?.value ?? '', newAdapterPlans);
+      // The saved values are what the boxes start from now, not an earlier fill.
+      setFills({});
       setEditMode(false);
     } finally {
       setWaiting(false);
@@ -364,6 +525,15 @@ export function MintParameters({
     );
   }
 
+  // The missing settings this form has a field for. One the author fixed or hid has none.
+  const onThisPage = new Set(
+    modelIds.flatMap((mid) => {
+      const model = threadData.models[mid]!;
+      if (!model.isFlow) return [];
+      return partitionParameters(mid, model).adjustable.map((p) => missingKey(mid, p.name ?? ''));
+    }),
+  );
+
   // ─ Latest events ──────────────────────────────────────────────────────────
 
   return (
@@ -372,6 +542,48 @@ export function MintParameters({
         This step is for specifying values for the adjustable parameters of the models that you
         selected earlier.
       </p>
+
+      {missingSettings.length > 0 && (
+        <Alert
+          variant="warning"
+          title={
+            missingSettings.length === 1
+              ? 'This setting needs a value before the run can start'
+              : 'These settings need a value before the run can start'
+          }
+          className="mb-4"
+          data-testid="parameters-missing-settings"
+        >
+          <ul className="space-y-1">
+            {missingSettings.map((item) => {
+              const key = missingKey(item.modelId, item.setting);
+              const onPage = onThisPage.has(key);
+              return (
+                <li key={key} className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{item.label}</span>
+                  {onPage ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => showMissing(key)}
+                      data-testid={`show-missing-setting-${item.setting}`}
+                    >
+                      Show me
+                    </Button>
+                  ) : (
+                    <span className="text-muted-foreground">
+                      Not shown on this page: the flow&apos;s author fixed or hid it. Ask them to
+                      give it a default, or link a node&apos;s output to it on the Run map.
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+          <p className="mt-1">Fill each marked field below, save, then prepare the run again.</p>
+        </Alert>
+      )}
 
       {adapterPlanError && (
         <p
@@ -389,8 +601,9 @@ export function MintParameters({
       )}
 
       {isDone && canWrite && !editMode && (
-        <p className="mb-4 text-sm text-gray-500">
-          Please click on the <span className="font-mono">✎</span> icon to make changes and run the
+        <p className="mb-4 text-sm text-muted-foreground">
+          Use the edit button (
+          <Edit2 className="inline h-3.5 w-3.5" aria-label="edit" />) to make changes and run the
           model.
         </p>
       )}
@@ -417,19 +630,16 @@ export function MintParameters({
             const model = threadData.models[mid]!;
             const ensemble = threadData.model_ensembles[mid] ?? { id: '', bindings: {} };
 
-            const fixedParams = model.input_parameters
-              .filter((p) => !!p.value)
-              .sort((a, b) => {
-                if (a.position != null && b.position != null) return a.position - b.position;
-                return (a.name ?? '').localeCompare(b.name ?? '');
-              });
-
-            const adjustableParams = model.input_parameters
-              .filter((p) => !p.value)
-              .sort((a, b) => {
-                if (a.position != null && b.position != null) return a.position - b.position;
-                return (a.name ?? '').localeCompare(b.name ?? '');
-              });
+            const { fixed: fixedParams, adjustable: adjustableParams } = partitionParameters(
+              mid,
+              model,
+            );
+            const flowView = (p: ModelParameter) => flowSettingView(p, flowSettings[mid]);
+            // The flow's author may keep rarely changed settings out of the way.
+            const advancedParams = model.isFlow
+              ? adjustableParams.filter((p) => flowView(p).visibility === 'advanced')
+              : [];
+            const shownParams = adjustableParams.filter((p) => !advancedParams.includes(p));
 
             const adapterPlans = threadData.adapter_plans?.[mid] ?? [];
             const adapterParams = new Map<
@@ -445,11 +655,178 @@ export function MintParameters({
               }
             }
 
+            const renderRow = (p: ModelParameter) => {
+              const bindings = ensemble.bindings[p.id ?? ''] ?? [];
+              const displayValue = bindings.join(', ');
+              const isRegionGeoJson = p.default === '__region_geojson';
+              const errKey = `${mid}::${p.id}`;
+              const view = model.isFlow ? flowView(p) : null;
+              // A model parameter with accepted values is picked from them. Picking
+              // several is several runs, as comma separated values are in the text box.
+              const accepted =
+                !model.isFlow && p.accepted_values?.length ? p.accepted_values : null;
+              const min = view ? view.details.minimum : p.min;
+              const max = view ? view.details.maximum : p.max;
+              // What is chosen already, or the default. A value the list does not hold
+              // (an old binding, say) stays visible and selected, flagged, so the
+              // validation names it instead of the save quietly losing it.
+              const selected = accepted
+                ? bindings.length > 0
+                  ? bindings
+                  : (p.default ?? '').split(/\s*,\s*/).filter(Boolean)
+                : [];
+              const notAccepted = accepted
+                ? [...new Set(selected.filter((value) => !accepted.includes(value)))]
+                : [];
+
+              const rowKey = missingKey(mid, p.name ?? '');
+              const isMissing = model.isFlow && missingSet.has(rowKey);
+              return (
+                <tr
+                  key={p.id}
+                  ref={(el) => {
+                    if (isMissing) missingRows.current.set(rowKey, el);
+                  }}
+                  className={
+                    isMissing
+                      ? 'border-l-4 border-warning bg-warning/10'
+                      : 'odd:bg-white even:bg-gray-50'
+                  }
+                  data-testid={isMissing ? `missing-setting-${p.id}` : undefined}
+                >
+                  <td className="px-2 py-1">
+                    <div className="flex flex-wrap items-center gap-2 font-medium">
+                      {view
+                        ? settingTitle(p.name ?? '', view.details)
+                        : (p.name ?? '').replace(/_/g, ' ')}
+                      {isMissing && <StatusBadge tone="warning">needs a value</StatusBadge>}
+                    </div>
+                    {(view?.details.description ?? p.description) && (
+                      <div className="text-gray-500">
+                        {view?.details.description ?? p.description}
+                      </div>
+                    )}
+                    {(min != null || max != null) && (
+                      <div className="text-muted-foreground">
+                        {min != null && max != null
+                          ? `Range: ${min} – ${max}.`
+                          : min != null
+                            ? `Min: ${min}.`
+                            : `Max: ${max}.`}
+                        {p.default && ` Default: ${p.default}`}
+                      </div>
+                    )}
+                  </td>
+                  <td className="px-2 py-1">
+                    {!editMode ? (
+                      <span>
+                        {(view ? choiceText(view.details, displayValue || view.defaultText) : '') ||
+                          displayValue ||
+                          '—'}
+                      </span>
+                    ) : isRegionGeoJson ? (
+                      <span className="text-gray-500">Region GeoJSON</span>
+                    ) : (
+                      <div>
+                        {accepted ? (
+                          <>
+                            <select
+                              multiple
+                              name={p.id ?? ''}
+                              data-testid={`param-input-${p.id}`}
+                              defaultValue={selected}
+                              size={Math.min(accepted.length + notAccepted.length, 6)}
+                              className="w-full rounded border bg-background px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-blue-400"
+                            >
+                              {accepted.map((value) => (
+                                <option key={value} value={value}>
+                                  {value}
+                                </option>
+                              ))}
+                              {notAccepted.map((value) => (
+                                <option key={`extra-${value}`} value={value}>
+                                  {value} (not an accepted value)
+                                </option>
+                              ))}
+                            </select>
+                            <div className="text-muted-foreground">
+                              Hold Ctrl or Cmd to pick more than one: each value is a run.
+                            </div>
+                          </>
+                        ) : view ? (
+                          <>
+                            <SettingInput
+                              key={fills[errKey]?.n ?? 0}
+                              name={p.id ?? ''}
+                              data-testid={`param-input-${p.id}`}
+                              details={view.details}
+                              defaultValue={
+                                fills[errKey]?.text ?? (displayValue || view.defaultText)
+                              }
+                            />
+                            {p.name === PROBLEM_STATEMENT_SETTING &&
+                              problemStatementText &&
+                              settingInputKind(view.details) === 'text' && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  className="mt-1"
+                                  data-testid={`use-problem-statement-${p.id}`}
+                                  onClick={() =>
+                                    setFills((current) => ({
+                                      ...current,
+                                      [errKey]: {
+                                        text: problemStatementText,
+                                        n: (current[errKey]?.n ?? 0) + 1,
+                                      },
+                                    }))
+                                  }
+                                >
+                                  Use my problem statement
+                                </Button>
+                              )}
+                          </>
+                        ) : (
+                          <input
+                            type="text"
+                            name={p.id ?? ''}
+                            data-testid={`param-input-${p.id}`}
+                            defaultValue={displayValue}
+                            placeholder={getDefaultDisplayValue(p)}
+                            className="w-full rounded border px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-blue-400"
+                          />
+                        )}
+                        {errors[errKey] && (
+                          <div
+                            className="mt-0.5 text-xs text-red-500"
+                            data-testid={`param-error-${p.id}`}
+                          >
+                            {errors[errKey]}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              );
+            };
+
             return (
               <li key={mid} className="px-4 py-3">
                 <h4 className="mb-2 text-sm font-medium">
                   Model: <span className="text-blue-700">{model.name}</span>
                 </h4>
+                {hasSecretParameters(model) && (
+                  <p
+                    className="mb-2 text-xs text-gray-600"
+                    data-testid={`secret-readiness-${mid}`}
+                    title={SECRET_READINESS_HELP}
+                  >
+                    {SECRET_READINESS_LABEL}
+                    <span className="sr-only">. {SECRET_READINESS_HELP}</span>
+                  </p>
+                )}
                 <ul className="space-y-3">
                   {/* Fixed (expert-set) parameters */}
                   {fixedParams.length > 0 && (
@@ -471,14 +848,20 @@ export function MintParameters({
                             <tr key={p.id} className="odd:bg-white even:bg-gray-50">
                               <td className="px-2 py-1">
                                 <div className="font-medium">
-                                  {(p.name ?? '').replace(/_/g, ' ')}
+                                  {model.isFlow
+                                    ? settingTitle(p.name ?? '', flowView(p).details)
+                                    : (p.name ?? '').replace(/_/g, ' ')}
                                 </div>
                                 {p.description && (
                                   <div className="text-gray-500">{p.description}</div>
                                 )}
                               </td>
                               <td className="px-2 py-1">
-                                {p.default === '__region_geojson' ? 'Region GeoJSON' : p.value}
+                                {p.default === '__region_geojson'
+                                  ? 'Region GeoJSON'
+                                  : model.isFlow
+                                    ? flowView(p).fixedText
+                                    : p.value}
                               </td>
                             </tr>
                           ))}
@@ -492,8 +875,9 @@ export function MintParameters({
                     <li>
                       {editMode && (
                         <p className="mb-1 text-xs text-gray-600">
-                          Setup the model by specifying values below. You can enter more than one
-                          value (comma separated) if you want several runs.
+                          {model.isFlow
+                            ? 'Set the flow by specifying one value for each setting below.'
+                            : 'Setup the model by specifying values below. You can enter more than one value (comma separated) if you want several runs.'}
                         </p>
                       )}
                       {model.usage_notes && (
@@ -514,64 +898,26 @@ export function MintParameters({
                               <th className="px-2 py-1 text-left font-semibold">Values</th>
                             </tr>
                           </thead>
-                          <tbody>
-                            {adjustableParams.map((p) => {
-                              const bindings = ensemble.bindings[p.id ?? ''] ?? [];
-                              const displayValue = bindings.join(', ');
-                              const isRegionGeoJson = p.default === '__region_geojson';
-                              const errKey = `${mid}::${p.id}`;
-
-                              return (
-                                <tr key={p.id} className="odd:bg-white even:bg-gray-50">
-                                  <td className="px-2 py-1">
-                                    <div className="font-medium">
-                                      {(p.name ?? '').replace(/_/g, ' ')}
-                                    </div>
-                                    {p.description && (
-                                      <div className="text-gray-500">{p.description}</div>
-                                    )}
-                                    {(p.min != null || p.max != null) && (
-                                      <div className="text-gray-400">
-                                        {p.min != null && p.max != null
-                                          ? `Range: ${p.min} – ${p.max}.`
-                                          : p.min != null
-                                            ? `Min: ${p.min}.`
-                                            : `Max: ${p.max}.`}
-                                        {p.default && ` Default: ${p.default}`}
-                                      </div>
-                                    )}
-                                  </td>
-                                  <td className="px-2 py-1">
-                                    {!editMode ? (
-                                      <span>{displayValue || '—'}</span>
-                                    ) : isRegionGeoJson ? (
-                                      <span className="text-gray-500">Region GeoJSON</span>
-                                    ) : (
-                                      <div>
-                                        <input
-                                          type="text"
-                                          name={p.id ?? ''}
-                                          data-testid={`param-input-${p.id}`}
-                                          defaultValue={displayValue}
-                                          placeholder={getDefaultDisplayValue(p)}
-                                          className="w-full rounded border px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-blue-400"
-                                        />
-                                        {errors[errKey] && (
-                                          <div
-                                            className="mt-0.5 text-xs text-red-500"
-                                            data-testid={`param-error-${p.id}`}
-                                          >
-                                            {errors[errKey]}
-                                          </div>
-                                        )}
-                                      </div>
-                                    )}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
+                          <tbody>{shownParams.map(renderRow)}</tbody>
                         </table>
+                        {advancedParams.length > 0 && (
+                          <details
+                            className="mt-2"
+                            data-testid={`advanced-settings-${mid}`}
+                            open={
+                              advancedParams.some((p) =>
+                                missingSet.has(missingKey(mid, p.name ?? '')),
+                              ) || undefined
+                            }
+                          >
+                            <summary className="cursor-pointer text-xs font-semibold text-gray-700">
+                              Advanced settings ({advancedParams.length})
+                            </summary>
+                            <table className="mt-1 w-full border-collapse text-xs">
+                              <tbody>{advancedParams.map(renderRow)}</tbody>
+                            </table>
+                          </details>
+                        )}
                       </form>
                     </li>
                   ) : (
@@ -639,12 +985,12 @@ export function MintParameters({
                                     <div className="text-gray-500">{parameter.description}</div>
                                   )}
                                   {parameter.source_transform && (
-                                    <div className="text-gray-400">
+                                    <div className="text-muted-foreground">
                                       Transform: {parameter.source_transform}
                                     </div>
                                   )}
                                   {(parameter.minimum != null || parameter.maximum != null) && (
-                                    <div className="text-gray-400">
+                                    <div className="text-muted-foreground">
                                       {parameter.minimum != null && parameter.maximum != null
                                         ? `Range: ${parameter.minimum} – ${parameter.maximum}`
                                         : parameter.minimum != null
@@ -702,7 +1048,11 @@ export function MintParameters({
             {editMode && (
               <button
                 type="button"
-                onClick={() => setEditMode(false)}
+                onClick={() => {
+                  // Cancel drops an unsaved fill too.
+                  setFills({});
+                  setEditMode(false);
+                }}
                 disabled={waiting}
                 className="rounded border border-gray-300 px-4 py-2 text-sm hover:bg-gray-50 disabled:opacity-50"
               >

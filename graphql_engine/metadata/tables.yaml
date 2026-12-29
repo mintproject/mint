@@ -87,18 +87,6 @@
       - region_id
       - resource_count
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - id
-      - name
-      - dataset_id
-      - start_date
-      - end_date
-      - region_id
-      - resource_count
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
@@ -109,7 +97,83 @@
       - name
       - region_id
       - id
-      filter: {}
+      filter:
+        _or:
+        - thread_data:
+            thread:
+              _or:
+              - task:
+                  _or:
+                  - problem_statement:
+                      _or:
+                      - owner_username:
+                          _eq: X-Hasura-User-Id
+                          _is_null: false
+                      - permissions:
+                          _and:
+                          - _or:
+                            - user_id:
+                                _eq: X-Hasura-User-Id
+                            - user_id:
+                                _eq: '*'
+                          - read:
+                              _eq: true
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - read:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - read:
+                      _eq: true
+        - thread_model_ios:
+            thread_model:
+              thread:
+                _or:
+                - task:
+                    _or:
+                    - problem_statement:
+                        _or:
+                        - owner_username:
+                            _eq: X-Hasura-User-Id
+                            _is_null: false
+                        - permissions:
+                            _and:
+                            - _or:
+                              - user_id:
+                                  _eq: X-Hasura-User-Id
+                              - user_id:
+                                  _eq: '*'
+                            - read:
+                                _eq: true
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - read:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - read:
+                        _eq: true
       allow_aggregations: true
   update_permissions:
   - role: user
@@ -126,21 +190,78 @@
         thread_data:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
+      check:
+        thread_data:
+          thread:
+            _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
+            - permissions:
                 _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
-      check: null
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
   delete_permissions:
   - role: user
     permission:
@@ -149,20 +270,40 @@
         thread_data:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
-                - read:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
 - table:
     name: dataslice_resource
     schema: public
@@ -182,27 +323,95 @@
       - resource_id
       - selected
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - dataslice_id
-      - resource_id
-      - selected
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
       - selected
       - resource_id
       - dataslice_id
-      filter: {}
+      filter:
+        dataslice:
+          _or:
+          - thread_data:
+              thread:
+                _or:
+                - task:
+                    _or:
+                    - problem_statement:
+                        _or:
+                        - owner_username:
+                            _eq: X-Hasura-User-Id
+                            _is_null: false
+                        - permissions:
+                            _and:
+                            - _or:
+                              - user_id:
+                                  _eq: X-Hasura-User-Id
+                              - user_id:
+                                  _eq: '*'
+                            - read:
+                                _eq: true
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - read:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - read:
+                        _eq: true
+          - thread_model_ios:
+              thread_model:
+                thread:
+                  _or:
+                  - task:
+                      _or:
+                      - problem_statement:
+                          _or:
+                          - owner_username:
+                              _eq: X-Hasura-User-Id
+                              _is_null: false
+                          - permissions:
+                              _and:
+                              - _or:
+                                - user_id:
+                                    _eq: X-Hasura-User-Id
+                                - user_id:
+                                    _eq: '*'
+                              - read:
+                                  _eq: true
+                      - permissions:
+                          _and:
+                          - _or:
+                            - user_id:
+                                _eq: X-Hasura-User-Id
+                            - user_id:
+                                _eq: '*'
+                          - read:
+                              _eq: true
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - read:
+                          _eq: true
       allow_aggregations: true
   update_permissions:
   - role: user
     permission:
       columns:
-      - dataslice_id
       - resource_id
       - selected
       filter:
@@ -210,21 +419,79 @@
           thread_data:
             thread:
               _or:
+              - task:
+                  _or:
+                  - problem_statement:
+                      _or:
+                      - owner_username:
+                          _eq: X-Hasura-User-Id
+                          _is_null: false
+                      - permissions:
+                          _and:
+                          - _or:
+                            - user_id:
+                                _eq: X-Hasura-User-Id
+                            - user_id:
+                                _eq: '*'
+                          - write:
+                              _eq: true
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - write:
+                          _eq: true
               - permissions:
                   _and:
-                  - user_id:
-                      _in:
-                      - X-Hasura-User-Id
-                      - '*'
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
                   - write:
                       _eq: true
-              - events:
+      check:
+        dataslice:
+          thread_data:
+            thread:
+              _or:
+              - task:
+                  _or:
+                  - problem_statement:
+                      _or:
+                      - owner_username:
+                          _eq: X-Hasura-User-Id
+                          _is_null: false
+                      - permissions:
+                          _and:
+                          - _or:
+                            - user_id:
+                                _eq: X-Hasura-User-Id
+                            - user_id:
+                                _eq: '*'
+                          - write:
+                              _eq: true
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - write:
+                          _eq: true
+              - permissions:
                   _and:
-                  - event:
-                      _eq: CREATE
-                  - userid:
-                      _eq: X-Hasura-User-Id
-      check: null
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - write:
+                      _eq: true
   delete_permissions:
   - role: user
     permission:
@@ -234,20 +501,40 @@
           thread_data:
             thread:
               _or:
+              - task:
+                  _or:
+                  - problem_statement:
+                      _or:
+                      - owner_username:
+                          _eq: X-Hasura-User-Id
+                          _is_null: false
+                      - permissions:
+                          _and:
+                          - _or:
+                            - user_id:
+                                _eq: X-Hasura-User-Id
+                            - user_id:
+                                _eq: '*'
+                          - write:
+                              _eq: true
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - write:
+                          _eq: true
               - permissions:
                   _and:
-                  - user_id:
-                      _in:
-                      - X-Hasura-User-Id
-                      - '*'
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
                   - write:
                       _eq: true
-              - events:
-                  _and:
-                  - event:
-                      _eq: CREATE
-                  - userid:
-                      _eq: X-Hasura-User-Id
 - table:
     name: execution
     schema: public
@@ -298,19 +585,6 @@
       - run_progress
       - run_id
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - id
-      - status
-      - execution_engine
-      - modelcatalog_configuration_id
-      - start_time
-      - end_time
-      - run_progress
-      - run_id
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
@@ -322,7 +596,45 @@
       - end_time
       - run_progress
       - run_id
-      filter: {}
+      filter:
+        thread_model_executions:
+          thread_model:
+            thread:
+              _or:
+              - task:
+                  _or:
+                  - problem_statement:
+                      _or:
+                      - owner_username:
+                          _eq: X-Hasura-User-Id
+                          _is_null: false
+                      - permissions:
+                          _and:
+                          - _or:
+                            - user_id:
+                                _eq: X-Hasura-User-Id
+                            - user_id:
+                                _eq: '*'
+                          - read:
+                              _eq: true
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - read:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - read:
+                      _eq: true
       allow_aggregations: true
   update_permissions:
   - role: user
@@ -335,7 +647,6 @@
       - status
       - end_time
       - start_time
-      - id
       filter: {}
       check: {}
   delete_permissions:
@@ -365,27 +676,57 @@
       - model_io_id
       - resource_id
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - execution_id
-      - model_io_id
-      - resource_id
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
       - execution_id
       - model_io_id
       - resource_id
-      filter: {}
+      filter:
+        execution:
+          thread_model_executions:
+            thread_model:
+              thread:
+                _or:
+                - task:
+                    _or:
+                    - problem_statement:
+                        _or:
+                        - owner_username:
+                            _eq: X-Hasura-User-Id
+                            _is_null: false
+                        - permissions:
+                            _and:
+                            - _or:
+                              - user_id:
+                                  _eq: X-Hasura-User-Id
+                              - user_id:
+                                  _eq: '*'
+                            - read:
+                                _eq: true
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - read:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - read:
+                        _eq: true
       allow_aggregations: true
   update_permissions:
   - role: user
     permission:
       columns:
-      - execution_id
       - model_io_id
       - resource_id
       filter: {}
@@ -414,21 +755,52 @@
       - parameter_value
       - execution_id
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - execution_id
-      - model_parameter_id
-      - parameter_value
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
       - execution_id
       - model_parameter_id
       - parameter_value
-      filter: {}
+      filter:
+        execution:
+          thread_model_executions:
+            thread_model:
+              thread:
+                _or:
+                - task:
+                    _or:
+                    - problem_statement:
+                        _or:
+                        - owner_username:
+                            _eq: X-Hasura-User-Id
+                            _is_null: false
+                        - permissions:
+                            _and:
+                            - _or:
+                              - user_id:
+                                  _eq: X-Hasura-User-Id
+                              - user_id:
+                                  _eq: '*'
+                            - read:
+                                _eq: true
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - read:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - read:
+                        _eq: true
       allow_aggregations: true
   update_permissions:
   - role: user
@@ -436,7 +808,6 @@
       columns:
       - model_parameter_id
       - parameter_value
-      - execution_id
       filter: {}
       check: {}
   delete_permissions:
@@ -466,27 +837,57 @@
       - model_io_id
       - resource_id
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - execution_id
-      - model_io_id
-      - resource_id
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
       - execution_id
       - model_io_id
       - resource_id
-      filter: {}
+      filter:
+        execution:
+          thread_model_executions:
+            thread_model:
+              thread:
+                _or:
+                - task:
+                    _or:
+                    - problem_statement:
+                        _or:
+                        - owner_username:
+                            _eq: X-Hasura-User-Id
+                            _is_null: false
+                        - permissions:
+                            _and:
+                            - _or:
+                              - user_id:
+                                  _eq: X-Hasura-User-Id
+                              - user_id:
+                                  _eq: '*'
+                            - read:
+                                _eq: true
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - read:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - read:
+                        _eq: true
       allow_aggregations: true
   update_permissions:
   - role: user
     permission:
       columns:
-      - execution_id
       - model_io_id
       - resource_id
       filter: {}
@@ -688,24 +1089,18 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check:
+        id:
+          _nlike: ps-%
       columns:
       - end_date
       - id
       - name
       - region_id
       - start_date
+      set:
+        owner_username: X-Hasura-User-Id
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - id
-      - name
-      - start_date
-      - end_date
-      - region_id
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
@@ -714,22 +1109,21 @@
       - id
       - name
       - region_id
+      - owner_username
       filter:
         _or:
+        - owner_username:
+            _eq: X-Hasura-User-Id
+            _is_null: false
         - permissions:
             _and:
-            - user_id:
-                _in:
-                - X-Hasura-User-Id
-                - '*'
+            - _or:
+              - user_id:
+                  _eq: X-Hasura-User-Id
+              - user_id:
+                  _eq: '*'
             - read:
                 _eq: true
-        - events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
-                _eq: X-Hasura-User-Id
       allow_aggregations: true
   update_permissions:
   - role: user
@@ -741,32 +1135,40 @@
       - start_date
       filter:
         _or:
+        - owner_username:
+            _eq: X-Hasura-User-Id
+            _is_null: false
         - permissions:
             _and:
-            - user_id:
-                _in:
-                - X-Hasura-User-Id
-                - '*'
+            - _or:
+              - user_id:
+                  _eq: X-Hasura-User-Id
+              - user_id:
+                  _eq: '*'
             - write:
                 _eq: true
-        - events:
+      check:
+        _or:
+        - owner_username:
+            _eq: X-Hasura-User-Id
+            _is_null: false
+        - permissions:
             _and:
-            - event:
-                _eq: CREATE
-            - userid:
-                _eq: X-Hasura-User-Id
-      check: null
+            - _or:
+              - user_id:
+                  _eq: X-Hasura-User-Id
+              - user_id:
+                  _eq: '*'
+            - write:
+                _eq: true
   delete_permissions:
   - role: user
     permission:
       backend_only: false
       filter:
-        events:
-          _and:
-          - event:
-              _eq: CREATE
-          - userid:
-              _eq: X-Hasura-User-Id
+        owner_username:
+          _eq: X-Hasura-User-Id
+          _is_null: false
 - table:
     name: problem_statement_permission
     schema: public
@@ -777,7 +1179,24 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check:
+        _and:
+        - problem_statement:
+            owner_username:
+              _eq: X-Hasura-User-Id
+              _is_null: false
+        - user_id:
+            _neq: ''
+        - _or:
+          - write:
+              _eq: false
+          - read:
+              _eq: true
+        - _or:
+          - user_id:
+              _neq: '*'
+          - write:
+              _eq: false
       columns:
       - problem_statement_id
       - read
@@ -791,36 +1210,70 @@
       - write
       - problem_statement_id
       - user_id
-      filter: {}
+      filter:
+        _or:
+        - problem_statement:
+            owner_username:
+              _eq: X-Hasura-User-Id
+              _is_null: false
+        - _and:
+          - _or:
+            - user_id:
+                _eq: X-Hasura-User-Id
+            - user_id:
+                _eq: '*'
+          - problem_statement:
+              _or:
+              - owner_username:
+                  _eq: X-Hasura-User-Id
+                  _is_null: false
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - read:
+                      _eq: true
   update_permissions:
   - role: user
     permission:
       columns:
       - read
       - write
-      - problem_statement_id
-      - user_id
       filter:
         problem_statement:
-          events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
-                _eq: X-Hasura-User-Id
-      check: null
+          owner_username:
+            _eq: X-Hasura-User-Id
+            _is_null: false
+      check:
+        _and:
+        - problem_statement:
+            owner_username:
+              _eq: X-Hasura-User-Id
+              _is_null: false
+        - user_id:
+            _neq: ''
+        - _or:
+          - write:
+              _eq: false
+          - read:
+              _eq: true
+        - _or:
+          - user_id:
+              _neq: '*'
+          - write:
+              _eq: false
   delete_permissions:
   - role: user
     permission:
       backend_only: false
       filter:
         problem_statement:
-          events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
-                _eq: X-Hasura-User-Id
+          owner_username:
+            _eq: X-Hasura-User-Id
+            _is_null: false
 - table:
     name: problem_statement_provenance
     schema: public
@@ -831,7 +1284,31 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check:
+        _and:
+        - userid:
+            _eq: X-Hasura-User-Id
+        - problem_statement:
+            _or:
+            - owner_username:
+                _eq: X-Hasura-User-Id
+                _is_null: false
+            - permissions:
+                _and:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
+        - _or:
+          - event:
+              _neq: CREATE
+          - problem_statement:
+              owner_username:
+                _eq: X-Hasura-User-Id
+                _is_null: false
       columns:
       - event
       - notes
@@ -850,32 +1327,27 @@
       filter:
         problem_statement:
           _or:
+          - owner_username:
+              _eq: X-Hasura-User-Id
+              _is_null: false
           - permissions:
               _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
+              - _or:
+                - user_id:
+                    _eq: X-Hasura-User-Id
+                - user_id:
+                    _eq: '*'
               - read:
                   _eq: true
-          - events:
-              _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
   delete_permissions:
   - role: user
     permission:
       backend_only: false
       filter:
         problem_statement:
-          events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
-                _eq: X-Hasura-User-Id
+          owner_username:
+            _eq: X-Hasura-User-Id
+            _is_null: false
 - table:
     name: profile
     schema: public
@@ -944,7 +1416,12 @@
       - parent_region_id
       - category_id
       - model_catalog_uri
-      filter: {}
+      filter:
+        _or:
+        - category_id:
+            _is_null: true
+        - category_id:
+            _neq: dataset_area
       allow_aggregations: true
   - role: user
     permission:
@@ -1033,7 +1510,13 @@
       - id
       - region_id
       - geometry
-      filter: {}
+      filter:
+        region:
+          _or:
+          - category_id:
+              _is_null: true
+          - category_id:
+              _neq: dataset_area
   - role: user
     permission:
       columns:
@@ -1162,23 +1645,23 @@
   - role: user
     permission:
       check:
-        _or:
+        _and:
         - problem_statement:
-            permissions:
-              _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
-              - write:
-                  _eq: true
-        - problem_statement:
-            events:
-              _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
+            _or:
+            - owner_username:
+                _eq: X-Hasura-User-Id
+                _is_null: false
+            - permissions:
+                _and:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
+        - id:
+            _nlike: task-%
       columns:
       - id
       - name
@@ -1188,20 +1671,9 @@
       - region_id
       - start_date
       - end_date
+      set:
+        owner_username: X-Hasura-User-Id
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - id
-      - name
-      - response_variable_id
-      - driving_variable_id
-      - problem_statement_id
-      - region_id
-      - start_date
-      - end_date
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
@@ -1213,22 +1685,32 @@
       - region_id
       - start_date
       - end_date
+      - owner_username
       filter:
         _or:
+        - problem_statement:
+            _or:
+            - owner_username:
+                _eq: X-Hasura-User-Id
+                _is_null: false
+            - permissions:
+                _and:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - read:
+                    _eq: true
         - permissions:
             _and:
-            - user_id:
-                _in:
-                - X-Hasura-User-Id
-                - '*'
+            - _or:
+              - user_id:
+                  _eq: X-Hasura-User-Id
+              - user_id:
+                  _eq: '*'
             - read:
                 _eq: true
-        - events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
-                _eq: X-Hasura-User-Id
   update_permissions:
   - role: user
     permission:
@@ -1241,32 +1723,92 @@
       - start_date
       filter:
         _or:
+        - problem_statement:
+            _or:
+            - owner_username:
+                _eq: X-Hasura-User-Id
+                _is_null: false
+            - permissions:
+                _and:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
         - permissions:
             _and:
-            - user_id:
-                _in:
-                - X-Hasura-User-Id
-                - '*'
+            - _or:
+              - user_id:
+                  _eq: X-Hasura-User-Id
+              - user_id:
+                  _eq: '*'
             - write:
                 _eq: true
-        - events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
+      check:
+        _or:
+        - problem_statement:
+            _or:
+            - owner_username:
                 _eq: X-Hasura-User-Id
-      check: null
+                _is_null: false
+            - permissions:
+                _and:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
+        - permissions:
+            _and:
+            - _or:
+              - user_id:
+                  _eq: X-Hasura-User-Id
+              - user_id:
+                  _eq: '*'
+            - write:
+                _eq: true
   delete_permissions:
   - role: user
     permission:
       backend_only: false
       filter:
-        events:
-          _and:
-          - event:
-              _eq: CREATE
-          - userid:
+        _or:
+        - problem_statement:
+            owner_username:
               _eq: X-Hasura-User-Id
+              _is_null: false
+        - _and:
+          - owner_username:
+              _eq: X-Hasura-User-Id
+              _is_null: false
+          - _or:
+            - problem_statement:
+                _or:
+                - owner_username:
+                    _eq: X-Hasura-User-Id
+                    _is_null: false
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
+            - permissions:
+                _and:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
 - table:
     name: task_permission
     schema: public
@@ -1277,7 +1819,25 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check:
+        _and:
+        - task:
+            problem_statement:
+              owner_username:
+                _eq: X-Hasura-User-Id
+                _is_null: false
+        - user_id:
+            _neq: ''
+        - _or:
+          - write:
+              _eq: false
+          - read:
+              _eq: true
+        - _or:
+          - user_id:
+              _neq: '*'
+          - write:
+              _eq: false
       columns:
       - task_id
       - read
@@ -1291,36 +1851,85 @@
       - write
       - task_id
       - user_id
-      filter: {}
+      filter:
+        _or:
+        - task:
+            problem_statement:
+              owner_username:
+                _eq: X-Hasura-User-Id
+                _is_null: false
+        - _and:
+          - _or:
+            - user_id:
+                _eq: X-Hasura-User-Id
+            - user_id:
+                _eq: '*'
+          - task:
+              _or:
+              - problem_statement:
+                  _or:
+                  - owner_username:
+                      _eq: X-Hasura-User-Id
+                      _is_null: false
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - read:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - read:
+                      _eq: true
   update_permissions:
   - role: user
     permission:
       columns:
       - read
       - write
-      - task_id
-      - user_id
       filter:
         task:
-          events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
+          problem_statement:
+            owner_username:
+              _eq: X-Hasura-User-Id
+              _is_null: false
+      check:
+        _and:
+        - task:
+            problem_statement:
+              owner_username:
                 _eq: X-Hasura-User-Id
-      check: null
+                _is_null: false
+        - user_id:
+            _neq: ''
+        - _or:
+          - write:
+              _eq: false
+          - read:
+              _eq: true
+        - _or:
+          - user_id:
+              _neq: '*'
+          - write:
+              _eq: false
   delete_permissions:
   - role: user
     permission:
       backend_only: false
       filter:
         task:
-          events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
-                _eq: X-Hasura-User-Id
+          problem_statement:
+            owner_username:
+              _eq: X-Hasura-User-Id
+              _is_null: false
 - table:
     name: task_provenance
     schema: public
@@ -1331,7 +1940,42 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check:
+        _and:
+        - userid:
+            _eq: X-Hasura-User-Id
+        - task:
+            _or:
+            - problem_statement:
+                _or:
+                - owner_username:
+                    _eq: X-Hasura-User-Id
+                    _is_null: false
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
+            - permissions:
+                _and:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
+        - _or:
+          - event:
+              _neq: CREATE
+          - task:
+              owner_username:
+                _eq: X-Hasura-User-Id
+                _is_null: false
       columns:
       - event
       - notes
@@ -1350,32 +1994,39 @@
       filter:
         task:
           _or:
+          - problem_statement:
+              _or:
+              - owner_username:
+                  _eq: X-Hasura-User-Id
+                  _is_null: false
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - read:
+                      _eq: true
           - permissions:
               _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
+              - _or:
+                - user_id:
+                    _eq: X-Hasura-User-Id
+                - user_id:
+                    _eq: '*'
               - read:
                   _eq: true
-          - events:
-              _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
   delete_permissions:
   - role: user
     permission:
       backend_only: false
       filter:
         task:
-          events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
-                _eq: X-Hasura-User-Id
+          problem_statement:
+            owner_username:
+              _eq: X-Hasura-User-Id
+              _is_null: false
 - table:
     name: thread
     schema: public
@@ -1425,23 +2076,31 @@
   - role: user
     permission:
       check:
-        _or:
-        - task:
-            permissions:
+        task:
+          _or:
+          - problem_statement:
+              _or:
+              - owner_username:
+                  _eq: X-Hasura-User-Id
+                  _is_null: false
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - write:
+                      _eq: true
+          - permissions:
               _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
+              - _or:
+                - user_id:
+                    _eq: X-Hasura-User-Id
+                - user_id:
+                    _eq: '*'
               - write:
                   _eq: true
-        - task:
-            events:
-              _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
       columns:
       - id
       - name
@@ -1452,21 +2111,9 @@
       - region_id
       - task_id
       - dataset_id
+      set:
+        owner_username: X-Hasura-User-Id
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - id
-      - name
-      - response_variable_id
-      - driving_variable_id
-      - start_date
-      - end_date
-      - region_id
-      - task_id
-      - dataset_id
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
@@ -1479,22 +2126,44 @@
       - response_variable_id
       - task_id
       - dataset_id
+      - graph_json
+      - owner_username
       filter:
         _or:
+        - task:
+            _or:
+            - problem_statement:
+                _or:
+                - owner_username:
+                    _eq: X-Hasura-User-Id
+                    _is_null: false
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - read:
+                        _eq: true
+            - permissions:
+                _and:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - read:
+                    _eq: true
         - permissions:
             _and:
-            - user_id:
-                _in:
-                - X-Hasura-User-Id
-                - '*'
+            - _or:
+              - user_id:
+                  _eq: X-Hasura-User-Id
+              - user_id:
+                  _eq: '*'
             - read:
                 _eq: true
-        - events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
-                _eq: X-Hasura-User-Id
       allow_aggregations: true
   update_permissions:
   - role: user
@@ -1507,34 +2176,129 @@
       - response_variable_id
       - start_date
       - dataset_id
+      - graph_json
       filter:
         _or:
+        - task:
+            _or:
+            - problem_statement:
+                _or:
+                - owner_username:
+                    _eq: X-Hasura-User-Id
+                    _is_null: false
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
+            - permissions:
+                _and:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
         - permissions:
             _and:
-            - user_id:
-                _in:
-                - X-Hasura-User-Id
-                - '*'
+            - _or:
+              - user_id:
+                  _eq: X-Hasura-User-Id
+              - user_id:
+                  _eq: '*'
             - write:
                 _eq: true
-        - events:
+      check:
+        _or:
+        - task:
+            _or:
+            - problem_statement:
+                _or:
+                - owner_username:
+                    _eq: X-Hasura-User-Id
+                    _is_null: false
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
+            - permissions:
+                _and:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
+        - permissions:
             _and:
-            - event:
-                _eq: CREATE
-            - userid:
-                _eq: X-Hasura-User-Id
-      check: null
+            - _or:
+              - user_id:
+                  _eq: X-Hasura-User-Id
+              - user_id:
+                  _eq: '*'
+            - write:
+                _eq: true
   delete_permissions:
   - role: user
     permission:
       backend_only: false
       filter:
-        events:
-          _and:
-          - event:
-              _eq: CREATE
-          - userid:
+        _or:
+        - task:
+            problem_statement:
+              owner_username:
+                _eq: X-Hasura-User-Id
+                _is_null: false
+        - _and:
+          - owner_username:
               _eq: X-Hasura-User-Id
+              _is_null: false
+          - _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
+            - permissions:
+                _and:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
 - table:
     name: thread_data
     schema: public
@@ -1551,20 +2315,40 @@
       check:
         thread:
           _or:
+          - task:
+              _or:
+              - problem_statement:
+                  _or:
+                  - owner_username:
+                      _eq: X-Hasura-User-Id
+                      _is_null: false
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - write:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - write:
+                      _eq: true
           - permissions:
               _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
+              - _or:
+                - user_id:
+                    _eq: X-Hasura-User-Id
+                - user_id:
+                    _eq: '*'
               - write:
                   _eq: true
-          - events:
-              _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
       columns:
       - thread_id
       - dataslice_id
@@ -1577,45 +2361,41 @@
       filter:
         thread:
           _or:
+          - task:
+              _or:
+              - problem_statement:
+                  _or:
+                  - owner_username:
+                      _eq: X-Hasura-User-Id
+                      _is_null: false
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - read:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - read:
+                      _eq: true
           - permissions:
               _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
+              - _or:
+                - user_id:
+                    _eq: X-Hasura-User-Id
+                - user_id:
+                    _eq: '*'
               - read:
                   _eq: true
-          - events:
-              _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
       allow_aggregations: true
-  update_permissions:
-  - role: user
-    permission:
-      columns:
-      - thread_id
-      - dataslice_id
-      filter:
-        thread:
-          _or:
-          - permissions:
-              _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
-              - write:
-                  _eq: true
-          - events:
-              _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
-      check: null
   delete_permissions:
   - role: user
     permission:
@@ -1623,20 +2403,40 @@
       filter:
         thread:
           _or:
+          - task:
+              _or:
+              - problem_statement:
+                  _or:
+                  - owner_username:
+                      _eq: X-Hasura-User-Id
+                      _is_null: false
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - write:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - write:
+                      _eq: true
           - permissions:
               _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
+              - _or:
+                - user_id:
+                    _eq: X-Hasura-User-Id
+                - user_id:
+                    _eq: '*'
               - write:
                   _eq: true
-          - events:
-              _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
 - table:
     name: thread_model
     schema: public
@@ -1689,35 +2489,46 @@
       check:
         thread:
           _or:
+          - task:
+              _or:
+              - problem_statement:
+                  _or:
+                  - owner_username:
+                      _eq: X-Hasura-User-Id
+                      _is_null: false
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - write:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - write:
+                      _eq: true
           - permissions:
               _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
+              - _or:
+                - user_id:
+                    _eq: X-Hasura-User-Id
+                - user_id:
+                    _eq: '*'
               - write:
                   _eq: true
-          - events:
-              _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
       columns:
       - model_id
       - modelcatalog_configuration_id
       - thread_id
       - id
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - id
-      - thread_id
-      - model_id
-      - modelcatalog_configuration_id
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
@@ -1728,20 +2539,40 @@
       filter:
         thread:
           _or:
+          - task:
+              _or:
+              - problem_statement:
+                  _or:
+                  - owner_username:
+                      _eq: X-Hasura-User-Id
+                      _is_null: false
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - read:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - read:
+                      _eq: true
           - permissions:
               _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
+              - _or:
+                - user_id:
+                    _eq: X-Hasura-User-Id
+                - user_id:
+                    _eq: '*'
               - read:
                   _eq: true
-          - events:
-              _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
       allow_aggregations: true
   update_permissions:
   - role: user
@@ -1749,26 +2580,81 @@
       columns:
       - model_id
       - modelcatalog_configuration_id
-      - thread_id
       - id
       filter:
         thread:
           _or:
+          - task:
+              _or:
+              - problem_statement:
+                  _or:
+                  - owner_username:
+                      _eq: X-Hasura-User-Id
+                      _is_null: false
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - write:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - write:
+                      _eq: true
           - permissions:
               _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
+              - _or:
+                - user_id:
+                    _eq: X-Hasura-User-Id
+                - user_id:
+                    _eq: '*'
               - write:
                   _eq: true
-          - events:
+      check:
+        thread:
+          _or:
+          - task:
+              _or:
+              - problem_statement:
+                  _or:
+                  - owner_username:
+                      _eq: X-Hasura-User-Id
+                      _is_null: false
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - write:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - write:
+                      _eq: true
+          - permissions:
               _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
-      check: null
+              - _or:
+                - user_id:
+                    _eq: X-Hasura-User-Id
+                - user_id:
+                    _eq: '*'
+              - write:
+                  _eq: true
   delete_permissions:
   - role: user
     permission:
@@ -1776,20 +2662,40 @@
       filter:
         thread:
           _or:
+          - task:
+              _or:
+              - problem_statement:
+                  _or:
+                  - owner_username:
+                      _eq: X-Hasura-User-Id
+                      _is_null: false
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - write:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - write:
+                      _eq: true
           - permissions:
               _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
+              - _or:
+                - user_id:
+                    _eq: X-Hasura-User-Id
+                - user_id:
+                    _eq: '*'
               - write:
                   _eq: true
-          - events:
-              _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
 - table:
     name: thread_model_execution
     schema: public
@@ -1807,31 +2713,44 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
       columns:
       - thread_model_id
       - execution_id
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - thread_model_id
-      - execution_id
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
@@ -1841,46 +2760,41 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - read:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - read:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - read:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
       allow_aggregations: true
-  update_permissions:
-  - role: user
-    permission:
-      columns:
-      - execution_id
-      - thread_model_id
-      filter:
-        thread_model:
-          thread:
-            _or:
-            - permissions:
-                _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
-                - write:
-                    _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
-      check: null
   delete_permissions:
   - role: user
     permission:
@@ -1889,20 +2803,40 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
 - table:
     name: thread_adapter_plan
     schema: public
@@ -1917,20 +2851,40 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
       columns:
       - thread_model_id
       - model_io_id
@@ -1947,27 +2901,6 @@
       - plan_json
       - parameter_values
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - id
-      - thread_model_id
-      - model_io_id
-      - source_resource_id
-      - stage
-      - source_kind
-      - source_contract
-      - source_contract_hash
-      - parameter_schema_hash
-      - plan_revision
-      - executor
-      - adapter_plan_id
-      - status
-      - plan_json
-      - parameter_values
-      - created_at
-      - updated_at
-      filter: {}
   - role: user
     permission:
       columns:
@@ -1992,20 +2925,40 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - read:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - read:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - read:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
   update_permissions:
   - role: user
     permission:
@@ -2019,21 +2972,78 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
+      check:
+        thread_model:
+          thread:
+            _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
+            - permissions:
                 _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
-      check: null
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
   delete_permissions:
   - role: user
     permission:
@@ -2042,20 +3052,40 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
 - table:
     name: unified_execution
     schema: public
@@ -2076,20 +3106,40 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
       columns:
       - submitted_for_execution
       - submitted_for_ingestion
@@ -2110,29 +3160,6 @@
       - submission_time
       - thread_model_id
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - submitted_for_execution
-      - submitted_for_ingestion
-      - submitted_for_publishing
-      - submitted_for_registration
-      - submission_time
-      - ingestion_time
-      - publishing_time
-      - registration_time
-      - total_runs
-      - submitted_runs
-      - successful_runs
-      - failed_runs
-      - ingested_runs
-      - registered_runs
-      - published_runs
-      - thread_model_id
-      - fetched_run_outputs
-      - workflow_name
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
@@ -2158,20 +3185,40 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - read:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - read:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - read:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
   update_permissions:
   - role: user
     permission:
@@ -2193,26 +3240,82 @@
       - publishing_time
       - registration_time
       - submission_time
-      - thread_model_id
       filter:
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
+      check:
+        thread_model:
+          thread:
+            _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
+            - permissions:
                 _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
-      check: null
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
   delete_permissions:
   - role: user
     permission:
@@ -2221,20 +3324,40 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
 - table:
     name: thread_model_io
     schema: public
@@ -2255,33 +3378,45 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
       columns:
       - thread_model_id
       - model_io_id
       - dataslice_id
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - thread_model_id
-      - model_io_id
-      - dataslice_id
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
@@ -2292,47 +3427,122 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - read:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - read:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - read:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
       allow_aggregations: true
   update_permissions:
   - role: user
     permission:
       columns:
       - model_io_id
-      - dataslice_id
-      - thread_model_id
       filter:
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
+      check:
+        thread_model:
+          thread:
+            _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
+            - permissions:
                 _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
-      check: null
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
   delete_permissions:
   - role: user
     permission:
@@ -2341,20 +3551,40 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
 - table:
     name: thread_model_parameter
     schema: public
@@ -2372,33 +3602,45 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
       columns:
       - thread_model_id
       - model_parameter_id
       - parameter_value
   select_permissions:
-  - role: anonymous
-    permission:
-      columns:
-      - thread_model_id
-      - model_parameter_id
-      - parameter_value
-      filter: {}
-      allow_aggregations: true
   - role: user
     permission:
       columns:
@@ -2409,20 +3651,40 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - read:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - read:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - read:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
       allow_aggregations: true
   update_permissions:
   - role: user
@@ -2430,26 +3692,82 @@
       columns:
       - model_parameter_id
       - parameter_value
-      - thread_model_id
       filter:
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
+      check:
+        thread_model:
+          thread:
+            _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
+            - permissions:
                 _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
-      check: null
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
   delete_permissions:
   - role: user
     permission:
@@ -2458,20 +3776,40 @@
         thread_model:
           thread:
             _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
             - permissions:
                 _and:
-                - user_id:
-                    _in:
-                    - X-Hasura-User-Id
-                    - '*'
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
                 - write:
                     _eq: true
-            - events:
-                _and:
-                - event:
-                    _eq: CREATE
-                - userid:
-                    _eq: X-Hasura-User-Id
 - table:
     name: thread_permission
     schema: public
@@ -2482,7 +3820,26 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check:
+        _and:
+        - thread:
+            task:
+              problem_statement:
+                owner_username:
+                  _eq: X-Hasura-User-Id
+                  _is_null: false
+        - user_id:
+            _neq: ''
+        - _or:
+          - write:
+              _eq: false
+          - read:
+              _eq: true
+        - _or:
+          - user_id:
+              _neq: '*'
+          - write:
+              _eq: false
       columns:
       - thread_id
       - read
@@ -2498,7 +3855,56 @@
       - write
       - thread_id
       - user_id
-      filter: {}
+      filter:
+        _or:
+        - thread:
+            task:
+              problem_statement:
+                owner_username:
+                  _eq: X-Hasura-User-Id
+                  _is_null: false
+        - _and:
+          - _or:
+            - user_id:
+                _eq: X-Hasura-User-Id
+            - user_id:
+                _eq: '*'
+          - thread:
+              _or:
+              - task:
+                  _or:
+                  - problem_statement:
+                      _or:
+                      - owner_username:
+                          _eq: X-Hasura-User-Id
+                          _is_null: false
+                      - permissions:
+                          _and:
+                          - _or:
+                            - user_id:
+                                _eq: X-Hasura-User-Id
+                            - user_id:
+                                _eq: '*'
+                          - read:
+                              _eq: true
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - read:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - read:
+                      _eq: true
   update_permissions:
   - role: user
     permission:
@@ -2506,29 +3912,44 @@
       - execute
       - read
       - write
-      - thread_id
-      - user_id
       filter:
         thread:
-          events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
+          task:
+            problem_statement:
+              owner_username:
                 _eq: X-Hasura-User-Id
-      check: null
+                _is_null: false
+      check:
+        _and:
+        - thread:
+            task:
+              problem_statement:
+                owner_username:
+                  _eq: X-Hasura-User-Id
+                  _is_null: false
+        - user_id:
+            _neq: ''
+        - _or:
+          - write:
+              _eq: false
+          - read:
+              _eq: true
+        - _or:
+          - user_id:
+              _neq: '*'
+          - write:
+              _eq: false
   delete_permissions:
   - role: user
     permission:
       backend_only: false
       filter:
         thread:
-          events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
+          task:
+            problem_statement:
+              owner_username:
                 _eq: X-Hasura-User-Id
+                _is_null: false
 - table:
     name: thread_provenance
     schema: public
@@ -2539,7 +3960,53 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check:
+        _and:
+        - userid:
+            _eq: X-Hasura-User-Id
+        - thread:
+            _or:
+            - task:
+                _or:
+                - problem_statement:
+                    _or:
+                    - owner_username:
+                        _eq: X-Hasura-User-Id
+                        _is_null: false
+                    - permissions:
+                        _and:
+                        - _or:
+                          - user_id:
+                              _eq: X-Hasura-User-Id
+                          - user_id:
+                              _eq: '*'
+                        - write:
+                            _eq: true
+                - permissions:
+                    _and:
+                    - _or:
+                      - user_id:
+                          _eq: X-Hasura-User-Id
+                      - user_id:
+                          _eq: '*'
+                    - write:
+                        _eq: true
+            - permissions:
+                _and:
+                - _or:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - user_id:
+                      _eq: '*'
+                - write:
+                    _eq: true
+        - _or:
+          - event:
+              _neq: CREATE
+          - thread:
+              owner_username:
+                _eq: X-Hasura-User-Id
+                _is_null: false
       columns:
       - thread_id
       - event
@@ -2558,20 +4025,40 @@
       filter:
         thread:
           _or:
+          - task:
+              _or:
+              - problem_statement:
+                  _or:
+                  - owner_username:
+                      _eq: X-Hasura-User-Id
+                      _is_null: false
+                  - permissions:
+                      _and:
+                      - _or:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - user_id:
+                            _eq: '*'
+                      - read:
+                          _eq: true
+              - permissions:
+                  _and:
+                  - _or:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - user_id:
+                        _eq: '*'
+                  - read:
+                      _eq: true
           - permissions:
               _and:
-              - user_id:
-                  _in:
-                  - X-Hasura-User-Id
-                  - '*'
+              - _or:
+                - user_id:
+                    _eq: X-Hasura-User-Id
+                - user_id:
+                    _eq: '*'
               - read:
                   _eq: true
-          - events:
-              _and:
-              - event:
-                  _eq: CREATE
-              - userid:
-                  _eq: X-Hasura-User-Id
       allow_aggregations: true
   delete_permissions:
   - role: user
@@ -2579,12 +4066,11 @@
       backend_only: false
       filter:
         thread:
-          events:
-            _and:
-            - event:
-                _eq: CREATE
-            - userid:
+          task:
+            problem_statement:
+              owner_username:
                 _eq: X-Hasura-User-Id
+                _is_null: false
 - table:
     name: variable
     schema: public
@@ -2705,6 +4191,9 @@
   - role: user
     permission:
       check: {}
+      # The owner is the session user, never a value the client sends.
+      set:
+        owner_username: x-hasura-User-Id
       columns: &id001
       - id
       - label
@@ -2740,19 +4229,59 @@
       allow_aggregations: true
   - role: user
     permission:
-      columns: *id001
+      columns:
+      - id
+      - label
+      - description
+      - keywords
+      - license
+      - website
+      - date_created
+      - date_published
+      - has_documentation
+      - has_download_url
+      - has_purpose
+      - author_id
+      - type
+      - owner_username
       filter: {}
       allow_aggregations: true
   update_permissions:
   - role: user
     permission:
-      columns: *id001
-      filter: {}
-      check: null
+      # owner_username is updatable so that an admin can reassign a row. The check
+      # stops an owner giving a row away or leaving it unowned: after the update the
+      # caller must still own it, or be an admin. `_is_null: false` is needed because
+      # Hasura lets a check through when the comparison is NULL.
+      columns:
+      - id
+      - label
+      - description
+      - keywords
+      - license
+      - website
+      - date_created
+      - date_published
+      - has_documentation
+      - has_download_url
+      - has_purpose
+      - author_id
+      - type
+      - owner_username
+      filter: {_or: [{owner_username: {_eq: X-Hasura-User-Id}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
+      check: {_or: [{owner_username: {_eq: X-Hasura-User-Id, _is_null: false}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      # The delete cascades. An owner may not take other users' versions or
+      # configurations with it; an admin may.
+      filter:
+        _or:
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
+        - _and:
+          - {owner_username: {_eq: X-Hasura-User-Id}}
+          - _not: {versions: {_or: [{owner_username: {_neq: X-Hasura-User-Id}}, {owner_username: {_is_null: true}}]}}
+          - _not: {versions: {configurations: {_or: [{owner_username: {_neq: X-Hasura-User-Id}}, {owner_username: {_is_null: true}}]}}}
   event_triggers:
   - name: semantic_search_software
     definition:
@@ -2839,6 +4368,9 @@
   - role: user
     permission:
       check: {}
+      # The owner is the session user, never a value the client sends.
+      set:
+        owner_username: x-hasura-User-Id
       columns: &id002
       - id
       - software_id
@@ -2877,18 +4409,61 @@
       filter: {}
   - role: user
     permission:
-      columns: *id002
+      columns:
+      - id
+      - software_id
+      - version_id
+      - label
+      - description
+      - keywords
+      - has_usage_notes
+      - date_created
+      - has_source_code
+      - short_description
+      - limitations
+      - parameterization
+      - runtime_estimation
+      - theoretical_basis
+      - author_id
+      - owner_username
       filter: {}
   update_permissions:
   - role: user
     permission:
-      columns: *id002
-      filter: {}
-      check: null
+      # owner_username is updatable so that an admin can reassign a row. The check
+      # stops an owner giving a row away or leaving it unowned: after the update the
+      # caller must still own it, or be an admin. `_is_null: false` is needed because
+      # Hasura lets a check through when the comparison is NULL.
+      columns:
+      - id
+      - software_id
+      - version_id
+      - label
+      - description
+      - keywords
+      - has_usage_notes
+      - date_created
+      - has_source_code
+      - short_description
+      - limitations
+      - parameterization
+      - runtime_estimation
+      - theoretical_basis
+      - author_id
+      - owner_username
+      filter: {_or: [{owner_username: {_eq: X-Hasura-User-Id}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
+      check: {_or: [{owner_username: {_eq: X-Hasura-User-Id, _is_null: false}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      # The delete cascades. An owner may not take other users' configurations with
+      # it; an admin may.
+      filter:
+        _or:
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
+        - _and:
+          - {owner_username: {_eq: X-Hasura-User-Id}}
+          - _not: {configurations: {_or: [{owner_username: {_neq: X-Hasura-User-Id}}, {owner_username: {_is_null: true}}]}}
   event_triggers:
   - name: semantic_search_software_version
     definition:
@@ -2911,6 +4486,14 @@
   - name: software_version
     using:
       foreign_key_constraint_on: software_version_id
+  # Present when the configuration is a flow of ETL pieces, null when it is a model.
+  - name: flow
+    using:
+      foreign_key_constraint_on:
+        column: configuration_id
+        table:
+          name: modelcatalog_configuration_flow
+          schema: public
   - name: parent_configuration
     using:
       foreign_key_constraint_on: model_configuration_id
@@ -3055,6 +4638,7 @@
       - calibration_method
       - parameter_assignment_method
       - valid_until
+      - replaced_by
       - author_id
       filter: {}
   - role: user
@@ -3078,6 +4662,7 @@
       - calibration_method
       - parameter_assignment_method
       - valid_until
+      - replaced_by
       - author_id
       - owner_username
       filter: {}
@@ -3100,18 +4685,22 @@
       - calibration_method
       - parameter_assignment_method
       - valid_until
+      - replaced_by
       - author_id
-      filter: {}
-      check: null
+      # Updatable so that an admin can reassign a configuration; the check stops an
+      # owner giving one away.
+      - owner_username
+      filter: {_or: [{owner_username: {_eq: X-Hasura-User-Id}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
+      check: {_or: [{owner_username: {_eq: X-Hasura-User-Id, _is_null: false}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
   delete_permissions:
   - role: user
     permission:
       filter:
-        _and:
-        - owner_username:
-            _eq: X-Hasura-User-Id
-        - model_configuration_id:
-            _is_null: true
+        _or:
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
+        - _and:
+          - {owner_username: {_eq: X-Hasura-User-Id}}
+          - model_configuration_id: {_is_null: true}
   event_triggers:
   - name: semantic_search_configuration
     definition:
@@ -3296,12 +4885,28 @@
   - role: user
     permission:
       columns: *id006
-      filter: {}
+      filter:
+        # Linked to a configuration of the caller, and to no configuration of anyone
+        # else. Without the second half a user could link another user's parameter
+        # to their own configuration and then edit or delete it.
+        _or:
+        - _and:
+          - configuration_parameters: {configuration: {owner_username: {_eq: X-Hasura-User-Id}}}
+          - _not: {configuration_parameters: {configuration: {_or: [{owner_username: {_neq: X-Hasura-User-Id}}, {owner_username: {_is_null: true}}]}}}
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
       check: null
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter:
+        # Linked to a configuration of the caller, and to no configuration of anyone
+        # else. Without the second half a user could link another user's parameter
+        # to their own configuration and then edit or delete it.
+        _or:
+        - _and:
+          - configuration_parameters: {configuration: {owner_username: {_eq: X-Hasura-User-Id}}}
+          - _not: {configuration_parameters: {configuration: {_or: [{owner_username: {_neq: X-Hasura-User-Id}}, {owner_username: {_is_null: true}}]}}}
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
 - table:
     name: modelcatalog_configuration_input
     schema: public
@@ -3315,11 +4920,15 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check:
+        _or:
+        - configuration: {owner_username: {_eq: X-Hasura-User-Id}}
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
       columns: &id007
       - configuration_id
       - input_id
       - is_optional
+      - app_input_name
   select_permissions:
   - role: anonymous
     permission:
@@ -3327,6 +4936,7 @@
       - configuration_id
       - input_id
       - is_optional
+      - app_input_name
       filter: {}
   - role: user
     permission:
@@ -3335,7 +4945,10 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter:
+        _or:
+        - configuration: {owner_username: {_eq: X-Hasura-User-Id}}
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
   event_triggers:
   - name: semantic_search_configuration_input
     definition:
@@ -3364,16 +4977,21 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check:
+        _or:
+        - configuration: {owner_username: {_eq: X-Hasura-User-Id}}
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
       columns: &id008
       - configuration_id
       - output_id
+      - archived_file
   select_permissions:
   - role: anonymous
     permission:
       columns:
       - configuration_id
       - output_id
+      - archived_file
       filter: {}
   - role: user
     permission:
@@ -3382,7 +5000,10 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter:
+        _or:
+        - configuration: {owner_username: {_eq: X-Hasura-User-Id}}
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
   event_triggers:
   - name: semantic_search_configuration_output
     definition:
@@ -3411,7 +5032,15 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      # The caller's configuration, and a parameter that no other user's configuration
+      # uses. Linking someone else's parameter would let the caller block its owner
+      # from editing it.
+      check:
+        _or:
+        - _and:
+          - configuration: {owner_username: {_eq: X-Hasura-User-Id}}
+          - _not: {parameter: {configuration_parameters: {configuration: {_or: [{owner_username: {_neq: X-Hasura-User-Id}}, {owner_username: {_is_null: true}}]}}}}
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
       columns: &id009
       - configuration_id
       - parameter_id
@@ -3429,7 +5058,10 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter:
+        _or:
+        - configuration: {owner_username: {_eq: X-Hasura-User-Id}}
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
 - table:
     name: modelcatalog_person
     schema: public
@@ -4166,7 +5798,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id023
       - software_version_id
       - category_id
@@ -4184,7 +5816,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_software_version_process
     schema: public
@@ -4198,7 +5830,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id024
       - software_version_id
       - process_id
@@ -4216,7 +5848,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_software_version_grid
     schema: public
@@ -4230,7 +5862,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id025
       - software_version_id
       - grid_id
@@ -4248,7 +5880,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_software_version_image
     schema: public
@@ -4262,7 +5894,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id026
       - software_version_id
       - image_id
@@ -4280,7 +5912,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_software_version_input_variable
     schema: public
@@ -4294,7 +5926,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id027
       - software_version_id
       - variable_id
@@ -4312,7 +5944,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_software_version_output_variable
     schema: public
@@ -4326,7 +5958,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id028
       - software_version_id
       - variable_id
@@ -4344,7 +5976,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_configuration_causal_diagram
     schema: public
@@ -4358,7 +5990,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id029
       - configuration_id
       - causal_diagram_id
@@ -4376,7 +6008,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_configuration_time_interval
     schema: public
@@ -4390,7 +6022,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id030
       - configuration_id
       - time_interval_id
@@ -4408,7 +6040,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_configuration_region
     schema: public
@@ -4422,7 +6054,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id031
       - configuration_id
       - region_id
@@ -4440,7 +6072,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
   event_triggers:
   - name: semantic_search_configuration_region
     definition:
@@ -4469,7 +6101,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id032
       - configuration_id
       - variable_id
@@ -4487,7 +6119,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_configuration_calibration_target
     schema: public
@@ -4501,7 +6133,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id033
       - configuration_id
       - variable_id
@@ -4519,7 +6151,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_parameter_intervention
     schema: public
@@ -4533,7 +6165,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{parameter: {configuration_parameters: {configuration: {owner_username: {_eq: X-Hasura-User-Id}}}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id035
       - parameter_id
       - intervention_id
@@ -4551,7 +6183,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{parameter: {configuration_parameters: {configuration: {owner_username: {_eq: X-Hasura-User-Id}}}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_diagram_part
     schema: public
@@ -4596,7 +6228,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{software: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id037
       - software_id
       - person_id
@@ -4614,7 +6246,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{software: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_software_category
     schema: public
@@ -4628,7 +6260,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{software: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id040
       - software_id
       - category_id
@@ -4646,7 +6278,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{software: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_version_author
     schema: public
@@ -4660,7 +6292,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id038
       - software_version_id
       - person_id
@@ -4678,7 +6310,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{software_version: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_configuration_author
     schema: public
@@ -4692,7 +6324,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id039
       - configuration_id
       - person_id
@@ -4710,7 +6342,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_configuration_category
     schema: public
@@ -4724,7 +6356,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id041
       - configuration_id
       - category_id
@@ -4742,7 +6374,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
   event_triggers:
   - name: semantic_search_configuration_category
     definition:
@@ -4818,7 +6450,7 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      check: {_or: [{parameter: {configuration_parameters: {configuration: {owner_username: {_eq: X-Hasura-User-Id}}}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
       columns: &id046
       - parameter_id
       - variable_id
@@ -4836,7 +6468,7 @@
   delete_permissions:
   - role: user
     permission:
-      filter: {}
+      filter: {_or: [{parameter: {configuration_parameters: {configuration: {owner_username: {_eq: X-Hasura-User-Id}}}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_etl_process
     schema: public
@@ -4852,7 +6484,10 @@
   - role: user
     permission:
       check: {}
-      columns: [id, label, description, version, owner_username, visibility, runtime_kind, runtime_json]
+      # The owner is the session user, never a value the client sends.
+      set:
+        owner_username: x-hasura-User-Id
+      columns: [id, label, description, version, visibility, runtime_kind, runtime_json]
   select_permissions:
   - role: anonymous
     permission:
@@ -4862,6 +6497,21 @@
     permission:
       columns: [id, label, description, version, owner_username, visibility, runtime_kind, runtime_json, created_at, updated_at]
       filter: {_or: [{visibility: {_eq: public}}, {visibility: {_eq: shared}}, {owner_username: {_eq: X-Hasura-User-Id}}]}
+  update_permissions:
+  - role: user
+    permission:
+      # Only an admin may reassign a piece, and nothing else about it changes in
+      # place. An owner cannot give a piece away: the adapter runs a caller's own
+      # pieces without approval.
+      columns: [owner_username]
+      filter: {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
+      check: {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
+  delete_permissions:
+  - role: user
+    permission:
+      # An owner may remove their own piece; its contracts go with it (ON DELETE
+      # CASCADE). The adapter drops the registry row on its next catalog sync.
+      filter: {_or: [{owner_username: {_eq: X-Hasura-User-Id}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
 - table:
     name: modelcatalog_etl_process_contract
     schema: public
@@ -4872,7 +6522,11 @@
   insert_permissions:
   - role: user
     permission:
-      check: {}
+      # Contracts may only be added to a process the session user owns.
+      check:
+        etl_process:
+          owner_username:
+            _eq: X-Hasura-User-Id
       columns: [etl_process_id, role, position, standard_variable_uri, unit, format, dimensionality, spatial_type, crs_requirement, temporal_resolution, schema_requirement_json]
   select_permissions:
   - role: anonymous
@@ -4886,6 +6540,97 @@
     permission:
       columns: [etl_process_id, role, position, standard_variable_uri, unit, format, dimensionality, spatial_type, crs_requirement, temporal_resolution, schema_requirement_json]
       filter: {}
+- table:
+    name: modelcatalog_configuration_flow
+    schema: public
+  object_relationships:
+  - name: configuration
+    using:
+      foreign_key_constraint_on: configuration_id
+  array_relationships:
+  - name: steps
+    using:
+      foreign_key_constraint_on:
+        column: configuration_id
+        table:
+          name: modelcatalog_configuration_step
+          schema: public
+  insert_permissions:
+  - role: user
+    permission:
+      # The caller's own configuration, and one that is not in use as a model: it has
+      # no Tapis app, no setups under it, and no thread or run that picked it. Making
+      # a model other people run into a flow would change what their threads run.
+      # created_at is not insertable: the step trigger relies on it.
+      check:
+        _or:
+        - configuration:
+            _and:
+            - {owner_username: {_eq: X-Hasura-User-Id}}
+            - tapis_app_id: {_is_null: true}
+            - _not: {child_configurations: {}}
+            - _not: {thread_models: {}}
+            - _not: {executions: {}}
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
+      columns: [configuration_id, outputs_json, thread_bindings_json, settings_json]
+  select_permissions:
+  - role: anonymous
+    permission:
+      columns: [configuration_id, outputs_json, thread_bindings_json, settings_json, created_at]
+      filter: {}
+  - role: user
+    permission:
+      columns: [configuration_id, outputs_json, thread_bindings_json, settings_json, created_at]
+      filter: {}
+  # No update: a flow's graph does not change in place. Plans are built from it and a
+  # changed flow is a new configuration. Deleting it removes its steps (ON DELETE CASCADE)
+  # and turns the configuration back into a model with no component.
+  delete_permissions:
+  - role: user
+    permission:
+      filter: {_or: [{configuration: {owner_username: {_eq: X-Hasura-User-Id}}}, {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}]}
+- table:
+    name: modelcatalog_configuration_step
+    schema: public
+  object_relationships:
+  - name: flow
+    using:
+      foreign_key_constraint_on: configuration_id
+  - name: etl_process
+    using:
+      foreign_key_constraint_on: etl_process_id
+  insert_permissions:
+  - role: user
+    permission:
+      # The caller's own flow, naming a piece the caller can see. Without the second
+      # half a flow could be used to find out that a private piece exists.
+      check:
+        _or:
+        - _and:
+          - flow: {configuration: {owner_username: {_eq: X-Hasura-User-Id}}}
+          - etl_process: {_or: [{visibility: {_eq: public}}, {visibility: {_eq: shared}}, {owner_username: {_eq: X-Hasura-User-Id}}]}
+        - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
+      columns: [configuration_id, position, etl_process_id, settings_json, wires_json, pause_after]
+  select_permissions:
+  - role: anonymous
+    permission:
+      columns: [configuration_id, position, etl_process_id, settings_json, wires_json, pause_after]
+      filter: {}
+  - role: user
+    permission:
+      columns: [configuration_id, position, etl_process_id, settings_json, wires_json, pause_after]
+      filter: {}
+  # No update and no delete: steps go only when their flow goes.
+- table:
+    name: modelcatalog_admin
+    schema: public
+  # Written only with the admin secret. A signed-in user can read only their own row,
+  # so the UI can tell whether the caller is an admin without listing the admins.
+  select_permissions:
+  - role: user
+    permission:
+      columns: [username]
+      filter: {username: {_eq: X-Hasura-User-Id}}
 - table:
     name: data_object
     schema: adapter
@@ -4943,15 +6688,17 @@
         table:
           name: transform_contract
           schema: adapter
+  # The adapter reads the registry as the calling user (as_user), so these
+  # filters decide which pieces a caller can plan with.
   select_permissions:
   - role: anonymous
     permission:
-      columns: [id, name, description]
-      filter: {}
+      columns: [id, name, version, description, transform_type, is_lossy, method, tapis_app_id, app_version, container_image, parameters_schema_json, stage, env_from_args, file_inputs, mint_model_config_id, mint_synced_at, owner_username, visibility, mint_etl_process_id, approved_source_sha256, approved_app_id, approved_app_version, approved_app_owner, approved_app_image, approved_app_digest, approved_spec_sha256]
+      filter: {visibility: {_eq: public}}
   - role: user
     permission:
-      columns: [id, name, description]
-      filter: {}
+      columns: [id, name, version, description, transform_type, is_lossy, method, tapis_app_id, app_version, container_image, parameters_schema_json, stage, env_from_args, file_inputs, mint_model_config_id, mint_synced_at, owner_username, visibility, mint_etl_process_id, approved_source_sha256, approved_app_id, approved_app_version, approved_app_owner, approved_app_image, approved_app_digest, approved_spec_sha256]
+      filter: {_or: [{visibility: {_eq: public}}, {visibility: {_eq: shared}}, {owner_username: {_eq: X-Hasura-User-Id}}]}
 - table:
     name: transform_contract
     schema: adapter
@@ -4973,15 +6720,16 @@
         table:
           name: transform_edge
           schema: adapter
+  # A contract is visible exactly when its piece is.
   select_permissions:
   - role: anonymous
     permission:
-      columns: [id, transform_spec_id, role, standard_variable_uri, format, unit]
-      filter: {}
+      columns: [id, transform_spec_id, role, standard_variable_uri, format, unit, dimensionality, spatial_type, crs_requirement, temporal_resolution, schema_requirement_json, metadata_json]
+      filter: {transform_spec: {visibility: {_eq: public}}}
   - role: user
     permission:
-      columns: [id, transform_spec_id, role, standard_variable_uri, format, unit]
-      filter: {}
+      columns: [id, transform_spec_id, role, standard_variable_uri, format, unit, dimensionality, spatial_type, crs_requirement, temporal_resolution, schema_requirement_json, metadata_json]
+      filter: {transform_spec: {_or: [{visibility: {_eq: public}}, {visibility: {_eq: shared}}, {owner_username: {_eq: X-Hasura-User-Id}}]}}
 - table:
     name: transform_edge
     schema: adapter
@@ -5042,3 +6790,31 @@
   - name: data_object
     using:
       foreign_key_constraint_on: data_object_id
+- table:
+    name: graph_run_node
+    schema: adapter
+  object_relationships:
+  - name: workflow_run
+    using:
+      foreign_key_constraint_on: run_id
+- table:
+    name: secret
+    schema: adapter
+- table:
+    name: secret_event
+    schema: adapter
+- table:
+    name: secret_version
+    schema: adapter
+- table:
+    name: run_group_change
+    schema: public
+  # Insert only, for the signed-in user. Nobody but an admin (console) can read it.
+  insert_permissions:
+  - role: user
+    permission:
+      check: {}
+      # The actor is the session user, never a value the client sends.
+      set:
+        actor: x-hasura-User-Id
+      columns: [request_id, action, step, target, group_id, status, outcome, final_state]

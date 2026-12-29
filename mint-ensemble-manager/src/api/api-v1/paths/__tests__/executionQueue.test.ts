@@ -1,5 +1,6 @@
 import request from "supertest";
 import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import executionQueueRouter from "../executionQueue";
 import { ExecutionQueueService } from "@/api/api-v1/services/executionQueueService";
 
@@ -22,7 +23,10 @@ describe("Execution Queue Router", () => {
         } as jest.Mocked<ExecutionQueueService>;
 
         // Mount the router
-        app.use("/executionQueue", executionQueueRouter(mockExecutionQueueService));
+        app = validatedApp(
+            (app) => app.use("/executionQueue", executionQueueRouter(mockExecutionQueueService)),
+            ""
+        );
     });
 
     afterEach(() => {
@@ -151,11 +155,10 @@ describe("Execution Queue Router", () => {
             expect(mockExecutionQueueService.getExecutionQueue).toHaveBeenCalledTimes(2);
         });
 
-        it("should handle invalid routes with 404", async () => {
-            // Act & Assert
+        it("answers 404 for a path the spec lacks and 405 for a method it lacks", async () => {
             await request(app).get("/executionQueue/invalid").expect(404);
 
-            await request(app).post("/executionQueue").expect(404);
+            await request(app).post("/executionQueue").expect(405);
         });
     });
 });
