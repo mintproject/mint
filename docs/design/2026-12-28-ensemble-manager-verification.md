@@ -79,12 +79,13 @@ The services had 81-100 % line coverage. The bugs were at boundaries that the te
 
 ## Open
 
-- Done the same day: every operation now has a `default` error response, so the two items below
-  no longer cause a 500. Trail: `2026-12-28-undeclared-error-statuses.decisions.tsv`.
-- 6b75a6c8 stays missed. Graph route tests do not drive 403, 404 or 502. Either add those
-  tests, or add a check of each operation's statuses against its code.
-- Routes with no route test still have no validator check. A coarse scan flagged about 15
-  route files that may send undeclared 4xx statuses.
+- Resolved the same day: 6b75a6c8 is now harmless in the replay. Each operation without a
+  `default` response gets one, so an unlisted 4xx no longer becomes 500 on any route. Trail:
+  `2026-12-28-undeclared-error-statuses.decisions.tsv`.
+- Routes with no route test still have no check of their declared bodies. A declared status
+  with a wrongly shaped body still becomes 500 there.
+- The `default` response also covers an unlisted 2xx, and its schema is loose. Tighten it if
+  the team wants the old strictness for success statuses.
 - `POST /regions` answers some bad bodies with 422 `REGION_INVALID` and others with a 400 that
   has no `code`.
 - `through_step` does not pass through a submit by plan id. This is a product decision.
