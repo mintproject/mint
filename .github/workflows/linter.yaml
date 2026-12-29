@@ -1,6 +1,6 @@
 name: Lint and Test Charts
 
-# Scoped to the chart. The service workflows build on every push; this one
+# Scoped to the chart. The service workflows build on each develop or main push; this one
 # runs only when a pull request touches the chart or its test config.
 on:
   pull_request:

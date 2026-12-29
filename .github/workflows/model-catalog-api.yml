@@ -8,7 +8,7 @@ name: Model Catalog API
 # whole system state.
 on:
   push:
-    branches: ['**']
+    branches: [develop, main]
   pull_request:
     branches: [develop, main]
 
