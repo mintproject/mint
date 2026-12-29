@@ -4706,6 +4706,10 @@
           # A configuration that still has setups is not deleted. A setup has none, so its
           # owner may delete it.
           - _not: {child_configurations: {}}
+          # A configuration that a thread or a run uses is not deleted: the delete would set
+          # their link to NULL. These terms see every user's threads and runs.
+          - _not: {thread_models: {}}
+          - _not: {executions: {}}
   event_triggers:
   - name: semantic_search_configuration
     definition:

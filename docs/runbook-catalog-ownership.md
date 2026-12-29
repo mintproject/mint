@@ -8,7 +8,7 @@ Who may change a row in the model catalog, and how an operator manages owners an
 |---|---|---|
 | Software | owner, admin | owner, unless another user's Version or Configuration is under it; admin |
 | Software Version | owner, admin | owner, unless another user's Configuration is under it; admin |
-| Configuration | owner, admin | owner, unless it has setups; admin |
+| Configuration | owner, admin | owner, unless it has setups or a thread or run uses it; admin |
 | Inputs, outputs, authors, categories, regions and the other link rows | owner of the parent row, admin | the same |
 | Parameter | owner of the configuration that uses it, if no other user's configuration uses it; admin | the same |
 | ETL piece | nobody; a changed piece is a new piece | owner, admin |
@@ -20,8 +20,8 @@ Who may change a row in the model catalog, and how an operator manages owners an
 - An owner cannot give a row away or leave it without an owner. Only an admin changes
   `owner_username`.
 - A row with no owner is read-only for ordinary users.
-- The owner of a setup may delete it while threads or runs use it. Postgres then sets
-  their link to the setup to NULL; the threads and runs stay.
+- An owner cannot delete a configuration or setup that a thread or run uses, also another
+  user's. An admin can: Postgres then sets the link of those threads and runs to NULL.
 - A user cannot link another user's parameter to their own configuration.
 - Because anyone may add a row under a shared model, an owner can be left unable to
   delete their own Software or Version: someone else's row is under it. Only an admin can

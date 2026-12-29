@@ -504,6 +504,25 @@ def test_alice_can_delete_her_own_setup(catalog, token, tree):
     assert read(catalog, "modelconfigurationsetups", tree["setup"]) is None
 
 
+RECORD_RUN = """
+mutation RecordRun($configurationId: String!) {
+  insert_execution_one(object: {modelcatalog_configuration_id: $configurationId, status: "SUCCESS"}) { id }
+}
+"""
+
+def test_alice_cannot_delete_her_own_setup_while_a_run_uses_it(catalog, hasura, token, tree):
+    """Alice cannot delete her own setup while a run of another user uses it"""
+    reply = graphql(hasura, RECORD_RUN, {"configurationId": tree["setup"]}, token("bob"))
+    assert assert_ok(reply)["insert_execution_one"]["id"]
+
+    response = catalog.delete(path("modelconfigurationsetups", tree["setup"]), headers=auth(token("alice")))
+
+    assert response.status_code == 403, response.text
+    # The setup is still there, so its delete never ran and the run keeps its link. No user can
+    # read the run itself: the select filter on execution goes through a thread.
+    assert setup_state(catalog, tree) == expected_setup(tree)
+
+
 # -- the REST registration path ---------------------------------------------------------
 
 
