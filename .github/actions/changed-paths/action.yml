@@ -1,0 +1,48 @@
+name: Changed paths
+description: >-
+  Tells whether a pull request changes a path that matches a regex. On any other
+  event (a push, a manual run) the answer is always true, so those events always
+  test.
+
+  Use it in a first job, and give the test jobs this condition:
+    if: >-
+      !cancelled() &&
+      (needs.changes.result != 'success' || needs.changes.outputs.changed == 'true')
+  A skipped job counts as a pass for a required check. The condition runs the
+  tests when this action fails, so a broken detector never becomes a pass.
+
+inputs:
+  paths:
+    description: An extended regex (grep -E) for the paths that the tests cover.
+    required: true
+
+outputs:
+  changed:
+    description: "'true' when a matching path changed, or the event is not a pull request."
+    value: ${{ steps.diff.outputs.changed }}
+
+runs:
+  using: composite
+  steps:
+    - id: diff
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        PATHS: ${{ inputs.paths }}
+      run: |
+        set -euo pipefail
+        if [ -z "$PR" ]; then
+          echo "not a pull request, changed=true"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        # A renamed file counts by its old path too, so a file that moves out
+        # of a covered folder still runs the tests.
+        gh api "repos/$REPO/pulls/$PR/files" --paginate \
+          --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed.txt"
+        changed=false
+        if grep -qE "$PATHS" "$RUNNER_TEMP/changed.txt"; then changed=true; fi
+        echo "$(wc -l < "$RUNNER_TEMP/changed.txt") changed paths, changed=$changed"
+        echo "changed=$changed" >> "$GITHUB_OUTPUT"

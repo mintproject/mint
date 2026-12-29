@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timezone
 
 from app import poller
@@ -78,6 +79,8 @@ class _FakeHasura:
     async def execute(self, query, variables=None):
         if "ListActiveRuns" in query:
             return {"adapter_workflow_run": self.runs}
+        if query.lstrip().startswith("query"):
+            return {}  # any other read: nothing found
         self.writes.append((query, variables))
         return {}
 
@@ -212,3 +215,107 @@ def test_sweep_flags_a_task_that_started_but_never_submitted_a_job(monkeypatch):
     _patch_sweep(monkeypatch, [_armed_run(last_signal_at=started, started_at=started)])
 
     assert asyncio.run(poller.sweep_stalled()) == [{"run_id": "run-s", "phase": "no_job"}]
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("tasks", [
+    [{"task_id": "model", "status": "failed"}],
+    [{"task_id": "model", "status": "failed"}, {"task_id": "in0-step-0-aoi_from_boundary", "status": "completed"}],
+    [{"task_id": "model", "status": "FAILED"}],
+    [{"task_id": "model", "status": "error"}],
+    [{"task_id": "model", "status": "TERMINATED"}, {"task_id": "step-0-x", "status": "COMPLETED"}],
+    [{"task_id": "model", "status": "Cancelled"}],
+])
+def test_a_completed_pipeline_with_a_failed_required_task_ends_failed(tasks):
+    status, update = poller._terminal_update_set("COMPLETED", {"tasks": tasks})
+
+    assert status == "failed" and update["status"] == "failed"
+    assert "model" in update["error_message"]
+
+
+def test_a_completed_pipeline_with_every_task_completed_ends_completed():
+    status, update = poller._terminal_update_set("COMPLETED", {"tasks": [
+        {"task_id": "model", "status": "COMPLETED"},
+        {"task_id": "in0-step-0-aoi_from_boundary", "status": "completed"}]})
+
+    assert status == "completed" and "error_message" not in update
+
+
+def test_a_completed_pipeline_with_unreadable_detail_is_not_closed():
+    assert poller._terminal_update_set("COMPLETED", {"tasks_error": "ApiException: 403"}) == (None, {})
+    assert poller._terminal_update_set("COMPLETED", {"run_error": "boom"}) == (None, {})
+
+
+class _KeeperHasura(_FakeHasura):
+    """Runs whose keeper-held token is stored (run_token_enc), by run id."""
+
+    def __init__(self, runs, stored):
+        super().__init__(runs)
+        self.stored = stored
+
+    async def execute(self, query, variables=None):
+        if "GetRunTokenState" in query:
+            enc = self.stored.get((variables or {}).get("id"))
+            return {"adapter_workflow_run_by_pk": {"id": variables["id"], "run_token_enc": enc}}
+        return await super().execute(query, variables)
+
+
+def _patch_keeper_poll(monkeypatch, runs, stored, tapis_status):
+    import app.hasura as hasura
+
+    fake = _KeeperHasura(runs, stored)
+    read_with = []
+    monkeypatch.setattr(hasura, "get_client", lambda *_a, **_k: fake)
+    monkeypatch.setattr(poller.run_tokens, "keeper_configured", lambda: True)
+    monkeypatch.setattr(poller.run_tokens, "decrypt_run_token", lambda run_id, enc: f"owner-token-of-{run_id}")
+
+    def status(*_a, token=None, **_k):
+        read_with.append(token)
+        return tapis_status
+
+    monkeypatch.setattr(poller.tapis_mod, "get_run_status", status)
+    monkeypatch.setattr(poller.tapis_mod, "get_run_detail", lambda *_a, **_k: {"tasks": []})
+    return fake, read_with
+
+
+_FLOW_RUN = {"id": "flow-run-1", "tapis_workflow_id": "pipe-1", "tapis_run_id": "uuid-1",
+             "execution_id": None, "workflow_plan_id": "plan-1"}
+
+
+def test_without_a_service_token_a_flow_run_is_read_with_its_own_keeper_token(monkeypatch):
+    fake, read_with = _patch_keeper_poll(monkeypatch, [dict(_FLOW_RUN)], {"flow-run-1": "ciphertext"}, "FAILED")
+
+    updates = asyncio.run(poller.poll_once(None))
+
+    assert read_with == ["owner-token-of-flow-run-1"]
+    assert [(u["run_id"], u["adapter_status"]) for u in updates] == [("flow-run-1", "failed")]
+    assert any(v and v.get("set", {}).get("status") == "failed" for _, v in fake.writes)
+
+
+def test_without_a_service_token_a_run_with_no_keeper_token_is_left_alone(monkeypatch):
+    fake, read_with = _patch_keeper_poll(monkeypatch, [dict(_FLOW_RUN)], {}, "FAILED")
+
+    assert asyncio.run(poller.poll_once(None)) == []
+    assert read_with == [] and fake.writes == []
+
+
+def test_a_service_token_is_used_before_the_keeper_token(monkeypatch):
+    _, read_with = _patch_keeper_poll(monkeypatch, [dict(_FLOW_RUN)], {"flow-run-1": "ciphertext"}, "RUNNING")
+
+    asyncio.run(poller.poll_once("service-token"))
+
+    assert read_with == ["service-token"]
+
+
+def test_a_refused_app_step_keeps_tapis_reason_in_the_runs_error_message():
+    # Tapis Workflows gives a failed task only "Task Failed: []"; the reason is in what the step printed.
+    printed = json.dumps({"path": "/v3/jobs/submit", "status": "error", "code": "APP_PIECE_REQUEST_FAILED",
+                          "message": "Tapis answered HTTP 400: the job request named no input pre_ground"})
+    status, update = poller._terminal_update_set("FAILED", {"tasks": [
+        {"task_id": "step-1-etl_process", "status": "FAILED", "last_message": "Task Failed: []",
+         "stdout": printed + "\n"}]})
+    assert status == "failed"
+    assert ("[APP_PIECE_REQUEST_FAILED] Tapis answered HTTP 400: the job request named no input pre_ground"
+            in update["error_message"])

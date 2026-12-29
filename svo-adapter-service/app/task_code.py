@@ -115,11 +115,16 @@ def _actor_run(msg):
     sub  = _req("POST", f"{_base}/v3/actors/{_aid}/messages", {"message": json.dumps(msg)}, attempts=3)
     eid  = sub["result"]["execution_id"]
     st = "SUBMITTED"
-    for _ in range(60):
+    # How long to wait: 60 polls 5 s apart unless the step is given another bound.
+    try:
+        _polls, _nap = max(1, int(_input("ACTOR_POLL_COUNT", "60"))), max(1, int(_input("ACTOR_POLL_SECONDS", "5")))
+    except ValueError:
+        _polls, _nap = 60, 5
+    for _ in range(_polls):
         st = _req("GET", f"{_base}/v3/actors/{_aid}/executions/{eid}", attempts=5)["result"]["status"]
         if st in ("COMPLETE", "FAILED", "ERROR"):
             break
-        time.sleep(5)
+        time.sleep(_nap)
     logs = _req("GET", f"{_base}/v3/actors/{_aid}/executions/{eid}/logs", attempts=5)["result"]["logs"]
     if st != "COMPLETE":
         _die(f"geo_actor execution {eid} ended with {st}: {str(logs)[:1200]}")
@@ -153,6 +158,123 @@ result = _actor_run({
     "params": {"lat": _lat, "lon": _lon, "band": 1},
 })
 _emit_result(result)
+"""
+
+# The geo_toolkit step: one generic call to the toolkit actor. Everything that varies
+# per registered step arrives as a task input (the registration's constants carry
+# OPERATION, INPUT_ROLES, OUTPUT_FORMAT, ...). The message is the one in the design's
+# "Message contract" (docs/design/2026-12-12-geospatial-toolkit.md); change both together.
+#   OPERATION        catalog name of the actor operation (constant)
+#   INPUT_ROLES      JSON list of the operation's input roles in order (constant, default ["source"]);
+#                    role n reads SOURCE_<n+1>; the first also reads SOURCE_RESULT, then SOURCE_URI
+#   PARAMS_JSON      JSON object of operation parameters (default {})
+#   STUDY_AREA       JSON study area, bbox or geojson in EPSG:4326 (optional)
+#   OUTPUT_FOLDER    the run's staging folder; OUTPUT_STEP the step's folder name in it; the actor
+#                    is given <OUTPUT_FOLDER>/<OUTPUT_STEP>/ (or OUTPUT_LOCATION when set whole)
+#   OUTPUT_FORMAT    parquet (default), geojson, or csv (tables; geometry dropped)
+#   TAPIS_TOKEN      the caller's token, sent as read_token and checked for expiry first
+#   ACTOR_POLL_COUNT / ACTOR_POLL_SECONDS   the wait, set by the adapter from its settings
+_GEO_TOOLKIT_SNIPPET = _ACTOR_HELPER + """\
+import base64, re as _re
+
+_ROLE = _re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_OPERATION = _re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_JWT = _re.compile(r"eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]*")
+_die_plain = _die
+
+def _scrub(text):
+    # No error text may carry the caller's token: the token itself, or anything shaped like one.
+    text = str(text)
+    _tok = _input("TAPIS_TOKEN", "").strip()
+    if _tok:
+        text = text.replace(_tok, "[token removed]")
+    return _JWT.sub("[token removed]", text)
+
+def _die(message):
+    _die_plain(_scrub(message))
+
+def _token_check(token, window):
+    try:
+        _part = token.split(".")[1]
+        _exp = float(json.loads(base64.urlsafe_b64decode(_part + "=" * (-len(_part) % 4)))["exp"])
+    except Exception:
+        _die("the Tapis token has no readable expiry; sign in again and rerun")
+    _left = _exp - time.time()
+    if _left < window:
+        _die(f"the Tapis token expires in {int(max(_left, 0))} s but this step may wait {int(window)} s; sign in again and rerun")
+
+def _json_input(name, default, kind):
+    _raw = _input(name, "")
+    if not str(_raw).strip():
+        return default
+    try:
+        _value = json.loads(_raw)
+    except Exception:
+        _die(f"{name} is not valid JSON")
+    if not isinstance(_value, kind):
+        _die(f"{name} must be a JSON {kind.__name__}")
+    return _value
+
+_op = str(_input("OPERATION", "")).strip()
+if not _OPERATION.match(_op):
+    _die("OPERATION is required and must be a catalog operation name")
+_roles = _json_input("INPUT_ROLES", ["source"], list)
+_inputs = {}
+for _i, _role in enumerate(_roles):
+    if not isinstance(_role, str) or not _ROLE.match(_role):
+        _die("INPUT_ROLES must be a list of role names")
+    _src = _input(f"SOURCE_{_i + 1}", "")
+    if not _src and _i == 0:
+        _src = _input_alias("SOURCE_RESULT", "SOURCE_URI")
+    if not _src:
+        _die(f"no source for the input {_role}")
+    _inputs[_role] = str(_src).strip()
+_params = _json_input("PARAMS_JSON", {}, dict)
+_area = _json_input("STUDY_AREA", None, dict)
+_loc = _input("OUTPUT_LOCATION", "").strip()
+if not _loc:
+    _folder, _step = _input("OUTPUT_FOLDER", "").strip().rstrip("/"), _input("OUTPUT_STEP", "").strip().strip("/")
+    if not _folder or not _step:
+        _die("the run has no staging folder to write this step's output to")
+    _loc = f"{_folder}/{_step}"
+_loc = _loc.rstrip("/") + "/"
+if not _loc.startswith("tapis://"):
+    _die("the output location must be a tapis:// folder")
+_format = _input("OUTPUT_FORMAT", "parquet").strip()
+if _format not in ("parquet", "geojson", "csv"):
+    _die("OUTPUT_FORMAT must be parquet, geojson or csv")
+_token = _input("TAPIS_TOKEN", "").strip()
+try:
+    _wait = int(_input("ACTOR_POLL_COUNT", "60")) * int(_input("ACTOR_POLL_SECONDS", "5"))
+except ValueError:
+    _wait = 300
+if _token:
+    _token_check(_token, _wait + 120)
+
+_msg = {"schema_version": 1, "operation": _op, "inputs": _inputs, "params": _params}
+if _area is not None:
+    _msg["study_area"] = _area
+_msg["output"] = {"location": _loc, "format": _format}
+_msg["read_token"] = _token
+
+_res = _actor_run(_msg)
+if not isinstance(_res, dict) or _res.get("status") != "ok":
+    _bad = _res if isinstance(_res, dict) else {}
+    _die(f"geo toolkit {_op} failed: {_bad.get('code') or 'error'}: {_bad.get('message') or 'no message'}")
+_out = _res.get("output_location")
+if not isinstance(_out, str) or not _out.startswith("tapis://"):
+    _die(f"geo toolkit {_op} reported no output location")
+_details = _scrub(json.dumps(_res))
+if _ctx is not None:
+    try:
+        _ctx.set_output("result", _out)
+        _ctx.set_output("details", _details)
+    except Exception:
+        pass
+print(_details)
+# The report line a flow reads (flow_run.report_payload): the bare location, so a later
+# Tapis app step can take it as a file input.
+print(json.dumps({"status": "ok", "svo_flow_outputs": {"result": _out}}))
 """
 
 _UNIT_CONVERT_SNIPPET = _INPUT_HELPER + """\
@@ -1584,6 +1706,8 @@ def get_code(transform_type: str | None) -> str:
         return textwrap.dedent(_DIS_TOP_TO_GEOTIFF_SNIPPET)
     if t == "aoi_from_boundary":
         return textwrap.dedent(_AOI_FROM_BOUNDARY_SNIPPET)
+    if t == "geo_toolkit":
+        return textwrap.dedent(_GEO_TOOLKIT_SNIPPET)
     if t == "catalog_register":
         code = _catalog_register_code()
         if code is not None:

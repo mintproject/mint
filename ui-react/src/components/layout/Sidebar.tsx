@@ -6,12 +6,14 @@ import {
   Database,
   FlaskConical,
   Home,
+  KeyRound,
   Map,
   Variable,
   Workflow,
 } from 'lucide-react';
 
 import { Separator } from '@/components/ui/separator';
+import { useAccessAdminVisibility } from '@/hooks/useAccessAdminVisibility';
 import { cn } from '@/lib/utils';
 
 interface SidebarProps {
@@ -47,13 +49,19 @@ const NAV_GROUPS: NavGroup[] = [
           { href: '/models', label: 'Browse Models' },
           { href: '/models/register', label: 'Register Model Configuration' },
           { href: '/etl/register', label: 'Register ETL Process' },
+          { href: '/etl/register-piece', label: 'Register a piece from GitHub' },
+          { href: '/etl/approvals', label: 'Piece approvals' },
           { href: '/etl', label: 'Browse ETL Processes' },
+          { href: '/flows/new', label: 'Build a Flow' },
         ],
       },
       {
         label: 'Datasets',
         icon: Database,
-        items: [{ href: '/datasets/browse', label: 'Browse' }],
+        items: [
+          { href: '/datasets/browse', label: 'Browse' },
+          { href: '/datasets/upload', label: 'Upload a dataset' },
+        ],
       },
       {
         label: 'Regions',
@@ -88,8 +96,12 @@ const NAV_GROUPS: NavGroup[] = [
   },
 ];
 
+/** Shown only to people who manage catalog or run access (see `useAccessAdminVisibility`). */
+const ACCESS_SECTION: NavSection = { label: 'Access', icon: KeyRound, href: '/admin/access' };
+
 export function Sidebar({ collapsed }: SidebarProps) {
   const location = useLocation();
+  const showAccess = useAccessAdminVisibility();
 
   return (
     <aside
@@ -127,6 +139,16 @@ export function Sidebar({ collapsed }: SidebarProps) {
             )}
           </div>
         ))}
+        {showAccess && (
+          <>
+            <Separator className="my-2" />
+            <DirectLink
+              section={ACCESS_SECTION}
+              collapsed={collapsed}
+              active={location.pathname === ACCESS_SECTION.href}
+            />
+          </>
+        )}
         <Separator className="my-2" />
         <GuideLink collapsed={collapsed} />
       </nav>
@@ -186,6 +208,21 @@ function GuideLink({ collapsed }: { collapsed: boolean }) {
   );
 }
 
+/**
+ * The one item in a section that the current address belongs to: an exact match,
+ * else the longest item whose address is a whole-segment prefix of it. So
+ * `/etl/register-piece` lights "Register a piece", not also `/etl` and `/etl/register`.
+ */
+export function activeItemHref(items: { href: string }[], currentPath: string): string | null {
+  let best: string | null = null;
+  for (const { href } of items) {
+    const matches =
+      currentPath === href || currentPath.startsWith(href.endsWith('/') ? href : `${href}/`);
+    if (matches && (best === null || href.length > best.length)) best = href;
+  }
+  return best;
+}
+
 function SectionGroup({
   section,
   collapsed,
@@ -196,7 +233,8 @@ function SectionGroup({
   currentPath: string;
 }) {
   const Icon = section.icon;
-  const isAnyChildActive = section.items?.some((item) => currentPath.startsWith(item.href));
+  const activeHref = activeItemHref(section.items ?? [], currentPath);
+  const isAnyChildActive = activeHref !== null;
 
   const [open, setOpen] = useState(isAnyChildActive ?? false);
 
@@ -246,7 +284,7 @@ function SectionGroup({
               className={cn(
                 'rounded-md px-2 py-1.5 text-sm transition-colors',
                 'hover:bg-accent hover:text-accent-foreground',
-                currentPath.startsWith(item.href)
+                item.href === activeHref
                   ? 'bg-accent/60 font-medium text-accent-foreground'
                   : 'text-muted-foreground',
               )}

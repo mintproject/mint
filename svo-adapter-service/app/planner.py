@@ -24,7 +24,9 @@ from .models import (
     ReadinessResult,
     ReadinessStatus,
 )
+from . import app_approval, flow_settings
 from .etl_contract import canonical_key, normalize_env_from_args
+from .step_secrets import declared_secrets, declared_sends_data_to
 from .stored_source import annotate_step, stored_entrypoint, stored_source
 
 
@@ -65,6 +67,9 @@ FORMAT_ALIASES: dict[str, str] = {
     "json": "json", "application/json": "json",
     "csv": "csv", "text/csv": "csv",
     "png": "png", "image/png": "png",
+    # A piece output that is a folder of files and a piece input that takes one are the
+    # same shape, whichever word the author used.
+    "directory": "directory", "folder": "directory", "dir": "directory",
 }
 
 
@@ -74,6 +79,28 @@ def normalize_format(value: str | None) -> str | None:
         return None
     key = "".join(value.split()).lower()
     return FORMAT_ALIASES.get(key) or FORMAT_ALIASES.get(key.split(";", 1)[0]) or key
+
+
+def known_formats() -> list[str]:
+    """The canonical format names, sorted."""
+    return sorted(set(FORMAT_ALIASES.values()))
+
+
+def is_known_format(value: str | None) -> bool:
+    """Does `value` normalize to a canonical format name?"""
+    return normalize_format(value) in set(FORMAT_ALIASES.values())
+
+
+def format_warning(declared: str | None, role: str) -> str | None:
+    """A registration warning for a contract whose format is not a known name.
+
+    Not an error: an unknown format still links to an output that says exactly
+    the same thing, and repository sync must keep working."""
+    if not declared or is_known_format(declared):
+        return None
+    return (f"format {declared!r} on {role} contract is not a known format; "
+            f"known formats: {', '.join(known_formats())}. A piece whose input says "
+            f"{declared!r} links only to an output that says exactly {declared!r}.")
 
 
 # ---------------------------------------------------------------------------
@@ -100,12 +127,17 @@ def _check_semantic(src: DataObjectContract, tgt: DataObjectContract) -> Dimensi
     )
 
 
+def _pair(source: Any, target: Any) -> str:
+    """Both declared values, so a refusal that is only a wording clash shows it."""
+    return f"source {source if source is not None else 'none'!r}, target {target if target is not None else 'none'!r}"
+
+
 def _check_unit(src: DataObjectContract, tgt: DataObjectContract) -> DimensionResult:
     ok = _eq(_normalize_unit(src.unit), _normalize_unit(tgt.unit))
     return DimensionResult(
         dimension=CompatibilityDimension.unit,
         compatible=ok,
-        detail="units equal" if ok else "unit conversion required",
+        detail="units equal" if ok else f"unit conversion required ({_pair(src.unit, tgt.unit)})",
         source=src.unit,
         target=tgt.unit,
     )
@@ -115,18 +147,20 @@ def _check_spatial(src: DataObjectContract, tgt: DataObjectContract) -> Dimensio
     crs_ok = _eq(src.crs, tgt.crs)
     grid_ok = _eq(src.spatial_type, tgt.spatial_type) and _eq(src.grid_id, tgt.grid_id)
     ok = crs_ok and grid_ok
+    source = f"{src.spatial_type}/{src.crs}/{src.grid_id}"
+    target = f"{tgt.spatial_type}/{tgt.crs}/{tgt.grid_id}"
     if ok:
         detail = "CRS and grid compatible"
     elif not crs_ok:
-        detail = "reprojection required"
+        detail = f"reprojection required ({_pair(src.crs, tgt.crs)})"
     else:
-        detail = "regrid / interpolation required"
+        detail = f"regrid / interpolation required ({_pair(source, target)})"
     return DimensionResult(
         dimension=CompatibilityDimension.spatial,
         compatible=ok,
         detail=detail,
-        source=f"{src.spatial_type}/{src.crs}/{src.grid_id}",
-        target=f"{tgt.spatial_type}/{tgt.crs}/{tgt.grid_id}",
+        source=source,
+        target=target,
     )
 
 
@@ -135,7 +169,8 @@ def _check_temporal(src: DataObjectContract, tgt: DataObjectContract) -> Dimensi
     return DimensionResult(
         dimension=CompatibilityDimension.temporal,
         compatible=ok,
-        detail="temporal resolution matches" if ok else "temporal aggregation/resampling required",
+        detail=("temporal resolution matches" if ok else
+                f"temporal aggregation/resampling required ({_pair(src.temporal_resolution, tgt.temporal_resolution)})"),
         source=src.temporal_resolution,
         target=tgt.temporal_resolution,
     )
@@ -153,7 +188,8 @@ def _check_format(src: DataObjectContract, tgt: DataObjectContract) -> Dimension
     return DimensionResult(
         dimension=CompatibilityDimension.format,
         compatible=ok,
-        detail="format/schema compatible" if ok else "format conversion required",
+        detail=("format/schema compatible" if ok else
+                f"format conversion required ({_pair(src.format, tgt.format)})"),
         source=src.format,
         target=tgt.format,
     )
@@ -409,6 +445,20 @@ def reachable_variables(
     return list(reached.values())
 
 
+_JOB_HINTS = ("app_version", "stage", "env_from_args", "file_inputs", "app_args", "max_minutes_arg", "constants")
+
+
+def _carry_job_hints(step: dict[str, Any], spec: dict[str, Any]) -> None:
+    """Carry the Tapis job-shaping hints a registered transform declares through to workflow
+    generation: app version, STAGE selector, how the app's env vars, app arguments and file inputs
+    bind to pipeline run args. Read by ``app_approval.job_hint``, the one resolver, so an empty
+    string never wins over the value packed under ``parameters_schema_json.tapis``."""
+    for key in _JOB_HINTS:
+        val = app_approval.job_hint(spec, key)
+        if val is not None:
+            step[key] = normalize_env_from_args(val) if key == "env_from_args" else val
+
+
 def _carry_stored_source(step: dict[str, Any], spec: dict[str, Any]) -> None:
     """Copy a piece's stored Python source onto its plan step, with the record
     the submit-time check needs."""
@@ -418,6 +468,17 @@ def _carry_stored_source(step: dict[str, Any], spec: dict[str, Any]) -> None:
         entrypoint = stored_entrypoint(spec)
         if entrypoint:
             step["python_entrypoint"] = entrypoint
+
+
+def _carry_secret_declarations(step: dict[str, Any], spec: dict[str, Any]) -> None:
+    """Copy a piece's declared secrets and its statement of where it sends data onto
+    its plan step. An invalid declaration refuses the plan (fail closed)."""
+    secrets = declared_secrets(spec)
+    if secrets:
+        step["secrets"] = secrets
+    sends = declared_sends_data_to(spec)
+    if sends:
+        step["sends_data_to"] = sends
 
 
 def build_plan_json(path: list[dict[str, Any]]) -> dict[str, Any]:
@@ -440,19 +501,12 @@ def build_plan_json(path: list[dict[str, Any]]) -> dict[str, Any]:
         # Hints may be top-level (fixtures) or packed under
         # parameters_schema_json.tapis (how they round-trip through Hasura, which
         # has no dedicated columns for them).
-        hints = (spec.get("parameters_schema_json") or {}).get("tapis") or {}
-        for key in ("app_version", "stage", "env_from_args", "file_inputs"):
-            val = spec.get(key)
-            if val is None:
-                val = hints.get(key)
-            if val is not None:
-                if key == "env_from_args":
-                    val = normalize_env_from_args(val)
-                step[key] = val
+        _carry_job_hints(step, spec)
         schema = spec.get("parameters_schema_json") or {}
         if isinstance(schema, dict) and schema.get("properties"):
             step["parameters_schema_json"] = schema
         _carry_stored_source(step, spec)
+        _carry_secret_declarations(step, spec)
         steps.append(step)
     return {
         "steps": steps,
@@ -527,14 +581,20 @@ def parameter_definitions(
                 name = canonical_key(str(raw_name)) or str(raw_name)
                 if not isinstance(prop, dict):
                     prop = {}
+                choices = flow_settings.choices_of(prop)
                 definition = {
                     "type": prop.get("type", "string"),
                     "required": name in required,
                     "description": prop.get("description"),
                     "default": prop.get("default"),
-                    "allowed_values": prop.get("enum"),
+                    "allowed_values": [c["value"] for c in choices] or None,
                     "minimum": prop.get("minimum"),
                     "maximum": prop.get("maximum"),
+                    # How a form shows the setting: a readable name, the explained
+                    # choices, and whether it belongs under "advanced".
+                    "title": prop.get("title"),
+                    "choices": choices if any(len(c) > 1 for c in choices) else None,
+                    "advanced": True if prop.get("x-advanced") is True else None,
                 }
                 add(name, definition, step)
 
@@ -596,17 +656,12 @@ def _step_from_spec(idx: int, spec: dict[str, Any], depends_on: list[int]) -> di
         "tapis_app_id": spec.get("tapis_app_id"),
         "depends_on": depends_on,
     }
-    hints = (spec.get("parameters_schema_json") or {}).get("tapis") or {}
-    for key in ("app_version", "stage", "env_from_args", "file_inputs"):
-        val = spec.get(key) if spec.get(key) is not None else hints.get(key)
-        if val is not None:
-            if key == "env_from_args":
-                val = normalize_env_from_args(val)
-            step[key] = val
+    _carry_job_hints(step, spec)
     schema = spec.get("parameters_schema_json") or {}
     if isinstance(schema, dict) and schema.get("properties"):
         step["parameters_schema_json"] = schema
     _carry_stored_source(step, spec)
+    _carry_secret_declarations(step, spec)
     return step
 
 

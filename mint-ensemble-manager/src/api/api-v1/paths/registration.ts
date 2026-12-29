@@ -1,6 +1,7 @@
 // ./api/api-v1/paths/registration.ts
 
 import { Router } from "express";
+import { HttpError } from "@/classes/common/errors";
 import registrationService from "@/api/api-v1/services/registrationService";
 
 export default function (service: typeof registrationService) {
@@ -53,13 +54,20 @@ export default function (service: typeof registrationService) {
      */
     router.post("/", async (req, res) => {
         try {
-            const result = await service.registerExecutionOutputs(req.body);
+            const result = await service.registerExecutionOutputs(
+                req.body,
+                req.headers.authorization
+            );
             if (result.result === "error") {
                 res.status(406).json(result);
             } else {
                 res.status(202).json(result);
             }
         } catch (error) {
+            if (error instanceof HttpError) {
+                res.status(error.statusCode).json({ result: "error", message: error.message });
+                return;
+            }
             res.status(500).json({ result: "error", message: error.message });
         }
     });

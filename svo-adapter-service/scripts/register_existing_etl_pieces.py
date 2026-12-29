@@ -66,6 +66,8 @@ def to_object(spec):
             "stage": spec.get("stage"),
             "env_from_args": spec.get("env_from_args"),
             "file_inputs": spec.get("file_inputs"),
+            # Fixed task inputs of a built-in step (e.g. geo_toolkit's OPERATION).
+            "constants": spec.get("constants"),
         },
         "contracts": {"data": [
             {"role": c.get("role"), "position": sum(1 for prior in spec.get("contracts", [])[:i] if prior.get("role") == c.get("role")), "standard_variable_uri": c.get("standard_variable_uri"),

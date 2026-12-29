@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@apollo/client';
 import { useNavigate } from 'react-router-dom';
-import { Pencil, Trash2, Plus, Search, X, ClipboardList, MapPin } from 'lucide-react';
+import { Pencil, Trash2, Plus, Search, X, ClipboardList, MapPin, Share2 } from 'lucide-react';
 
 import { LIST_TOP_REGIONS } from '@/graphql/queries/regions';
 
@@ -48,14 +48,17 @@ import {
   useInsertTaskProvenanceMutation,
   useInsertThreadMutation,
   useInsertThreadProvenanceMutation,
-  getUserPermission,
   getLatestEvent,
   getLatestEventOfType,
   generateModelingId,
   type ProblemStatement,
 } from '@/graphql/generated/modeling';
 import { provisionTask } from '@/lib/modeling/provisionTask';
+import { modelingAccess } from '@/lib/modeling/access';
+import { ShareProblemStatementDialog } from '@/components/modeling/ShareProblemStatementDialog';
+import { SharedWithYouBadge } from '@/components/modeling/SharedWithYouBadge';
 import { assertDeleted } from '@/lib/modeling/assertDeleted';
+import { formatDateTime } from '@/lib/datetime';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -82,15 +85,6 @@ const EMPTY_FORM: FormValues = {
 function formatDate(iso?: string | null): string {
   if (!iso) return '';
   return iso.split('T')[0] ?? '';
-}
-
-function formatDateTime(iso?: string | null): string {
-  if (!iso) return '';
-  try {
-    return new Date(iso).toLocaleString();
-  } catch {
-    return iso;
-  }
 }
 
 // ─── Region types ─────────────────────────────────────────────────────────────
@@ -166,6 +160,7 @@ export function ProblemStatementsList({ regionId }: ProblemStatementsListProps) 
   const [form, setForm] = useState<FormValues>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ProblemStatement | null>(null);
+  const [shareTargetId, setShareTargetId] = useState<string | null>(null);
 
   // ── derived ───────────────────────────────────────────────────────────────
   const statements = useMemo(() => {
@@ -185,6 +180,9 @@ export function ProblemStatementsList({ regionId }: ProblemStatementsListProps) 
       events: eventsByStatement.get(ps.id) ?? ps.events ?? [],
     }));
   }, [data]);
+
+  // Looked up by id so the open dialog follows the refetched grants.
+  const shareTarget = statements.find((ps) => ps.id === shareTargetId) ?? null;
 
   const filtered = statements
     .filter((ps) => !filter || (ps.name ?? '').toLowerCase().includes(filter.toLowerCase()))
@@ -478,6 +476,7 @@ export function ProblemStatementsList({ regionId }: ProblemStatementsListProps) 
               onSelect={() => navigate(`/modeling/problem-statement/${ps.id}`)}
               onEdit={() => openEditDialog(ps)}
               onDelete={() => setDeleteTarget(ps)}
+              onShare={() => setShareTargetId(ps.id)}
             />
           ))}
         </div>
@@ -494,6 +493,19 @@ export function ProblemStatementsList({ regionId }: ProblemStatementsListProps) 
         onSubmit={handleSubmit}
         onCancel={closeDialog}
       />
+
+      {/* ── Share dialog ──────────────────────────────────────────────────── */}
+      {shareTarget && (
+        <ShareProblemStatementDialog
+          open
+          onOpenChange={(open) => !open && setShareTargetId(null)}
+          problemStatementId={shareTarget.id}
+          problemStatementName={shareTarget.name}
+          owner={shareTarget.owner_username}
+          grants={shareTarget.permissions}
+          onChanged={refetch}
+        />
+      )}
 
       {/* ── Delete confirmation ───────────────────────────────────────────── */}
       <AlertDialog open={!!deleteTarget} onOpenChange={(open) => !open && setDeleteTarget(null)}>
@@ -528,10 +540,21 @@ interface CardProps {
   onSelect: () => void;
   onEdit: () => void;
   onDelete: () => void;
+  onShare: () => void;
 }
 
-function ProblemStatementCard({ ps, currentUserId, onSelect, onEdit, onDelete }: CardProps) {
-  const perms = getUserPermission(ps.permissions, ps.events, currentUserId);
+function ProblemStatementCard({
+  ps,
+  currentUserId,
+  onSelect,
+  onEdit,
+  onDelete,
+  onShare,
+}: CardProps) {
+  const access = modelingAccess(
+    { problem_statement: { owner: ps.owner_username, grants: ps.permissions } },
+    currentUserId,
+  ).problem_statement;
   const createEvent = getLatestEventOfType(['CREATE'], ps.events);
   const lastEvent = getLatestEvent(ps.events);
 
@@ -563,7 +586,22 @@ function ProblemStatementCard({ ps, currentUserId, onSelect, onEdit, onDelete }:
 
           {/* Action buttons — stop propagation so click doesn't open detail */}
           <div className="flex shrink-0 gap-1">
-            {perms.write && (
+            {access.share && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-6 w-6 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
+                aria-label={`Share ${ps.name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onShare();
+                }}
+              >
+                <Share2 className="h-4 w-4" aria-hidden />
+              </Button>
+            )}
+            {access.write && (
               <button
                 type="button"
                 aria-label={`Edit ${ps.name}`}
@@ -576,7 +614,7 @@ function ProblemStatementCard({ ps, currentUserId, onSelect, onEdit, onDelete }:
                 <Pencil className="h-4 w-4" />
               </button>
             )}
-            {perms.owner && (
+            {access.delete && (
               <button
                 type="button"
                 aria-label={`Delete ${ps.name}`}
@@ -607,18 +645,24 @@ function ProblemStatementCard({ ps, currentUserId, onSelect, onEdit, onDelete }:
               </>
             )}
           </p>
+          <p className="flex flex-wrap items-center gap-2 text-xs">
+            <span>
+              <span className="font-medium">Owner:</span> {ps.owner_username ?? 'No owner'}
+            </span>
+            {!access.share && access.read && <SharedWithYouBadge canWrite={access.write} />}
+          </p>
           <p>
             <span className="font-medium">Time period:</span> {formatDate(ps.start_date)} to{' '}
             {formatDate(ps.end_date)}
           </p>
           {createEvent && (
             <p className="text-xs">
-              Created by {createEvent.userid} at {formatDateTime(createEvent.timestamp)}
+              Created by {createEvent.userid} at {formatDateTime(createEvent.timestamp, '')}
             </p>
           )}
           {lastEvent && (
             <p className="text-xs">
-              Last updated by {lastEvent.userid} at {formatDateTime(lastEvent.timestamp)}
+              Last updated by {lastEvent.userid} at {formatDateTime(lastEvent.timestamp, '')}
             </p>
           )}
         </div>

@@ -2,8 +2,11 @@
  * Tests for MintRuns — execution lifecycle step.
  */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import { screen, fireEvent, waitFor } from '@testing-library/react';
+import { screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { http, HttpResponse } from 'msw';
 import { renderWithProviders } from '@/test/utils/render';
+import { server } from '@/test/msw/server';
+import { setMintConfig } from '@/test/utils/mint-config';
 import { storeTokens } from '@/lib/auth/token-store';
 import { MintRuns } from '../MintRuns';
 import type { ThreadExecutionData, ModelExecutionsMap } from '@/graphql/generated/execution';
@@ -856,7 +859,7 @@ describe('MintRuns log fetch authentication', () => {
         onSubmitRuns={vi.fn()}
       />,
     );
-    fireEvent.click(screen.getByRole('button', { name: /view log/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^log$/i }));
   }
 
   function fetchInit(): RequestInit {
@@ -941,5 +944,177 @@ describe('MintRuns archived files', () => {
         'http://ensemble/executions/exec-1/files',
       ),
     );
+  });
+});
+
+// A flow can expose a dozen settings; only the ones that tell runs apart earn
+// a column, the rest are summarised once above the table.
+describe('MintRuns runs table columns', () => {
+  const model = {
+    ...mockModel,
+    input_parameters: [
+      { id: 'p-depth', name: 'flood_depth', type: 'float', default: '10' },
+      { id: 'p-mode', name: 'match_mode', type: 'string', default: 'longest_match' },
+      { id: 'p-max', name: 'max_files', type: 'int', default: '200' },
+    ],
+  };
+  const thread: ThreadExecutionData = {
+    ...mockThreadDataSubmitted,
+    models: { 'model-1': model },
+    model_ensembles: {
+      'model-1': {
+        id: 'ens-1',
+        bindings: { 'p-depth': ['15', '25'], 'p-mode': ['longest_match'], 'p-max': ['200'] },
+      },
+    },
+  };
+  const run = (id: string, bindings: Record<string, unknown>) => ({
+    id,
+    modelid: 'model-1',
+    status: 'SUCCESS',
+    run_progress: 1,
+    bindings,
+    results: {},
+  });
+
+  function renderRuns(runs: ReturnType<typeof run>[]) {
+    return renderWithProviders(
+      <MintRuns
+        threadData={thread}
+        executions={{ 'model-1': { loading: false, executions: runs } } as ModelExecutionsMap}
+        canWrite
+        canExecute
+        ensembleManagerApi="http://ensemble"
+        onContinue={vi.fn()}
+        onFetchRuns={vi.fn()}
+        onSubmitRuns={vi.fn()}
+      />,
+    );
+  }
+
+  it('shows no parameter columns for one run and lists every value as shared', () => {
+    renderRuns([run('exec-1', { 'p-depth': '15' })]);
+    const table = screen.getByTestId('runs-table-model-1');
+    expect(within(table).queryByText('Parameters')).not.toBeInTheDocument();
+    expect(within(table).queryByText('flood depth')).not.toBeInTheDocument();
+    const line = screen.getByTestId('same-for-every-run-model-1');
+    expect(line).toHaveTextContent('Same for every run:');
+    expect(line).toHaveTextContent('flood depth 15');
+    expect(line).toHaveTextContent('match mode longest_match');
+    expect(line).toHaveTextContent('max files 200');
+  });
+
+  it('gives only the parameter that differs a column', () => {
+    renderRuns([run('exec-1', { 'p-depth': '15' }), run('exec-2', { 'p-depth': '25' })]);
+    const table = screen.getByTestId('runs-table-model-1');
+    expect(within(table).getByText('flood depth')).toBeInTheDocument();
+    expect(within(table).queryByText('match mode')).not.toBeInTheDocument();
+    expect(within(table).queryByText('max files')).not.toBeInTheDocument();
+    expect(within(table).getByText('15')).toBeInTheDocument();
+    expect(within(table).getByText('25')).toBeInTheDocument();
+    const line = screen.getByTestId('same-for-every-run-model-1');
+    expect(line).toHaveTextContent('match mode longest_match');
+    expect(line).not.toHaveTextContent('flood depth');
+  });
+
+  it('does not wrap the table in a vertically scrolling box', () => {
+    renderRuns([run('exec-1', {}), run('exec-2', {})]);
+    const wrapper = screen.getByTestId('runs-table-model-1').parentElement;
+    expect(wrapper?.className).not.toContain('max-h-96');
+    expect(wrapper?.className).not.toMatch(/\boverflow-(auto|y-)/);
+  });
+});
+
+describe('MintRuns graph run edit button', () => {
+  const EM = 'http://ensemble';
+  const graphRun = { run_id: 'ue_g1', model_id: 'graph' } as unknown as UnifiedRunSnapshot;
+
+  beforeEach(() => setMintConfig({ ENSEMBLE_MANAGER_API: EM }));
+  afterEach(() => {
+    delete (window as { __MINT_CONFIG__?: unknown }).__MINT_CONFIG__;
+  });
+
+  function serveGraphRun() {
+    const graph = {
+      nodes: [
+        { key: 'a', model_id: 'flowA' },
+        { key: 'b', model_id: 'flowB' },
+      ],
+      links: [{ from: { node: 'a', output: 0 }, to: { node: 'b', input: 'in-1' } }],
+      edits: [],
+    };
+    const run = {
+      run: { run_id: 'ue_g1', status: 'completed', started_by: 'alice' },
+      nodes: [
+        {
+          key: 'a',
+          model_id: 'flowA',
+          status: 'completed',
+          steps: [],
+          outputs: [{ id: 'o', label: 'out', uri: 'tapis://sys/o.json' }],
+        },
+        { key: 'b', model_id: 'flowB', status: 'running', steps: [], outputs: [] },
+      ],
+    };
+    server.use(
+      http.get(`${EM}/threads/thread-1/graph`, () => HttpResponse.json({ graph })),
+      http.get(`${EM}/threads/thread-1/graph/runs/ue_g1`, () => HttpResponse.json(run)),
+    );
+  }
+
+  function renderRuns(canWrite: boolean) {
+    serveGraphRun();
+    renderWithProviders(
+      <MintRuns
+        threadData={mockThreadDataSubmitted}
+        executions={emptyExecutions}
+        unifiedRuns={{ graph: graphRun }}
+        canWrite={canWrite}
+        canExecute
+        ensembleManagerApi={EM}
+        threadId="thread-1"
+        currentUsername="alice"
+        onContinue={vi.fn()}
+        onFetchRuns={vi.fn()}
+        onSubmitRuns={vi.fn()}
+      />,
+    );
+  }
+
+  it('offers no edit button to a reader', async () => {
+    renderRuns(false);
+    // The running model is shown first; the finished one is a click on its box away.
+    fireEvent.click(await screen.findByTestId('run-map-select-a'));
+    await screen.findByTestId('graph-run-node-a');
+    expect(screen.queryByTestId('graph-run-edit-a-0')).not.toBeInTheDocument();
+  });
+
+  it('follows a model of the graph run on the run map, not on a card of its own', async () => {
+    serveGraphRun();
+    renderWithProviders(
+      <MintRuns
+        mode="monitor"
+        graphModelIds={['model-1']}
+        threadData={mockThreadDataSubmitted}
+        executions={emptyExecutions}
+        unifiedRuns={{ graph: graphRun }}
+        canWrite
+        canExecute
+        ensembleManagerApi={EM}
+        threadId="thread-1"
+        currentUsername="alice"
+        onContinue={vi.fn()}
+        onFetchRuns={vi.fn()}
+        onSubmitRuns={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId('run-map-run-a')).toBeInTheDocument();
+    expect(screen.queryByTestId('run-card-model-1')).not.toBeInTheDocument();
+  });
+
+  it('offers the edit button to a writer', async () => {
+    renderRuns(true);
+    fireEvent.click(await screen.findByTestId('run-map-select-a'));
+    expect(await screen.findByTestId('graph-run-edit-a-0')).toBeInTheDocument();
   });
 });

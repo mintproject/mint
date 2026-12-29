@@ -7,6 +7,8 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { useGetModelTreeWithRegionsQuery, extractModelIO } from '@/graphql/generated/modeling';
+import { useRetiredConfigurationIds } from '@/hooks/useRetiredConfigurationIds';
+import { withoutRetired } from '@/lib/retired-configurations';
 import { searchDatasets } from '@/lib/datasets/data-catalog-api';
 import { discoverDatasets } from '@/lib/datasets/discovery';
 import { canonicalStandardVariable } from '@/lib/datasets/ckan';
@@ -34,9 +36,10 @@ interface ModelOption {
 
 function flattenModelOptions(
   data: ReturnType<typeof useGetModelTreeWithRegionsQuery>['data'],
+  retiredIds: ReadonlySet<string>,
 ): ModelOption[] {
   if (!data) return [];
-  return data.modelcatalog_software.flatMap((software) =>
+  return withoutRetired(data, retiredIds).modelcatalog_software.flatMap((software) =>
     software.versions.flatMap((version) =>
       version.configurations.flatMap((config) => {
         const configs =
@@ -99,7 +102,8 @@ export function DatasetDiscovery() {
   const debouncedQuery = useDebouncedValue(query, 300);
 
   const { data: modelData } = useGetModelTreeWithRegionsQuery({ skip: mode !== 'model' });
-  const models = useMemo(() => flattenModelOptions(modelData), [modelData]);
+  const { retiredIds } = useRetiredConfigurationIds();
+  const models = useMemo(() => flattenModelOptions(modelData, retiredIds), [modelData, retiredIds]);
   const selectedModel = models.find((model) => model.id === selectedModelId);
 
   useEffect(() => {

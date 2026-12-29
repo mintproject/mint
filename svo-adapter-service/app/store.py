@@ -35,6 +35,8 @@ class _Tables:
         self.catalog_configuration: dict[str, dict] = {}  # model-catalog configurations (secret declarations)
         self.secret: dict[str, dict] = {}
         self.secret_event: list[dict] = []
+        self.secret_version: dict[tuple[str, int], dict] = {}  # (secret id, version) -> superseded row
+        self.graph_run_node: dict[tuple[str, str], dict] = {}  # (run id, node key) -> row
 
 
 STORE = _Tables()
@@ -90,6 +92,12 @@ class InMemoryHasura:
     def _op_ListDataObjects(self, v):
         return {"adapter_data_object": list(STORE.data_object.values())}
 
+    def _op_ListOwnDataObjects(self, v):
+        return {"adapter_data_object": [
+            row for row in STORE.data_object.values()
+            if row.get("owner_username") == v["owner"] or row.get("shared")
+        ]}
+
     def _op_ExistingCkanDataObjects(self, v):
         return {
             "adapter_data_object": [
@@ -108,6 +116,86 @@ class InMemoryHasura:
 
     def _op_GetRun(self, v):
         return {"adapter_workflow_run_by_pk": STORE.run.get(v["id"])}
+
+    def _op_ListGraphRuns(self, v):
+        found = sorted({run_id for run_id, _ in STORE.graph_run_node if run_id in v["ids"]})
+        return {"adapter_graph_run_node": [{"run_id": run_id} for run_id in found]}
+
+    def _op_GraphReuseCandidates(self, v):
+        # The relationships and filters of the real query, by hand: runs by status, plan by thread and planner.
+        found = []
+        for (run_id, node_key), row in sorted(STORE.graph_run_node.items(), key=lambda i: str(i[1].get("updated_at"))):
+            run = STORE.run.get(run_id) or {}
+            plan = (STORE.plan.get(run.get("workflow_plan_id")) or {}).get("plan_json") or {}
+            if node_key == v["node"] and row.get("identity_hash") == v["identity"] and row.get("status") == "completed" \
+                    and run.get("status") in ("completed", "failed", "cancelled") \
+                    and plan.get("planned_by") == v["contains"]["planned_by"] \
+                    and (plan.get("graph") or {}).get("thread_id") == v["contains"]["graph"]["thread_id"]:
+                found.append({**row, "workflow_run": {
+                    "id": run_id, "status": run.get("status"), "completed_at": run.get("completed_at"),
+                    "workflow_plan": {"planned_by": plan.get("planned_by"), "thread_id": plan["graph"]["thread_id"]}}})
+        return {"adapter_graph_run_node": found[::-1][:5]}
+
+    def _op_GraphEditOrigin(self, v):
+        row = STORE.graph_run_node.get((v["run"], v["node"]))
+        if row is None:
+            return {"adapter_graph_run_node": []}
+        run = STORE.run.get(v["run"]) or {}
+        plan = (STORE.plan.get(run.get("workflow_plan_id")) or {}).get("plan_json") or {}
+        return {"adapter_graph_run_node": [{**row, "workflow_run": {"id": v["run"], "workflow_plan": {
+            "planned_by": plan.get("planned_by"), "thread_id": (plan.get("graph") or {}).get("thread_id")}}}]}
+
+    def _op_GraphReusedNodes(self, v):
+        return {"adapter_graph_run_node": [
+            row for (run_id, _), row in STORE.graph_run_node.items()
+            if run_id == v["run"] and row.get("status") == "reused"]}
+
+    def _op_GraphReusedEvents(self, v):
+        return {"adapter_provenance_event": [
+            e for e in STORE.provenance
+            if e.get("workflow_run_id") == v["run"] and e.get("event_type") == "graph.node.reused"]}
+
+    def _op_GraphReusedFromRuns(self, v):
+        return {"adapter_workflow_run": [STORE.run[i] for i in v["ids"] if i in STORE.run]}
+
+    def _op_UpsertGraphRunNodes(self, v):
+        for obj in v["objs"]:
+            row = STORE.graph_run_node.setdefault((obj["run_id"], obj["node_key"]), {})
+            row.update(obj)
+        return {"insert_adapter_graph_run_node": {"affected_rows": len(v["objs"])}}
+
+    def _op_GetRunSegment(self, v):
+        return {"adapter_workflow_run_by_pk": STORE.run.get(v["id"])}
+
+    def _op_ResumeRunIf(self, v):
+        # Compare-and-set: only a completed run that nothing has resumed yet.
+        row = STORE.run.get(v["id"])
+        if row and row.get("status") == "completed" and not row.get("resumed_run_id"):
+            row["resumed_run_id"] = v["child"]
+            return {"update_adapter_workflow_run": {"affected_rows": 1}}
+        return {"update_adapter_workflow_run": {"affected_rows": 0}}
+
+    def _op_ResumeRollbackIf(self, v):
+        row = STORE.run.get(v["id"])
+        if row and row.get("resumed_run_id") == v["child"]:
+            row["resumed_run_id"] = v.get("was")
+            return {"update_adapter_workflow_run": {"affected_rows": 1}}
+        return {"update_adapter_workflow_run": {"affected_rows": 0}}
+
+    def _op_ResumeRetryIf(self, v):
+        row = STORE.run.get(v["id"])
+        if row and row.get("status") == "completed" and row.get("resumed_run_id") == v["was"]:
+            row["resumed_run_id"] = v["child"]
+            return {"update_adapter_workflow_run": {"affected_rows": 1}}
+        return {"update_adapter_workflow_run": {"affected_rows": 0}}
+
+    def _op_GetRunStatus(self, v):
+        return {"adapter_workflow_run_by_pk": STORE.run.get(v["id"])}
+
+    def _op_ListPausedRuns(self, v):
+        return {"adapter_workflow_run": [
+            r for r in STORE.run.values()
+            if r.get("paused_after_step") is not None and r.get("status") == "completed"]}
 
     def _op_GetRunByIdempotency(self, v):
         rows = [
@@ -178,7 +266,15 @@ class InMemoryHasura:
 
     # --- writes --------------------------------------------------------------
     def _op_InsertDataObject(self, v):
-        row = _insert(STORE.data_object, v["obj"], nested_key="variables")
+        obj = dict(v["obj"])
+        previous = STORE.data_object.get(obj.get("id") or "")
+        if previous:
+            # The real upsert never updates owner_username or shared: it keeps the
+            # first writer's owner and the row's flag.
+            for kept in ("owner_username", "shared"):
+                if previous.get(kept) and kept not in obj:
+                    obj[kept] = previous[kept]
+        row = _insert(STORE.data_object, obj, nested_key="variables")
         return {"insert_adapter_data_object_one": row}
 
     def _op_ReconcileCkanDataObject(self, v):
@@ -263,11 +359,74 @@ class InMemoryHasura:
     def _op_GetSecretConfiguration(self, v):
         return {"modelcatalog_configuration_by_pk": STORE.catalog_configuration.get(v["id"])}
 
+    def _op_GetModelOutputs(self, v):
+        return {"modelcatalog_configuration_by_pk": STORE.catalog_configuration.get(v["id"])}
+
     def _op_FindSecret(self, v):
         rows = [r for r in STORE.secret.values()
                 if r["scope"] == v["scope"] and r["owner_username"] == v["owner"]
                 and r["name"] == v["name"] and r["configuration_id"] == v["cfg"]]
         return {"adapter_secret": [{k: x for k, x in r.items() if k != "ciphertext"} for r in rows[:1]]}
+
+    def _op_ListUserSecrets(self, v):
+        rows = [r for r in STORE.secret.values()
+                if r["scope"] == "user" and r["owner_username"] == v["owner"]]
+        return {"adapter_secret": [{k: x for k, x in r.items() if k != "ciphertext"}
+                                   for r in sorted(rows, key=lambda r: r["name"])]}
+
+    def _op_ListOwnerSecrets(self, v):
+        rows = [r for r in STORE.secret.values()
+                if r["scope"] == "piece_owner" and r["owner_username"] == v["owner"]]
+        return {"adapter_secret": [{k: x for k, x in r.items() if k != "ciphertext"}
+                                   for r in sorted(rows, key=lambda r: (r["configuration_id"], r["name"]))]}
+
+    def _op_InsertSecretVersion(self, v):
+        row = dict(v["obj"])
+        STORE.secret_version[(row["secret_id"], int(row["version"]))] = row
+        return {"insert_adapter_secret_version_one": {"secret_id": row["secret_id"], "version": row["version"]}}
+
+    def _op_GetSecretVersion(self, v):
+        return {"adapter_secret_version_by_pk": STORE.secret_version.get((v["id"], int(v["version"])))}
+
+    def _op_ListSecretVersions(self, v):
+        return {"adapter_secret_version": [
+            {k: r.get(k) for k in ("secret_id", "version", "superseded_at")}
+            for r in list(STORE.secret_version.values())[:v["limit"]]]}
+
+    def _op_DeleteSecretVersion(self, v):
+        STORE.secret_version.pop((v["id"], int(v["version"])), None)
+        return {"delete_adapter_secret_version_by_pk": {"secret_id": v["id"]}}
+
+    def _op_DeleteSecretVersions(self, v):
+        gone = [key for key in STORE.secret_version if key[0] == v["id"]]
+        for key in gone:
+            del STORE.secret_version[key]
+        return {"delete_adapter_secret_version": {"affected_rows": len(gone)}}
+
+    def _op_ActiveRunsBound(self, v):
+        # jsonb @> for the one shape the adapter asks: {"steps": [{"secrets": [{id[, version]}]}]}.
+        wanted = v["contains"]["steps"][0]["secrets"][0]
+
+        def bound(run):
+            steps = (run.get("bound_secrets") or {}).get("steps") if isinstance(run.get("bound_secrets"), dict) else None
+            return any(all(item.get(k) == w for k, w in wanted.items())
+                       for step in steps or [] for item in step.get("secrets") or [])
+        return {"adapter_workflow_run": [
+            {k: r.get(k) for k in ("id", "tapis_workflow_id", "tapis_run_id")} for r in STORE.run.values()
+            if r.get("status") in ("submitting", "running") and bound(r)][:v["limit"]]}
+
+    def _op_ListSecretIssued(self, v):
+        rows = [e for e in STORE.secret_event if e.get("secret_id") == v["id"] and e.get("event") == "issued"]
+        return {"adapter_secret_event": [
+            {"run_id": e.get("run_id"), "at": e.get("at") or "", "secret_version": e.get("secret_version")}
+            for e in reversed(rows)][:v["limit"]]}
+
+    def _op_UserActiveRun(self, v):
+        rows = [{k: r.get(k) for k in ("id", "tapis_workflow_id", "tapis_run_id")}
+                for r in STORE.run.values()
+                if r.get("submitted_by") == v["user"]
+                and r.get("status") in ("submitting", "running")]
+        return {"adapter_workflow_run": rows}
 
     def _op_GetSecret(self, v):
         return {"adapter_secret_by_pk": STORE.secret.get(v["id"])}
@@ -315,6 +474,22 @@ class InMemoryHasura:
             return {"update_adapter_workflow_run": {"affected_rows": 1}}
         return {"update_adapter_workflow_run": {"affected_rows": 0}}
 
+    def _op_UserActiveRuns(self, v):
+        return {"adapter_workflow_run": [
+            r for r in STORE.run.values()
+            if r.get("submitted_by") == v["user"] and r.get("status") in ("submitting", "running")]}
+
+    def _op_GetRunStepSecrets(self, v):
+        return {"adapter_workflow_run_by_pk": STORE.run.get(v["id"])}
+
+    def _op_IssueStepSecretsIf(self, v):
+        # Compare-and-set on the whole bound_secrets value (a flow step's one-use claim).
+        row = STORE.run.get(v["id"])
+        if row and row.get("bound_secrets") == v["was"]:
+            row["bound_secrets"] = v["now"]
+            return {"update_adapter_workflow_run": {"affected_rows": 1}}
+        return {"update_adapter_workflow_run": {"affected_rows": 0}}
+
     # --- MINT catalog read (demo: no modelcatalog_* data in-memory) ----------
     def _op_ListMintConfigurations(self, v):
         return {"modelcatalog_configuration": []}
@@ -339,6 +514,43 @@ class InMemoryHasura:
             row["approved_source_sha256"] = v.get("sha")
         return {"update_adapter_transform_spec_by_pk": row and {
             "id": row["id"], "approved_source_sha256": row.get("approved_source_sha256")}}
+
+    def _op_SetSpecAppApproval(self, v):
+        row = STORE.transform_spec.get(v["id"])
+        if row is not None:
+            row.update(v["set"])
+        STORE.provenance.append({**v["event"], "id": _new_id()})
+        return {"update_adapter_transform_spec_by_pk": row and {"id": row["id"]},
+                "insert_adapter_provenance_event_one": {"id": "event"}}
+
+    def _op_GetApprovalSpec(self, v):
+        return {"adapter_transform_spec_by_pk": STORE.transform_spec.get(v["id"])}
+
+    def _op_ApprovalEvents(self, v):
+        wanted = v.get("contains") or {}
+        events = [e for e in reversed(STORE.provenance)
+                  if e.get("event_type") == "transform_spec_approval_set"
+                  and all((e.get("payload_json") or {}).get(k) == val for k, val in wanted.items())]
+        return {"adapter_provenance_event": events[:v.get("limit", 100)]}
+
+    def _op_UpsertMintETLSpec(self, v):
+        # The real upsert leaves approved_source_sha256 out of its update columns.
+        previous = STORE.transform_spec.get(v["obj"].get("id")) or {}
+        row = _insert(STORE.transform_spec, v["obj"], nested_key="contracts")
+        for key in [k for k in previous if k.startswith("approved_")]:
+            if previous.get(key):
+                row[key] = previous[key]
+        return {"insert_adapter_transform_spec_one": {"id": row["id"]}}
+
+    def _op_DeleteSpecContracts(self, v):
+        return {"delete_adapter_transform_contract": {"affected_rows": 0}}
+
+    # The replace mutations: delete the row's contracts, then upsert it, as one.
+    def _op_ReplaceMintSyncSpec(self, v):
+        return {**self._op_DeleteSpecContracts(v), **self._op_UpsertMintSyncSpec(v)}
+
+    def _op_ReplaceMintETLSpec(self, v):
+        return {**self._op_DeleteSpecContracts(v), **self._op_UpsertMintETLSpec(v)}
 
     def _op_GetMintSpecIds(self, v):
         mint_rows = [

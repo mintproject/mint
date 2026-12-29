@@ -9,11 +9,13 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
+import { setMintConfig } from '@/test/utils/mint-config';
 import { storeTokens } from '@/lib/auth/token-store';
 import {
   EnsembleManagerError,
   NO_OUTPUTS_DECLARED,
   ensembleManagerHeaders,
+  ensureDatasetAreaRegion,
   createExecutionPlan,
   executionEnginePath,
   fetchExecutionFiles,
@@ -24,6 +26,8 @@ import {
   publishResults,
   submitRuns,
   submitExecutionPlan,
+  isResultDownload,
+  readExecutionFilePrefix,
 } from '@/lib/ensemble-manager';
 
 function lastRequest(): [string, RequestInit] {
@@ -232,6 +236,67 @@ describe('ensemble-manager', () => {
           'Ensemble manager returned 422: {"app_input":"mf6-nam","model_inputs":["simulation archive"]}',
       });
     });
+
+    it('names the parameters a validation error lists, so the message says which are missing', async () => {
+      (globalThis.fetch as unknown as Mock).mockResolvedValue({
+        ok: false,
+        status: 422,
+        json: () =>
+          Promise.resolve({
+            code: 'PARAMETER_VALIDATION_FAILED',
+            message: 'required adapter parameters are missing',
+            details: {
+              fields: [
+                { step: 'adapter-1', name: 'start_date', reason: 'required' },
+                { step: 'adapter-1', name: 'end_date', reason: 'required' },
+              ],
+            },
+          }),
+      });
+
+      await expect(
+        submitExecutionPlan('http://ensemble/v1', { plan_id: 'svo_plan' }),
+      ).rejects.toMatchObject({
+        status: 422,
+        code: 'PARAMETER_VALIDATION_FAILED',
+        message:
+          'Ensemble manager returned 422: required adapter parameters are missing (start_date, end_date)',
+        details: { fields: [{ name: 'start_date' }, { name: 'end_date' }] },
+      });
+    });
+
+    it('leaves the message alone when details carry no named fields', async () => {
+      (globalThis.fetch as unknown as Mock).mockResolvedValue({
+        ok: false,
+        status: 422,
+        json: () =>
+          Promise.resolve({
+            code: 'PARAMETER_VALIDATION_FAILED',
+            message: 'required adapter parameters are missing',
+            details: { fields: [{ step: 'adapter-1' }, 'start_date', null] },
+          }),
+      });
+
+      await expect(
+        submitExecutionPlan('http://ensemble/v1', { plan_id: 'svo_plan' }),
+      ).rejects.toMatchObject({
+        message: 'Ensemble manager returned 422: required adapter parameters are missing',
+      });
+    });
+
+    it('does not repeat the names when the details are the message', async () => {
+      (globalThis.fetch as unknown as Mock).mockResolvedValue({
+        ok: false,
+        status: 422,
+        json: () => Promise.resolve({ details: { fields: [{ name: 'start_date' }] } }),
+      });
+
+      await expect(
+        submitExecutionPlan('http://ensemble/v1', { plan_id: 'svo_plan' }),
+      ).rejects.toMatchObject({
+        message: 'Ensemble manager returned 422: {"fields":[{"name":"start_date"}]}',
+      });
+    });
   });
 
   describe('publishResults', () => {
@@ -438,5 +503,156 @@ describe('ensemble-manager', () => {
       (globalThis.fetch as unknown as Mock).mockResolvedValue({ ok: false, status: 404 });
       await expect(fetchExecutionLog('http://ensemble', 'exec-1')).rejects.toThrow('HTTP 404');
     });
+  });
+});
+
+describe('isResultDownload', () => {
+  const folder = { name: 'Run folder', url: 'tapis://sys/home/u/out', kind: 'folder' as const };
+  const file = { name: 'Report', url: 'tapis://sys/home/u/out/summary.md', kind: 'file' as const };
+
+  it('offers a result file, what is inside a result folder, and files beside a result file', () => {
+    expect(isResultDownload('tapis://sys/home/u/out/summary.md', [file])).toBe(true);
+    expect(isResultDownload('tapis://sys/home/u/out/tables/a.csv', [folder])).toBe(true);
+    expect(isResultDownload('tapis://sys/home/u/out/counts.csv', [file])).toBe(true);
+  });
+
+  it('does not offer a file outside the results', () => {
+    expect(isResultDownload('tapis://sys/home/u/other/a.csv', [folder])).toBe(false);
+    expect(isResultDownload('tapis://sys/home/u/outside.csv', [folder])).toBe(false);
+    expect(isResultDownload('tapis://other/home/u/out/a.csv', [folder])).toBe(false);
+    expect(isResultDownload('tapis://sys/home/u/out/a.csv', [])).toBe(false);
+    expect(isResultDownload('https://example.org/a.csv', [folder])).toBe(false);
+  });
+});
+
+describe('readExecutionFilePrefix', () => {
+  const file = { systemId: 'cloud.data', path: 'home/u/out/report.md' };
+
+  function streamed(chunks: Uint8Array[]) {
+    let at = 0;
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const read = vi.fn(async () =>
+      at < chunks.length ? { done: false, value: chunks[at++] } : { done: true, value: undefined },
+    );
+    return {
+      cancel,
+      read,
+      response: { ok: true, status: 200, body: { getReader: () => ({ read, cancel }) } },
+    };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    storeTokens({ accessToken: 'tok' });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  it('asks the download route with the same token, and stops reading at the cap', async () => {
+    const chunks = [new Uint8Array(60), new Uint8Array(60), new Uint8Array(60)];
+    const s = streamed(chunks);
+    const fetchMock = vi.fn().mockResolvedValue(s.response);
+    vi.stubGlobal('fetch', fetchMock);
+
+    const out = await readExecutionFilePrefix('http://em', 'exec-1', file, 100);
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      'http://em/executions/exec-1/files/content?path=home%2Fu%2Fout%2Freport.md&systemId=cloud.data',
+    );
+    expect(fetchMock.mock.calls[0]?.[1].headers).toMatchObject({ Authorization: 'Bearer tok' });
+    expect(out.bytes).toHaveLength(100);
+    expect(out.truncated).toBe(true);
+    // The third chunk was never pulled, and the body was cancelled.
+    expect(s.read).toHaveBeenCalledTimes(2);
+    expect(s.cancel).toHaveBeenCalled();
+  });
+
+  it('returns a small file whole and untruncated', async () => {
+    const s = streamed([new TextEncoder().encode('hello')]);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(s.response));
+    const out = await readExecutionFilePrefix('http://em', 'exec-1', file, 100);
+    expect(new TextDecoder().decode(out.bytes)).toBe('hello');
+    expect(out.truncated).toBe(false);
+    expect(s.cancel).not.toHaveBeenCalled();
+  });
+
+  it('falls back to a whole read, keeping the start, when the body is not a stream', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue({ ok: true, status: 200, blob: async () => new Blob(['abcdefghij']) }),
+    );
+    const out = await readExecutionFilePrefix('http://em', 'exec-1', file, 4);
+    expect(new TextDecoder().decode(out.bytes)).toBe('abcd');
+    expect(out.truncated).toBe(true);
+  });
+
+  it('rejects like a download does when the route refuses', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: false, status: 403, json: async () => ({ message: 'raw' }) }),
+    );
+    await expect(readExecutionFilePrefix('http://em', 'exec-1', file, 100)).rejects.toThrow(
+      'Your account cannot read this file in Tapis storage.',
+    );
+  });
+});
+
+describe('ensureDatasetAreaRegion', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    setMintConfig({ ENSEMBLE_MANAGER_API: 'http://em/v1/' });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  it('posts the dataset id with the caller token and returns the region', async () => {
+    storeTokens({ accessToken: 'stored-jwt' });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ region_id: 'dataset-area-abc', created: true }),
+      }),
+    );
+
+    await expect(ensureDatasetAreaRegion('ds-1')).resolves.toEqual({
+      region_id: 'dataset-area-abc',
+      created: true,
+    });
+
+    const [url, init] = lastRequest();
+    expect(url).toBe('http://em/v1/regions');
+    expect(init.method).toBe('POST');
+    expect(init.headers).toEqual({
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer stored-jwt',
+    });
+    expect(JSON.parse(init.body as string)).toEqual({ kind: 'dataset_area', dataset_id: 'ds-1' });
+  });
+
+  it('throws an error that carries the server message', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 404,
+        json: async () => ({ message: 'dataset not found or not visible to you', code: 'X' }),
+      }),
+    );
+
+    const failure = await ensureDatasetAreaRegion('ds-1').catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(EnsembleManagerError);
+    expect((failure as EnsembleManagerError).message).toContain(
+      'dataset not found or not visible to you',
+    );
+    expect((failure as EnsembleManagerError).status).toBe(404);
   });
 });

@@ -23,6 +23,8 @@ Select **Add**. The first part of the form asks you to frame the problem.
 
 Select **Find recommendations**.
 
+If you came here from **Use in a thread** after uploading a dataset, or from a model's page, your models are already chosen and ticked. The button then reads **Find more models (optional)**, and you can go straight to [Choose where to save it](#choose-where-to-save-it). After an upload, **Models that can use your data** lists the models that take your dataset's variable. Search for more only if you want others: the search leaves out the models already listed. Under **What should the model produce?**, the page lists the outcomes your chosen models produce; pick one to record it as the outcome.
+
 ## Review the suggestions
 
 DYNAMO shows three lists: **Response variables** (what could be measured or predicted), **Models that can help**, and **Datasets**. Each suggestion says why it appears, for example "Related to drawdown" for a model, or "Coverage overlaps your region" for a dataset. Use those reasons to judge whether a suggestion really fits.
@@ -45,3 +47,15 @@ A **problem statement** is the whole question. A **task** is one focused piece o
 ![Choosing between a new problem statement and a task on an existing one, with the Confirm and start setup button](../assets/images/wizard-save.png)
 
 Select **Confirm and start setup**. This saves your choices and opens the run model wizard, where you [continue step by step](use-model.md).
+
+## Find your way in a problem statement
+
+A problem statement page lists its **tasks**, and each task lists its own **sub-tasks** (threads).
+
+- Select the **chevron** beside a task to open or close its sub-tasks. Selecting the task's name does not change the list.
+- Sub-tasks are listed with the most recently changed first.
+- **Create new sub-task** adds another thread under a task.
+
+When you open a sub-task, its steps appear nested under its row in the list: Framing, Variables, Models, Datasets, Parameters, Runs, Results and Summary.
+
+The selected sub-task's wizard opens in the right-hand panel.

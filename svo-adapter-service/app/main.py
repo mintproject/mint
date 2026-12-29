@@ -18,8 +18,8 @@ Endpoints:
   GET  /publishers                catalog_register pieces a model configuration's output can use
   POST /runs/{id}/register-output register a transformed output as a new data object
 
-A bundled standalone UI (static/index.html) is served at / and drives this flow;
-demo mode (SVO_ADAPTER_DEMO_MODE=1) backs it with an in-memory store (see store.py).
+The DYNAMO web app drives this flow; GET / returns a small JSON pointer to /docs.
+Demo mode (SVO_ADAPTER_DEMO_MODE=1) backs it with an in-memory store (see store.py).
 """
 from __future__ import annotations
 
@@ -29,21 +29,25 @@ import hashlib
 import time
 import json
 import logging
+import math
 import re
+import urllib.parse
+import uuid
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, StrictStr
 from starlette.concurrency import run_in_threadpool
 
 from pathlib import Path
 
-from fastapi.responses import JSONResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
 
 # uvicorn configures only its own loggers, so without this the service's INFO
 # messages (sync counts, edge recomputes) are dropped and only warnings show.
@@ -55,15 +59,26 @@ if not logging.getLogger().handlers:
 
 log = logging.getLogger(__name__)
 
-from . import flow_graph, flow_run, input_plan, ntgam, publication, qaqc, run_state, run_tokens, stac, stored_source, tapis
+from . import app_approval, app_pinning, flow_graph, flow_propose, flow_run, flow_segments, flow_settings, gather_fetch, graph_plan, graph_reuse, graph_run, input_plan, ntgam, piece_authoring, piece_secrets, publication, qaqc, run_state, run_tokens, stac, step_secrets, stored_source, tapis
 from . import secrets as secrets_store
 from .config import settings
 from .hasura import (
+    APPROVAL_EVENTS_QUERY,
+    CATALOG_ADMIN_QUERY,
+    COUNT_OWN_PIECES_QUERY,
+    CREATE_ETL_PROCESS_MUTATION,
     DATA_OBJECT_CONTRACT_QUERY,
+    GET_APPROVAL_SPEC_QUERY,
+    GET_MODEL_OUTPUTS,
+    GET_ETL_PROCESS_QUERY,
     GET_FLOW,
     GET_FLOW_PIECES,
+    GET_VISIBLE_PIECES,
     HasuraClient,
+    HasuraError,
+    STANDARD_VARIABLES_QUERY,
     LIST_DATA_OBJECTS_QUERY,
+    LIST_OWN_DATA_OBJECTS_QUERY,
     MODEL_INPUT_REQUIREMENT_QUERY,
     TRANSFORM_REGISTRY_QUERY,
     get_client,
@@ -74,15 +89,21 @@ from .models import (
     DataObjectIn,
     DeferredPlanIn,
     FlowCheckIn,
+    FlowProposeIn,
     FlowPlanIn,
     GenerateWorkflowIn,
+    GraphPlanIn,
     ModelRunIn,
+    PieceApprovalIn,
+    PieceFromRepositoryIn,
     PlanIn,
     PlanModelInputsIn,
     ReadinessCheckIn,
     ReadinessResult,
     ReadinessStatus,
     RegisterOutputIn,
+    ResumeRunIn,
+    AppApprovalIn,
     SpecApprovalIn,
     SubmitWorkflowIn,
     TransformSpecIn,
@@ -96,6 +117,8 @@ from .planner import (
     _contract_from_registry,
     find_path,
     first_misfit,
+    format_warning,
+    normalize_format,
     parameter_definitions,
     plan_model_run,
     reachable_variables,
@@ -104,11 +127,12 @@ from .etl_contract import (
     accepted_aliases,
     canonical_key,
     normalize_args,
+    normalize_constants,
     normalize_env_from_args,
     public_definitions,
 )
 from .error_handling import safe_error_message
-from .poller import _terminal_update_set
+from .poller import UPSERT_GRAPH_RUN_NODES, _TERMINAL, _terminal_update_set, graph_terminal, sync_graph_nodes
 from .result_contract import task_result
 
 
@@ -159,6 +183,9 @@ async def lifespan(app: FastAPI):
     # authenticate must stop the service, not silently store nothing.
     run_tokens.validate_keeper_config()
     secrets_store.install_log_scrubber()
+    if settings.step_secret_key and not step_secrets.key_long_enough(settings.step_secret_key):
+        log.error("SVO_ADAPTER_STEP_SECRET_KEY is shorter than %d bytes: steps cannot be given "
+                  "secrets until it is longer", step_secrets.MIN_KEY_BYTES)
     task: asyncio.Task | None = None
     if not settings.demo_mode and settings.poll_interval_seconds > 0:
         from . import poller
@@ -322,10 +349,97 @@ async def _operator_route_guard(request: Request, call_next):
     return await call_next(request)
 
 
+# Routes a call needs no front door for, when SVO_ADAPTER_REQUIRE_FRONT_DOOR is on:
+# the four Tapis-task callbacks (their own per-run HMAC), the operator routes (their
+# own operator secrets), the public reference reads, and the adapter console's files.
+# Everything else is a user route or a service-only route, and needs the shared secret.
+_FRONT_DOOR_OPEN: tuple[tuple[str, str], ...] = (
+    ("POST", r"/runs/[^/]+/signal"),
+    ("GET", r"/runs/[^/]+/credentials"),
+    ("POST", r"/runs/[^/]+/token"),
+    # The running task fetches its one-time step secrets: no service secret, but the
+    # route is gated by the runner's own Tapis token (it must be the run's submitter)
+    # and the step's single-use HMAC credential (X-Step-Secret-Token).
+    ("GET", r"/runs/[^/]+/steps/\d+/secrets"),
+    # An admin approves an app piece directly (the registration script): no service
+    # secret, but the route is gated by the caller's own Tapis token and membership
+    # of modelcatalog_admin. Neither the Ensemble Manager nor the catalog forwards it.
+    ("PUT", r"/transform-specs/.+/app-approval"),
+    ("GET", r"/"),
+    ("GET", r"/health"),
+    ("GET", r"/objectives"),
+    ("GET", r"/objectives/[^/]+"),
+    ("GET", r"/runtime-defaults"),
+    ("GET", r"/spatial/layers"),
+    ("GET", r"/etl/common-variables"),
+    ("GET", r"/dfc-targets"),
+    ("GET", r"/forecast/ntgam/options"),
+    ("GET", r"/docs"),
+    ("GET", r"/openapi\.json"),
+)
+_FRONT_DOOR_OPEN_RE = tuple((m, re.compile(p)) for m, p in _FRONT_DOOR_OPEN)
+
+
+def _front_door_open(method: str, path: str) -> bool:
+    path = path.rstrip("/") or "/"
+    if path == "/admin" or path.startswith("/admin/"):
+        return True  # operator routes, each with its own secret
+    if method == "POST" and path == "/transform-specs":
+        return True
+    return any(m == method and rx.fullmatch(path) for m, rx in _FRONT_DOOR_OPEN_RE)
+
+
+@app.middleware("http")
+async def _front_door_guard(request: Request, call_next):
+    """With the front door on, a user route is served only to a call that carries the
+    Ensemble Manager / catalog shared secret and comes from no browser origin. The
+    caller's own token is still checked by the route: the secret only proves the
+    call came through the front door, never who the user is."""
+    if (
+        settings.require_front_door
+        and request.method != "OPTIONS"
+        and not settings.demo_mode
+        and not _front_door_open(request.method, request.url.path)
+    ):
+        if not settings.internal_service_secret:
+            return JSONResponse({"detail": {
+                "code": "INTERNAL_SERVICE_NOT_CONFIGURED",
+                "message": "the front door is on but no internal service secret is configured",
+            }}, status_code=503)
+        # The Ensemble Manager's own calls carry the secret as X-Ensemble-Manager-Secret,
+        # which also grants powers (reading every run, owned model outputs, bound
+        # plans). A user's call forwarded by the Ensemble Manager carries it as
+        # X-Front-Door-Secret, which only opens the door: those routes check the
+        # user's own token and never see the other header.
+        if request.headers.get("Origin") or not (
+            _internal_service_authorized(request.headers.get("X-Ensemble-Manager-Secret"))
+            or _internal_service_authorized(request.headers.get("X-Front-Door-Secret"))
+        ):
+            return JSONResponse({"detail": {
+                "code": "FRONT_DOOR_REQUIRED",
+                "message": "call this route through the Ensemble Manager or the catalog API",
+            }}, status_code=403)
+    return await call_next(request)
+
+
+def _cors_origins() -> list[str]:
+    """The configured CORS origins. A literal ``*`` is refused while the front door is
+    on: it would let any web page read the adapter's refusals and public routes."""
+    origins = settings.cors_origin_list
+    if "*" in origins and settings.require_front_door:
+        log.error("SVO_ADAPTER_CORS_ORIGINS contains '*' while SVO_ADAPTER_REQUIRE_FRONT_DOOR is on; "
+                  "ignoring it and allowing no browser origin")
+        return []
+    return origins
+
+
+# Registered after the front-door guard so CORS stays outermost and a refusal still
+# carries CORS headers for an allowed origin. No origins are allowed unless
+# SVO_ADAPTER_CORS_ORIGINS lists them.
 from fastapi.middleware.cors import CORSMiddleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins(),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -370,8 +484,37 @@ async def _caller_or_none(token: str | None) -> str | None:
 
 
 def _internal_service_authorized(secret: str | None) -> bool:
-    expected = settings.internal_service_secret or settings.hasura_admin_secret
+    """True for the Ensemble Manager / catalog shared secret. It is a credential of
+    its own: the Hasura admin secret is never accepted in its place."""
+    expected = settings.internal_service_secret
     return bool(expected and secret and hmac.compare_digest(secret, expected))
+
+
+def _require_internal_service(secret: str | None, message: str) -> None:
+    """Refuse a call without the shared secret. An adapter with no secret set
+    answers 503, so a missing setting is never an open door or a quiet 403."""
+    if not settings.internal_service_secret:
+        raise HTTPException(503, detail={
+            "code": "INTERNAL_SERVICE_NOT_CONFIGURED",
+            "message": "no internal service secret is configured on this adapter",
+        })
+    if not _internal_service_authorized(secret):
+        raise HTTPException(403, detail={
+            "code": "INTERNAL_SERVICE_AUTH_REQUIRED", "message": message})
+
+
+async def _caller_or_demo(token: str | None) -> str | None:
+    """Tapis username for a route that needs a signed-in user, or 401. The local
+    demo has no accounts, so it answers None (an open caller) when no token is sent."""
+    username = await _caller_or_none(token)
+    if username:
+        return username
+    if settings.demo_mode and not token:
+        return None
+    raise HTTPException(401, detail={
+        "code": "TAPIS_AUTH_REQUIRED",
+        "message": "a valid Tapis bearer token is required",
+    })
 
 
 # Marks a reader that may see every run: the Ensemble Manager, or an admin.
@@ -408,16 +551,89 @@ def _require_run_reader(run: dict[str, Any] | None, reader: str) -> dict[str, An
     return run
 
 
+# --- who may use a data object -------------------------------------------------
+# A user may use a data object that is shared (catalog rows the CKAN sync registered
+# from public datasets) or that they own. A row the Ensemble Manager registered for a
+# model output carries its user's name when the EM forwarded their token;
+# owner_execution_id alone grants a user nothing, because the adapter cannot tell who
+# may read that execution. An unshared row with no owner (made before owners were
+# recorded) is usable by no user, except in the local demo, which has no accounts.
+# Only a call that already proved the shared secret (the deferred-plan bind) may use
+# any row.
+
+def _data_object_usable(row: dict[str, Any] | None, caller: str | None, *, service: bool = False) -> bool:
+    if not row:
+        return False
+    if service or row.get("shared"):
+        return True
+    if settings.demo_mode and not row.get("owner_username"):
+        return True  # the local demo has no accounts: its seeded and token-less rows are shared
+    if caller is None:
+        return False
+    return row.get("owner_username") == caller
+
+
+async def _data_object_caller(h: Any) -> str | None:
+    """The signed-in caller, or 401. The local demo has no accounts, so there an
+    unverifiable token is no caller rather than a refusal."""
+    token = getattr(h, "_bearer", None)
+    if settings.demo_mode:
+        return await _caller_or_none(token)
+    return await _caller_or_demo(token)
+
+
+async def _contract_rows(h: Any, object_id: str, *, service: bool = False) -> list[dict[str, Any]]:
+    """The contract rows for a data object the caller may use; none when it does not
+    exist or is another user's, which are indistinguishable to the caller."""
+    caller = None if service else await _data_object_caller(h)
+    rows = (await h.execute(DATA_OBJECT_CONTRACT_QUERY, {"id": object_id}))["adapter_data_object"]
+    return [row for row in rows if _data_object_usable(row, caller, service=service)]
+
+
+async def _discoverable_objects(h: Any) -> list[dict[str, Any]]:
+    """Data objects the planner may pick as sources for this caller: shared ones and
+    their own. Never another user's."""
+    caller = await _data_object_caller(h)
+    rows = (await h.execute(LIST_DATA_OBJECTS_QUERY))["adapter_data_object"]
+    return [row for row in rows if _data_object_usable(row, caller)]
+
+
+def _refuse_data_object_clash(
+    existing: dict[str, Any] | None, owner_username: str | None, owner_execution_id: str | None,
+    *, user_write: bool = False,
+) -> None:
+    """Refuse a write that would replace a row someone else owns. The upsert would
+    otherwise overwrite its label, location and owner columns. An execution may
+    update its own row again; a user may update their own, and ``user_write`` (a plain
+    user registration) also may not take a row that has no owner at all."""
+    if not existing:
+        return
+    if existing.get("shared"):
+        # A catalog row every user relies on: no user, and no output registration,
+        # may replace it.
+        raise HTTPException(403, detail={
+            "code": "DATA_OBJECT_NOT_OWNED",
+            "message": "this data object id belongs to the shared catalog",
+        })
+    existing_user = existing.get("owner_username")
+    existing_execution = existing.get("owner_execution_id")
+    if existing_execution is not None:
+        clash = existing_execution != owner_execution_id or (
+            existing_user is not None and owner_username is not None and existing_user != owner_username)
+    else:
+        clash = existing_user != owner_username if (existing_user is not None or (
+            user_write and not settings.demo_mode)) else False
+    if clash:
+        raise HTTPException(403, detail={
+            "code": "DATA_OBJECT_NOT_OWNED",
+            "message": "this data object id belongs to another user or execution",
+        })
+
+
 def humanize_svo(uri: str | None) -> str:
     """SVO machine name -> readable label using the object__quantity grammar:
     'groundwater__hydraulic_head' -> 'Groundwater — hydraulic head'."""
-    name = (uri or "").rsplit("/", 1)[-1]
-    obj, sep, qty = name.partition("__")
-    obj = obj.replace("_", " ").strip()
-    qty = qty.replace("_", " ").strip()
-    if sep and obj and qty:
-        return f"{obj[:1].upper()}{obj[1:]} — {qty}"
-    return (qty or obj or name).replace("_", " ").capitalize()
+    return flow_propose.humanize_variable(uri)
 
 
 # --- mutations (kept here; reads live in hasura.py) ------------------------
@@ -493,7 +709,49 @@ query GetRun($id: String!) {
     output_data_object_id logs_uri error_message workflow_plan_id execution_id idempotency_key
     created_at dispatched_at signals_armed last_signal_at health
     model_job_uuid model_job_name model_job_verified submitted_by
+    paused_after_step parent_run_id resumed_run_id
   }
+}
+"""
+
+# A paused run's replayed arguments and an edit's record are read only here, and
+# only for the run's own submitter.
+GET_RUN_SEGMENT = """
+query GetRunSegment($id: String!) {
+  adapter_workflow_run_by_pk(id: $id) {
+    id status tapis_workflow_id tapis_run_id completed_at error_message workflow_plan_id
+    execution_id submitted_by paused_after_step parent_run_id resumed_run_id segment_json
+  }
+}
+"""
+
+# Compare-and-set: of two resumes of one paused run, one wins. A retry after a
+# failed continuation names the child it replaces.
+RESUME_RUN_IF = """
+mutation ResumeRunIf($id: String!, $child: String!) {
+  update_adapter_workflow_run(
+    where: {id: {_eq: $id}, status: {_eq: "completed"}, resumed_run_id: {_is_null: true}}
+    _set: {resumed_run_id: $child}
+  ) { affected_rows }
+}
+"""
+
+# Give a claim back (a resume that failed before its segment was submitted).
+RESUME_ROLLBACK_IF = """
+mutation ResumeRollbackIf($id: String!, $child: String!, $was: String) {
+  update_adapter_workflow_run(
+    where: {id: {_eq: $id}, resumed_run_id: {_eq: $child}}
+    _set: {resumed_run_id: $was}
+  ) { affected_rows }
+}
+"""
+
+RESUME_RETRY_IF = """
+mutation ResumeRetryIf($id: String!, $was: String!, $child: String!) {
+  update_adapter_workflow_run(
+    where: {id: {_eq: $id}, status: {_eq: "completed"}, resumed_run_id: {_eq: $was}}
+    _set: {resumed_run_id: $child}
+  ) { affected_rows }
 }
 """
 
@@ -509,7 +767,7 @@ GET_DATA_OBJECT = """
 query GetDataObject($id: String!) {
   adapter_data_object_by_pk(id: $id) {
     id label resource_uri format extension mime_type source_catalog
-    owner_execution_id owner_model_child_id owner_tenant
+    owner_execution_id owner_model_child_id owner_tenant owner_username shared
   }
 }
 """
@@ -574,6 +832,36 @@ mutation IssueRunCredentialsIf($id: String!, $issued: Int!) {
   update_adapter_workflow_run(
     where: {id: {_eq: $id}, credentials_issued: {_eq: $issued}}
     _inc: {credentials_issued: 1}
+  ) { affected_rows }
+}
+"""
+
+# A flow step's fetch of its secrets (GET /runs/{id}/steps/{step}/secrets). The run's
+# bound_secrets holds ids, versions, names and env maps per step; "issued" in a step's
+# entry is the one-use flag, claimed by comparing the whole column with what was read.
+GET_RUN_STEP_SECRETS = """
+query GetRunStepSecrets($id: String!) {
+  adapter_workflow_run_by_pk(id: $id) {
+    id status submitted_by bound_secrets workflow_plan_id
+  }
+}
+"""
+
+# The user's runs that are still going, for the check that no run holding a runner's
+# secret shares the user with a step that is not trusted with it.
+USER_ACTIVE_RUNS = """
+query UserActiveRuns($user: String!) {
+  adapter_workflow_run(where: {submitted_by: {_eq: $user}, status: {_in: ["submitting", "running"]}}) {
+    id workflow_plan_id bound_secrets tapis_workflow_id tapis_run_id
+  }
+}
+"""
+
+ISSUE_STEP_SECRETS_IF = """
+mutation IssueStepSecretsIf($id: String!, $was: jsonb!, $now: jsonb!) {
+  update_adapter_workflow_run(
+    where: {id: {_eq: $id}, bound_secrets: {_eq: $was}}
+    _set: {bound_secrets: $now}
   ) { affected_rows }
 }
 """
@@ -706,18 +994,26 @@ async def register_data_object(
     authorization: str | None = Header(None),
     internal_secret: str | None = Header(None, alias="X-Ensemble-Manager-Secret"),
 ):
-    if (
-        body.owner_execution_id or body.owner_model_child_id or body.owner_tenant
-    ) and not _internal_service_authorized(internal_secret):
-        raise HTTPException(
-            403,
-            detail={
-                "code": "INTERNAL_SERVICE_AUTH_REQUIRED",
-                "message": "owned model-output data objects require Ensemble Manager authentication",
-            },
-        )
-    h = get_client(_bearer(authorization))
+    token = _bearer(authorization)
+    h = get_client(token)
+    owned = bool(body.owner_execution_id or body.owner_model_child_id or body.owner_tenant)
+    if owned:
+        # The server-owned model-output handoff: the Ensemble Manager's secret is the
+        # credential. A token, when it forwards one, still names the owner.
+        _require_internal_service(
+            internal_secret, "owned model-output data objects require Ensemble Manager authentication")
+        owner = await _caller_or_none(token)
+    else:
+        # Every other write is a user's, and is recorded against them. Without this
+        # check the write ran on the adapter's admin Hasura credential for anyone.
+        owner = await _caller_or_demo(token)
+    if body.id:
+        _refuse_data_object_clash(
+            (await h.execute(GET_DATA_OBJECT, {"id": body.id}))["adapter_data_object_by_pk"],
+            owner, body.owner_execution_id, user_write=not owned)
     obj = body.model_dump(exclude_none=True)
+    if owner:
+        obj["owner_username"] = owner
     variables = obj.pop("variables", [])
     if variables:
         obj["variables"] = {"data": variables}
@@ -733,8 +1029,9 @@ async def register_data_object(
 @app.get("/data-objects/{object_id}", tags=["Core: Registry"])
 async def get_data_object(object_id: str, authorization: str | None = Header(None)):
     h = get_client(_bearer(authorization))
+    caller = await _data_object_caller(h)
     obj = (await h.execute(GET_DATA_OBJECT, {"id": object_id}))["adapter_data_object_by_pk"]
-    if not obj:
+    if not _data_object_usable(obj, caller):
         raise HTTPException(404, "data object not found")
     return obj
 
@@ -749,7 +1046,7 @@ _SPEC_COLUMNS = frozenset({
 })
 _SPEC_TAPIS_HINTS = (
     "app_version", "tapis_app_version", "tapis_function_id", "stage",
-    "env_from_args", "file_inputs",
+    "env_from_args", "file_inputs", "secrets", "sends_data_to", "constants",
 )
 
 def _default_spatial_layers() -> list[dict[str, Any]]:
@@ -761,6 +1058,8 @@ def _default_spatial_layers() -> list[dict[str, Any]]:
             "source_type": "feature-service",
             "geometry_type": "polygon",
             "default_filter_field": "GMAnum",
+            # The layer's only attribute is the number.
+            "label_prefix": "GMA ",
             "crs": "EPSG:4326",
             "format": "geojson",
             "tags": ["twdb", "gma", "boundary"],
@@ -773,6 +1072,7 @@ def _default_spatial_layers() -> list[dict[str, Any]]:
             "source_type": "feature-service",
             "geometry_type": "polygon",
             "default_filter_field": "DistrictName",
+            "label_field": "DistrictName",
             "crs": "EPSG:4326",
             "format": "geojson",
             "tags": ["twdb", "gcd", "boundary"],
@@ -785,6 +1085,8 @@ def _default_spatial_layers() -> list[dict[str, Any]]:
             "source_type": "feature-service",
             "geometry_type": "polygon",
             "default_filter_field": "Name",
+            "label_field": "Name",
+            "label_suffix": " County",
             "crs": "EPSG:4326",
             "format": "geojson",
             "tags": ["twdb", "county", "boundary"],
@@ -801,6 +1103,11 @@ def _spec_insert_obj(spec: dict[str, Any]) -> dict[str, Any]:
     hints = {k: spec.pop(k) for k in _SPEC_TAPIS_HINTS if spec.get(k) is not None}
     if "env_from_args" in hints:
         hints["env_from_args"] = normalize_env_from_args(hints.get("env_from_args"))
+    if "constants" in hints:
+        try:
+            hints["constants"] = normalize_constants(hints["constants"])
+        except ValueError as exc:
+            raise HTTPException(422, detail={"code": "INVALID_CONSTANTS", "message": str(exc)})
     if "tapis_app_version" in hints and "app_version" not in hints:
         hints["app_version"] = hints["tapis_app_version"]
     if hints:
@@ -857,21 +1164,27 @@ def _contract_insert_obj(c: dict[str, Any]) -> dict[str, Any]:
         meta["standard_variables"] = normalized
     if meta:
         c["metadata_json"] = meta
+    # One spelling per format, so two authors' wordings meet in the registry.
+    c["format"] = normalize_format(c.get("format"))
     return {k: v for k, v in c.items() if k in _CONTRACT_COLUMNS}
 
 
 @app.get("/transform-specs", tags=["Core: Registry"])
 async def list_transform_specs(authorization: str | None = Header(None)):
     """The transform registry (specs + their input/output contracts)."""
-    h = get_client(_bearer(authorization))
-    return await _registry(h, plannable=False)
+    token = _bearer(authorization)
+    h = get_client(token)
+    return _visible_pieces(await _registry(h, plannable=False), await _caller_or_none(token))
 
 
 @app.post("/transform-specs", tags=["Core: Registry"])
 async def register_transform_spec(body: TransformSpecIn, authorization: str | None = Header(None)):
     """Register one ETL piece (a transform_spec + its input/output contracts)."""
     h = get_client(_bearer(authorization))
-    obj = _spec_insert_obj(body.model_dump(exclude_none=True))
+    spec = body.model_dump(exclude_none=True)
+    warnings = [w for c in spec.get("contracts") or []
+                if (w := format_warning(c.get("format"), c.get("role", "")))]
+    obj = _spec_insert_obj(spec)
     created = (await h.execute(INSERT_TRANSFORM_SPEC, {"obj": obj}))["insert_adapter_transform_spec_one"]
     await h.execute(INSERT_PROVENANCE, {"obj": {
         "event_type": "transform_spec_registered",
@@ -881,7 +1194,7 @@ async def register_transform_spec(body: TransformSpecIn, authorization: str | No
     # accelerated BFS without blocking this response.
     if not settings.demo_mode:
         asyncio.create_task(_recompute_edges_bg(), name="recompute-edges")
-    return created
+    return {**created, "warnings": warnings} if warnings else created
 
 
 _EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -994,7 +1307,7 @@ async def test_transform_spec(spec_id: str, body: TestTransformIn, authorization
 
 
 async def _registry(h: Any, *, plannable: bool = True,
-                    opt_in: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+                    opt_in: tuple[str, ...] = (), seen_by: str | None = None) -> list[dict[str, Any]]:
     """The transform registry as the caller may see it, and by default only the
     pieces the planner may choose for them (see stored_source.decision).
     ``plannable=False`` returns every visible piece, for listing.
@@ -1002,13 +1315,37 @@ async def _registry(h: Any, *, plannable: bool = True,
     With ``registry_user_scoped`` on, the read goes to Hasura with the caller's
     own token (or none), so its select permissions return only public pieces,
     shared pieces and the caller's own. Otherwise every piece is returned.
+
+    ``seen_by`` is a caller Tapis has already named, for a client that holds no
+    token to read with (the step-secret fetch, whose client has none). The read
+    then goes through ``h`` as it is and keeps what that caller may see, by the
+    same rule (_visible_pieces). Read through ``as_user`` it would be anonymous:
+    public pieces only.
     """
-    client = h.as_user() if hasattr(h, "as_user") else h
+    client = h if seen_by else (h.as_user() if hasattr(h, "as_user") else h)
     registry = (await client.execute(TRANSFORM_REGISTRY_QUERY))["adapter_transform_spec"]
+    if seen_by:
+        registry = _visible_pieces(registry, seen_by)
     if not plannable or not any(stored_source.stored_source(s) for s in registry):
         return registry
-    username = await _caller_or_none(getattr(h, "_bearer", None))
+    username = seen_by or await _caller_or_none(getattr(h, "_bearer", None))
     return stored_source.plannable(registry, username, opt_in)
+
+
+def _visible_pieces(registry: list[dict[str, Any]], username: str | None) -> list[dict[str, Any]]:
+    """Pieces a caller may see: public ones, shared ones for a signed-in caller, and
+    their own. The same rule as the Hasura select permissions on
+    ``adapter.transform_spec``, applied here because the admin-secret read returns
+    every row while ``registry_user_scoped`` is off. Applying it again to rows
+    Hasura already filtered changes nothing."""
+    def visible(spec: dict[str, Any]) -> bool:
+        visibility = spec.get("visibility") or "public"
+        if visibility == "public":
+            return True
+        if not username:
+            return False
+        return visibility == "shared" or spec.get("owner_username") == username
+    return [spec for spec in registry if visible(spec)]
 
 
 async def _load_edge_map(
@@ -1235,6 +1572,408 @@ async def set_transform_spec_approval(body: SpecApprovalIn):
     return {"spec_id": body.spec_id, "approved": body.approved, "approved_source_sha256": sha}
 
 
+def _pin_error(error: "app_pinning.PinError") -> HTTPException:
+    return HTTPException(error.status, detail={"code": error.code, "message": error.message})
+
+
+@app.put("/transform-specs/{spec_id:path}/app-approval", tags=["Core: Registry"])
+async def set_piece_app_approval(
+    spec_id: str, body: AppApprovalIn, authorization: str | None = Header(None),
+):
+    """Approve, or withdraw approval of, a Tapis app piece so that anyone may run it, for a
+    signed-in member of ``modelcatalog_admin`` (as the stored-source approval is).
+
+    Approving names the app id and app version the admin reviewed; both must equal what the piece
+    names now (409), and the piece must pin a version (400). The Tapis app must exist at that id
+    and version (422). Its owner and ``containerImage`` are recorded, with the digest the image
+    tag resolves to at the registry (503 ``IMAGE_DIGEST_UNAVAILABLE`` when that cannot be read:
+    nothing is approved), and a hash of the piece's job-shaping fields. The approval, who gave
+    it, when and why, and its audit event are written in one request. Withdrawing clears it; it
+    does not stop a run already started.
+    """
+    token = _bearer(authorization)
+    username = await _require_caller(token)
+    if not await _is_catalog_admin(token, username, strict=True):
+        raise HTTPException(403, detail={
+            "code": "ADMIN_REQUIRED", "message": "only a catalog administrator may approve a piece"})
+    from .hasura import GET_APPROVAL_SPEC_QUERY, SET_SPEC_APP_APPROVAL_MUTATION
+
+    admin = get_client(None)
+    spec = (await admin.execute(GET_APPROVAL_SPEC_QUERY, {"id": spec_id}))["adapter_transform_spec_by_pk"]
+    if not spec:
+        # A piece registered a moment ago may not be in the registry yet. Read it from the
+        # catalog as the approver and put that one piece there (no full registry sync).
+        from .mint_sync import sync_one_etl_process
+        try:
+            process = (await _caller_catalog(token).execute(
+                GET_ETL_PROCESS_QUERY, {"id": spec_id})).get("modelcatalog_etl_process_by_pk")
+            if process:
+                await sync_one_etl_process(admin, process)
+                spec = (await admin.execute(GET_APPROVAL_SPEC_QUERY, {"id": spec_id}))[
+                    "adapter_transform_spec_by_pk"]
+        except Exception as error:  # noqa: BLE001
+            log.warning("could not sync piece %s for app approval: %s", spec_id, safe_error_message(error, limit=200))
+    if not spec:
+        raise HTTPException(404, detail={"code": "PIECE_NOT_FOUND", "message": "transform spec not found"})
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cleared = {key: None for key in (
+        "approved_app_id", "approved_app_version", "approved_app_owner", "approved_app_image",
+        "approved_app_digest", "approved_spec_sha256", "approved_by", "approved_at", "approved_reason")}
+    if body.approved:
+        app_id, version = spec.get("tapis_app_id"), app_approval.app_version(spec)
+        if not app_id:
+            raise HTTPException(400, detail={
+                "code": "NO_TAPIS_APP", "message": "this piece runs no Tapis app, so it has none to approve"})
+        if not version:
+            raise HTTPException(400, detail={
+                "code": "APP_VERSION_REQUIRED",
+                "message": "this piece pins no app version; set app_version before approving it"})
+        if (body.tapis_app_id, body.app_version) != (app_id, version):
+            raise HTTPException(409, detail={
+                "code": "APP_APPROVAL_MISMATCH", "tapis_app_id": app_id, "app_version": version,
+                "message": "send the app id and version the piece names now; it may have changed"})
+        try:
+            app_record = await run_in_threadpool(app_pinning.fetch_app, token, app_id, version)
+            pinned = app_pinning.snapshot(app_record)
+            digest = await run_in_threadpool(app_pinning.resolve_digest, pinned["container_image"])
+        except app_pinning.PinError as error:
+            raise _pin_error(error)
+        if spec.get("container_image") and spec["container_image"] != pinned["container_image"]:
+            raise HTTPException(409, detail={
+                "code": "APP_IMAGE_MISMATCH", "container_image": pinned["container_image"],
+                "message": "the piece names a different container image than the Tapis app has"})
+        changes = {"approved_app_id": app_id, "approved_app_version": version,
+                   "approved_app_owner": pinned["owner"], "approved_app_image": pinned["container_image"],
+                   "approved_app_digest": digest, "approved_spec_sha256": app_approval.job_fields_sha256(spec),
+                   "approved_by": username, "approved_at": now, "approved_reason": body.reason}
+    elif not spec.get("approved_app_id"):
+        return {"spec_id": spec_id, "approved": False}
+    else:
+        changes = cleared
+    payload = {"transform_spec_id": spec_id, "owner_username": spec.get("owner_username"),
+               "action": "approved" if body.approved else "withdrawn", "approved_by": username,
+               "approved_at": now, "reason": body.reason,
+               **{key: changes[key] for key in ("approved_app_id", "approved_app_version", "approved_app_owner",
+                                                 "approved_app_image", "approved_app_digest",
+                                                 "approved_spec_sha256")}}
+    await admin.execute(SET_SPEC_APP_APPROVAL_MUTATION, {
+        "id": spec_id, "set": changes,
+        "event": {"event_type": "transform_spec_app_approval_set", "payload_json": payload}})
+    return {"spec_id": spec_id, "approved": body.approved, "approved_by": username, "approved_at": now,
+            **{key: changes[key] for key in ("approved_app_id", "approved_app_version", "approved_app_owner",
+                                              "approved_app_image", "approved_app_digest")}}
+
+
+# ---------------------------------------------------------------------------
+# Pieces from a repository commit, and approval from the web app
+# (design 2026-11-20-flow-authoring-in-the-ui.md, parts D1 and D2)
+# ---------------------------------------------------------------------------
+def _caller_catalog(token: str | None) -> Any:
+    """The catalog as the CALLER: their own token, never the admin secret, so the
+    catalog's permissions decide what they may read and write."""
+    return HasuraClient(token, user_scoped=True)
+
+
+def _piece_error(error: "piece_authoring.PieceError") -> HTTPException:
+    return HTTPException(error.status, detail=error.detail)
+
+
+async def _is_catalog_admin(token: str | None, username: str, *, strict: bool) -> bool:
+    """Whether the caller is a row of ``modelcatalog_admin``.
+
+    Read from the catalog with the caller's own token, for the username Tapis
+    verified for that token. A user can read only their own row of that table, so
+    the answer cannot come from anything the client says. ``strict`` (approval
+    itself) fails closed with a 503 when the catalog cannot be asked; a page that
+    only decides whether to show the buttons treats that as "not an admin".
+    """
+    if not token:
+        return False
+    try:
+        rows = (await _caller_catalog(token).execute(CATALOG_ADMIN_QUERY, {"username": username})
+                ).get("modelcatalog_admin") or []
+    except Exception as error:  # noqa: BLE001
+        log.warning("catalog admin check failed: %s", safe_error_message(error, limit=200))
+        if strict:
+            raise HTTPException(503, detail={
+                "code": "ADMIN_CHECK_UNAVAILABLE",
+                "message": "could not check whether you are an administrator; nothing was changed"})
+        return False
+    return any(isinstance(row, dict) and row.get("username") == username for row in rows)
+
+
+def _catalog_write_error(error: Exception) -> HTTPException:
+    text = str(error).lower()
+    if "uniqueness violation" in text or "duplicate key" in text:
+        return HTTPException(409, detail={
+            "code": "PIECE_EXISTS", "message": "a piece with this id already exists; nothing was changed"})
+    if "not allowed" in text or "permission" in text or "access denied" in text or "jwt" in text:
+        return HTTPException(403, detail={
+            "code": "CATALOG_WRITE_REFUSED", "message": "the catalog did not allow you to register a piece"})
+    return HTTPException(502, detail={
+        "code": "CATALOG_WRITE_FAILED", "message": "the catalog could not be written; nothing was changed"})
+
+
+async def _owner_registration_token(body: PieceFromRepositoryIn, username: str) -> str | None:
+    """The caller's stored credential for the repository named, when the request declares
+    a secret with ``source: owner`` (design D10). None when it declares none, none is
+    stored, or the stored one lacks the token field. Never returned to the caller."""
+    try:
+        declared = [d for d in step_secrets.parse_secrets(body.secrets) if step_secrets.is_owner_secret(d)]
+        repository = piece_secrets.normalize_repository(body.repository)
+    except (step_secrets.StepSecretError, secrets_store.SecretError):
+        return None
+    store = secrets_store.FernetSecretStore(get_client(None))
+    for declaration in declared:
+        row = await store.find(secrets_store.SCOPE_PIECE_OWNER, username, declaration["name"], repository)
+        if not row or piece_secrets._expired(row):
+            continue
+        try:
+            found = await store.get(row["id"])
+        except secrets_store.SecretError:
+            return None
+        token = (found[1] if found else {}).get(piece_secrets.TOKEN_FIELD)
+        if token:
+            return token
+    return None
+
+
+@app.post("/pieces/from-repository", tags=["Core: Registry"])
+async def register_piece_from_repository(
+    body: PieceFromRepositoryIn, authorization: str | None = Header(None),
+):
+    """Register a piece whose code is one file of a public GitHub repository at a
+    pinned commit.
+
+    The adapter, not the browser, fetches the file over https and hashes it; the
+    stored source is exactly what was fetched. ``dry_run`` (the default) does all of
+    that and returns what would be stored, writing nothing. A live call writes the
+    catalog row WITH THE CALLER'S TOKEN, so the catalog's permissions apply and the
+    caller owns the piece, then puts it in the adapter's registry so it can be
+    approved at once.
+    """
+    token = _bearer(authorization)
+    username = await _require_caller(token)
+    wait = piece_authoring.registration_limiter.take(username)
+    if wait is not None:
+        raise HTTPException(429, headers={"Retry-After": str(int(wait) + 1)}, detail={
+            "code": "PIECE_RATE_LIMITED",
+            "message": f"at most {piece_authoring.REGISTRATIONS_PER_HOUR} registrations (previews "
+                       f"included) per hour; try again in {int(wait) // 60 + 1} minutes"})
+    try:
+        owned = (await _caller_catalog(token).execute(
+            COUNT_OWN_PIECES_QUERY, {"owner": username, "limit": piece_authoring.MAX_PIECES_PER_OWNER})
+        ).get("modelcatalog_etl_process") or []
+    except Exception as error:  # noqa: BLE001
+        log.warning("piece count failed: %s", safe_error_message(error, limit=200))
+        raise HTTPException(502, detail={
+            "code": "CATALOG_READ_FAILED", "message": "the catalog could not be asked how many pieces you own"})
+    if len(owned) >= piece_authoring.MAX_PIECES_PER_OWNER:
+        raise HTTPException(422, detail={
+            "code": "PIECE_LIMIT_REACHED",
+            "message": f"you own {piece_authoring.MAX_PIECES_PER_OWNER} pieces, the most one user may register"})
+    try:
+        try:
+            fetched = await run_in_threadpool(
+                piece_authoring.fetch_verified_source, body.repository, body.commit, body.path)
+        except piece_authoring.PieceError as error:
+            # A public repository is read with no credential. Only when it cannot be read
+            # that way, and the caller declares a credential they provide as the owner and
+            # have stored for this repository, is it read with that credential.
+            # ``token`` stays the caller's Tapis token: it is what the catalog calls below
+            # carry. The repository credential is a separate value that goes to GitHub only.
+            github_token = (await _owner_registration_token(body, username)
+                            if error.detail.get("code") == "PIECE_SOURCE_NOT_FOUND" else None)
+            if not github_token:
+                raise
+            fetched = await run_in_threadpool(
+                piece_authoring.fetch_verified_source, body.repository, body.commit, body.path, github_token)
+        # The id is always the adapter's own: it becomes a key of the adapter's
+        # registry, so a caller must not choose it.
+        process_id = piece_authoring.new_process_id(body.label)
+        built = piece_authoring.build_piece(body.model_dump(), fetched, process_id)
+    except piece_authoring.PieceError as error:
+        raise _piece_error(error)
+    row = built["object"]
+    wanted = sorted({c["standard_variable_uri"] for c in row["contracts"]["data"]})
+    try:
+        known = {r["id"] for r in (await _caller_catalog(token).execute(
+            STANDARD_VARIABLES_QUERY, {"ids": wanted})).get("modelcatalog_standard_variable") or []}
+    except Exception as error:  # noqa: BLE001
+        log.warning("standard variable check failed: %s", safe_error_message(error, limit=200))
+        raise HTTPException(502, detail={
+            "code": "CATALOG_READ_FAILED", "message": "the catalog could not be asked about the variables"})
+    unknown = [uri for uri in wanted if uri not in known]
+    if unknown:
+        raise HTTPException(422, detail={
+            "code": "PIECE_VARIABLE_UNKNOWN", "variables": unknown,
+            "message": "these standard variables are not in the catalog"})
+
+    from .mint_sync import etl_process_to_spec_row
+    as_registered = {**row, "owner_username": username, "contracts": row["contracts"]["data"]}
+    summary = piece_authoring.preview(built, etl_process_to_spec_row(as_registered, []))
+    if body.dry_run:
+        # The id is chosen again when the piece is registered.
+        return {"dry_run": True, "valid": True, **{k: v for k, v in summary.items() if k != "process_id"}}
+
+    try:
+        created = (await _caller_catalog(token).execute(
+            CREATE_ETL_PROCESS_MUTATION, {"object": row}))["insert_modelcatalog_etl_process_one"]
+    except (HasuraError, httpx.HTTPError) as error:
+        raise _catalog_write_error(error)
+    # From here the piece exists. Nothing below may turn that into an error: what
+    # could not be done is reported as a warning.
+    warnings = list(summary["warnings"])
+    event = {
+        "event_type": "piece_registered_from_repository",
+        "payload_json": {
+            "process_id": process_id, "registered_by": username,
+            "repository": fetched["repository"], "commit": fetched["commit"], "path": fetched["path"],
+            "verified_on_branch": fetched.get("verified_on_branch"),
+            "source_sha256": fetched["sha256"], "visibility": row["visibility"]},
+    }
+    recorded = False
+    for _attempt in range(2):
+        try:
+            await get_client(None).execute(INSERT_PROVENANCE, {"obj": event})
+            recorded = True
+            break
+        except Exception as error:  # noqa: BLE001
+            log.warning("piece %s: provenance write failed: %s", process_id, safe_error_message(error, limit=200))
+    if not recorded:
+        warnings.append("The piece was registered, but the audit record of its registration could not be "
+                        "written. The piece stays; tell an administrator.")
+    in_registry = False
+    try:
+        from .mint_sync import sync_one_etl_process
+        in_registry = bool(await sync_one_etl_process(get_client(None), {
+            **row, "owner_username": created.get("owner_username") or username,
+            "contracts": row["contracts"]["data"]}))
+    except Exception as error:  # noqa: BLE001
+        log.warning("piece %s written but not synced: %s", process_id, safe_error_message(error, limit=200))
+    if not in_registry:
+        warnings.append("The piece was registered in the catalog but is not in the adapter's registry yet; "
+                        "it appears at the next catalog sync.")
+    return {"dry_run": False, "status": "created", "process_id": created.get("id") or process_id,
+            "owner_username": created.get("owner_username") or username,
+            "in_registry": in_registry, "provenance_recorded": recorded,
+            **{k: v for k, v in summary.items() if k not in ("process_id", "warnings")},
+            "warnings": warnings}
+
+
+def _may_read_piece(spec: dict[str, Any], username: str, is_admin: bool) -> bool:
+    return bool(is_admin or spec.get("owner_username") == username
+                or (spec.get("visibility") or "public") in ("shared", "public"))
+
+
+@app.get("/pieces/approvals", tags=["Core: Registry"])
+async def list_piece_approvals(authorization: str | None = Header(None)):
+    """Pieces that carry stored source, as the caller may see them, with whether each
+    is approved as it is now and by whom. ``is_admin`` says whether the caller may
+    approve (the page shows buttons only then)."""
+    token = _bearer(authorization)
+    username = await _require_caller(token)
+    is_admin = await _is_catalog_admin(token, username, strict=False)
+    registry = await _registry(get_client(token), plannable=False)
+    events = (await get_client(None).execute(
+        APPROVAL_EVENTS_QUERY, {"contains": {}, "limit": 1000})).get("adapter_provenance_event") or []
+    latest = piece_authoring.latest_approvals(events)
+    return {"is_admin": is_admin, "pieces": [
+        piece_authoring.piece_summary(spec, latest.get(str(spec.get("id"))))
+        for spec in registry
+        if stored_source.stored_source(spec) and _may_read_piece(spec, username, is_admin)]}
+
+
+@app.get("/transform-specs/{spec_id:path}/approval", tags=["Core: Registry"])
+async def get_piece_approval(spec_id: str, authorization: str | None = Header(None)):
+    """What an approver is shown for one piece: the stored source and its hash, the
+    function called, the arguments, the secrets, where data is sent, and who
+    approved which hash when."""
+    token = _bearer(authorization)
+    username = await _require_caller(token)
+    is_admin = await _is_catalog_admin(token, username, strict=False)
+    spec = (await get_client(None).execute(GET_APPROVAL_SPEC_QUERY, {"id": spec_id}))[
+        "adapter_transform_spec_by_pk"]
+    if not spec or not stored_source.stored_source(spec) or not _may_read_piece(spec, username, is_admin):
+        raise HTTPException(404, detail={"code": "PIECE_NOT_FOUND",
+                                         "message": "no such piece with stored source is visible to you"})
+    events = (await get_client(None).execute(
+        APPROVAL_EVENTS_QUERY, {"contains": {"transform_spec_id": spec_id}, "limit": 50}
+    )).get("adapter_provenance_event") or []
+    try:
+        # What the approver is approving: the credentials the piece takes from its owner, and
+        # whether the owner has provided each (no value).
+        owner_credentials = await piece_secrets.credential_status(
+            secrets_store.FernetSecretStore(get_client(None)), spec)
+    except step_secrets.StepSecretError:
+        owner_credentials = []
+    return {"is_admin": is_admin, **piece_authoring.piece_detail(spec, events),
+            **({"owner_credentials": owner_credentials} if owner_credentials else {})}
+
+
+@app.put("/transform-specs/{spec_id:path}/approval", tags=["Core: Registry"])
+async def set_piece_approval(
+    spec_id: str, body: PieceApprovalIn, authorization: str | None = Header(None),
+):
+    """Approve, or withdraw approval of, a piece's stored source: the same record as
+    ``PUT /admin/transform-spec-approval``, but for a signed-in member of
+    ``modelcatalog_admin`` instead of the operator secret.
+
+    Approving needs ``reviewed_sha256``, the hash the page showed; it is refused
+    (409) when the piece has changed since. The event written names the approver and
+    the time, and the hash. Withdrawal clears the approval and writes the same event
+    with a null hash.
+    """
+    token = _bearer(authorization)
+    username = await _require_caller(token)
+    if not await _is_catalog_admin(token, username, strict=True):
+        raise HTTPException(403, detail={
+            "code": "ADMIN_REQUIRED", "message": "only a catalog administrator may approve a piece"})
+    admin = get_client(None)
+    spec = (await admin.execute(GET_APPROVAL_SPEC_QUERY, {"id": spec_id}))["adapter_transform_spec_by_pk"]
+    if not spec:
+        # A piece registered a moment ago may not be in the registry yet. Read it
+        # from the catalog as the approver, and put it there.
+        from .mint_sync import sync_one_etl_process
+        try:
+            process = (await _caller_catalog(token).execute(
+                GET_ETL_PROCESS_QUERY, {"id": spec_id})).get("modelcatalog_etl_process_by_pk")
+            if process:
+                await sync_one_etl_process(admin, process)
+                spec = (await admin.execute(GET_APPROVAL_SPEC_QUERY, {"id": spec_id}))[
+                    "adapter_transform_spec_by_pk"]
+        except Exception as error:  # noqa: BLE001
+            log.warning("could not sync piece %s for approval: %s", spec_id, safe_error_message(error, limit=200))
+    if not spec:
+        raise HTTPException(404, detail={"code": "PIECE_NOT_FOUND", "message": "transform spec not found"})
+    current = stored_source.approval_sha256(spec)
+    if body.approved:
+        if not current:
+            raise HTTPException(400, detail={
+                "code": "NO_STORED_SOURCE", "message": "this piece carries no stored source to approve"})
+        if body.reviewed_sha256 != current:
+            raise HTTPException(409, detail={
+                "code": "APPROVAL_STALE" if body.reviewed_sha256 else "REVIEWED_HASH_REQUIRED",
+                "message": "send the approval hash the page showed; the piece may have changed since "
+                           "you read it",
+                "approval_sha256": current})
+    elif not spec.get("approved_source_sha256"):
+        return {"spec_id": spec_id, "approved": False, "approved_source_sha256": None}
+    sha = current if body.approved else None
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    from .hasura import SET_SPEC_APPROVAL_MUTATION
+    await admin.execute(SET_SPEC_APPROVAL_MUTATION, {"id": spec_id, "sha": sha})
+    await admin.execute(INSERT_PROVENANCE, {"obj": {
+        "event_type": "transform_spec_approval_set",
+        "payload_json": {
+            "transform_spec_id": spec_id, "owner_username": spec.get("owner_username"),
+            "approved_source_sha256": sha, "approved_by": username, "approved_at": now,
+            "action": "approved" if body.approved else "withdrawn"},
+    }})
+    return {"spec_id": spec_id, "approved": body.approved, "approved_source_sha256": sha,
+            "approved_by": username, "approved_at": now}
+
+
 _DFC_FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "twdb_adopted_dfc_2021.json"
 _OBJECTIVES_FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "dfc_objectives.json"
 
@@ -1355,7 +2094,7 @@ async def evaluate_objective_plan(
     if not target_contract:
         raise HTTPException(422, "objective has no target_contract; pass target_contract in request body")
 
-    objects = (await h.execute(LIST_DATA_OBJECTS_QUERY)).get("adapter_data_object", [])
+    objects = await _discoverable_objects(h)
     if not objects:
         raise HTTPException(422, "no data objects registered — sync CKAN resources first")
 
@@ -1374,7 +2113,7 @@ async def evaluate_objective_plan(
             for variable in obj.get("variables", [])
         ):
             continue
-        rows = (await h.execute(DATA_OBJECT_CONTRACT_QUERY, {"id": obj["id"]}))["adapter_data_object"]
+        rows = await _contract_rows(h, obj["id"])
         if not rows:
             continue
         source = _data_object_to_contract(rows[0])
@@ -1430,7 +2169,7 @@ async def create_dfc_fanout_plan(
         raise HTTPException(422, "target_records must be a non-empty list")
 
     h = get_client(_bearer(authorization))
-    src_rows = (await h.execute(DATA_OBJECT_CONTRACT_QUERY, {"id": data_object_id}))["adapter_data_object"]
+    src_rows = await _contract_rows(h, data_object_id)
     if not src_rows:
         raise HTTPException(404, "data object not found")
     source = _data_object_to_contract(src_rows[0])
@@ -1645,11 +2384,8 @@ async def bind_deferred_plan(
     internal_secret: str | None = Header(None, alias="X-Ensemble-Manager-Secret"),
 ):
     """Bind one server-owned model output to a deferred adapter plan."""
-    if not _internal_service_authorized(internal_secret):
-        raise HTTPException(403, detail={
-            "code": "INTERNAL_SERVICE_AUTH_REQUIRED",
-            "message": "deferred-plan binding is an internal Ensemble Manager operation",
-        })
+    _require_internal_service(
+        internal_secret, "deferred-plan binding is an internal Ensemble Manager operation")
     if not body.parent_execution_id.startswith("ue_"):
         raise HTTPException(422, detail={
             "code": "INVALID_PARENT_EXECUTION_ID",
@@ -1665,9 +2401,8 @@ async def bind_deferred_plan(
     if body.plan_hash != plan_json.get("plan_hash"):
         raise HTTPException(409, detail={"code": "PLAN_HASH_MISMATCH"})
 
-    object_rows = (await h.execute(
-        DATA_OBJECT_CONTRACT_QUERY, {"id": body.data_object_id}
-    )).get("adapter_data_object") or []
+    # The shared secret was proved above: the bind may use the model-output row.
+    object_rows = await _contract_rows(h, body.data_object_id, service=True)
     object_row = object_rows[0] if object_rows else None
     if not object_row:
         raise HTTPException(404, "data object not found")
@@ -1865,9 +2600,7 @@ def _user_scoped_parameters(parameters: list[dict[str, Any]], can_publish: dict[
 @app.post("/readiness/check", response_model=ReadinessResult, tags=["Core: Planning"])
 async def readiness_check(body: ReadinessCheckIn, authorization: str | None = Header(None)):
     h = get_client(_bearer(authorization))
-    src_rows = (await h.execute(DATA_OBJECT_CONTRACT_QUERY, {"id": body.data_object_id}))[
-        "adapter_data_object"
-    ]
+    src_rows = await _contract_rows(h, body.data_object_id)
     if not src_rows:
         raise HTTPException(404, "data object not found")
     src = _data_object_to_contract(src_rows[0])
@@ -1913,9 +2646,7 @@ async def _named_path(h: Any, piece_ids: list[str], src: DataObjectContract,
 @app.post("/plans", tags=["Core: Planning"])
 async def create_plan(body: PlanIn, authorization: str | None = Header(None)):
     h = get_client(_bearer(authorization))
-    src_rows = (await h.execute(DATA_OBJECT_CONTRACT_QUERY, {"id": body.data_object_id}))[
-        "adapter_data_object"
-    ]
+    src_rows = await _contract_rows(h, body.data_object_id)
     if not src_rows:
         raise HTTPException(404, "data object not found")
     src = _data_object_to_contract(src_rows[0])
@@ -2044,9 +2775,16 @@ async def _load_flow(h: Any, configuration_id: str) -> dict[str, Any] | None:
     return {
         "configuration_id": row["id"],
         "label": row.get("label"),
+        # Read for the retired note only: neither is in the row hash (_flow_row_sha256).
+        "valid_until": row.get("valid_until"),
+        "replaced_by": row.get("replaced_by"),
         "parameters": [{"id": p["parameter"]["id"]} for p in row.get("parameters") or [] if p.get("parameter")],
+        # The flow's inputs, each marked when its author made it optional.
+        "inputs": [{"id": item["input_id"], "optional": item.get("is_optional") is True}
+                   for item in row.get("inputs") or [] if isinstance(item, dict) and item.get("input_id")],
         "outputs": row["flow"].get("outputs_json") or [],
         "thread_bindings": row["flow"].get("thread_bindings_json") or {},
+        "settings": row["flow"].get("settings_json") or {},
         "steps": [{
             "position": step.get("position"),
             "etl_process_id": step.get("etl_process_id"),
@@ -2063,11 +2801,12 @@ def _unaccepted_flow_settings(plan_json: dict[str, Any], args: dict[str, Any]) -
     A piece runs with the submitter's token, and approval covers a piece's code,
     not the arguments it is given. So a flow's defaults and the settings it links
     from earlier steps take effect only when the submitter accepts them. A value
-    the submitter sends replaces the flow's default and needs no acceptance.
+    the submitter sends replaces the flow's default and needs no acceptance; an
+    empty one does not (the plan's default is substituted for it), so it counts as not sent.
     """
     if not isinstance(plan_json.get("flow"), dict):
         return {"defaults": {}, "links": []}
-    sent = set(accepted_aliases(str(name) for name in (args or {})))
+    sent = set(accepted_aliases(str(name) for name in (args or {}) if _arg_given(args, str(name))))
     defaults = {
         str(parameter["name"]): parameter.get("default")
         for parameter in plan_json.get("parameters") or []
@@ -2089,9 +2828,295 @@ def _fixed_flow_args(plan_json: dict[str, Any], args: dict[str, Any]) -> list[st
     fixed = accepted_aliases(
         str(parameter["name"]) for parameter in plan_json.get("parameters") or []
         if parameter.get("managed") and parameter.get("name"))
-    fixed.update({"execution_id", "source_uri", "tapis_token"})
+    # The Tapis address is where a step sends the runner's token, so it is the
+    # adapter's own setting, never a value from the request.
+    fixed.update({"execution_id", "source_uri", "tapis_token", "flow_staging_uri", "tapis_base_url"})
     sent = normalize_args(_wrap_args(args or {}))
-    return sorted(name for name in sent if name in fixed)
+    # The arguments a reused node's outputs enter under are the server's: a graph plan does not
+    # declare them (the run's plan does), so they are named here.
+    fixed_reused = {name for name in sent if graph_reuse.is_reused_argument(name)}
+    # Compared trimmed and without case, so a variant spelling is refused as well. (The
+    # run itself reads arguments by exact name, so a variant would be unknown anyway.)
+    fixed_names = flow_settings.comparable(fixed)
+    # What the adapter hands a step bound to a secret: the run, where to fetch, and
+    # each step's own fetch credential.
+    return sorted(name for name in sent
+                  if name in fixed_reused or flow_settings.comparable([name]) & fixed_names
+                  or step_secrets.is_managed_argument(str(name)))
+
+
+def _refused_flow_setting_args(plan_json: dict[str, Any], args: dict[str, Any]) -> dict[str, list[str]]:
+    """Settings of a flow run that the runner sent and may not: the ones the author
+    fixed and the ones the author hid. Enforced here, not only by the form, so the
+    API cannot be used to override them. The dates the thread fills in are not the
+    runner's choice and pass, even when the author hid them."""
+    if not isinstance(plan_json.get("flow"), dict):
+        return {}
+    sent = flow_settings.comparable(normalize_args(_wrap_args(args or {})))
+    thread_bound = flow_settings.comparable(
+        flow_settings.thread_bound_names((plan_json["flow"]).get("thread_bindings")))
+    refused: dict[str, list[str]] = {}
+    for reason, applies in (("fixed", lambda p: p.get("fixed") is True),
+                            ("hidden", lambda p: p.get("visibility") == "hidden")):
+        names = sorted(
+            str(parameter["name"]) for parameter in plan_json.get("parameters") or []
+            if parameter.get("name") and applies(parameter)
+            and not flow_settings.comparable([parameter["name"]]) & thread_bound
+            and flow_settings.comparable([parameter["name"]]) & sent)
+        if names:
+            refused[reason] = names
+    return refused
+
+
+def _collection_tapis_systems() -> list[str]:
+    return [name.strip() for name in settings.flow_collection_tapis_systems.split(",") if name.strip()]
+
+
+def _gatherable_https(url: Any) -> bool:
+    """Whether ``url`` is an ``https`` link the gather task would fetch."""
+    try:
+        return isinstance(url, str) and gather_fetch.check_url(url)["scheme"] == "https"
+    except ValueError:
+        return False
+
+
+def _flow_collections(body: FlowPlanIn, flow: dict[str, Any], used: list[str]) -> dict[str, str]:
+    """The flow inputs this plan gathers, each with the id of its gather task
+    (``gather-1``, ``gather-2`` ... in the order the steps first read the inputs).
+
+    A collection may be given only for an input the flow marks as taking one, that
+    a step reads, and that is neither bound to a data object nor the thread's
+    region. Each link must be one a gather task will fetch (the address itself is
+    checked when the task fetches it, where the name is resolved).
+    """
+    marked = (flow.get("thread_bindings") or {}).get("collections")
+    marked = [item for item in marked if isinstance(item, str)] if isinstance(marked, list) else []
+    region_input = body.region.get("input") if isinstance(body.region, dict) else None
+
+    def refuse(code: str, input_id: str, message: str, **extra: Any) -> HTTPException:
+        return HTTPException(422, detail={"code": code, "input": input_id, "message": message, **extra})
+
+    for input_id, collection in body.collections.items():
+        if input_id not in marked:
+            raise refuse("FLOW_COLLECTION_REFUSED", input_id, "the flow does not mark this input as taking a collection")
+        if input_id not in used:
+            raise refuse("FLOW_COLLECTION_REFUSED", input_id, "no step of the flow reads this input")
+        if input_id in body.inputs:
+            raise refuse("FLOW_COLLECTION_REFUSED", input_id,
+                         "the input is bound to a data object as well; give either one data object or a collection")
+        if input_id == region_input:
+            raise refuse("FLOW_COLLECTION_REFUSED", input_id, "the thread's region fills this input, not a collection")
+        limit = settings.flow_collection_max_resources
+        if len(collection.resources) > limit:
+            raise refuse("FLOW_COLLECTION_REFUSED", input_id,
+                         f"a collection holds at most {limit} resources; this one has {len(collection.resources)}",
+                         limit=limit)
+        tapis_systems = _collection_tapis_systems()
+        for index, resource in enumerate(collection.resources):
+            try:
+                place = gather_fetch.check_url(resource.url)
+            except ValueError as error:
+                raise refuse("FLOW_COLLECTION_RESOURCE_REFUSED", input_id,
+                             f"resource {index}: {error}", index=index) from error
+            if place["scheme"] == "tapis" and place["system"] not in tapis_systems:
+                # Read with the runner's token, from a list others may have edited.
+                raise refuse("FLOW_COLLECTION_RESOURCE_REFUSED", input_id,
+                             f"resource {index}: a collection may not read from the Tapis system "
+                             f"{place['system']}", index=index)
+    wanted = [input_id for input_id in used if input_id in body.collections]
+    return {input_id: f"gather-{n}" for n, input_id in enumerate(wanted, start=1)}
+
+
+def _flow_collection_limits(flow: dict[str, Any]) -> dict[str, dict[str, int]]:
+    """The author's limits for each collection input of a flow, checked against the
+    server's caps: ``{input: {"max_bytes": n, "resource_seconds": n}}``.
+
+    They are read from the flow row (``thread_bindings.collection_limits``) and from
+    nowhere else, so a runner cannot raise them. Refused, so that nothing is planned,
+    when one names an input the flow does not mark as a collection or asks for more
+    than the server allows.
+    """
+    limits = (flow.get("thread_bindings") or {}).get(flow_graph.COLLECTION_LIMITS)
+    if limits is None:
+        return {}
+    marked = (flow.get("thread_bindings") or {}).get("collections")
+    marked = [item for item in marked if isinstance(item, str)] if isinstance(marked, list) else []
+    caps = {"max_bytes": int(settings.flow_collection_max_bytes_cap),
+            "resource_seconds": _resource_seconds_cap()}
+
+    def refuse(input_id: str, message: str) -> HTTPException:
+        return HTTPException(422, detail={
+            "code": "FLOW_COLLECTION_LIMIT_REFUSED", "input": input_id, "message": message})
+
+    if not isinstance(limits, dict):
+        raise refuse("", "collection_limits is an object with one entry per collection input")
+    checked: dict[str, dict[str, int]] = {}
+    for input_id, entry in limits.items():
+        if input_id not in marked:
+            raise refuse(str(input_id), "the flow does not mark this input as taking a collection")
+        if not (isinstance(entry, dict) and set(entry) <= set(caps)
+                and all(type(value) is int and value > 0 for value in entry.values())):
+            raise refuse(str(input_id), "a limit is max_bytes and/or resource_seconds, a whole number above 0")
+        for name, value in entry.items():
+            if value > caps[name]:
+                raise refuse(str(input_id), f"{name} {value} is above this service's cap of {caps[name]}")
+        checked[str(input_id)] = {name: int(value) for name, value in entry.items()}
+    return checked
+
+
+def _flow_run_size(collections: list[dict[str, Any]]) -> dict[str, int]:
+    """What a run's gather tasks may copy, as far as the plan says: every file, and the bytes
+    its authors declared with ``collection_limits`` (a gather stops at its limit). An input
+    with no declared limit adds no bytes here: the gather's own running budget
+    (``flow_collection_max_bytes``) holds it, as it always did. So a flow with many
+    collection inputs is not refused for limits nobody set."""
+    return {
+        "files": sum(len(item.get("resources") or []) for item in collections),
+        "max_bytes": sum(int(item["max_bytes"]) for item in collections
+                         if not item.get("single") and item.get("max_bytes")),
+    }
+
+
+def _check_flow_run_size(collections: list[dict[str, Any]], *, flow_id: str | None = None) -> dict[str, int]:
+    """Refuse a run that would gather more than the server's per-run caps; return its size."""
+    size = _flow_run_size(collections)
+    log.info("flow run size: %d files, up to %d declared bytes (flow %s)", size["files"], size["max_bytes"], flow_id)
+    for name, cap, noun in (("files", settings.flow_run_max_files, "files"),
+                            ("max_bytes", settings.flow_run_max_bytes, "bytes")):
+        if cap > 0 and size[name] > cap:
+            raise HTTPException(422, detail={
+                "code": "FLOW_RUN_TOO_LARGE", "flow_id": flow_id, "size": size,
+                "limit": {"files": settings.flow_run_max_files, "bytes": settings.flow_run_max_bytes},
+                "message": f"this run would gather {size[name]} {noun}, above this service's limit of {cap}; "
+                           "an administrator has to raise the limit before it can run"})
+    return size
+
+
+def _resource_seconds_cap() -> int:
+    """The longest one file may be given, per try: the server's cap, and never more than
+    half the gather task's own limit, so a retry still fits inside it."""
+    from .gather_piece import GATHER_MAX_EXEC_SECONDS  # noqa: PLC0415 — only the planner needs it
+    return min(int(settings.flow_collection_resource_seconds_cap), GATHER_MAX_EXEC_SECONDS // 2)
+
+
+def _check_collection_caps(collections: list[dict[str, Any]], *, flow_id: str | None = None) -> None:
+    """The author's limits held to the server's caps as they are now (a plan may be older
+    than a change to them)."""
+    caps = {"max_bytes": int(settings.flow_collection_max_bytes_cap), "resource_seconds": _resource_seconds_cap()}
+    for item in collections:
+        for name, cap in caps.items():
+            if item.get(name) and int(item[name]) > cap:
+                raise HTTPException(422, detail={
+                    "code": "FLOW_COLLECTION_LIMIT_REFUSED", "flow_id": flow_id, "input": item.get("input"),
+                    "message": f"{name} {item[name]} is above this service's cap of {cap}"})
+
+
+def _resolved_pieces(rows: list[dict[str, Any]], specs: list[dict[str, Any] | None]) -> list[dict[str, Any]]:
+    """The pieces a flow's steps resolved to when it was planned: which catalog piece, and for a
+    Tapis app the app and its version (None when the piece names none: the job then runs
+    ``${LATEST}``, which only Tapis can resolve, at run time)."""
+    resolved = []
+    for step, spec in zip(rows, specs):
+        spec = spec or {}
+        item = {
+            "step": step.get("position"), "etl_process_id": step.get("etl_process_id"),
+            "transform_spec_id": spec.get("id"), "version": spec.get("version"),
+            "tapis_app_id": spec.get("tapis_app_id"), "app_version": spec.get("app_version"),
+            "container_image": spec.get("container_image"),
+            "approved_source_sha256": spec.get("approved_source_sha256"),
+            "approved_app_id": spec.get("approved_app_id"),
+            "approved_app_version": spec.get("approved_app_version"),
+            "approved_app_digest": spec.get("approved_app_digest"),
+            "approved_spec_sha256": spec.get("approved_spec_sha256"),
+        }
+        resolved.append({key: value for key, value in item.items() if value is not None})
+    return resolved
+
+
+_DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def _retired_note(flow: dict[str, Any], today: str | None = None) -> dict[str, Any]:
+    """Whether the catalog has retired this flow, and what replaced it.
+
+    A configuration is retired by setting ``valid_until`` to a date; it is retired from the
+    day after (UTC, the day the catalog API counts from when it retires a flow). A blank
+    value, or one that does not start with a date, is not retired. A retired flow is still
+    planned: a thread that already uses one keeps it
+    (docs/design/2026-12-10-update-retired-thread-models.md). The note only says so.
+    """
+    value = str(flow.get("valid_until") or "")  # as stored: the catalog's own filters do not trim
+    today = today or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    retired = bool(_DATE_PREFIX.match(value)) and value[:10] < today
+    return {"retired": retired, "replaced_by": (flow.get("replaced_by") or None) if retired else None}
+
+
+def _flow_row_sha256(flow: dict[str, Any], pieces: list[dict[str, Any]] | None = None) -> str:
+    """A hash of what the flow's row decides about a plan and of the pieces it resolved to,
+    written into the plan so a change to either after a plan was made can be seen. It is
+    recorded for audit: it does not approve, and it blocks nothing."""
+    return _stable_hash({**{key: flow.get(key) for key in (
+        "configuration_id", "steps", "outputs", "parameters", "thread_bindings", "settings")},
+        **({"pieces": pieces} if pieces is not None else {})})
+
+
+def _catalog_package_resources(host: str, package: str, bearer: str | None) -> list[dict[str, Any]]:
+    """The resources of one catalog dataset, read with the runner's own token (so a
+    private dataset the runner cannot read is refused here, as it would be at the gather).
+    Raises ValueError with a reason that holds no token."""
+    headers = {"Accept": "application/json", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}
+    try:
+        response = httpx.get(f"https://{host}/api/3/action/package_show", params={"id": package},
+                             headers=headers, timeout=20, follow_redirects=False)
+    except httpx.HTTPError as error:
+        raise ValueError(f"the catalog could not be reached ({type(error).__name__})") from error
+    if response.status_code in (401, 403, 404):
+        raise ValueError(f"the catalog would not show this dataset (HTTP {response.status_code})")
+    if response.status_code != 200:
+        raise ValueError(f"the catalog answered HTTP {response.status_code}")
+    try:
+        resources = response.json()["result"]["resources"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError("the catalog's answer was not a dataset") from error
+    return [item for item in resources if isinstance(item, dict)]
+
+
+async def _bind_collections_to_datasets(body: FlowPlanIn, bearer: str | None) -> dict[str, dict[str, Any]]:
+    """Hold each collection to the dataset the thread bound to it (when the setting is
+    on): every file must be a resource of that catalog dataset, so a list of links
+    someone edited cannot have the runner's token send anything elsewhere. Returns, per
+    input, the dataset and the size the catalog declares for the files chosen."""
+    if not settings.flow_collection_bind_to_dataset or not body.collections:
+        return {}
+    host = (settings.flow_collection_catalog_host or "").strip().lower()
+    found: dict[str, dict[str, Any]] = {}
+
+    def refuse(code: str, input_id: str, message: str, **extra: Any) -> HTTPException:
+        return HTTPException(422, detail={"code": code, "input": input_id, "message": message, **extra})
+
+    if not host:
+        raise refuse("FLOW_COLLECTION_BINDING_UNAVAILABLE", "",
+                     "collections are bound to a dataset, but this service has no catalog host to check them against")
+    for input_id, collection in body.collections.items():
+        package = (body.collection_datasets.get(input_id) or "").strip()
+        if not package:
+            raise refuse("FLOW_COLLECTION_DATASET_REQUIRED", input_id,
+                         "name the catalog dataset this collection was chosen from")
+        try:
+            resources = await run_in_threadpool(_catalog_package_resources, host, package, bearer)
+        except ValueError as error:
+            raise refuse("FLOW_COLLECTION_DATASET_UNREADABLE", input_id, str(error), dataset=package) from error
+        by_url = {str(item.get("url") or ""): item for item in resources}
+        stray = [index for index, resource in enumerate(collection.resources) if resource.url not in by_url]
+        if stray:
+            raise refuse("FLOW_COLLECTION_NOT_IN_DATASET", input_id,
+                         f"{len(stray)} of the files are not resources of the dataset {package}",
+                         dataset=package, indexes=stray[:20])
+        declared = [by_url[resource.url].get("size") for resource in collection.resources]
+        found[input_id] = {
+            "dataset": package,
+            "declared_bytes": sum(int(size) for size in declared if isinstance(size, (int, float))) or None}
+    return found
 
 
 def _flow_region(region: dict[str, Any] | None, used: list[str], inputs: dict[str, str],
@@ -2125,10 +3150,12 @@ def _flow_region(region: dict[str, Any] | None, used: list[str], inputs: dict[st
     return input_id, json.dumps(geometry, sort_keys=True, separators=(",", ":"))
 
 
-def _region_contract(input_id: str, rows: list[dict[str, Any]],
-                     specs: list[dict[str, Any] | None]) -> DataObjectContract:
-    """What the region is taken to be for the fit check: whatever the first piece
-    input linked to it asks for."""
+def _marked_input_contract(input_id: str, rows: list[dict[str, Any]],
+                           specs: list[dict[str, Any] | None], resource_uri: str) -> DataObjectContract:
+    """What an input with no registered dataset is taken to be for the fit check:
+    whatever the first piece input linked to it asks for. The thread's region and
+    a collection of files are such inputs: each fills the input the flow's author
+    marked for it."""
     for step, spec in zip(rows, specs):
         if not spec:
             continue
@@ -2139,9 +3166,9 @@ def _region_contract(input_id: str, rows: list[dict[str, Any]],
             source, target = wire.get("from") or {}, wire.get("to") or {}
             if source.get("flow_input") == input_id and target.get("input") in inputs:
                 contract = _contract_from_registry(inputs[target["input"]])
-                contract.resource_uri = "inline:thread-region"
+                contract.resource_uri = resource_uri
                 return contract
-    return DataObjectContract(resource_uri="inline:thread-region")
+    return DataObjectContract(resource_uri=resource_uri)
 
 
 async def _require_signed_in(bearer: str | None) -> str | None:
@@ -2178,11 +3205,35 @@ def _piece_summary(view: dict[str, Any]) -> dict[str, Any]:
         "values": sorted(flow_graph.piece_values(view)),
         "input_contracts": contracts(flow_graph.piece_inputs(view)),
         "output_contracts": contracts(flow_graph.piece_outputs(view)),
-        "setting_details": {
-            name: {key: properties[name].get(key) for key in ("type", "default", "description")
-                   if isinstance(properties.get(name), dict) and properties[name].get(key) is not None}
-            for name in settings},
+        "setting_details": {name: flow_settings.describe(properties.get(name)) for name in settings},
     }
+
+
+def _flow_secret_problems(position: Any, piece_id: Any, row: dict[str, Any]) -> list[dict[str, Any]]:
+    """What is wrong with a piece's secret declaration as a step of a flow
+    (``/flows/check``): an invalid declaration, a piece kind that cannot be given a
+    secret, or a task input that a secret fills and something else sets. ``row`` is
+    a catalog ETL process, or a registry row (what the local demo returns)."""
+    from_catalog = isinstance(row.get("runtime_json"), dict)
+    runtime = row["runtime_json"] if from_catalog else {}
+    seen = {"parameters_schema_json": {"metadata": {"runtime": runtime}}} if from_catalog else row
+    try:
+        declared, _ = step_secrets.declared_from_catalog_row(row)
+        if not declared:
+            return []
+        env_from_args = runtime.get("env_from_args") if from_catalog else (
+            row.get("env_from_args") or ((row.get("parameters_schema_json") or {}).get("tapis") or {}).get(
+                "env_from_args"))
+        step = {"step": position, "secrets": declared,
+                "tapis_app_id": runtime.get("tapis_app_id") if from_catalog else row.get("tapis_app_id"),
+                "python_source": stored_source.stored_source(seen),
+                "python_entrypoint": stored_source.stored_entrypoint(seen)}
+        step_secrets.check_supported(step, in_flow=True)
+        step_secrets.step_inputs_check(step, [], normalize_env_from_args(env_from_args or {}) or {})
+    except step_secrets.StepSecretError as error:
+        return [{key: value for key, value in {**error.detail, "step": position}.items()
+                 if key in ("code", "message", "step", "input", "reason")}]
+    return []
 
 
 @app.post("/flows/check", tags=["Core: Planning"])
@@ -2202,36 +3253,288 @@ async def check_flow(body: FlowCheckIn, authorization: str | None = Header(None)
         "parameters": body.parameters,
         "steps": [{
             "position": step.position, "piece": views.get(step.etl_process_id or ""),
-            "settings": step.settings, "wires": step.wires,
+            "settings": step.settings, "wires": step.wires, "pause_after": step.pause_after,
         } for step in body.steps],
         "outputs": body.outputs,
         "thread_bindings": body.thread_bindings,
+        "settings": body.settings,
+        "thread_settings": body.thread_settings,
     }, refused_settings=_refused_flow_settings())
+    secret_problems = [
+        problem for step in body.steps if step.etl_process_id in pieces
+        for problem in _flow_secret_problems(step.position, step.etl_process_id, pieces[step.etl_process_id])]
     return {
-        "ok": checked.ok,
-        "problems": [problem.as_dict() for problem in checked.problems],
+        "ok": checked.ok and not secret_problems,
+        "problems": [problem.as_dict() for problem in checked.problems] + secret_problems,
         "depends_on": {str(position): after for position, after in checked.depends_on.items()},
         "pieces": {piece_id: _piece_summary(view) for piece_id, view in views.items()},
     }
 
 
-@app.post("/plans/flow", tags=["Core: Planning"])
-async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(None)):
-    """Plan a flow stored on a model configuration, with a data object for each
-    of its inputs. The graph is taken from the flow; nothing is searched for.
+async def _pieces_for_proposal(h: Any, caller: str | None) -> list[dict[str, Any]]:
+    """Every piece the caller may see, as catalog or registry rows. Another user's
+    private piece is dropped here as well as by Hasura's select rules."""
+    if settings.demo_mode:
+        rows = await _registry(h, plannable=False)
+    else:
+        client = HasuraClient(getattr(h, "_bearer", None), user_scoped=True)
+        rows = (await client.execute(GET_VISIBLE_PIECES, {"limit": 1000})).get("modelcatalog_etl_process") or []
+    return _visible_pieces(rows, caller)
 
-    The flow is read with the caller's token and every piece is checked for this
-    caller, here and again at submit. A flow grants nothing: it only names pieces.
+
+@app.post("/flows/propose", tags=["Core: Planning"])
+async def propose_for_flow(body: FlowProposeIn, authorization: str | None = Header(None)):
+    """What fits in a flow, exactly, from the pieces' declared contracts. Nothing
+    is stored and nothing is ranked.
+
+    ``purpose`` is one of ``{"step": n, "input": k}`` (what can feed that input:
+    the flow inputs and earlier outputs that fit, else the shortest converter
+    chains), ``{"step": n, "output": j}`` (the pieces that can take it) or
+    ``{"contract": {...}}`` (the pieces that make it, and what each still needs).
+    A proposal passes the same fit rule as ``/flows/check``. Only pieces the
+    caller may see are used; each carries the caller's approval state.
     """
     bearer = _bearer(authorization)
     caller = await _require_signed_in(bearer)
     h = get_client(bearer)
-    flow = await _load_flow(h, body.flow_id)
+    specs = await _pieces_for_proposal(h, caller)
+
+    views: dict[str, dict[str, Any]] = {}
+    for spec in specs:
+        view = _piece_view(spec)
+        view["label"] = spec.get("label") or spec.get("name")
+        view["lossy"] = bool(spec.get("is_lossy"))
+        views.setdefault(str(view["id"]), view)
+    approvals: dict[str, str | None] = {}
+    registry = await _registry(h, plannable=False)
+    for spec in registry:
+        for key in (spec.get("mint_etl_process_id"), spec.get("id")):
+            if key and str(key) in views and str(key) not in approvals:
+                approvals[str(key)] = stored_source.decision(spec, caller)
+
+    # Providers: model configurations (registry rows synced from MINT, visible to the
+    # caller) and the data objects the caller may use (shared, or their own).
+    models = []
+    for spec in _visible_pieces(registry, caller):
+        config_id = spec.get("mint_model_config_id")
+        outputs = flow_graph.piece_outputs(_piece_view(spec)) if config_id else {}
+        if outputs:
+            models.append({"configuration_id": config_id, "label": spec.get("label") or spec.get("name"),
+                           "outputs": outputs})
+    datasets = [{"data_object_id": row["id"], "label": row.get("label"), "format": row.get("format"),
+                 "description": row.get("description"), "resource_uri": row.get("resource_uri"),
+                 "source_catalog": row.get("source_catalog"),
+                 "contracts": [_data_object_to_contract({**row, "variables": [variable]})
+                               for variable in row.get("variables") or []]}
+                for row in await _discoverable_objects(h)]
+
+    by_catalog_id = {str(step.etl_process_id): views.get(str(step.etl_process_id))
+                     for step in body.steps if step.etl_process_id}
+    try:
+        return flow_propose.propose(
+            {"inputs": body.inputs, "parameters": body.parameters,
+             "steps": [{"position": step.position, "piece": by_catalog_id.get(str(step.etl_process_id)),
+                        "settings": step.settings, "wires": step.wires} for step in body.steps],
+             "outputs": body.outputs},
+            views, body.purpose, approvals=approvals,
+            max_chain=body.max_chain, max_results=body.max_results,
+            models=models, datasets=datasets)
+    except flow_propose.ProposeError as error:
+        raise HTTPException(422, detail={"code": error.code, "message": error.message}) from error
+
+
+@app.get("/flows/{configuration_id:path}/availability", tags=["Core: Planning"])
+async def flow_availability(configuration_id: str, authorization: str | None = Header(None)):
+    """Whether this caller could run each step of a stored flow, without planning it.
+
+    The flow and the registry are read the way ``/plans/flow`` reads them, so a
+    piece another user keeps private is reported as ``piece_missing`` and nothing
+    else: no label, owner or id. A step is runnable when ``stored_source.decision``
+    lets the caller run its piece; opting in to an unapproved piece is a choice
+    made at plan time, so it is not offered here.
+    """
+    bearer = _bearer(authorization)
+    caller = await _require_signed_in(bearer)
+    h = get_client(bearer)
+    flow = await _load_flow(h, configuration_id)
     if flow is None:
         raise HTTPException(422, detail={
-            "code": "FLOW_NOT_FOUND", "flow_id": body.flow_id,
+            "code": "FLOW_NOT_FOUND", "flow_id": configuration_id,
             "message": "no such flow: the configuration does not exist or is not a flow"})
 
+    by_id: dict[str, dict[str, Any]] = {}
+    for spec in await _registry(h, plannable=False):
+        if spec.get("visibility") == "private" and spec.get("owner_username") != caller:
+            continue
+        by_id.setdefault(str(spec.get("id")), spec)
+        if spec.get("mint_etl_process_id"):
+            by_id[str(spec["mint_etl_process_id"])] = spec
+
+    steps_in = flow.get("steps") if isinstance(flow.get("steps"), list) else []
+    rows = sorted((step for step in steps_in if isinstance(step, dict)),
+                  key=lambda step: step.get("position") if type(step.get("position")) is int else 0)
+    steps: list[dict[str, Any]] = []
+    for step in rows:
+        piece_id = step.get("etl_process_id")
+        spec = by_id.get(piece_id) if isinstance(piece_id, str) and piece_id else None
+        reason: str | None = None
+        if spec is None:
+            reason = "piece_missing"
+        elif stored_source.decision(spec, caller) == "denied":
+            reason = "stored_source_disabled" if not settings.stored_source_enabled else "not_approved"
+        steps.append({
+            "position": step.get("position") if type(step.get("position")) is int else 0,
+            "runnable": reason is None,
+            "reason": reason,
+        })
+    return {"flow_id": configuration_id, "available": all(step["runnable"] for step in steps), "steps": steps,
+            **_retired_note(flow)}
+
+
+@app.get("/flows/{configuration_id:path}/settings", tags=["Core: Planning"])
+async def flow_settings_for_run(configuration_id: str, authorization: str | None = Header(None)):
+    """The settings of a stored flow as a runner meets them: the pieces' description
+    of each (title, explanation, type, choices, bounds), the value a run starts from,
+    whether the author fixed it, and whether it is shown, advanced or hidden. What a
+    run would refuse (fixed and hidden settings) is the same resolution plan and submit use.
+
+    Pieces are read with the caller's token; a piece the caller cannot see adds nothing.
+    """
+    bearer = _bearer(authorization)
+    await _require_signed_in(bearer)
+    h = get_client(bearer)
+    flow = await _load_flow(h, configuration_id)
+    if flow is None:
+        raise HTTPException(422, detail={
+            "code": "FLOW_NOT_FOUND", "flow_id": configuration_id,
+            "message": "no such flow: the configuration does not exist or is not a flow"})
+    rows = sorted((step for step in flow["steps"] if isinstance(step, dict)),
+                  key=lambda step: step.get("position") if type(step.get("position")) is int else 0)
+    pieces = await _catalog_pieces(h, [step.get("etl_process_id") for step in rows])
+    prefix = f"{configuration_id}{flow_settings.PARAMETER_MARKER}"
+    return {
+        "flow_id": configuration_id,
+        "settings": [
+            {**item, "parameter_id": f"{prefix}{item['name']}"}
+            for item in flow_settings.resolve(
+                flow.get("settings"),
+                [_piece_view(pieces[str(step["etl_process_id"])]) if str(step.get("etl_process_id")) in pieces
+                 else None for step in rows],
+                [step.get("settings") or {} for step in rows],
+                refused=_refused_flow_settings())],
+        "thread_bound": sorted(flow_settings.thread_bound_names(flow.get("thread_bindings"))),
+    }
+
+
+def _check_pause_builds(plan_json: dict[str, Any], flow_id: str) -> None:
+    """Refuse a flow whose pause cannot be run, or whose segments do not build into
+    pipelines, now rather than when someone runs it."""
+    refused = flow_segments.problem(plan_json)
+    if refused:
+        raise HTTPException(422, detail={**refused, "flow_id": flow_id})
+    clashing = flow_segments.reserved_parameters(plan_json)
+    if clashing:
+        raise HTTPException(422, detail={
+            "code": "FLOW_PARAMETER_RESERVED", "flow_id": flow_id, "parameters": clashing,
+            "message": f"a flow that pauses may not have a setting whose name starts with "
+                       f"{flow_segments.RESERVED_PREFIX}: the resume uses those names"})
+    pause = flow_segments.pause_of(plan_json)
+    try:
+        tapis.generate_tapis_workflow({
+            "id": "check", "plan_json": flow_segments.first_segment(plan_json, pause)})
+        declared = next(d for d in flow_segments.editable_outputs(plan_json) if d.get("step") == pause)
+        key = declared["editable"].get("key")
+        later, _ = flow_segments.second_segment(plan_json, pause, merge_key=key)
+        tapis.generate_tapis_workflow({"id": "check", "plan_json": later})
+    except step_secrets.StepSecretError:
+        raise
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(422, detail={
+            "code": "FLOW_DOES_NOT_BUILD", "flow_id": flow_id,
+            "message": f"the flow's segments do not build into pipelines: {error}"}) from error
+
+
+async def _flow_secret_plan(steps: list[dict[str, Any]], caller: str,
+                            registry: list[dict[str, Any]]) -> dict[str, Any]:
+    """What a flow plan says about the secrets its pieces ask for: each one's name,
+    fields and steps, whether the caller has stored it, whether all are, and what
+    each step sends to whom. The row's id and version are kept so that submit can
+    tell whether the secret changed since. Ids, versions and names only."""
+    store = secrets_store.FernetSecretStore(get_client(None))
+    listed: list[dict[str, Any]] = []
+    versions: dict[str, dict[str, Any]] = {}
+    for name, need in step_secrets.needs(steps).items():
+        row = await store.find(secrets_store.SCOPE_USER, caller, name, "")
+        have = set(secrets_store.text_array(row.get("fields"))) if row else set()
+        listed.append({**need, "stored": bool(row) and set(need["fields"]) <= have})
+        if row:
+            versions[name] = {"id": str(row["id"]), "version": int(row["version"]), "owner": caller}
+    # Credentials the piece owners provide: the runner is told only whether each is there.
+    # Their bindings share the dict, keyed "<spec id>:<name>" (a runner's name has no colon).
+    owner_listed, owner_bindings = await piece_secrets.plan_listing(store, steps, registry)
+    versions.update(owner_bindings)
+    return {
+        "secrets": listed,
+        "secrets_ready": all(item["stored"] for item in listed),
+        **({"owner_credentials": owner_listed,
+            "owner_credentials_ready": all(item["provided"] for item in owner_listed)} if owner_listed else {}),
+        "sends_data_to": step_secrets.sends_data_summary(steps),
+        **({"secret_bindings": versions} if versions else {}),
+    }
+
+
+def _flow_steps(flow: dict[str, Any]) -> list[dict[str, Any]]:
+    """A flow's steps in position order."""
+    return sorted((step for step in flow["steps"] if isinstance(step, dict)),
+                  key=lambda step: step.get("position") if type(step.get("position")) is int else 0)
+
+
+def _left_out_flow_inputs(
+    flow: dict[str, Any], rows: list[dict[str, Any]], used: list[str], given: set[str],
+) -> list[str]:
+    """Optional flow inputs a submission gives nothing, each read only by settings.
+
+    Such an input is left out of the plan: its links are dropped, so each setting it
+    fed keeps the value the step would have without it. An optional input that feeds a
+    piece's input is not left out (the piece cannot run without it): the registration
+    check refuses that, and a flow stored before the check came in still needs the data.
+    """
+    optional = {item.get("id") for item in flow.get("inputs") or []
+                if isinstance(item, dict) and item.get("optional") is True}
+    targets: dict[str, list[dict[str, Any]]] = {}
+    for step in rows:
+        for wire in step.get("wires") or []:
+            source = wire.get("from") if isinstance(wire, dict) else None
+            if isinstance(source, dict) and isinstance(source.get("flow_input"), str):
+                targets.setdefault(source["flow_input"], []).append(wire.get("to") or {})
+    return [input_id for input_id in used
+            if input_id in optional and input_id not in given
+            and all(isinstance(to, dict) and "setting" in to for to in targets.get(input_id, []))]
+
+
+def _without_flow_inputs(rows: list[dict[str, Any]], left_out: list[str]) -> list[dict[str, Any]]:
+    """The steps with every link from these flow inputs taken out."""
+    return [{**step, "wires": [
+        wire for wire in step.get("wires") or []
+        if not (isinstance(wire, dict) and isinstance(wire.get("from"), dict)
+                and wire["from"].get("flow_input") in left_out)]} for step in rows]
+
+
+def _used_flow_inputs(rows: list[dict[str, Any]]) -> list[str]:
+    """Flow inputs in the order the steps first read them. The first is the
+    argument a chain calls source_uri, so a piece written for a chain finds it."""
+    used: list[str] = []
+    for step in rows:
+        for wire in step.get("wires") or []:
+            source = wire.get("from") if isinstance(wire, dict) else None
+            if (isinstance(source, dict) and isinstance(source.get("flow_input"), str)
+                    and source["flow_input"] not in used):
+                used.append(source["flow_input"])
+    return used
+
+
+async def _registry_and_visible_by_id(h, caller: str) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """The registry, and the pieces in it this caller could see in the catalog by id."""
     registry = await _registry(h, plannable=False)
     by_id: dict[str, dict[str, Any]] = {}
     for spec in registry:
@@ -2243,51 +3546,112 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
         by_id.setdefault(str(spec.get("id")), spec)
         if spec.get("mint_etl_process_id"):
             by_id[str(spec["mint_etl_process_id"])] = spec
+    return registry, by_id
 
-    rows = sorted((step for step in flow["steps"] if isinstance(step, dict)),
-                  key=lambda step: step.get("position") if type(step.get("position")) is int else 0)
+
+@dataclass
+class _PlannedFlow:
+    """A flow planned and not yet stored: its plan_json (with its ``flow`` record), what the
+    flow check found, and what was bound to its inputs."""
+    plan_json: dict[str, Any]
+    checked: flow_graph.Checked
+    rows: list[dict[str, Any]]
+    pausing: bool
+    used: list[str]
+    gathers: dict[str, str]
+    region_input: str | None
+    bound: dict[str, dict[str, Any]]
+    # Inputs a check left unbound (``allow_unbound``): each a gap, never in a stored plan.
+    gaps: list[str] = field(default_factory=list)
+
+
+async def _plan_flow_node(
+    h, bearer: str | None, caller: str, body: FlowPlanIn, flow: dict[str, Any],
+    registry: list[dict[str, Any]], by_id: dict[str, dict[str, Any]],
+    *, linked: dict[str, Any] | None = None, graph: bool = False, allow_unbound: bool = False,
+) -> _PlannedFlow:
+    """Plan one flow, as /plans/flow does, up to storing it.
+
+    ``linked`` (a graph plan's node) names flow inputs an earlier node supplies, each with the
+    contract of what it will receive: no data object is bound to them and no argument is declared.
+    ``graph`` leaves a link's reading of such an input for the graph to resolve, so the plan is
+    not built into a pipeline here (the graph's plan is), and gives the node a run folder.
+    ``allow_unbound`` (a graph check, never a plan) takes an input with no data object as what
+    the flow's author declared for it and records it as a gap, so the rest is still checked.
+    """
+    linked = linked or {}
+    rows = _flow_steps(flow)
     specs = [by_id.get(str(step.get("etl_process_id") or "")) for step in rows]
 
-    # Flow inputs in the order the steps first read them. The first is the
-    # argument a chain calls source_uri, so a piece written for a chain finds it.
-    used: list[str] = []
-    for step in rows:
-        for wire in step.get("wires") or []:
-            source = wire.get("from") if isinstance(wire, dict) else None
-            if (isinstance(source, dict) and isinstance(source.get("flow_input"), str)
-                    and source["flow_input"] not in used):
-                used.append(source["flow_input"])
+    used = _used_flow_inputs(rows)
+    collection_gathers = _flow_collections(body, flow, used)
+    collection_limits = _flow_collection_limits(flow)
+    collection_binding = await _bind_collections_to_datasets(body, bearer)
+    gathers = dict(collection_gathers)
     region_input, region_text = _flow_region(body.region, used, body.inputs, flow)
-    unbound = [input_id for input_id in used if input_id not in body.inputs and input_id != region_input]
-    if unbound:
+    # An optional input given nothing (no data object, link, region or collection) is left
+    # out: the settings it fed keep their defaults, and it is neither refused nor a gap.
+    left_out = _left_out_flow_inputs(
+        flow, rows, used, {*body.inputs, *gathers, *linked, *([region_input] if region_input else [])})
+    if left_out:
+        rows = _without_flow_inputs(rows, left_out)
+        used = [input_id for input_id in used if input_id not in left_out]
+    unbound = [input_id for input_id in used
+               if input_id not in body.inputs and input_id != region_input and input_id not in gathers
+               and input_id not in linked]
+    if unbound and not allow_unbound:
         raise HTTPException(422, detail={
             "code": "FLOW_INPUT_NOT_BOUND", "inputs": unbound,
             "message": "the flow needs a data object for each of these inputs"})
     bound: dict[str, dict[str, Any]] = {}
     for input_id in used:
-        if input_id == region_input:
+        if input_id == region_input or input_id in gathers or input_id in linked or input_id in unbound:
             continue
-        found = (await h.execute(DATA_OBJECT_CONTRACT_QUERY, {"id": body.inputs[input_id]}))["adapter_data_object"]
+        found = await _contract_rows(h, body.inputs[input_id])
         if not found:
             raise HTTPException(404, detail={
                 "code": "DATA_OBJECT_NOT_FOUND", "input": input_id, "data_object_id": body.inputs[input_id]})
         bound[input_id] = found[0]
+
+    # An ordinary input bound to a file at an https link is gathered too: the pieces
+    # read storage (tapis:// and local paths), not a web link. It becomes a gather of
+    # one resource, and its steps read the staged file. A tapis:// data object is read
+    # in place, as before; a link the gather task would refuse is left to the step.
+    singles = [input_id for input_id in used
+               if input_id in bound and _gatherable_https(bound[input_id].get("resource_uri"))]
+    wanted = [input_id for input_id in used if input_id in gathers or input_id in singles]
+    gathers = {input_id: f"gather-{n}" for n, input_id in enumerate(wanted, start=1)}
 
     checked = flow_graph.check({
         "inputs": [
             *({"id": input_id, "contract": _data_object_to_contract(row)} for input_id, row in bound.items()),
             # The thread's region is not a registered dataset. It is taken as fitting
             # the input the flow's author marked for it.
-            *([{"id": region_input, "contract": _region_contract(region_input, rows, specs)}]
+            *([{"id": region_input,
+                "contract": _marked_input_contract(region_input, rows, specs, "inline:thread-region")}]
               if region_input else []),
+            # Files gathered into one input are taken the same way.
+            *({"id": input_id,
+               "contract": _marked_input_contract(input_id, rows, specs, "inline:flow-collection")}
+              for input_id in collection_gathers),
+            # What an earlier node of a graph hands over.
+            *({"id": input_id, "contract": contract} for input_id, contract in linked.items()),
+            # A gap in a check: taken as what the flow's author declared for it.
+            *({"id": input_id, "contract": _marked_input_contract(input_id, rows, specs, "inline:unbound")}
+              for input_id in unbound),
         ],
         "parameters": flow["parameters"],
         "steps": [{
             "position": step.get("position"), "piece": _piece_view(spec) if spec else None,
             "settings": step.get("settings"), "wires": step.get("wires"),
+            # With pausing off a pause is not acted on, so it is not checked either.
+            "pause_after": settings.flow_pause_enabled and step.get("pause_after") is True,
         } for step, spec in zip(rows, specs)],
-        "outputs": flow["outputs"],
+        "outputs": (flow["outputs"] if settings.flow_pause_enabled else [
+            {key: value for key, value in output.items() if key != "editable"} if isinstance(output, dict)
+            else output for output in flow["outputs"]]),
         "thread_bindings": flow["thread_bindings"],
+        "settings": flow.get("settings") or {},
     }, refused_settings=_refused_flow_settings())
     if not checked.ok:
         raise HTTPException(422, detail={
@@ -2301,8 +3665,16 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
             "message": "a link from a flow parameter is not supported yet; "
                        "steps that declare the same setting name already share it"})
 
+    # Fail closed: a piece must never run without the key it declared, so a copy of
+    # the piece that is out of date with the catalog is not planned.
+    catalog = await _catalog_pieces(h, [step.get("etl_process_id") for step in rows])
+    for step, spec in zip(rows, specs):
+        found = catalog.get(str(step.get("etl_process_id")))
+        if found is not None:
+            step_secrets.refuse_stale(str(step["etl_process_id"]), found, spec)
+
     args = {input_id: "source_uri" if index == 0 else f"source_uri_{index + 1}"
-            for index, input_id in enumerate(used)}
+            for index, input_id in enumerate(i for i in used if i not in linked)}
     plan_json = build_plan_json(specs)
     defaults: dict[str, Any] = {}
     conflicts: set[str] = set()
@@ -2312,8 +3684,11 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
         step_json["step"] = position
         step_json["depends_on"] = checked.depends_on[position]
         step_json["wires"] = [
-            {"to": wire["to"], "from": ({"arg": args[wire["from"]["flow_input"]]}
-                                        if "flow_input" in wire["from"] else wire["from"])}
+            {"to": wire["to"], "from": (
+                {"gather": gathers[wire["from"]["flow_input"]]} if wire["from"].get("flow_input") in gathers
+                # A linked input stays as it is, for the graph to point at the earlier node's output.
+                else {"arg": args[wire["from"]["flow_input"]]} if wire["from"].get("flow_input") in args
+                else wire["from"])}
             for wire in step.get("wires") or []]
         step_json["flow_outputs"] = {
             "outputs": sorted(flow_graph.piece_outputs(view)),
@@ -2326,6 +3701,21 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
                 if isinstance(contract.get("schema_requirement_json"), dict)
                 and contract["schema_requirement_json"].get("archived_file")},
         }
+        # Likewise a folder in the archive (a directory output): handed on whole, so a
+        # later step reads only what the app put there. Recorded only when there is one.
+        directories = {
+            str(output_position): contract["schema_requirement_json"]["archived_directory"]
+            for output_position, contract in flow_graph.piece_outputs(view).items()
+            if isinstance(contract.get("schema_requirement_json"), dict)
+            and contract["schema_requirement_json"].get("archived_directory")}
+        if directories:
+            step_json["flow_outputs"]["directories"] = directories
+        # A step trusted only because an admin approved its app records what the task checks the Tapis
+        # app against, right before it posts the job (see app_piece).
+        if step_json.get("tapis_app_id") and not app_approval.trusted_without_approval(spec, caller):
+            pins = app_approval.pins(spec)
+            if pins:
+                step_json["approved_app"] = {"owner": pins["owner"], "container_image": pins["container_image"]}
         if step.get("pause_after"):
             step_json["pause_after"] = True
         for name, value in (step.get("settings") or {}).items():
@@ -2347,19 +3737,67 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
             by_name[name]["default"] = value
             by_name[name]["required"] = False
             by_name[name]["default_source"] = "flow"
+    # What the author decided about each setting: who sees it, and whether it is fixed.
+    # A fixed setting runs on the author's value (or the piece's own default, when the
+    # author gave none); a runner's value for it, or for a hidden one, is refused at submit.
+    for item in flow_settings.resolve(
+            flow.get("settings"), [_piece_view(spec) if spec else None for spec in specs],
+            [step.get("settings") or {} for step in rows], refused=_refused_flow_settings()):
+        definition = by_name.get(item["name"])
+        if definition is None:
+            continue
+        definition["visibility"] = item["visibility"]
+        if item.get("fixed"):
+            definition.update({"fixed": True, "required": False, "default": item.get("default")})
     for input_id, arg in args.items():
         definition = by_name.get(arg)
+        if input_id in gathers:
+            # Nothing fills this argument: the step reads the gather task's folder.
+            if definition is not None:
+                definition.update({
+                    "required": False, "managed": True, "managed_source": "gather",
+                    "description": "Not set by anyone: this input is gathered by the run into its own folder"})
+            continue
         if definition is None:
             definition = {"name": arg, "type": "string"}
             plan_json["parameters"].append(definition)
         definition.update({
             "required": False,
-            "default": region_text if input_id == region_input else bound[input_id].get("resource_uri"),
+            "default": region_text if input_id == region_input else bound.get(input_id, {}).get("resource_uri"),
             "managed": True,
             "managed_source": "thread_region" if input_id == region_input else "flow_input",
             "description": ("The thread's region, as GeoJSON text" if input_id == region_input
                             else "A dataset the flow takes as an input"),
         })
+
+    flow_collections = [
+        ({"input": input_id, "label": body.collections[input_id].label, "gather": gather_id,
+          "resources": [{"name": r.name, "url": r.url} for r in body.collections[input_id].resources],
+          # The author's limits for this input, already held to the server's caps.
+          **collection_limits.get(input_id, {}),
+          **({"dataset": collection_binding[input_id]["dataset"]} if input_id in collection_binding else {})}
+         if input_id in body.collections else
+         # One file: the step reads the staged file, not a folder holding it.
+         {"input": input_id, "label": input_id, "gather": gather_id, "single": True,
+          "resources": [{"name": "", "url": str(bound[input_id]["resource_uri"])}]})
+        for input_id, gather_id in gathers.items()]
+    run_size = _check_flow_run_size(flow_collections, flow_id=body.flow_id)
+    pieces = _resolved_pieces(rows, specs)
+    # A flow that pauses keeps its staging folder for the whole run: the edited file
+    # is stored there when the run resumes, whether or not the flow gathers anything.
+    pausing = settings.flow_pause_enabled and any(step.get("pause_after") for step in rows)
+    if flow_collections or pausing or graph:
+        # Filled in at submit, never by the caller: the run's own folder in the
+        # runner's storage, where the gather tasks put what they copy.
+        plan_json["parameters"].append({
+            "name": "flow_staging_uri", "type": "string", "required": False, "managed": True,
+            "managed_source": "run_folder",
+            "description": "The folder this run stages gathered inputs in"})
+        output_uri = by_name.get("output_uri")
+        if output_uri and output_uri.get("required") and output_uri.get("default") is None:
+            # A setting the flow needs and nobody gave: the run's own folder, once
+            # there is one (at submit).
+            output_uri.update({"required": False, "default_source": "run_folder"})
 
     opt_in = tuple(body.allow_unapproved_piece_ids)
     problems = stored_source.check_plan(plan_json, registry, caller, opt_in)
@@ -2367,9 +3805,17 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
         raise HTTPException(403, detail={"code": "STORED_SOURCE_REFUSED", "problems": problems})
     if opt_in:
         plan_json["stored_source_opt_in"] = {"username": caller, "piece_ids": sorted(opt_in)}
+    # The checks a submit makes of an app step, now, so that no plan is made that a submit refuses.
+    await _check_app_step_renewal(
+        h, [step for step in plan_json["steps"] if step.get("tapis_app_id")], bearer)
     try:
-        # Prove the plan builds into a pipeline now, not when someone submits it.
-        tapis.generate_tapis_workflow({"id": "check", "plan_json": plan_json})
+        # Prove the plan builds into a pipeline now, not when someone submits it. (A graph's node
+        # still reads its linked inputs from nothing: the graph's plan is proved instead.)
+        if not graph:
+            tapis.generate_tapis_workflow({
+                "id": "check", "plan_json": {**plan_json, "flow": {"collections": flow_collections}}})
+    except step_secrets.StepSecretError:
+        raise
     except (ValueError, KeyError, TypeError) as error:
         raise HTTPException(422, detail={
             "code": "FLOW_DOES_NOT_BUILD", "flow_id": body.flow_id, "message": str(error)}) from error
@@ -2378,26 +3824,826 @@ async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(
         "linked_settings": [
             {"step": int(step["position"]), "setting": wire["to"]["setting"], "from": wire["from"]}
             for step in rows for wire in step.get("wires") or [] if "setting" in wire["to"]],
-        "inputs": [{"input_id": input_id, "arg": arg,
+        "inputs": [{"input_id": input_id,
+                    **({} if input_id in gathers else {"arg": arg}),
                     **({"region": True} if input_id == region_input
-                       else {"data_object_id": body.inputs[input_id]})}
+                       else {"collection": gathers[input_id]} if input_id in collection_gathers
+                       else {"collection": gathers[input_id], "data_object_id": body.inputs[input_id]}
+                       if input_id in gathers
+                       else {"data_object_id": body.inputs[input_id]} if input_id in body.inputs
+                       else {"gap": True})}
                    for input_id, arg in args.items()],
+        "collections": flow_collections,
         "outputs": flow["outputs"],
         "thread_bindings": flow["thread_bindings"],
+        # What the flow's row held when this plan was made, and the most the run may gather.
+        "pieces": pieces,
+        "row_sha256": _flow_row_sha256(flow, pieces),
+        **({"size": run_size} if flow_collections else {}),
+        **({"declared_bytes": {key: value["declared_bytes"] for key, value in collection_binding.items()
+                               if value["declared_bytes"]}} if collection_binding else {}),
         "pause_after": [int(step["position"]) for step in rows if step.get("pause_after")],
     }
+    return _PlannedFlow(plan_json, checked, rows, pausing, used, gathers, region_input, bound, list(unbound))
+
+
+async def _refresh_flow_pieces(h: Any, flow: dict[str, Any]) -> list[str]:
+    """Put the catalog's current version of each piece a flow names into the adapter's
+    registry, before the flow is planned from it.
+
+    The planner reads the registry, which the full catalog sync fills; a piece written to
+    the catalog by any other route than this service (a script, another service) is missing
+    or out of date there until that sync runs. Each piece is read from the catalog with the
+    caller's token, so only pieces the caller may see are copied, and written as the sync
+    writes it (sync_one_etl_process). Best effort: a piece that cannot be copied is left as
+    it is, and planning reports it the way it did before. Returns the ids copied.
+    """
+    if settings.demo_mode:
+        return []
+    from .mint_sync import sync_one_etl_process  # noqa: PLC0415
+
+    try:
+        pieces = await _catalog_pieces(h, [step.get("etl_process_id") for step in _flow_steps(flow)])
+    except Exception as error:  # noqa: BLE001
+        log.warning("flow pieces could not be read from the catalog: %s", safe_error_message(error, limit=200))
+        return []
+    admin = get_client(None)
+    copied = []
+    for piece_id, process in pieces.items():
+        try:
+            if await sync_one_etl_process(admin, process):
+                copied.append(piece_id)
+        except Exception as error:  # noqa: BLE001
+            log.warning("piece %s not copied to the registry: %s", piece_id, safe_error_message(error, limit=200))
+    return copied
+
+
+@app.post("/plans/flow", tags=["Core: Planning"])
+async def create_flow_plan(body: FlowPlanIn, authorization: str | None = Header(None)):
+    """Plan a flow stored on a model configuration, with a data object for each
+    of its inputs. The graph is taken from the flow; nothing is searched for.
+
+    The flow is read with the caller's token and every piece is checked for this
+    caller, here and again at submit. A flow grants nothing: it only names pieces.
+    """
+    bearer = _bearer(authorization)
+    caller = await _require_signed_in(bearer)
+    h = get_client(bearer)
+    flow = await _load_flow(h, body.flow_id)
+    if flow is None:
+        raise HTTPException(422, detail={
+            "code": "FLOW_NOT_FOUND", "flow_id": body.flow_id,
+            "message": "no such flow: the configuration does not exist or is not a flow"})
+    await _refresh_flow_pieces(h, flow)
+    registry, by_id = await _registry_and_visible_by_id(h, caller)
+    planned = await _plan_flow_node(h, bearer, caller, body, flow, registry, by_id)
+    plan_json, rows, used = planned.plan_json, planned.rows, planned.used
+    gathers, region_input = planned.gathers, planned.region_input
+    if planned.pausing:
+        _check_pause_builds(plan_json, body.flow_id)
+    plan_json["planned_by"] = caller
+    plan_json.update(await _flow_secret_plan(plan_json["steps"], caller, registry))
     created = (await h.execute(INSERT_PLAN, {"obj": {
         "source_data_object_id": next(
-            (body.inputs[input_id] for input_id in used if input_id != region_input), None),
+            (body.inputs[input_id] for input_id in used
+             if input_id != region_input and input_id not in gathers), None),
         "target_model_configuration_id": flow["configuration_id"],
         "status": "draft",
         "plan_json": plan_json,
     }}))["insert_adapter_workflow_plan_one"]
     await h.execute(INSERT_PROVENANCE, {"obj": {
         "event_type": "plan_generated",
-        "payload_json": {"plan_id": created["id"], "steps": len(rows), "flow_id": flow["configuration_id"]},
+        "payload_json": {"plan_id": created["id"], "steps": len(rows), "flow_id": flow["configuration_id"],
+                         "flow_row_sha256": plan_json["flow"]["row_sha256"]},
     }})
-    return {"status": "transform_required", "plan_id": created["id"], "plan_json": plan_json}
+    return {"status": "transform_required", "plan_id": created["id"], "plan_json": plan_json,
+            **_retired_note(flow)}
+
+
+def _graph_problem(code: str, message: str, *, node: str | None = None, link: int | None = None,
+                   **extra: Any) -> dict[str, Any]:
+    return {"code": code, "message": message, **({"node": node} if node is not None else {}),
+            **({"link": link} if link is not None else {}), **extra}
+
+
+def _wrapped_node_error(key: str, error: HTTPException) -> dict[str, Any]:
+    """A refusal made while planning one node, as a problem of the graph naming the node."""
+    detail = error.detail if isinstance(error.detail, dict) else {"message": str(error.detail)}
+    rest = {name: value for name, value in detail.items() if name not in ("code", "message")}
+    return _graph_problem(
+        str(detail.get("code") or "GRAPH_NODE_PLAN_FAILED"),
+        str(detail.get("message") or f"the node could not be planned (HTTP {error.status_code})"),
+        node=key, **({"detail": rest} if rest else {}))
+
+
+def _link_misfit(
+    source: Any, rows: list[dict[str, Any]], specs: list[dict[str, Any] | None], input_id: str,
+) -> str | None:
+    """Why what a link carries does not fit the piece inputs flow input ``input_id`` feeds
+    (the comparison a flow's own link gets), or None when it fits."""
+    for step, spec in zip(rows, specs):
+        view = _piece_view(spec) if spec else None
+        for wire in step.get("wires") or []:
+            if not (isinstance(wire, dict) and (wire.get("from") or {}).get("flow_input") == input_id
+                    and "input" in (wire.get("to") or {}) and view):
+                continue
+            target = flow_graph.piece_inputs(view).get(wire["to"]["input"])
+            if target is None:
+                continue
+            readiness = compatibility(source, _contract_from_registry(target))
+            if readiness.status != ReadinessStatus.ready:
+                return "; ".join(readiness.missing_requirements) or readiness.status.value
+    return None
+
+
+async def _model_outputs(h: Any, configuration_id: str) -> list[dict[str, Any]]:
+    """The outputs a model configuration declares, read from the catalog the way the Ensemble Manager
+    reads them: in ``position`` order (ties by id), so a link's ``from.output`` index means the same
+    output on both sides. Each entry is ``{index, id, name, label, contract, presentations?}``:
+
+    * ``id`` is the output's dataset specification id and ``name`` its label (else its id), the string
+      the Ensemble Manager sends back as ``model_task.output_name``;
+    * ``contract`` is what the planner compares, from the first presentation as the sync builds it
+      (standard variable, normalized format, unit); ``presentations`` lists them all when there are
+      several (the output stays one entry).
+
+    Empty when the catalog has no such configuration or it declares no output."""
+    from . import mint_sync  # noqa: PLC0415 — deferred, as the other mint_sync imports here are
+
+    row = (await h.execute(GET_MODEL_OUTPUTS, {"id": configuration_id})).get("modelcatalog_configuration_by_pk")
+    declared = sorted((item["output"] for item in (row or {}).get("outputs") or [] if item.get("output")),
+                      key=lambda spec: (spec.get("position") or 0, str(spec.get("id"))))
+    outputs = []
+    for index, spec in enumerate(declared):
+        contracts = mint_sync._build_contracts([{"output": spec}], "output", configuration_id, [])
+        first = {name: contracts[0][name] for name in ("standard_variable_uri", "format", "unit")
+                 if contracts and contracts[0].get(name) is not None}
+        outputs.append({
+            "index": index, "id": spec["id"], "name": spec.get("label") or spec["id"], "label": spec.get("label"),
+            "contract": first,
+            **({"presentations": [{"standard_variable_uri": c.get("standard_variable_uri"), "unit": c.get("unit")}
+                                  for c in contracts]} if len(contracts) > 1 else {})})
+    return outputs
+
+
+def _model_output_source(key: str, output: dict[str, Any]) -> Any:
+    """What a link from a model node's output carries, as the planner compares it. Nothing exists
+    yet to point at, so the output is given a stand-in location, as a flow's outputs are."""
+    return _contract_from_registry(output["contract"]).model_copy(update={"resource_uri": f"flow://model/{key}"})
+
+
+async def _model_node_problems(h: Any, node: Any, models: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """What is wrong with a model node by itself, and its configuration's outputs recorded in
+    ``models`` when it has any. A model node names a configuration and nothing of a flow."""
+    problems: list[dict[str, Any]] = []
+    given = [name for name, value in (
+        ("flow_id", node.flow_id), ("inputs", node.inputs), ("collections", node.collections),
+        ("collection_datasets", node.collection_datasets), ("region", node.region),
+        ("allow_unapproved_piece_ids", node.allow_unapproved_piece_ids)) if value]
+    if given:
+        problems.append(_graph_problem(
+            "GRAPH_MODEL_NODE_FLOW_FIELDS",
+            f"a model node takes none of the flow fields; remove {', '.join(given)} (its datasets and settings "
+            "come with its job when the graph is submitted)", node=node.key, fields=given))
+    if not node.configuration_id:
+        problems.append(_graph_problem(
+            "GRAPH_MODEL_CONFIGURATION_REQUIRED", "a model node names its model configuration (configuration_id)",
+            node=node.key))
+        return problems
+    outputs = await _model_outputs(h, node.configuration_id)
+    if not outputs:
+        problems.append(_graph_problem(
+            "GRAPH_MODEL_UNKNOWN", "the catalog has no such model configuration, or it declares no output",
+            node=node.key, configuration_id=node.configuration_id))
+        return problems
+    models[node.key] = {"configuration_id": node.configuration_id, "outputs": outputs}
+    return problems
+
+
+def _flow_setting_link_problem(
+    flow: dict[str, Any], by_id: dict[str, dict[str, Any]], name: str,
+) -> tuple[str, str] | None:
+    """Why a graph link may not end at setting ``name`` of a flow, as ``(code, message)``, or None.
+
+    The setting must be one a piece of the flow declares (``GRAPH_LINK_SETTING_UNKNOWN``). It is
+    linkable (else ``GRAPH_LINK_SETTING_NOT_LINKABLE``) when it is plain text (type ``string`` with
+    no list of choices, in every piece that declares it: a link hands it a location), is not one the
+    adapter fills in or that carries a credential or is shared by the whole run, was not fixed or
+    hidden by the flow's author, is not filled in by the thread (the dates), and is not already linked
+    from a step of the flow itself (a setting has one source). A setting that no step reads through its
+    environment cannot be wired, and is refused when the plan is compiled (graph_plan.link_setting)."""
+    rows = _flow_steps(flow)
+    declared: list[dict[str, Any]] = []
+    for step in rows:
+        spec = by_id.get(str(step.get("etl_process_id") or ""))
+        properties = ((_piece_view(spec).get("parameters_schema_json") or {}).get("properties") or {}) if spec else {}
+        if name in properties:
+            declared.append(properties[name] if isinstance(properties[name], dict) else {})
+    if not declared:
+        return "GRAPH_LINK_SETTING_UNKNOWN", f"the flow exposes no setting named {name}"
+    refused = {item.lower() for item in _refused_flow_settings() | graph_plan.shared_arguments()}
+    if name.lower() in refused or flow_settings.looks_secret(name):
+        return ("GRAPH_LINK_SETTING_NOT_LINKABLE",
+                f"{name} is filled in by the adapter, shared by the whole run, or carries a credential")
+    if any(prop.get("type") != "string" or flow_settings.choices_of(prop) for prop in declared):
+        return "GRAPH_LINK_SETTING_NOT_LINKABLE", f"{name} is not a plain text setting: only text can be linked"
+    rules = flow.get("settings")
+    if flow_settings.is_fixed(rules, name) or flow_settings.visibility_of(rules, name) == "hidden":
+        return "GRAPH_LINK_SETTING_NOT_LINKABLE", f"the flow's author fixed or hid {name}"
+    if flow_settings.comparable([name]) & flow_settings.comparable(flow_settings.thread_bound_names(flow.get("thread_bindings"))):
+        return "GRAPH_LINK_SETTING_NOT_LINKABLE", f"{name} is filled in by the thread"
+    if any((wire.get("to") or {}).get("setting") == name for step in rows for wire in step.get("wires") or []
+           if isinstance(wire, dict)):
+        return "GRAPH_LINK_SETTING_NOT_LINKABLE", f"the flow already links {name} from one of its own steps"
+    return None
+
+
+def _declared_output_id(
+    key: str, index: int, flows: dict[str, dict[str, Any]], models: dict[str, dict[str, Any]],
+) -> str | None:
+    """The id a node's output ``index`` is declared under now: a model's output id, or for a flow the
+    ``output_id``, ``id`` or ``name`` its entry carries, else ``<step>:<output>`` (as a resume names it)."""
+    if key in models:
+        return str(models[key]["outputs"][index]["id"])
+    declared = flows[key]["outputs"][index]
+    for name in ("output_id", "id", "name"):
+        if isinstance(declared.get(name), str) and declared[name]:
+            return declared[name]
+    return f"{declared['step']}:{declared['output']}"
+
+
+def _graph_edit_problems(
+    body: GraphPlanIn, flows: dict[str, dict[str, Any]], models: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """What is wrong with the plan's edits by themselves (no network): the count, duplicates, an output
+    that is not there, one nothing reads, one the flow has since moved, and an address the catalog rules
+    refuse (the rules of a resume's replacement). The source output's format and the file's readability
+    are judged after the nodes are planned."""
+    problems: list[dict[str, Any]] = []
+    if len(body.edits) > settings.graph_max_edits:
+        problems.append(_graph_problem(
+            "GRAPH_TOO_MANY_EDITS", f"a graph may have at most {settings.graph_max_edits} edits; this one has {len(body.edits)}"))
+    read = {(link.source.node, link.source.output) for link in body.links}
+    seen: set[tuple[str, int]] = set()
+    for index, edit in enumerate(body.edits):
+        where = {"node": edit.node, "edit": index}
+        if (edit.node, edit.output) in seen:
+            problems.append(_graph_problem(
+                "GRAPH_EDIT_DUPLICATE", f"output {edit.output} of node {edit.node} has more than one edit", **where))
+            continue
+        seen.add((edit.node, edit.output))
+        if edit.node in models:
+            outputs = models[edit.node]["outputs"]
+            known = edit.output < len(outputs)
+        elif edit.node in flows:
+            outputs = flows[edit.node].get("outputs") or []
+            known = edit.output < len(outputs) and isinstance(outputs[edit.output], dict) \
+                and type(outputs[edit.output].get("step")) is int and type(outputs[edit.output].get("output")) is int
+        else:
+            outputs, known = [], False
+        if not known:
+            problems.append(_graph_problem(
+                "GRAPH_EDIT_UNKNOWN_OUTPUT",
+                f"node {edit.node} is not in the graph or declares no data output number {edit.output}", **where))
+            continue
+        if (edit.node, edit.output) not in read:
+            problems.append(_graph_problem(
+                "GRAPH_EDIT_UNREAD",
+                "no node reads this output; to review an output inside a flow, split the flow at that step", **where))
+            continue
+        if edit.output_id != _declared_output_id(edit.node, edit.output, flows, models):
+            problems.append(_graph_problem(
+                "GRAPH_EDIT_OUTPUT_MOVED",
+                f"the flow no longer declares this output as {edit.output_id}: the edit was made against another version",
+                **where))
+            continue
+        refused = _replacement_url_problem(edit.url, edit.dataset_id, edit.resource_id)
+        if refused:
+            problems.append(_graph_problem("GRAPH_EDIT_REFUSED", refused, **where))
+    return problems
+
+
+async def _graph_static_problems(
+    h, body: GraphPlanIn, by_id: dict[str, dict[str, Any]], flows: dict[str, dict[str, Any]],
+    models: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[str] | None]:
+    """What is wrong with the graph before any node is planned: nodes, links, loops, pauses, size.
+    Returns the problems and the nodes in the order they can run in (None with a loop).
+
+    The flows found are put in ``flows`` and the model nodes' declared outputs (read from the
+    catalog) in ``models``, both by node key."""
+    problems: list[dict[str, Any]] = []
+    models = {} if models is None else models
+    keys = [node.key for node in body.nodes]
+    for key in sorted({key for key in keys if keys.count(key) > 1}):
+        problems.append(_graph_problem("GRAPH_DUPLICATE_NODE_KEY", f"the key {key} names more than one node", node=key))
+    model_keys = [node.key for node in body.nodes if node.kind == "model"]
+    if len(model_keys) > 1:
+        # One model task and one model job per run: its signals, sweep and cancel key on that one job.
+        problems.append(_graph_problem(
+            "GRAPH_TOO_MANY_MODELS", f"a graph may have one model node; these are models: {', '.join(model_keys)}",
+            nodes=model_keys))
+    steps = 0
+    for node in body.nodes:
+        if node.reuse_policy is not None and node.reuse_policy not in graph_reuse.POLICIES:
+            problems.append(_graph_problem(
+                "GRAPH_REUSE_POLICY_INVALID",
+                f"reuse_policy is one of {', '.join(graph_reuse.POLICIES)}, not {node.reuse_policy!r}", node=node.key))
+        if node.kind not in ("flow", "model"):
+            problems.append(_graph_problem(
+                "GRAPH_NODE_KIND_UNSUPPORTED",
+                f"a node of kind {node.kind!r} is not supported: only flows and models are", node=node.key))
+            continue
+        if node.kind == "model":
+            steps += 1  # its task
+            problems.extend(await _model_node_problems(h, node, models))
+            continue
+        if not node.flow_id:
+            problems.append(_graph_problem(
+                "GRAPH_NODE_FLOW_ID_REQUIRED", "a flow node names its flow (flow_id)", node=node.key))
+            continue
+        if node.configuration_id:
+            problems.append(_graph_problem(
+                "GRAPH_FLOW_NODE_MODEL_FIELDS", "configuration_id belongs to a model node; a flow node names its flow_id",
+                node=node.key))
+        if node.key in flows:
+            continue
+        flow = await _load_flow(h, node.flow_id)
+        if flow is None:
+            problems.append(_graph_problem(
+                "FLOW_NOT_FOUND", "no such flow: the configuration does not exist or is not a flow",
+                node=node.key, flow_id=node.flow_id))
+            continue
+        flows[node.key] = flow
+        steps += len([step for step in flow["steps"] if isinstance(step, dict)])
+        if settings.flow_pause_enabled and any(isinstance(step, dict) and step.get("pause_after") for step in flow["steps"]):
+            problems.append(_graph_problem(
+                "GRAPH_NODE_PAUSES", "a flow that pauses for an edit cannot be a node of a graph", node=node.key))
+    if steps > settings.graph_max_steps:
+        problems.append(_graph_problem(
+            "GRAPH_TOO_LARGE", f"the nodes have {steps} steps between them; a graph may have at most {settings.graph_max_steps}"))
+
+    nodes = {node.key: node for node in body.nodes}
+    sources: dict[tuple[str, str], int] = {}
+    edges: set[tuple[str, str]] = set()
+    model_outputs: dict[str, set[int]] = {}
+    for index, link in enumerate(body.links):
+        origin, target = link.source, link.target
+        missing = [name for name in (origin.node, target.node) if name not in nodes]
+        for name in missing:
+            problems.append(_graph_problem("GRAPH_LINK_UNKNOWN", f"the link names a node that is not in the graph: {name}", link=index))
+        if missing or not {origin.node, target.node} <= {*flows, *models}:
+            continue
+        if target.node in models:
+            # A composite model cannot take another task's output location (it takes bound datasets and
+            # inputs it stages itself), so a model is a source here and never a target.
+            problems.append(_graph_problem(
+                "GRAPH_MODEL_LINK_TARGET", f"node {target.node} is a model: a model can only be the source of a link, "
+                "not its target", node=target.node, link=index))
+            continue
+        if origin.node in models:
+            if origin.output >= len(models[origin.node]["outputs"]):
+                problems.append(_graph_problem(
+                    "GRAPH_LINK_UNKNOWN", f"node {origin.node}'s model declares no output number {origin.output}",
+                    node=origin.node, link=index))
+            else:
+                model_outputs.setdefault(origin.node, set()).add(origin.output)
+        else:
+            outputs = flows[origin.node].get("outputs") or []
+            declared = outputs[origin.output] if origin.output < len(outputs) else None
+            if declared is None:
+                problems.append(_graph_problem(
+                    "GRAPH_LINK_UNKNOWN", f"node {origin.node}'s flow declares no output number {origin.output}",
+                    node=origin.node, link=index))
+            elif not (isinstance(declared, dict) and type(declared.get("step")) is int
+                      and type(declared.get("output")) is int):
+                problems.append(_graph_problem(
+                    "GRAPH_LINK_INCOMPATIBLE", "only a data output links to an input, not a value or a published record",
+                    node=origin.node, link=index))
+        if target.setting is not None:
+            refusal = _flow_setting_link_problem(flows[target.node], by_id, target.setting)
+            if refusal:
+                problems.append(_graph_problem(refusal[0], refusal[1], node=target.node, link=index))
+                continue
+            if (target.node, f"setting:{target.setting}") in sources:
+                problems.append(_graph_problem(
+                    "GRAPH_INPUT_TWO_SOURCES",
+                    f"setting {target.setting} of node {target.node} has more than one source",
+                    node=target.node, link=index))
+            sources.setdefault((target.node, f"setting:{target.setting}"), index)
+            edges.add((origin.node, target.node))
+            continue
+        if target.input not in _used_flow_inputs(_flow_steps(flows[target.node])):
+            problems.append(_graph_problem(
+                "GRAPH_LINK_UNKNOWN", f"node {target.node}'s flow has no input {target.input}", node=target.node, link=index))
+            continue
+        bound_by = nodes[target.node]
+        if (target.node, target.input) in sources or target.input in bound_by.inputs \
+                or target.input in bound_by.collections or (bound_by.region or {}).get("input") == target.input:
+            problems.append(_graph_problem(
+                "GRAPH_INPUT_TWO_SOURCES", f"input {target.input} of node {target.node} has more than one source",
+                node=target.node, link=index))
+        sources.setdefault((target.node, target.input), index)
+        edges.add((origin.node, target.node))
+    for key, used in model_outputs.items():
+        if len(used) > 1:
+            # One run files one model output (the run's one ``output_name``).
+            problems.append(_graph_problem(
+                "GRAPH_MODEL_ONE_OUTPUT",
+                f"a run files one output of a model; the links from node {key} use outputs "
+                f"{', '.join(map(str, sorted(used)))}", node=key))
+    problems.extend(_graph_edit_problems(body, flows, models))
+    ordered = graph_plan.order(list(dict.fromkeys(keys)), edges)
+    if ordered is None:
+        problems.append(_graph_problem("GRAPH_HAS_LOOP", "the links make a loop: a node cannot wait for itself"))
+    return problems, ordered
+
+
+async def _fingerprint_edits(urls: list[str], token: str | None) -> dict[str, dict[str, Any]]:
+    """What ``graph_reuse.edit_fingerprint`` says of each address, read together in the thread pool within
+    ``graph_edit_fingerprint_timeout_seconds`` in all. A read that is late or breaks is unknown (readable,
+    no fingerprint): it does not stop the plan, and the readers of that edit are always run."""
+    unknown = {"status": graph_reuse.EDIT_READABLE, "fingerprint": None, "sha256": None}
+    found = {url: dict(unknown) for url in urls}
+    if not urls:
+        return found
+    unique = list(dict.fromkeys(urls))
+    reads = [asyncio.ensure_future(run_in_threadpool(graph_reuse.edit_fingerprint, url, token)) for url in unique]
+    done, _ = await asyncio.wait(reads, timeout=settings.graph_edit_fingerprint_timeout_seconds)
+    for url, read in zip(unique, reads):
+        if read in done and not read.exception():
+            found[url] = read.result()
+        else:
+            read.cancel()
+    return found
+
+
+_EDIT_FORMATS = frozenset({"json", "csv", "text"})
+
+
+async def _graph_edit_records(
+    body: GraphPlanIn, flows: dict[str, dict[str, Any]], models: dict[str, dict[str, Any]],
+    planned: dict[str, "_PlannedFlow"], token: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The plan's edit records, and what is wrong with the edits now that the nodes are planned: the
+    source output must declare an edit check or have a format that is json, csv or text
+    (``GRAPH_EDIT_UNSUPPORTED``), and the file must be readable with the planner's token
+    (``GRAPH_EDIT_UNREADABLE``, one message whether it is missing or forbidden: nothing is said of
+    whether it exists). A file with no content hash or strong ETag is allowed, and unfingerprinted."""
+    problems: list[dict[str, Any]] = []
+    checks: dict[int, str] = {}
+    for index, edit in enumerate(body.edits):
+        where = {"node": edit.node, "edit": index}
+        if edit.node in models:
+            contract_format = (models[edit.node]["outputs"][edit.output].get("contract") or {}).get("format")
+            check = ""
+        else:
+            declared = flows[edit.node]["outputs"][edit.output]
+            contract = planned[edit.node].checked.outputs.get(declared["step"], {}).get(declared["output"])
+            contract_format = contract.format if contract else None
+            editable = declared.get("editable") if isinstance(declared.get("editable"), dict) else {}
+            check = editable["check"] if editable.get("check") in gather_fetch.EDIT_CHECKS else ""
+        normal = normalize_format(contract_format)
+        if not check and normal not in _EDIT_FORMATS:
+            problems.append(_graph_problem(
+                "GRAPH_EDIT_UNSUPPORTED",
+                "this output can be edited only if its flow declares how an edited copy is checked, or it is "
+                f"json, csv or text (it is {contract_format or 'of no declared format'})", **where))
+            continue
+        checks[index] = check or ("json" if normal == "json" else "")
+    prints = await _fingerprint_edits([body.edits[index].url for index in checks], token)
+    records: list[dict[str, Any]] = []
+    for index, check in checks.items():
+        edit = body.edits[index]
+        read = prints[edit.url]
+        if read["status"] == graph_reuse.EDIT_UNREADABLE:
+            problems.append(_graph_problem(
+                "GRAPH_EDIT_UNREADABLE", "the edited copy cannot be read: upload it again, or remove the edit",
+                node=edit.node, edit=index))
+            continue
+        records.append({
+            "node": edit.node, "output": edit.output, "output_id": edit.output_id, "url": edit.url,
+            "dataset_id": edit.dataset_id, "resource_id": edit.resource_id,
+            **({"recorded_by": edit.recorded_by} if edit.recorded_by else {}),
+            **({"recorded_at": edit.recorded_at} if edit.recorded_at else {}),
+            "check": check, "fingerprint_known": bool(read["fingerprint"]), "fingerprint": read["fingerprint"],
+            **({"expected_sha256": read["sha256"]} if read.get("sha256") else {})})
+    return records, problems
+
+
+async def _describe_edit_origins(
+    h, body: GraphPlanIn, plan_json: dict[str, Any], token: str | None, caller: str,
+) -> None:
+    """Fill in ``original`` and ``stale`` on the plan's edits, in place, from what the server itself holds.
+
+    ``from_run_id`` is the editor's hint of the run the output came from, and is believed only when that
+    is a run of this thread, planned by the caller, whose row for the node holds that output. Then
+    ``original`` is ``{run_id, location}`` and ``stale`` is set when the node's identity now differs from
+    the row's (the edit was made against an older result). Nothing the client sends stands in for either."""
+    graph = plan_json["graph"]
+    thread = graph.get("thread_id")
+    hints = {(edit.node, edit.output): edit.from_run_id for edit in body.edits if edit.from_run_id}
+    if not thread or not hints:
+        return
+    identities: dict[str, str] | None = None
+    for edit in graph["edits"]:
+        run_id = hints.get((edit["node"], edit["output"]))
+        if not run_id:
+            continue
+        try:
+            rows = (await h.execute(graph_reuse.GRAPH_EDIT_ORIGIN, {"run": run_id, "node": edit["node"]}))["adapter_graph_run_node"]
+        except Exception:  # noqa: BLE001 — the hint is only a convenience
+            continue
+        row = rows[0] if rows else None
+        earlier = ((row or {}).get("workflow_run") or {}).get("workflow_plan") or {}
+        if not row or earlier.get("planned_by") != caller or earlier.get("thread_id") != thread:
+            continue
+        declared = graph_reuse.declared_outputs(plan_json, edit["node"])
+        found = [item for item in row.get("outputs_json") or [] if isinstance(item, dict)]
+        place = next((i for i, item in enumerate(declared)
+                      if item.get("output") == edit.get("output_position")
+                      and (edit.get("step") is None or item.get("step") == edit["step"])), None)
+        location = found[place].get("location") if place is not None and place < len(found) else None
+        if not isinstance(location, str) or not location:
+            continue
+        edit["original"] = {"run_id": run_id, "location": location}
+        if identities is None:
+            try:
+                resolved = _validate_plan_args(plan_json, {}, token, require_required=False)
+                identities = await run_in_threadpool(graph_reuse.node_identities, plan_json, resolved, token)
+            except Exception:  # noqa: BLE001 — without identities nothing is said of staleness
+                identities = {}
+        if row.get("identity_hash") and edit["node"] in identities and identities[edit["node"]] != row["identity_hash"]:
+            edit["stale"] = True
+
+
+def graph_sends_data(plan_json: dict[str, Any]) -> list[dict[str, Any]]:
+    """What the steps of each node send out, for every node: ``{node, service, what, step}`` with the
+    step's number in the graph. Read from the plan's steps, so a submit reads what the planner showed."""
+    return [{"node": step["node_key"], "service": item["service"], "what": item["what"], "step": item["step"]}
+            for step in plan_json.get("steps") or [] if isinstance(step, dict) and step.get("node_key")
+            for item in step_secrets.sends_data_summary([step])]
+
+
+async def _graph_reuse_and_sends_data(h, plan_json: dict[str, Any]) -> dict[str, Any]:
+    """The plan's ``graph`` record as the plan response shows it: each node with its ``reuse`` block
+    (``policy``, ``default``, and the static ``reasons`` an identity would be incomplete: secret,
+    publishes, unpinned_app; the fingerprint reasons are known at submit) and the ``unaccepted`` list of
+    what it sends (``sends_data``), and the graph's flat ``sends_data`` list. The stored plan is not changed."""
+    graph = plan_json["graph"]
+    sends = graph_sends_data(plan_json)
+    nodes = []
+    for record in graph["nodes"]:
+        key = record["key"]
+        if record.get("kind") == "model":
+            try:
+                reasons = {graph_reuse.SECRET} if secrets_store.parse_declarations(
+                    await secrets_store.fetch_configuration(h, record["configuration_id"])) else set()
+            except Exception:  # noqa: BLE001 — a declaration that cannot be read counts as a secret (fail closed)
+                reasons = {graph_reuse.SECRET}
+        else:
+            reasons = graph_reuse.static_reasons(record, [step for step in plan_json["steps"] if step.get("node_key") == key])
+        default = graph_reuse.default_policy(reasons)
+        nodes.append({**record,
+                      "reuse": {"policy": record.get("reuse_policy") or default, "default": default,
+                                "reasons": sorted(reasons)},
+                      "unaccepted": {"sends_data": [{name: item[name] for name in ("service", "what", "step")}
+                                                    for item in sends if item["node"] == key]}})
+    return {**graph, "nodes": nodes, "sends_data": sends}
+
+
+@app.post("/plans/graph", tags=["Core: Planning"])
+async def create_graph_plan(body: GraphPlanIn, authorization: str | None = Header(None)):
+    """Plan a graph of flows, linked output to input, as ONE plan: one Tapis Workflows pipeline.
+
+    Each node is planned as ``/plans/flow`` plans a flow; a link makes an input of one node read
+    an output of another, after the contract of the output has been compared with the inputs it
+    feeds. Everything wrong is reported together as ``GRAPH_DOES_NOT_CHECK_OUT``. The response
+    carries the ``digest`` a submit must name, and for each node the settings its flow's author
+    chose (which the submitter accepts by node). ``check_only`` plans and reports, and stores nothing.
+    """
+    bearer = _bearer(authorization)
+    caller = await _require_signed_in(bearer)
+    h = get_client(bearer)
+    flows: dict[str, dict[str, Any]] = {}
+    models: dict[str, dict[str, Any]] = {}
+    registry, by_id = await _registry_and_visible_by_id(h, caller)
+    problems, ordered = await _graph_static_problems(h, body, by_id, flows, models)
+    if problems or ordered is None:
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": problems})
+
+    nodes = {node.key: node for node in body.nodes}
+    planned: dict[str, _PlannedFlow] = {}
+    for key in ordered:
+        if key in models:
+            continue  # a model node has no flow to plan: its job arrives at submit
+        flow = flows[key]
+        rows = _flow_steps(flow)
+        specs = [by_id.get(str(step.get("etl_process_id") or "")) for step in rows]
+        linked: dict[str, Any] = {}
+        blocked = False
+        for index, link in enumerate(body.links):
+            if link.target.node != key:
+                continue
+            if link.source.node in models:
+                contract = _model_output_source(link.source.node, models[link.source.node]["outputs"][link.source.output])
+            else:
+                origin = planned.get(link.source.node)
+                if origin is None:
+                    blocked = True  # the node it comes from has its own problems
+                    continue
+                declared = flows[link.source.node]["outputs"][link.source.output]
+                contract = origin.checked.outputs.get(declared["step"], {}).get(declared["output"])
+                if contract is None:
+                    problems.append(_graph_problem(
+                        "GRAPH_LINK_UNKNOWN", f"node {link.source.node}'s piece has no output {declared['output']}",
+                        node=link.source.node, link=index))
+                    blocked = True
+                    continue
+            if link.target.setting is not None:
+                continue  # a setting takes the location as text: there is no contract to fit
+            misfit = _link_misfit(contract, rows, specs, link.target.input)
+            if misfit:
+                problems.append(_graph_problem(
+                    "GRAPH_LINK_INCOMPATIBLE", f"what this link carries does not fit the input: {misfit}",
+                    node=key, link=index))
+                blocked = True
+                continue
+            linked[link.target.input] = contract
+        if blocked:
+            continue
+        try:
+            planned[key] = await _plan_flow_node(
+                h, bearer, caller, nodes[key], flow, registry, by_id, linked=linked, graph=True,
+                allow_unbound=body.check_only)
+        except HTTPException as error:
+            problems.append(_wrapped_node_error(key, error))
+    # A check plans past an unbound input and names it as a gap; a plan refused it above.
+    gaps = [{"node": key, "input": input_id}
+            for key in ordered if key in planned for input_id in planned[key].gaps]
+    gap_problems = [
+        _graph_problem("FLOW_INPUT_NOT_BOUND", "the flow needs a data object for each of these inputs",
+                       node=key, detail={"inputs": planned[key].gaps})
+        for key in ordered if key in planned and planned[key].gaps]
+    if problems:
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": [*gap_problems, *problems]})
+
+    edit_records, edit_problems = await _graph_edit_records(body, flows, models, planned, bearer)
+    problems.extend(edit_problems)
+    if problems:
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": [*gap_problems, *problems]})
+
+    # A run-wide argument keeps its plain name, so what each flow gave one is kept per node,
+    # and two flows may not give it different defaults (the merge would keep one silently).
+    flow_keys = [key for key in ordered if key not in models]
+    shared_given = {key: graph_plan.shared_defaults(planned[key].plan_json) for key in flow_keys}
+    for name, keys in graph_plan.shared_conflicts(shared_given).items():
+        problems.append(_graph_problem(
+            "GRAPH_SHARED_SETTING_CONFLICT",
+            f"nodes {', '.join(keys)} give the run-wide argument {name} different defaults",
+            name=name, nodes=keys))
+    if problems:
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": [*gap_problems, *problems]})
+
+    # Join the nodes: their arguments named for them, their steps numbered across the graph.
+    parts: list[dict[str, Any]] = []
+    numbers: dict[str, dict[int, int]] = {}
+    offset = 0
+    for key in flow_keys:
+        namespaced = graph_plan.namespace(planned[key].plan_json, key)
+        numbers[key] = graph_plan.renumber(namespaced, key, offset)
+        offset += len(namespaced["steps"])
+        parts.append({"key": key, "plan": namespaced, "bindings": flows[key]["thread_bindings"]})
+    by_key = {part["key"]: part["plan"] for part in parts}
+    links: list[dict[str, Any]] = []
+    edits = {(edit["node"], edit["output"]): edit for edit in edit_records}
+    compile_problems: list[dict[str, Any]] = []
+    for index, link in enumerate(body.links):
+        edit = edits.get((link.source.node, link.source.output))
+        if link.source.node in models:
+            # A model is no step: its output is read from the run's model task, which is named here.
+            source: dict[str, Any] = {"model": link.source.node}
+            shown_from = {"node": link.source.node, "output": link.source.output, "task_id": tapis.MODEL_NODE_TASK_ID}
+        else:
+            declared = flows[link.source.node]["outputs"][link.source.output]
+            source_step = numbers[link.source.node][declared["step"]]
+            source = {"step": source_step, "output": declared["output"]}
+            shown_from = {"node": link.source.node, "output": link.source.output,
+                          "step": source_step, "output_position": declared["output"]}
+        if edit is not None:
+            # What this link reads is the edited copy: the node's output is not what it is wired to.
+            edit.update({"step": source.get("step"), "output_position": source.get("output", link.source.output)})
+            source = {"gather": graph_plan.edit_gather_id(edit["node"], edit["output"]), "gather_output": "result"}
+        target_plan = by_key[link.target.node]
+        if link.target.setting is not None:
+            try:
+                graph_plan.link_setting(target_plan, link.target.node, link.target.setting, source)
+            except graph_plan.LinkError as error:
+                compile_problems.append(_graph_problem(
+                    "GRAPH_LINK_SETTING_NOT_LINKABLE", str(error), node=link.target.node, link=index))
+                continue
+            links.append({"from": shown_from, "to": {"node": link.target.node, "setting": link.target.setting}})
+            continue
+        if "gather" in source:
+            graph_plan.link_edit(target_plan, link.target.input, source["gather"])
+        elif "model" in source:
+            graph_plan.link_model(target_plan, link.target.input, link.source.node)
+        else:
+            graph_plan.link(target_plan, link.target.input, source["step"], source["output"])
+        links.append({"from": shown_from, "to": {"node": link.target.node, "input": link.target.input}})
+    if compile_problems:
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": [*gap_problems, *compile_problems]})
+    plan_json = graph_plan.merge(parts)
+    for edit in edit_records:
+        # One gather task per edit, its address a managed argument the server fills in at submit.
+        plan_json["flow"]["collections"].append(graph_plan.edit_collection(edit))
+        plan_json["parameters"].append(graph_plan.edit_parameter(edit))
+    try:
+        # The model's job arrives at submit; a stand-in proves now that the links to it build.
+        stand_in = {"model_task": {"node": next(iter(models)), "job_definition": {"appId": "check", "appVersion": "check"}}} \
+            if models else {}
+        tapis.generate_tapis_workflow({"id": "check", "plan_json": {**plan_json, **stand_in}})
+    except step_secrets.StepSecretError:
+        raise
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(422, detail={"code": "GRAPH_DOES_NOT_CHECK_OUT", "problems": [
+            *gap_problems, _graph_problem("GRAPH_DOES_NOT_BUILD", str(error))]}) from error
+
+    identity: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
+    defaults: dict[str, Any] = {}
+    for key in ordered:
+        if key in models:
+            # The one output the links read (checked above to be one), or the first when nothing links
+            # from it: the Ensemble Manager builds the model task for that output.
+            used = sorted({link["from"]["output"] for link in links if link["from"]["node"] == key})
+            output_index = used[0] if used else 0
+            records.append({
+                "key": key, "kind": "model", "configuration_id": models[key]["configuration_id"],
+                "task_id": tapis.MODEL_NODE_TASK_ID,
+                "output_index": output_index, "outputs": models[key]["outputs"],
+                **({"reuse_policy": nodes[key].reuse_policy} if nodes[key].reuse_policy else {})})
+            identity.append({"key": key, "kind": "model", "configuration_id": models[key]["configuration_id"],
+                             "output_index": output_index, "outputs": models[key]["outputs"],
+                             **({"reuse_policy": nodes[key].reuse_policy} if nodes[key].reuse_policy else {})})
+            continue
+        node_flow = planned[key].plan_json["flow"]
+        node_settings = graph_plan.settings_of(plan_json, key, shared_given[key])
+        defaults.update(node_settings["defaults"])
+        inputs = [{**item, **({"resource_uri": planned[key].bound[item["input_id"]].get("resource_uri")}
+                              if item["input_id"] in planned[key].bound else {})}
+                  for item in by_key[key]["flow"]["inputs"]]
+        inputs += [{"input_id": link["to"]["input"], "linked": link["from"]}
+                   for link in links if link["to"]["node"] == key and "input" in link["to"]]
+        records.append({
+            "key": key, "flow_id": nodes[key].flow_id,
+            **({"name": flows[key].get("name") or flows[key].get("label")}
+               if flows[key].get("name") or flows[key].get("label") else {}),
+            "row_sha256": node_flow["row_sha256"], "step_range": [min(numbers[key].values()), max(numbers[key].values())],
+            "settings": node_settings, "inputs": inputs, "pieces": node_flow["pieces"],
+            **({"reuse_policy": nodes[key].reuse_policy} if nodes[key].reuse_policy else {})})
+        identity.append({
+            "key": key, "flow_id": nodes[key].flow_id, "row_sha256": node_flow["row_sha256"],
+            **({"reuse_policy": nodes[key].reuse_policy} if nodes[key].reuse_policy else {}),
+            "inputs": {item["input_id"]: {"data_object_id": item.get("data_object_id"),
+                                          "resource_uri": item.get("resource_uri")}
+                       for item in inputs if "data_object_id" in item},
+            "collections": {item["input"]: item["resources"] for item in node_flow.get("collections") or []},
+            "region": nodes[key].region})
+    plan_json["graph"] = {
+        "digest": graph_plan.digest(identity, links, defaults, [
+            {name: edit.get(name) for name in ("node", "output", "output_id", "url", "resource_id", "fingerprint")}
+            for edit in sorted(edit_records, key=lambda item: (item["node"], item["output"]))]),
+        "nodes": records, "links": links,
+        "shared_arguments": sorted(graph_plan.shared_arguments()),
+        **({"thread_id": body.thread_id} if body.thread_id else {}),
+        **({"edits": edit_records,
+            # An edit another person recorded is fetched with this planner's token: they accept it, by node.
+            "unaccepted": {"edits": [{"node": edit["node"], "output": edit["output"], "recorded_by": edit.get("recorded_by")}
+                                     for edit in edit_records if edit.get("recorded_by") != caller]}}
+           if edit_records else {})}
+    plan_json["planned_by"] = caller
+    plan_json.update(await _flow_secret_plan(plan_json["steps"], caller, registry))
+    if edit_records:
+        await _describe_edit_origins(h, body, plan_json, bearer, caller)
+    shown = {**await _graph_reuse_and_sends_data(h, plan_json), "problems": []}
+    if body.check_only:
+        return {"status": "ok", "plan_id": None, "plan_json": plan_json, "graph": shown, "gaps": gaps}
+    created = (await h.execute(INSERT_PLAN, {"obj": {
+        "source_data_object_id": None, "target_model_configuration_id": None,
+        "status": "draft", "plan_json": plan_json,
+    }}))["insert_adapter_workflow_plan_one"]
+    await h.execute(INSERT_PROVENANCE, {"obj": {
+        "event_type": "plan_generated",
+        "payload_json": {"plan_id": created["id"], "steps": len(plan_json["steps"]),
+                         "graph_digest": plan_json["graph"]["digest"],
+                         "nodes": [{"key": item["key"], "kind": "model", "configuration_id": item["configuration_id"]}
+                                   if item.get("kind") == "model" else
+                                   {"key": item["key"], "flow_id": item["flow_id"], "row_sha256": item["row_sha256"]}
+                                   for item in records],
+                         **({"thread_id": body.thread_id} if body.thread_id else {})},
+    }})
+    return {"status": "ok", "plan_id": created["id"], "plan_json": plan_json, "graph": shown, "gaps": gaps}
 
 
 @app.post("/plans/discover", tags=["Core: Planning"])
@@ -2551,10 +4797,15 @@ async def discover_reachable_sources(body: dict[str, Any]):
 
 @app.get("/data-objects", tags=["Core: Registry"])
 async def list_data_objects(authorization: str | None = Header(None)):
-    """Registered data objects (the 'we have this SVO input' sources) — id, label,
-    and each variable's standard_variable_uri + unit/format."""
-    h = get_client(_bearer(authorization))
-    return (await h.execute(LIST_DATA_OBJECTS_QUERY))["adapter_data_object"]
+    """The caller's own registered data objects — id, label, and each variable's
+    standard_variable_uri + unit/format. Objects registered before owners were
+    recorded have none, and are listed for no user."""
+    token = _bearer(authorization)
+    owner = await _caller_or_demo(token)
+    h = get_client(token)
+    if owner is None:  # the local demo, signed out
+        return await _discoverable_objects(h)
+    return (await h.execute(LIST_OWN_DATA_OBJECTS_QUERY, {"owner": owner}))["adapter_data_object"]
 
 
 # ── MINT Data Catalog compatibility layer ─────────────────────────────────────
@@ -2703,7 +4954,7 @@ async def list_standard_variables(authorization: str | None = Header(None)):
     'want this SVO output' picker."""
     h = get_client(_bearer(authorization))
     specs = await _registry(h)
-    objs = (await h.execute(LIST_DATA_OBJECTS_QUERY))["adapter_data_object"]
+    objs = await _discoverable_objects(h)
     seen: dict[str, dict[str, Any]] = {}
     for s in specs:
         for c in s.get("contracts", []):
@@ -2739,7 +4990,7 @@ async def modflow6_qaqc(authorization: str | None = Header(None)):
     except Exception as exc:  # noqa: BLE001 - report dependency failure
         registry_error = f"{type(exc).__name__}: {exc}"
     try:
-        data_objects = (await h.execute(LIST_DATA_OBJECTS_QUERY))["adapter_data_object"]
+        data_objects = await _discoverable_objects(h)
     except Exception as exc:  # noqa: BLE001 - report dependency failure
         data_objects_error = f"{type(exc).__name__}: {exc}"
     return await qaqc.modflow6_report(
@@ -2763,7 +5014,7 @@ async def modflow6_qaqc_tapis(body: dict[str, Any] | None = None,
     token = _bearer(authorization) or body.get("tapis_token")
     h = get_client(_bearer(authorization))
     registry = await _registry(h)
-    data_objects = (await h.execute(LIST_DATA_OBJECTS_QUERY))["adapter_data_object"]
+    data_objects = await _discoverable_objects(h)
     context = qaqc.tapis_context(registry=registry, data_objects=data_objects)
     pipeline_id = body.get("pipeline_id") or f"modflow6-svo-qaqc-{context['config']['name']}"
     pipeline = qaqc.build_tapis_pipeline(pipeline_id)
@@ -2813,7 +5064,7 @@ async def reachable(data_object_id: str, authorization: str | None = Header(None
     (single-input transform chains), each with the shortest chain. Drives a
     source-aware target picker so the UI only offers achievable outputs."""
     h = get_client(_bearer(authorization))
-    rows = (await h.execute(DATA_OBJECT_CONTRACT_QUERY, {"id": data_object_id}))["adapter_data_object"]
+    rows = await _contract_rows(h, data_object_id)
     if not rows:
         raise HTTPException(404, "data object not found")
     src = _data_object_to_contract(rows[0])
@@ -2844,7 +5095,7 @@ async def plan_model_run_endpoint(body: ModelRunIn, authorization: str | None = 
     if run_spec is None:
         raise HTTPException(404, f"run spec '{body.run_spec_id}' not found")
 
-    rows = (await h.execute(LIST_DATA_OBJECTS_QUERY))["adapter_data_object"]
+    rows = await _discoverable_objects(h)
     if body.source_ids:
         wanted = set(body.source_ids)
         rows = [r for r in rows if r["id"] in wanted]
@@ -2888,7 +5139,8 @@ def _wrap_args(args: dict[str, Any]) -> dict[str, dict[str, Any]]:
 def _public_workflow_args(args: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Remove server-injected credentials from workflow responses."""
     return {key: value for key, value in args.items()
-            if key not in {"tapis_token", "signal_token", "token_fetch_token"}}
+            if key not in {"tapis_token", "signal_token", "token_fetch_token"}
+            and not str(key).startswith(step_secrets.TOKEN_ARG_PREFIX)}
 
 
 async def _resolve_run_secrets(h, body, token: str | None) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
@@ -2956,7 +5208,10 @@ def _composite_task_contains_secret(value: Any) -> bool:
     return isinstance(value, str) and bool(re.search(r"\bbearer\s+", value, flags=re.IGNORECASE))
 
 
-_RESERVED_INPUT_ARGS = re.compile(r"^(in\d+_.*|input_staging_dir)$")
+# Server-owned names: an input chain's (in<k>_...), a graph node's (n<key>__...), and a model of a graph
+# that names its own arguments by node (<name>__n<key>, such as input_staging_dir__n<key>).
+_RESERVED_INPUT_ARGS = re.compile(
+    r"^(in\d+_.*|input_staging_dir|n[a-z][a-z0-9]{0,15}__.*|[A-Za-z_][A-Za-z0-9_]*__n[a-z][a-z0-9]{0,15})$")
 _EXECUTION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
@@ -2967,6 +5222,50 @@ def _input_source_arg(source: dict[str, Any]) -> str:
 
 # Transform types a run may execute as an input-side ETL step.
 INPUT_STEP_TRANSFORM_TYPES = input_plan.INPUT_STEP_TRANSFORM_TYPES
+
+
+# Why a run's staging folder cannot be named; sent as ``reason`` on the staging 422s.
+STAGING_NOT_SIGNED_IN = "not_signed_in"    # no token Tapis accepts
+STAGING_NO_JOB_HISTORY = "no_job_history"  # no earlier job on the system to learn it from
+
+
+async def _scratch_root(token: str | None, system: str,
+                        username: str | None = None) -> tuple[str | None, str | None]:
+    """The caller's scratch root on ``system`` as ``(root, None)``, or ``(None, reason)``
+    with one of the ``STAGING_*`` reasons. ``username``, when the caller has already
+    been verified, saves a second Tapis userinfo call."""
+    if username is None and token:
+        username = await run_in_threadpool(tapis.userinfo_username, token)
+    if not token or not username:
+        return None, STAGING_NOT_SIGNED_IN
+    root = await run_in_threadpool(tapis.resolve_scratch_root, token, username, system)
+    return (root, None) if root else (None, STAGING_NO_JOB_HISTORY)
+
+
+def _staging_refusal(code: str, system: str, reason: str, message: str) -> HTTPException:
+    """A 422 for a run whose staging folder cannot be named, with why (``reason``)
+    and the execution system it was looked for on."""
+    return HTTPException(422, detail={"code": code, "reason": reason, "system": system,
+                                      "system_label": tapis.system_label(system),
+                                      "message": message})
+
+
+async def _resolve_flow_staging(token: str | None, run_id: str) -> str:
+    """Where this run of a flow stages what its gather tasks copy:
+    ``tapis://<exec system>/<scratch root>/dynamo-runs/<run id>``, or 422."""
+    system = settings.tapis_exec_system
+    if not _EXECUTION_ID_RE.match(run_id):
+        raise HTTPException(422, detail={
+            "code": "FLOW_STAGING_UNRESOLVED",
+            "message": "the run id is not safe to use in a staging path"})
+    root, reason = await _scratch_root(token, system)
+    if reason == STAGING_NOT_SIGNED_IN:
+        raise _staging_refusal("FLOW_STAGING_UNRESOLVED", system, reason,
+                               f"a signed-in Tapis token is needed to find your scratch folder on {system}")
+    if not root:
+        raise _staging_refusal("FLOW_STAGING_UNRESOLVED", system, STAGING_NO_JOB_HISTORY,
+                               f"could not find your scratch folder on {system}: run any job there once")
+    return f"tapis://{system}/{root.strip('/')}/dynamo-runs/{run_id}"
 
 
 async def _resolve_input_staging(
@@ -2982,13 +5281,254 @@ async def _resolve_input_staging(
         raise unresolved(f"the model job definition has no execSystemId to stage {inputs} on")
     if not _EXECUTION_ID_RE.match(execution_id):
         raise unresolved("execution_id is not safe to use in a staging path")
-    username = await run_in_threadpool(tapis.userinfo_username, token) if token else None
-    root = (await run_in_threadpool(tapis.resolve_scratch_root, token, username, system)
-            if token and username else None)
+    root, reason = await _scratch_root(token, system)
+    if reason == STAGING_NOT_SIGNED_IN:
+        raise _staging_refusal(
+            "INPUT_STAGING_UNRESOLVED", system, reason,
+            f"a signed-in Tapis token is needed to find your scratch directory on {system}, "
+            f"or bind a dataset to {inputs}")
     if not root:
-        raise unresolved(f"could not find your scratch directory on {system}: run any job on "
-                         f"{system} once, or bind a dataset to {inputs}")
+        raise _staging_refusal(
+            "INPUT_STAGING_UNRESOLVED", system, STAGING_NO_JOB_HISTORY,
+            f"could not find your scratch directory on {system}: run any job on "
+            f"{system} once, or bind a dataset to {inputs}")
     return f"{root}/dynamo-runs/{execution_id}/inputs"
+
+
+def _log_run_group(event: str, user: str | None, group: str, reason: str,
+                   status: int = 403, run_id: str | None = None) -> None:
+    """One JSON line when a caller is refused the run group. Never the token, a
+    header or Tapis's own text."""
+    record = {"event": event, "user": user, "group": group, "status": status,
+              "reason": reason, "time": datetime.now(tz=timezone.utc).isoformat()}
+    if run_id is not None:
+        record["run_id"] = run_id
+    log.info("%s %s", event, json.dumps(record, sort_keys=True))
+
+
+def _run_group_refusal(exc: tapis.RunGroupAccessError, user: str | None, run_id: str) -> tuple[str, str, HTTPException]:
+    """The provenance code, the message and the 403 for a run refused the run group."""
+    code = "RUN_GROUP_NOT_MEMBER" if exc.reason == tapis.GROUP_NOT_MEMBER else "RUN_GROUP_NO_ACCESS"
+    _log_run_group("run_group_refused", user, exc.group, exc.reason, exc.status, run_id)
+    return code, str(exc), HTTPException(403, detail={
+        "code": code, "message": str(exc), "group": exc.group,
+        "contact": settings.support_contact, "run_id": run_id})
+
+
+@app.get("/run-group", tags=["Core: Workflows"])
+async def run_group():
+    """The Tapis Workflows group runs are submitted under (``tapis_workflow_group``).
+    Read by the Ensemble Manager, which manages membership of it. Needs no token."""
+    return JSONResponse({"group": settings.tapis_workflow_group}, headers=_NO_STORE)
+
+
+@app.get("/run-prerequisites", tags=["Core: Workflows"])
+async def run_prerequisites(authorization: str | None = Header(None)):
+    """What the caller needs before a run can execute on the default execution
+    system (``tapis_exec_system``), checked as the caller.
+
+    - ``system_access``: Tapis can sign in to the system as the caller: ``ok``,
+      ``rejected`` (the system refused the user's own login, as for a new TACC
+      account whose access there is not set up), or ``unknown`` when the check
+      could not tell. ``ok`` proves the login only, not a usable allocation or queue.
+    - ``scratch_folder``: the caller's scratch folder there is known, which a run of
+      a flow or a graph stages its files in: ``ok`` or ``missing`` (learned from an
+      earlier job on the system), ``not_checked`` when access was rejected.
+    - ``run_group``: the caller is in the Tapis Workflows group runs are submitted
+      under (named by the ``run_group`` field, from settings): ``ok``,
+      ``not_member``, ``no_access`` (an account that cannot use Tapis Workflows),
+      or ``unknown`` when the check could not tell. ``unknown`` is not a refusal.
+
+    ``ready`` is true only when every check is ``ok``; it is about the account, not
+    one run: a run with no flow does not need the scratch folder. ``allocation`` is
+    the deployment's setting that runs are charged to, stated and not checked;
+    ``contact`` is who to ask for access (``support_contact``).
+    A model that executes on another system is not covered.
+
+    ``scratch_setup`` says whether ``POST /run-prerequisites/scratch-folder`` can set
+    the scratch folder up here (``available``) or is turned off (``off``); it is not
+    a check and does not count towards ``ready``.
+
+    Nothing is recorded, but the login check is not free of effect: on a TMS_KEYS
+    system the listing may be what makes Tapis create the user's keys, as a first
+    job would. 401 without a token Tapis accepts.
+    """
+    token = _bearer(authorization)
+    username = await _caller_or_none(token)
+    if not token or not username:
+        raise HTTPException(401, detail={
+            "code": "TAPIS_AUTH_REQUIRED",
+            "message": "a valid Tapis bearer token is required",
+        })
+    system = settings.tapis_exec_system
+    group = settings.tapis_workflow_group
+    access, (root, _reason), group_status = await asyncio.gather(
+        run_in_threadpool(tapis.check_system_access, token, system),
+        _scratch_root(token, system, username),
+        run_in_threadpool(tapis.run_group_membership, token, group))
+    if group_status in (tapis.GROUP_NOT_MEMBER, tapis.GROUP_NO_ACCESS):
+        _log_run_group("run_group_check", username, group, group_status)
+    scratch = "not_checked" if access == "rejected" else ("ok" if root else "missing")
+    checks = [{"id": "system_access", "status": access},
+              {"id": "scratch_folder", "status": scratch},
+              {"id": "run_group", "status": group_status}]
+    return JSONResponse({
+        "system": system,
+        "system_label": tapis.system_label(system),
+        "allocation": settings.tapis_allocation,
+        "contact": settings.support_contact,
+        "run_group": group,
+        "ready": all(check["status"] == "ok" for check in checks),
+        "checks": checks,
+        "scratch_setup": "available" if settings.scratch_setup_enabled else "off",
+    }, headers=_NO_STORE)
+
+
+# Workspace setup (#524 part 2), per process: when each (user, system) last failed,
+# one lock per (user, system) so a double click submits one job, and a cap on setups
+# running at once so they cannot fill the thread pool.
+_SCRATCH_SETUP_FAILED_AT: dict[tuple[str, str], float] = {}
+_SCRATCH_SETUP_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+_SCRATCH_SETUP_SLOTS = asyncio.Semaphore(4)
+# Past this many entries, ended cool-downs and idle locks are dropped.
+_SCRATCH_SETUP_STATE_LIMIT = 1024
+
+
+def _prune_scratch_setup_state() -> None:
+    """Keep the per-user tables bounded: once one grows past its limit, drop cool-downs
+    that have ended and locks no request holds. Called with no await before the lock
+    is taken, so a lock about to be used is never dropped."""
+    if len(_SCRATCH_SETUP_FAILED_AT) > _SCRATCH_SETUP_STATE_LIMIT:
+        now = time.monotonic()
+        for key, failed_at in list(_SCRATCH_SETUP_FAILED_AT.items()):
+            if now - failed_at >= settings.scratch_setup_cooldown_seconds:
+                _SCRATCH_SETUP_FAILED_AT.pop(key, None)
+    if len(_SCRATCH_SETUP_LOCKS) > _SCRATCH_SETUP_STATE_LIMIT:
+        for key, lock in list(_SCRATCH_SETUP_LOCKS.items()):
+            if not lock.locked():
+                _SCRATCH_SETUP_LOCKS.pop(key, None)
+
+# What a setup that did not learn the folder answers: status, code, reason and a fixed
+# message. Tapis's own text is never passed on.
+_SCRATCH_SETUP_REFUSALS: dict[str, tuple[int, str, str, str]] = {
+    "rejected": (403, "SYSTEM_ACCESS_REJECTED", "system_access_rejected",
+                 "{label} would not sign you in, so the setup job could not be submitted"),
+    "unavailable": (503, "SCRATCH_SETUP_UNAVAILABLE", "scratch_setup_unavailable",
+                    "workspace setup is not available on {label} right now"),
+    "failed": (502, "SCRATCH_SETUP_FAILED", "scratch_setup_failed",
+               "the setup job did not tell us where your {label} scratch folder is"),
+}
+
+
+def _audit_scratch_setup(username: str, system: str, outcome: str, started: float,
+                         setup: tapis.ScratchSetup | None = None) -> None:
+    """One log record per setup attempt. Never the token or a header."""
+    log.info("scratch_setup %s", json.dumps({
+        "event": "scratch_setup",
+        "user": username,
+        "system": system,
+        "app": settings.scratch_setup_app_id,
+        "version": settings.scratch_setup_app_version,
+        "allocation": settings.tapis_allocation,
+        "outcome": outcome,
+        "job": setup.job_uuid if setup else None,
+        "cancelled": setup.cancelled if setup else None,
+        "note": setup.note if setup else "",
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
+    }, sort_keys=True))
+
+
+def _scratch_setup_cooling_down(key: tuple[str, str], system: str) -> HTTPException | None:
+    """A 429 when this user's last setup on ``system`` failed within the cool-down."""
+    failed_at = _SCRATCH_SETUP_FAILED_AT.get(key)
+    if failed_at is None:
+        return None
+    wait = settings.scratch_setup_cooldown_seconds - (time.monotonic() - failed_at)
+    if wait <= 0:
+        return None
+    seconds = max(1, math.ceil(wait))
+    return HTTPException(429, headers={"Retry-After": str(seconds)}, detail={
+        "code": "SCRATCH_SETUP_COOLING_DOWN", "system": system,
+        "system_label": tapis.system_label(system), "retry_after_seconds": seconds,
+        "message": "workspace setup failed a moment ago; try again later"})
+
+
+@app.post("/run-prerequisites/scratch-folder", tags=["Core: Workflows"])
+async def set_up_scratch_folder(authorization: str | None = Header(None)):
+    """Find the caller's scratch folder on the default execution system
+    (``tapis_exec_system``) when no earlier job there says where it is: the
+    "Set up my workspace" button.
+
+    Submits the setup app (``scratch_setup_app_id``, a container that does nothing,
+    on the ``development`` queue) once as the caller, charged to ``tapis_allocation``;
+    reads the folder off the job, which Tapis works out at submission; cancels the job;
+    and remembers the folder, so the caller's runs can stage their files there. The
+    caller's Tapis job history keeps the cancelled job.
+
+    In order: 404 ``SCRATCH_SETUP_OFF`` unless ``scratch_setup_enabled``; 401 without
+    a token Tapis accepts; ``outcome: known`` and no job when the folder is already
+    known; 429 ``SCRATCH_SETUP_COOLING_DOWN`` within ``scratch_setup_cooldown_seconds``
+    of a setup that did not succeed; then the job. 200 ``{system, system_label, root,
+    outcome}``; or 403 ``SYSTEM_ACCESS_REJECTED``, 503 ``SCRATCH_SETUP_UNAVAILABLE``
+    (the app is missing, unshared or not the one expected: a deployment problem) or
+    502 ``SCRATCH_SETUP_FAILED``, each with ``reason``, ``job`` and a fixed message.
+    No field of the request reaches Tapis.
+    """
+    system = settings.tapis_exec_system
+    label = tapis.system_label(system)
+    if not settings.scratch_setup_enabled:
+        raise HTTPException(404, detail={
+            "code": "SCRATCH_SETUP_OFF", "system": system, "system_label": label,
+            "message": "workspace setup is turned off on this deployment"})
+    token = _bearer(authorization)
+    username = await _caller_or_none(token)
+    if not token or not username:
+        raise HTTPException(401, detail={
+            "code": "TAPIS_AUTH_REQUIRED",
+            "message": "a valid Tapis bearer token is required",
+        })
+    started = time.monotonic()
+    key = (username, system)
+
+    def known(root: str) -> JSONResponse:
+        _audit_scratch_setup(username, system, "known", started)
+        return JSONResponse({"system": system, "system_label": label, "root": root,
+                             "outcome": "known"}, headers=_NO_STORE)
+
+    root, _reason = await _scratch_root(token, system, username)
+    if root:
+        return known(root)
+    if (cooling := _scratch_setup_cooling_down(key, system)) is not None:
+        raise cooling
+    _prune_scratch_setup_state()
+    async with _SCRATCH_SETUP_LOCKS.setdefault(key, asyncio.Lock()):
+        # Another request of this user's may have finished while this one waited.
+        root, _reason = await _scratch_root(token, system, username)
+        if root:
+            return known(root)
+        if (cooling := _scratch_setup_cooling_down(key, system)) is not None:
+            raise cooling
+        async with _SCRATCH_SETUP_SLOTS:
+            setup = await run_in_threadpool(tapis.set_up_scratch_root, token, username, system)
+        if setup.outcome == "ok":
+            _SCRATCH_SETUP_FAILED_AT.pop(key, None)
+        else:
+            _SCRATCH_SETUP_FAILED_AT[key] = time.monotonic()
+    _audit_scratch_setup(username, system, setup.outcome, started, setup)
+    if setup.outcome == "ok" and setup.root:
+        return JSONResponse({"system": system, "system_label": label, "root": setup.root,
+                             "outcome": "ok"}, headers=_NO_STORE)
+    status, code, reason, message = _SCRATCH_SETUP_REFUSALS.get(
+        setup.outcome, _SCRATCH_SETUP_REFUSALS["failed"])
+    raise HTTPException(status, detail={
+        "code": code, "reason": reason, "system": system, "system_label": label,
+        "job": setup.job_uuid, "message": message.format(label=label)})
+
+
+def _arg_given(args: dict[str, Any], name: str) -> bool:
+    """Whether a submission carries a value for ``name`` (plain or ``{value: ...}``)."""
+    value = normalize_args(_wrap_args(args or {})).get(name, {}).get("value")
+    return value not in (None, "")
 
 
 def _resolve_bound_plan_id(plan_id: str) -> tuple[str, str | None]:
@@ -3108,6 +5648,109 @@ def _validate_deferred_execution_id(
         })
 
 
+async def _store_run_token(h: Any, run_id: str, args: dict[str, Any]) -> int:
+    """Put the run's token with the keeper and hand the task the means to fetch it.
+
+    Stores an encrypted copy on the run row, with its deadline, and sets the
+    ``token_url`` and fetch-credential arguments. Returns when the credential
+    expires. Raises 422 when the run has no token, and 502 when the copy cannot be
+    stored, after marking the run failed, so the run is never dispatched.
+    """
+    run_token_value = str((args.get("tapis_token") or {}).get("value") or "")
+    if not run_token_value:
+        # Fail closed: a step that renews must have a token to renew. Not a silent skip,
+        # which would send the run out to fail hours later.
+        await h.execute(UPDATE_RUN, {"id": run_id, "set": {
+            "status": "failed", "error_message": "the run has no Tapis token for the keeper to keep"}})
+        raise HTTPException(422, detail={
+            "code": "APP_STEP_TOKEN_MISSING",
+            "message": "a Tapis app step needs the run's Tapis token to renew, and the request carried none"})
+    dispatch_estimate = datetime.now(tz=timezone.utc)
+    try:
+        ciphertext = run_tokens.encrypt_run_token(run_id, run_token_value)
+    except Exception as exc:  # noqa: BLE001 — never echo key material
+        await h.execute(UPDATE_RUN, {"id": run_id, "set": {
+            "status": "failed", "error_message": "run-token keeper could not store the token"}})
+        raise HTTPException(502, detail={"code": "RUN_TOKEN_STORE_FAILED",
+                                         "message": safe_error_message(exc)})
+    token_exp = run_tokens.token_expires_at(run_token_value)
+    deadline = run_tokens.keeper_deadline(dispatch_estimate)
+    await h.execute(UPDATE_RUN, {"id": run_id, "set": {
+        "run_token_enc": ciphertext,
+        "run_token_expires_at": token_exp.isoformat() if token_exp else None,
+        "run_token_deadline_at": deadline.isoformat(),
+        "run_token_renewals": 0,
+    }})
+    fetch_expires = run_state.token_fetch_expiry(dispatch_estimate)
+    args["token_url"] = {"value": run_state.token_url(run_id)}
+    args["token_fetch_token"] = {"value": run_state.make_token_fetch_credential(run_id, fetch_expires)}
+    args["token_fetch_expires"] = {"value": str(fetch_expires)}
+    await h.execute(INSERT_PROVENANCE, {"obj": {
+        "workflow_run_id": run_id, "event_type": "run.token.stored",
+        "payload_json": {"expires_at": token_exp.isoformat() if token_exp else None,
+                         "deadline_at": deadline.isoformat()},
+    }})
+    return fetch_expires
+
+
+async def _check_app_step_renewal(
+    h: Any, app_steps: list[dict[str, Any]], token: str | None, *, digest: bool = False,
+) -> None:
+    """A flow's Tapis app step may queue for hours, so it renews the runner's token
+    through the keeper. Refuse, before anything is dispatched, a run whose keeper is
+    off, and one whose app step is not approved: the renewal path is only for the
+    runner's own pieces and approved ones (the rule a secret follows). Run when a flow
+    is planned, at every submit (a dry run too) and at a resume, so that a plan is
+    never accepted that a submit would refuse."""
+    if not app_steps:
+        return
+    if not run_tokens.keeper_configured():
+        raise HTTPException(422, detail={
+            "code": "APP_STEP_RENEWAL_UNAVAILABLE",
+            "message": "this service cannot renew a run's Tapis token, which a Tapis app step needs "
+                       "because its job may queue for hours"})
+    registry = await _registry(h, plannable=False)
+    username = await _caller_or_none(token)
+    bad = _untrusted_step({"steps": app_steps}, registry, username)
+    if bad is not None:
+        raise HTTPException(403, detail={
+            "code": "APP_STEP_NOT_APPROVED", "step": bad.get("step"),
+            "message": "a Tapis app step keeps your token fresh for as long as its job runs, so it may be "
+                       "only an approved piece or your own; this step is neither"})
+    await _recheck_approved_apps(app_steps, registry, token, username, digest=digest)
+
+
+async def _recheck_approved_apps(
+    app_steps: list[dict[str, Any]], registry: list[dict[str, Any]], token: str | None,
+    username: str | None, *, digest: bool,
+) -> None:
+    """A step trusted because its app was approved: the Tapis app must still have the owner and
+    container image it had then, read with the runner's token (skipped when there is none), and,
+    when ``digest`` (submit and resume), the image tag must still resolve to the approved digest.
+    The generated task checks the app again right before it posts the job."""
+    if not token:
+        return
+    by_id = {spec.get("id"): spec for spec in registry}
+    for step in app_steps:
+        spec = by_id.get(step.get("transform_spec_id"))
+        pins = None if app_approval.trusted_without_approval(spec, username) else app_approval.pins(spec)
+        if not pins:
+            continue
+        try:
+            live = app_pinning.snapshot(await run_in_threadpool(
+                app_pinning.fetch_app, token, pins["app_id"], pins["app_version"]))
+            now_digest = (await run_in_threadpool(app_pinning.resolve_digest, live["container_image"])
+                          if digest else pins["digest"])
+        except app_pinning.PinError as error:
+            raise _pin_error(error)
+        if live["owner"] != pins["owner"] or live["container_image"] != pins["container_image"] \
+                or now_digest != pins["digest"]:
+            raise HTTPException(409, detail={
+                "code": "APP_CHANGED_SINCE_APPROVAL", "step": step.get("step"),
+                "message": "the Tapis app's owner, container image or image digest is not what was approved; "
+                           "an administrator has to approve the piece again"})
+
+
 async def _with_run_token(args: dict[str, Any], caller_token: str | None) -> dict[str, Any]:
     """Swap the caller's token arg for a bounded per-run token (when enabled)."""
     try:
@@ -3142,6 +5785,8 @@ def _validate_plan_args(
     # when a particular deferred plan does not consume them directly.
     allowed.update(accepted_aliases(tapis.STANDARD_PARAMS))
     allowed.add("tapis_token")
+    if tapis.plan_uses_run_folder(plan_json.get("steps") or []):
+        allowed.add("flow_staging_uri")  # set by the submit, never by the caller
     if tapis.plan_publishes(plan_json.get("steps") or []):
         # A publish step's arguments are bound by the adapter itself
         # (_bind_publish_args) and declared on the generated pipeline even when
@@ -3202,6 +5847,19 @@ def _validate_plan_args(
                 errors[name] = f"must be {expected}"
         elif expected == "boolean" and not isinstance(value, bool):
             errors[name] = "must be boolean"
+        elif expected == "object":
+            # Task inputs reach the step as environment variables, so an object
+            # travels as compact JSON text; refuse anything that is not one.
+            parsed = value
+            if isinstance(value, str):
+                try:
+                    parsed = json.loads(value)
+                except ValueError:
+                    parsed = None
+            if isinstance(parsed, dict):
+                normalized[canonical_name] = {**normalized[canonical_name], "value": json.dumps(parsed, separators=(",", ":"))}
+            else:
+                errors[name] = "must be a JSON object"
 
         allowed_values = definition.get("allowed_values")
         if allowed_values and value not in allowed_values:
@@ -3217,6 +5875,463 @@ def _validate_plan_args(
             detail={"code": "INVALID_PARAMETERS", "parameters": errors},
         )
     return normalized
+
+
+# Who may be handed a runner's secret: reviewed built-in code, a piece an admin
+# approved as it is, or the runner's own piece. Never an opted-in unapproved piece.
+_SECRET_TRUSTED = frozenset({"builtin", "approved", "own"})
+
+
+def _step_untrusted(step: dict[str, Any], spec: dict[str, Any] | None, username: str | None) -> bool:
+    """Whether a step is something other than built-in code, an approved piece, or
+    the runner's own piece. Every step holds the runner's Tapis token (an app step
+    receives it as TAPIS_TOKEN and its env arguments as well), so an app piece is held
+    to the same rule: it counts only when it is the runner's own, a seeded piece with no
+    owner and no catalog author, or one an admin approved for exactly the app and version
+    the step runs (app/app_approval.py)."""
+    if step.get("python_source"):
+        return spec is None or stored_source.decision(spec, username, ()) not in _SECRET_TRUSTED
+    if step.get("tapis_app_id"):
+        if spec is None:
+            return True
+        return not (app_approval.trusted_without_approval(spec, username) or app_approval.is_approved(spec, step))
+    return False
+
+
+def _untrusted_step(plan_json: dict[str, Any], registry: list[dict[str, Any]],
+                    username: str | None) -> dict[str, Any] | None:
+    """The first step of a plan that is not trusted with a runner's secret, if any."""
+    by_id = {spec.get("id"): spec for spec in registry}
+    return next((step for step in plan_json.get("steps") or []
+                 if _step_untrusted(step, by_id.get(step.get("transform_spec_id")), username)), None)
+
+
+def _check_secret_run_trust(plan_json: dict[str, Any], registry: list[dict[str, Any]],
+                            username: str | None) -> None:
+    """A run that binds any secret must consist only of trusted steps, because every
+    step holds the runner's Tapis token and could otherwise ask for another step's
+    secret (design section 3). Opt-in is never allowed here."""
+    bad = _untrusted_step(plan_json, registry, username)
+    if bad is not None:
+        raise HTTPException(403, detail={
+            "code": "SECRET_PIECE_NOT_TRUSTED", "step": bad.get("step"),
+            "message": "a run that uses your secrets may contain only built-in pieces, approved "
+                       "pieces and your own pieces; this step is none of those"})
+    by_id = {spec.get("id"): spec for spec in registry}
+    for step in step_secrets.secret_steps(plan_json):
+        declared = step_secrets.declared_secrets(by_id[step.get("transform_spec_id")])
+        if declared != step["secrets"]:
+            raise HTTPException(409, detail={
+                "code": "STEP_SECRET_DECLARATION_CHANGED", "step": step.get("step"),
+                "message": "the piece declares different secrets than when the plan was made; plan again"})
+
+
+async def _check_run_conflict(
+    h: Any, username: str, registry: list[dict[str, Any]], *, this_run: str | None,
+    secrets_here: bool, untrusted_here: bool, token: str | None = None,
+) -> None:
+    """Run arguments are taken to be readable by the run's owner, and an untrusted
+    piece runs with the owner's token. So while the user has a run holding unissued
+    secret credentials, none of their other active runs may hold an untrusted step,
+    and the reverse. Refused with 409 SECRET_RUN_CONFLICT; finish or cancel the other
+    run. (A run that starts between this check and the other's is not caught: a
+    residual race, see docs/api.md.)
+
+    A run stored as active may have finished in Tapis long ago, so when the caller's
+    ``token`` is given their open runs are reconciled first (bounded:
+    poller.reconcile_open_runs, as _guard_secret_change does) and only those Tapis still
+    reports active conflict. A run that cannot be checked stays open and conflicts: this
+    never fails open. Without a token (the step-credential fetch) the stored status is used."""
+    runs = (await h.execute(USER_ACTIVE_RUNS, {"user": username}))["adapter_workflow_run"]
+    if token and any(run["id"] != this_run for run in runs):
+        from . import poller  # noqa: PLC0415 — deferred, as in lifespan
+        await poller.reconcile_open_runs(h, [run for run in runs if run["id"] != this_run], token)
+        runs = (await h.execute(USER_ACTIVE_RUNS, {"user": username}))["adapter_workflow_run"]
+    for other in runs:
+        if other["id"] == this_run:
+            continue
+        if untrusted_here and any(
+                not entry.get("issued") for entry in step_secrets.bound_steps(other.get("bound_secrets")) or []):
+            raise HTTPException(409, detail={
+                "code": "SECRET_RUN_CONFLICT",
+                "message": "another of your runs is still holding secrets for its steps; "
+                           "wait for it to finish or cancel it"})
+        if secrets_here:
+            plan = (await h.execute(GET_PLAN, {"id": other.get("workflow_plan_id")}))["adapter_workflow_plan_by_pk"]
+            if _untrusted_step((plan or {}).get("plan_json") or {}, registry, username) is not None:
+                raise HTTPException(409, detail={
+                    "code": "SECRET_RUN_CONFLICT",
+                    "message": "another of your runs contains a piece that is not trusted with your "
+                               "secrets; wait for it to finish or cancel it"})
+
+
+async def _resolve_flow_secrets(
+    h: Any, plan_json: dict[str, Any], registry: list[dict[str, Any]], submitter: str | None,
+    *, has_model_task: bool, dry_run: bool, rebind_owner: bool = False,
+) -> list[dict[str, Any]]:
+    """Bind the submitter's own secrets to the steps of a flow run, before any run row
+    or credential exists so that a refusal queues nothing. Returns the step entries
+    for the run's ``bound_secrets``: ids, versions, names and env maps, never a value."""
+    steps = step_secrets.secret_steps(plan_json)
+    if not steps:
+        return []
+    if has_model_task:
+        raise step_secrets.StepSecretError(422, {
+            "code": "SECRET_PIECE_UNSUPPORTED", "step": steps[0].get("step"),
+            "reason": "a composite model run cannot also give a flow step a secret",
+            "message": "a composite model run cannot also give a flow step a secret"})
+    for step in steps:
+        step_secrets.check_supported(step, in_flow=isinstance(plan_json.get("flow"), dict))
+    if not submitter:
+        raise HTTPException(401, detail={"code": "TAPIS_AUTH_REQUIRED",
+                                         "message": "a valid Tapis bearer token is required to use your secrets"})
+    _check_secret_run_trust(plan_json, registry, submitter)
+    if plan_json.get("planned_by") != submitter:
+        # The plan's consent screen was somebody else's.
+        raise HTTPException(403, detail={
+            "code": "FLOW_PLAN_NOT_YOURS",
+            "message": "this flow plan was made by someone else; plan the flow again to run it"})
+
+    store = secrets_store.FernetSecretStore(get_client(None))
+    recorded = plan_json.get("secret_bindings") or {}
+    owner_bound = await piece_secrets.resolve(
+        store, steps, registry, submitter, recorded, rebind=rebind_owner)
+    rows: dict[str, dict[str, Any]] = {}
+    missing: list[dict[str, Any]] = []
+    for name, need in step_secrets.needs(steps).items():
+        row = await store.find(secrets_store.SCOPE_USER, submitter, name, "")
+        if row is None or not set(need["fields"]) <= set(secrets_store.text_array(row.get("fields"))):
+            missing.append({"name": name, "fields": need["fields"]})
+        else:
+            rows[name] = row
+    if missing:
+        raise HTTPException(422, detail={
+            "code": "FLOW_SECRET_MISSING", "secrets": missing,
+            "message": "this flow needs credentials you have not stored; store them with PUT /secrets/{name}"})
+    for name, row in rows.items():
+        was = recorded.get(name) or {}
+        # No record at all means the secret was stored after the plan: plan again.
+        if was.get("owner") != submitter or (
+                was.get("id") != str(row["id"]) or was.get("version") != int(row["version"])):
+            raise HTTPException(409, detail={
+                "code": "FLOW_SECRET_CHANGED", "name": name,
+                "message": "this secret changed after the flow was planned; plan again"})
+    if not dry_run and not (step_secrets.configured(settings.step_secret_key, settings.public_base_url)
+                            and secrets_store.secrets_configured()):
+        raise HTTPException(503, detail={
+            "code": "STEP_SECRETS_NOT_CONFIGURED",
+            "message": "this service is not set up to hand secrets to a step"})
+    def item(step: dict[str, Any], declaration: dict[str, Any]) -> dict[str, Any]:
+        if step_secrets.is_owner_secret(declaration):
+            spec_id = step.get("transform_spec_id") or (step.get("stored_source") or {}).get("spec_id")
+            return piece_secrets.bound_item(declaration, owner_bound[f"{spec_id}:{declaration['name']}"])
+        row = rows[declaration["name"]]
+        return {"id": str(row["id"]), "version": int(row["version"]),
+                "name": declaration["name"], "env": declaration["env"],
+                **({"optional": declaration["optional"]} if declaration.get("optional") else {})}
+
+    return [step_secrets.bound_entry(step["step"], [item(step, d) for d in step["secrets"]]) for step in steps]
+
+
+async def _bind_flow_secrets_and_check_conflict(
+    h: Any, token: str | None, plan_json: dict[str, Any], *, has_model_task: bool, dry_run: bool,
+    resume: bool = False,
+) -> list[dict[str, Any]]:
+    """Bind the submitter's secrets to the steps of ``plan_json`` and refuse a run
+    that conflicts with another of theirs. Shared by a submit and a resume, so a
+    resumed segment keeps every check a first segment has. A resume takes the current
+    version of a piece owner's credential, which the owner may have replaced while the
+    flow was paused. Returns the bound steps."""
+    flow_bound: list[dict[str, Any]] = []
+    if step_secrets.secret_steps(plan_json):
+        flow_bound = await _resolve_flow_secrets(
+            h, plan_json, await _registry(h, plannable=False), await _caller_or_none(token),
+            has_model_task=has_model_task, dry_run=dry_run, rebind_owner=resume)
+
+    if not dry_run:
+        submitter_now = await _caller_or_none(token)
+        if submitter_now and (flow_bound or any(
+                step.get("python_source") or step.get("tapis_app_id") for step in plan_json.get("steps") or [])):
+            registry_now = await _registry(h, plannable=False)
+            await _check_run_conflict(
+                h, submitter_now, registry_now, this_run=None, secrets_here=bool(flow_bound),
+                untrusted_here=_untrusted_step(plan_json, registry_now, submitter_now) is not None,
+                token=token)
+    return flow_bound
+
+
+def _pause_for_submit(plan_json: dict[str, Any], body: SubmitWorkflowIn) -> int | None:
+    """The step this submission runs through when the flow pauses, else None.
+
+    With pausing off, a flow runs whole as it always did and a ``through_step`` is
+    refused. With it on, a plan that pauses is run up to its pause whether or not
+    ``through_step`` is sent, so no caller can skip a pause by leaving it out.
+    """
+    pauses = flow_segments.paused_steps(plan_json)
+    if body.through_step is not None and not settings.flow_pause_enabled:
+        raise HTTPException(422, detail={
+            "code": "FLOW_PAUSE_DISABLED", "message": "this service is not set up to pause flows"})
+    if not (settings.flow_pause_enabled and pauses):
+        if body.through_step is not None:
+            raise HTTPException(422, detail={
+                "code": "FLOW_THROUGH_STEP_INVALID", "message": "this plan does not pause after any step"})
+        return None
+    if body.model_task is not None:
+        raise HTTPException(422, detail={
+            "code": flow_segments.CODE_UNSUPPORTED, "message": "a composite model run cannot pause"})
+    refused = flow_segments.problem(plan_json)
+    if refused:
+        raise HTTPException(422, detail=refused)
+    pause = pauses[0]
+    if "flow_staging_uri" not in {p.get("name") for p in plan_json.get("parameters") or []}:
+        raise HTTPException(409, detail={
+            "code": "FLOW_PLAN_PREDATES_PAUSE",
+            "message": "this plan was made before the service could pause flows; plan the flow again"})
+    if body.through_step is not None and body.through_step != pause:
+        raise HTTPException(422, detail={
+            "code": "FLOW_THROUGH_STEP_INVALID", "through_step": body.through_step,
+            "message": f"the flow pauses after step {pause}; through_step may only be that step"})
+    return pause
+
+
+async def _check_graph_submit(h, body: SubmitWorkflowIn, plan_json: dict[str, Any], token: str | None) -> None:
+    """The checks a submit of a graph plan makes, each of which is a 4xx naming what to do.
+
+    What the submitter was shown must be what runs: the plan is the submitter's own, its digest
+    is named, and every node's flow row and pieces are as they were when planned. The submitter
+    accepts the flows' authors' settings node by node, never as a whole, and sees which nodes
+    have any.
+    """
+    graph = plan_json["graph"]
+    if body.accept_flow_settings:
+        raise HTTPException(422, detail={
+            "code": "GRAPH_ACCEPTANCE_REQUIRED",
+            "message": "a graph's settings are accepted node by node: send accepted_nodes, not accept_flow_settings"})
+    models = [node for node in graph["nodes"] if node.get("kind") == "model"]
+    if models and body.model_task is None:
+        raise HTTPException(422, detail={
+            "code": "GRAPH_MODEL_TASK_MISSING", "node": models[0]["key"],
+            "message": f"this graph has the model node {models[0]['key']}: send its job as model_task, "
+                       f"with node {models[0]['key']!r}"})
+    if body.model_task is not None:
+        # The one model task of the run is the plan's model node and no other (a graph has one).
+        if len(models) != 1 or body.model_task.get("node") != models[0]["key"]:
+            raise HTTPException(422, detail={
+                "code": "GRAPH_MODEL_TASK_UNSUPPORTED",
+                "message": "a graph plan takes one model task, for its model node: set model_task.node to that "
+                           "node's key" if models else "this graph has no model node, so it takes no model task"})
+        configuration = body.model_task.get("configuration_id")
+        if configuration is not None and configuration != models[0]["configuration_id"]:
+            raise HTTPException(422, detail={
+                "code": "GRAPH_MODEL_TASK_MISMATCH", "node": models[0]["key"],
+                "message": "the model task is for another configuration than the one the graph was planned with"})
+    # The planner saw every node, piece and setting; a graph is run by the one who planned it.
+    submitter = await _caller_or_none(token)
+    if plan_json.get("planned_by") != submitter:
+        raise HTTPException(403, detail={
+            "code": "GRAPH_PLAN_NOT_YOURS",
+            "message": "a graph plan can be run only by the person who planned it; plan the graph yourself"})
+    unknown = sorted(set(body.force_fresh) - {node["key"] for node in graph["nodes"]})
+    if unknown:
+        raise HTTPException(422, detail={
+            "code": "GRAPH_FORCE_FRESH_UNKNOWN", "nodes": unknown,
+            "message": "force_fresh names nodes that are not in this graph"})
+    if body.graph_digest != graph["digest"]:
+        raise HTTPException(409, detail={
+            "code": "GRAPH_DIGEST_MISMATCH",
+            "message": "the plan is not the one that was shown: send its digest, or plan the graph again"})
+    _, by_id = await _registry_and_visible_by_id(h, str(submitter))
+    changed = []
+    for node in graph["nodes"]:
+        if node.get("kind") == "model":
+            # What the model declares as outputs, as it is now: a link was checked against these.
+            if await _model_outputs(h, node["configuration_id"]) != node["outputs"]:
+                changed.append(node["key"])
+            continue
+        flow = await _load_flow(h, node["flow_id"])
+        if flow is None or _flow_row_sha256(flow, node["pieces"]) != node["row_sha256"]:
+            changed.append(node["key"])
+            continue
+        # The pieces as they are now (code, approval, pin), not only the row that names them.
+        rows = _flow_steps(flow)
+        if _resolved_pieces(rows, [by_id.get(str(step.get("etl_process_id") or "")) for step in rows]) \
+                != node["pieces"]:
+            changed.append(node["key"])
+    if changed:
+        raise HTTPException(409, detail={
+            "code": "GRAPH_CHANGED_SINCE_PLAN", "nodes": changed,
+            "message": "the flow, pieces or model outputs of these nodes were changed after the graph was planned; "
+                       "plan it again"})
+    if graph.get("edits"):
+        # An edited file is read again with the runner's token: one that changed since it was planned (or
+        # that is gone, or that this token can no longer read) is not the file the submitter was shown.
+        moved = await _changed_graph_edits(graph["edits"], token)
+        if moved:
+            raise HTTPException(409, detail={
+                "code": "GRAPH_EDIT_CHANGED", "edits": moved,
+                "message": "an edited copy was changed or removed after the graph was planned; plan it again"})
+    if body.dry_run:
+        return
+    unaccepted = _unaccepted_flow_settings(plan_json, body.args)
+    keys = [node["key"] for node in graph["nodes"]]
+    # A run-wide argument has no node in its name: the nodes whose flows gave it a default (recorded
+    # at plan time) own it. One no node recorded is every node's, so nothing is accepted by accident.
+    owners: dict[str, list[str]] = {}
+    for node in graph["nodes"]:
+        for name in (node.get("settings") or {}).get("defaults") or {}:
+            owners.setdefault(name, []).append(node["key"])
+    needed: dict[str, dict[str, Any]] = {}
+    for name, value in unaccepted["defaults"].items():
+        named = graph_plan.node_of_argument(name, keys)
+        for key in owners.get(name) or ([named] if named else keys):
+            needed.setdefault(key, {"defaults": {}, "links": []})["defaults"][name] = value
+    for item in unaccepted["links"]:
+        needed.setdefault(str(item.get("node")), {"defaults": {}, "links": []})["links"].append(item)
+    # An edit another person recorded: their file is fetched with the submitter's token, so the submitter accepts it.
+    for item in (graph.get("unaccepted") or {}).get("edits") or []:
+        needed.setdefault(str(item["node"]), {"defaults": {}, "links": []}).setdefault("edits", []).append(item)
+    missing = {key: found for key, found in needed.items() if key not in body.accepted_nodes}
+    if missing:
+        raise HTTPException(409, detail={
+            "code": "GRAPH_SETTINGS_NOT_ACCEPTED", "nodes": missing,
+            "message": "these nodes' flows chose settings for pieces that will run with your token, or an edited "
+                       "file another person bound will be fetched with it; "
+                       "send the node in accepted_nodes to use them, or send your own values"})
+
+
+async def _changed_graph_edits(edits: list[dict[str, Any]], token: str | None) -> list[dict[str, Any]]:
+    """The plan's edits whose file is not what it was when planned, as ``{node, output}``: its fingerprint
+    differs (the file was replaced), or the resource can no longer be read. A file that had no fingerprint
+    and has none still is unchanged as far as anyone can tell (its readers run fresh, and the edit task
+    holds no hash to check)."""
+    reads = await _fingerprint_edits([edit["url"] for edit in edits], token)
+    return [{"node": edit["node"], "output": edit["output"]} for edit in edits
+            if reads[edit["url"]]["status"] == graph_reuse.EDIT_UNREADABLE
+            or reads[edit["url"]]["fingerprint"] != edit.get("fingerprint")]
+
+
+def _bind_edit_urls(service_args: dict[str, Any], plan_json: dict[str, Any]) -> None:
+    """Set, in ``service_args``, the address of each edited file the run reads, from the plan's record and
+    from nowhere else. Whatever the caller sent under such a name is dropped first, and the address is
+    checked once more (the catalog rules) before it is set, last. The address is an argument of the run,
+    never part of the pipeline that is registered."""
+    for name in [name for name in service_args if graph_plan.is_edit_argument(name)]:
+        del service_args[name]
+    declared = {parameter.get("name") for parameter in plan_json.get("parameters") or []}
+    for edit in (plan_json.get("graph") or {}).get("edits") or []:
+        argument = graph_plan.edit_url_arg(edit["node"], edit["output"])
+        if argument not in declared:
+            continue  # every node that reads this edit was taken from an earlier run
+        refused = _replacement_url_problem(edit["url"], edit.get("dataset_id"), edit.get("resource_id"))
+        if refused:
+            raise HTTPException(422, detail={
+                "code": "GRAPH_EDIT_REFUSED", "node": edit["node"], "output": edit["output"], "message": refused})
+        service_args[argument] = edit["url"]
+
+
+async def _model_secret_names(h, task: dict[str, Any], configuration_id: str) -> list[str] | None:
+    """The names of the secrets a graph's model job takes, which an identity does not capture: the
+    descriptor's ``required_secrets`` hint and any secret the catalog declares for the configuration.
+    An empty list means none. None means the declaration cannot be read: that counts as a secret
+    (fail closed) with no names to record, so a policy cannot waive it."""
+    hinted = {str(item.get("name")) for item in task.get("required_secrets") or [] if isinstance(item, dict)} \
+        if isinstance(task.get("required_secrets"), list) else set()
+    if task.get("required_secrets") and not hinted:
+        return None
+    try:
+        declared = {item.name for item in secrets_store.parse_declarations(
+            await secrets_store.fetch_configuration(h, configuration_id))}
+    except Exception:  # noqa: BLE001
+        return None
+    return sorted(hinted | declared)
+
+
+async def _reuse_completed_nodes(
+    h, body: SubmitWorkflowIn, plan: dict[str, Any], token: str | None,
+) -> tuple[dict[str, Any], dict[str, str], dict[str, dict[str, Any]]]:
+    """For a submit of a graph plan: each node's identity as of now, and the nodes an earlier run
+    completed that this run takes from it (see graph_reuse). Returns the plan this run is built
+    from (without the reused nodes), the identities, and the reused nodes by key. A client names
+    no identity: the server computes and writes it. With every node reused there is nothing to run.
+
+    A node's reuse policy applies here: ``always_rerun`` (its own, or the default of a node that
+    uses a secret) runs it as ``force_fresh`` does, its identity still written; an explicit
+    ``if_identical`` on a node whose one reason is a secret waives it (the identity is complete and the
+    reuse says ``policy``). The first run after that switch runs the node, since the earlier rows hold
+    an ``incomplete:`` identity; the next can take its result."""
+    plan_json = plan.get("plan_json") or {}
+    if not settings.graph_reuse_enabled:
+        return plan, {}, {}
+    resolved = _validate_plan_args(plan_json, dict(body.args), token, require_required=False)
+    identities: dict[str, str] = {}
+    try:
+        nodes = plan_json["graph"]["nodes"]
+        model = next((node for node in nodes if node.get("kind") == "model"), None)
+        model_names = await _model_secret_names(h, body.model_task, str(model["configuration_id"])) \
+            if model and body.model_task is not None else []
+        details = await run_in_threadpool(
+            graph_reuse.node_identity_details, plan_json, resolved, token,
+            model_task=body.model_task, model_secrets=model_names is None or bool(model_names),
+            policies={node["key"]: node["reuse_policy"] for node in nodes if node.get("reuse_policy")},
+            model_secret_names=model_names)
+        identities = {key: identity for key, (identity, _) in details.items()}
+        # A node's policy is its own, else the default its reasons give; "always_rerun" runs it.
+        rerun = {node["key"] for node in nodes
+                 if (node.get("reuse_policy") or graph_reuse.default_policy(details[node["key"]][1])) == graph_reuse.ALWAYS_RERUN}
+        waived = {key for key, (identity, reasons) in details.items()
+                  if graph_reuse.SECRET in reasons and not identity.startswith(graph_reuse.INCOMPLETE)}
+
+        async def exists(location: str) -> bool:
+            return await run_in_threadpool(graph_reuse.stat_location, token, location) is not None
+
+        reused = await graph_reuse.decide(
+            h, plan_json, identities, force_fresh=set(body.force_fresh) | rerun,
+            caller=str(plan_json.get("planned_by")), verify=exists, waived=waived)
+    except Exception:  # noqa: BLE001 — reuse is an optimisation: when it cannot be decided every node runs
+        log.warning("graph reuse could not be decided for plan %s; every node will run",
+                    plan.get("id"), exc_info=True)
+        return plan, identities, {}
+    if len(reused) == len(plan_json["graph"]["nodes"]):
+        raise HTTPException(409, detail={
+            "code": "GRAPH_NOTHING_TO_RUN",
+            "reused_from": {key: found["run_id"] for key, found in reused.items()},
+            "message": "every node is already done, with the same inputs and settings, in an earlier run; "
+                       "look at that run, or name a node in force_fresh to run it again"})
+    return {**plan, "plan_json": graph_reuse.reduce_plan(plan_json, reused)}, identities, reused
+
+
+def _check_graph_sends_data_accepted(
+    plan_json: dict[str, Any], body: SubmitWorkflowIn, reused: dict[str, dict[str, Any]],
+) -> None:
+    """A node that sends data to an outside service runs only when the submitter accepted that node
+    (``accepted_nodes``): the same gate as a flow author's settings, in the same response shape under
+    ``nodes[<key>].sends_data``. A node taken from an earlier run in this very run sends nothing now and
+    needs no acceptance (it was accepted when it ran)."""
+    needed: dict[str, list[dict[str, Any]]] = {}
+    for item in graph_sends_data(plan_json):
+        if item["node"] not in reused and item["node"] not in body.accepted_nodes:
+            needed.setdefault(item["node"], []).append(
+                {name: item[name] for name in ("service", "what", "step")})
+    if needed:
+        raise HTTPException(409, detail={
+            "code": "GRAPH_SETTINGS_NOT_ACCEPTED",
+            "nodes": {key: {"defaults": {}, "links": [], "sends_data": found} for key, found in needed.items()},
+            "message": "these nodes' pieces send data to an outside service; send the node in accepted_nodes "
+                       "to run it"})
+
+
+def _replayable_args(args: dict[str, Any]) -> dict[str, Any]:
+    """The arguments a resume starts the next segment with: what the submit validated,
+    less anything that is a credential. Tokens, step-secret credentials and the
+    run's own identifiers are made again at the resume, for the person resuming."""
+    keep: dict[str, Any] = {}
+    for name, entry in args.items():
+        value = entry.get("value") if isinstance(entry, dict) else entry
+        if (name in tapis._INPUT_SECRET_PARAMS or step_secrets.is_managed_argument(str(name))
+                or "token" in str(name).lower() or run_tokens.looks_like_secret(str(value))):
+            continue
+        keep[name] = entry
+    return keep
 
 
 @app.post("/workflows/submit", tags=["Core: Workflows"])
@@ -3241,11 +6356,9 @@ async def submit_workflow(
         )
     idempotency_key = body.idempotency_key or idempotency_header
     stored_plan_id, bound_plan_id = _resolve_bound_plan_id(body.plan_id)
-    if bound_plan_id and not _internal_service_authorized(internal_secret):
-        raise HTTPException(403, detail={
-            "code": "INTERNAL_SERVICE_AUTH_REQUIRED",
-            "message": "bound deferred plans require Ensemble Manager authentication",
-        })
+    if bound_plan_id:
+        _require_internal_service(
+            internal_secret, "bound deferred plans require Ensemble Manager authentication")
     plan = (await h.execute(GET_PLAN, {"id": stored_plan_id}))["adapter_workflow_plan_by_pk"]
     if not plan:
         raise HTTPException(404, "plan not found")
@@ -3262,8 +6375,35 @@ async def submit_workflow(
             "code": "FLOW_ARGUMENT_FIXED", "arguments": fixed,
             "message": "these were set when the flow was planned (its datasets and region) or belong "
                        "to the run itself; plan again to change them"})
+    refused_settings = _refused_flow_setting_args(plan.get("plan_json") or {}, body.args)
+    if refused_settings:
+        raise HTTPException(422, detail={
+            "code": "FLOW_SETTING_REFUSED", "arguments": sorted(
+                {name for names in refused_settings.values() for name in names}),
+            "fixed": refused_settings.get("fixed", []), "hidden": refused_settings.get("hidden", []),
+            "message": "the flow's author fixed or hid these settings, so a run cannot change them; "
+                       "remove them from the run"})
+    if body.model_task is not None:
+        # Before the descriptor is read for anything (a graph's reuse decision included).
+        _require_internal_service(
+            internal_secret, "composite model descriptors require Ensemble Manager authentication")
+    graph_record = (plan.get("plan_json") or {}).get("graph")
+    node_identities: dict[str, str] = {}
+    reused_nodes: dict[str, dict[str, Any]] = {}
+    if isinstance(graph_record, dict):
+        await _check_graph_submit(h, body, plan.get("plan_json") or {}, token)
+        if not body.dry_run:
+            # From here on this run is the plan without the nodes it takes from earlier runs.
+            graph_plan_json = plan.get("plan_json") or {}
+            plan, node_identities, reused_nodes = await _reuse_completed_nodes(h, body, plan, token)
+            # After the reuse decision: a node taken from an earlier run sends nothing in this one.
+            _check_graph_sends_data_accepted(graph_plan_json, body, reused_nodes)
+            if any(node.get("kind") == "model" and node["key"] in reused_nodes for node in graph_record["nodes"]):
+                # A reused model is not run: no model task, no signals, no model job.
+                body.model_task = None
     unaccepted = _unaccepted_flow_settings(plan.get("plan_json") or {}, body.args)
-    if (unaccepted["defaults"] or unaccepted["links"]) and not body.accept_flow_settings and not body.dry_run:
+    if (unaccepted["defaults"] or unaccepted["links"]) and not body.accept_flow_settings and not body.dry_run \
+            and not isinstance(graph_record, dict):
         raise HTTPException(422, detail={
             "code": "FLOW_SETTINGS_NOT_ACCEPTED", **unaccepted,
             "message": "this flow's author chose these settings for pieces that will run with your "
@@ -3310,6 +6450,22 @@ async def submit_workflow(
                 "idempotent_replay": True,
             }
 
+    # The steps this submission runs: all of them, or for a flow that pauses, the
+    # ones up to the pause. Secrets are bound, and conflicts judged, for these only;
+    # the rest are bound the same way when the run is resumed.
+    pause = _pause_for_submit(plan.get("plan_json") or {}, body)
+    submit_plan_json = (flow_segments.first_segment(plan.get("plan_json") or {}, pause)
+                        if pause is not None else plan.get("plan_json") or {})
+    flow_bound = await _bind_flow_secrets_and_check_conflict(
+        h, token, submit_plan_json, has_model_task=body.model_task is not None, dry_run=body.dry_run)
+    await _check_app_step_renewal(h, tapis.flow_app_steps(submit_plan_json), token, digest=True)
+    flow_record = (plan.get("plan_json") or {}).get("flow")
+    run_size = None
+    if isinstance(flow_record, dict) and flow_record.get("collections"):
+        # The caps again, as they are now: a plan may be older than a change to them.
+        _check_collection_caps(flow_record["collections"], flow_id=flow_record.get("configuration_id"))
+        run_size = _check_flow_run_size(flow_record["collections"], flow_id=flow_record.get("configuration_id"))
+
     service_args = dict(body.args or {})
     source_id = plan.get("source_data_object_id")
     if source_id and "source_uri" not in service_args:
@@ -3344,11 +6500,6 @@ async def submit_workflow(
 
     derived: dict[str, Any] | None = None
     if body.model_task is not None:
-        if not _internal_service_authorized(internal_secret):
-            raise HTTPException(403, detail={
-                "code": "INTERNAL_SERVICE_AUTH_REQUIRED",
-                "message": "composite model descriptors require Ensemble Manager authentication",
-            })
         if _composite_task_contains_secret(body.model_task):
             raise HTTPException(422, detail={
                 "code": "COMPOSITE_MODEL_TASK_SECRET",
@@ -3378,8 +6529,11 @@ async def submit_workflow(
         expected_digest = body.model_task.pop("expected_steps_digest", None)
         client_filled = body.model_task.pop("filled_app_inputs", None) or []
         if input_sources:
-            # Server-owned: a caller may not set these through args.
-            for key in [k for k in service_args if _RESERVED_INPUT_ARGS.match(str(k))]:
+            # Server-owned: a caller may not set these through args. (A graph's flow nodes' own
+            # arguments, n<key>__<name>, are not.)
+            node_keys = [node["key"] for node in graph_record["nodes"]] if isinstance(graph_record, dict) else []
+            for key in [k for k in service_args if _RESERVED_INPUT_ARGS.match(str(k))
+                        and graph_plan.node_of_argument(str(k), node_keys) is None]:
                 del service_args[key]
             job = body.model_task.get("job_definition") or {}
             filled = set(map(str, client_filled)) | {
@@ -3420,6 +6574,35 @@ async def submit_workflow(
                     service_args["input_staging_dir"] = await _resolve_input_staging(
                         input_steps, body.model_task, token, body.execution_id)
 
+    # A flow with a collection input stages the files it gathers in a folder named for
+    # this run, so the run's id is chosen here, before the pipeline and its arguments
+    # are made, and the run is recorded under it. A dry run finds no folder.
+    run_id = str(uuid.uuid4())
+    plan_json_now = plan.get("plan_json") or {}
+    if isinstance(plan_json_now.get("flow"), dict):
+        # Every step of a flow sends the runner's token to this address. It is
+        # refused from the request above; here it is set, so that no alias or
+        # default can stand in for it.
+        service_args["tapis_base_url"] = settings.tapis_base_url
+    flow_staging: str | None = None
+    # A graph always has a run folder: each node's outputs go in a folder of its own in it.
+    needs_run_folder = ((plan_json_now.get("flow") or {}).get("collections") or pause is not None
+                        or isinstance(graph_record, dict)
+                        # A geo_toolkit step files its output in the run's folder, flow or not.
+                        or tapis.plan_uses_run_folder(plan_json_now.get("steps") or []))
+    if needs_run_folder and not body.dry_run:
+        flow_staging = await _resolve_flow_staging(token, run_id)
+        service_args["flow_staging_uri"] = flow_staging
+        for parameter in plan_json_now.get("parameters") or []:
+            name = parameter.get("name")
+            if parameter.get("default_source") == "run_folder" and name and not _arg_given(service_args, name):
+                # A flow's output_uri; a graph's node names its own folder (see graph_plan).
+                if name == "output_uri" or parameter.get("run_folder_path"):
+                    service_args[name] = f"{flow_staging}/{parameter.get('run_folder_path') or 'outputs'}"
+
+    if isinstance(graph_record, dict):
+        _bind_edit_urls(service_args, plan.get("plan_json") or {})
+
     # The model descriptor is server-generated and intentionally request-local:
     # it is part of this composite run, not mutable plan state.  The adapter
     # generator receives it through the same immutable plan-shaped contract as
@@ -3432,6 +6615,11 @@ async def submit_workflow(
                 "model_task": body.model_task,
             },
         }
+    elif pause is not None:
+        # Segment 1 is its own pipeline: the steps up to the pause, under an id of
+        # its own so that segment 2's registration can never replace it.
+        workflow_plan = {**plan, "id": flow_segments.segment_pipeline_id(stored_plan_id, 1),
+                         "plan_json": submit_plan_json}
     else:
         workflow_plan = plan
 
@@ -3439,7 +6627,14 @@ async def submit_workflow(
     args = _validate_plan_args(
         workflow_plan.get("plan_json") or {}, service_args, token, require_required=not body.dry_run
     )
+    allocation = args.get("allocation", {}).get("value") if isinstance(args.get("allocation"), dict) else None
+    if allocation not in (None, "") and not re.fullmatch(r"[A-Za-z0-9_-]+", str(allocation)):
+        # Sent to the scheduler as "-A <allocation>"; it is a project name and nothing else.
+        raise HTTPException(422, detail={
+            "code": "INVALID_ALLOCATION",
+            "message": "the allocation may hold only letters, digits, hyphens and underscores"})
     secret_report, bound_secrets = await _resolve_run_secrets(h, body, token)
+    segment_args = _replayable_args(args) if pause is not None else None
     if not body.dry_run:
         args = await _with_run_token(args, token)
 
@@ -3451,6 +6646,7 @@ async def submit_workflow(
 
     # Record the run before triggering, so a failed submit still leaves a trail.
     run_obj: dict[str, Any] = {
+        "id": run_id,
         "workflow_plan_id": stored_plan_id,
         "tapis_workflow_id": pipeline["id"],
         "status": "submitting",
@@ -3468,12 +6664,24 @@ async def submit_workflow(
             run_obj["model_job_name"] = str(job_name)
     if bound_secrets:
         run_obj["bound_secrets"] = bound_secrets
+    if flow_bound and not body.dry_run:
+        run_obj["bound_secrets"] = {"steps": flow_bound}
+    if pause is not None:
+        # Segment 1 of a flow that pauses: where it ends, and what its successor
+        # is started with. Never a token or a secret.
+        run_obj["paused_after_step"] = pause
+        run_obj["segment_json"] = {"args": segment_args}
     run = (await h.execute(INSERT_RUN, {"obj": run_obj}))["insert_adapter_workflow_run_one"]
     for item in bound_secrets:
         await secrets_store.record_event(
             h, "bound", {"id": item["id"], "scope": secrets_store.SCOPE_MODEL_OWNER, "name": item["name"],
                          "configuration_id": body.model_task.get("configuration_id")},
             run_id=run["id"], actor=submitted_by or "unknown", version=item["version"])
+    for entry in flow_bound if not body.dry_run else []:
+        for item in entry["secrets"]:
+            await secrets_store.record_event(
+                h, "bound", _bound_event_row(item, submitted_by),
+                run_id=run["id"], actor=submitted_by or "unknown", version=item["version"])
     # What the caller said the run is about (time period, area), whether or not
     # a piece reads it. Values a caller supplied only; nothing is inferred.
     framing = {
@@ -3483,8 +6691,35 @@ async def submit_workflow(
     await h.execute(INSERT_PROVENANCE, {"obj": {
         "workflow_run_id": run["id"], "event_type": "workflow_submit_requested",
         "payload_json": {"plan_id": body.plan_id, "dry_run": body.dry_run,
-                         **({"framing": framing} if framing else {})},
+                         **({"through_step": pause} if pause is not None else {}),
+                         **({"framing": framing} if framing else {}),
+                         **({"flow_row_sha256": flow_record["row_sha256"]}
+                            if isinstance(flow_record, dict) and flow_record.get("row_sha256") else {}),
+                         **({"gather_size": run_size} if run_size else {}),
+                         **({"graph_digest": graph_record["digest"], "accepted_nodes": sorted(body.accepted_nodes),
+                             **({"force_fresh": sorted(body.force_fresh)} if body.force_fresh else {}),
+                             **({"node_identities": node_identities} if node_identities else {})}
+                            if isinstance(graph_record, dict) else {})},
     }})
+    if isinstance(graph_record, dict) and not body.dry_run:
+        # One row for each node, filled in as the poller reads the run.
+        stamp = datetime.now(tz=timezone.utc).isoformat()
+        await h.execute(UPSERT_GRAPH_RUN_NODES, {"objs": [
+            {"run_id": run["id"], "node_key": node["key"], "node_kind": node.get("kind") or "flow",
+             "configuration_id": node.get("flow_id") or node.get("configuration_id"), "status": "queued", "updated_at": stamp,
+             **({"identity_hash": node_identities[node["key"]]} if node["key"] in node_identities else {}),
+             **({"status": "reused", "reused_from_run_id": reused_nodes[node["key"]]["run_id"],
+                 "reused_from_node_key": reused_nodes[node["key"]]["node_key"],
+                 "outputs_json": reused_nodes[node["key"]]["outputs_json"]}
+                if node["key"] in reused_nodes else {})}
+            for node in graph_record["nodes"]]})
+        for key, found in reused_nodes.items():
+            await h.execute(INSERT_PROVENANCE, {"obj": {
+                "workflow_run_id": run["id"], "event_type": "graph.node.reused",
+                "payload_json": {"node": key, "reason": "identity match", "reuse_reason": found["reason"],
+                                 "identity_hash": node_identities[key],
+                                 "reused_from_run_id": found["run_id"], "reused_from_node_key": found["node_key"],
+                                 "age_seconds": found["age_seconds"]}}})
     if stored_source_audit is not None and not body.dry_run:
         # Recorded against the run, so its provenance shows whose code ran.
         await h.execute(INSERT_PROVENANCE, {"obj": {
@@ -3510,7 +6745,26 @@ async def submit_workflow(
         await h.execute(UPDATE_RUN, {"id": run["id"], "set": {"status": "generated"}})
         return {"run_id": run["id"], "status": "generated",
                 "tapis_workflow_definition": pipeline, "args": _public_workflow_args(args),
+                **({"flow_staging": {
+                    "resolved": False,
+                    "message": "a real submission finds your scratch folder on "
+                               f"{settings.tapis_exec_system} and stages gathered inputs under "
+                               "dynamo-runs/<run id>/inputs/; GET /run-prerequisites says now "
+                               "whether it can be found"}}
+                   if needs_run_folder else {}),
                 **({"secrets": secret_report} if secret_report is not None else {})}
+
+    if flow_bound:
+        # One fetch credential per bound step, valid for the run's longest possible
+        # length, delivered to that step only. It opens nothing without the runner's
+        # own token (design section 8).
+        expires = int(time.time()) + step_secrets.pipeline_seconds(
+            pipeline, settings.stored_source_max_exec_seconds) + step_secrets.CREDENTIAL_SLACK_SECONDS
+        args[step_secrets.RUN_ID_ARG] = {"value": run["id"]}
+        args[step_secrets.ADAPTER_URL_ARG] = {"value": settings.public_base_url.rstrip("/")}
+        for entry in flow_bound:
+            args[f"{step_secrets.TOKEN_ARG_PREFIX}{entry['step']}"] = {"value": step_secrets.make_credential(
+                settings.step_secret_key, run["id"], entry["step"], entry["secrets"], expires)}
 
     # Arm run signals for composite runs: the model task reports liveness to
     # this run's /signal endpoint with a token only this run can use. The sweep
@@ -3530,42 +6784,17 @@ async def submit_workflow(
     # Token keeper (run_tokens.py, design rev 2): keep an encrypted copy of the
     # per-run token so a task the engine starts late can fetch a live one from
     # POST /runs/{id}/token with a per-run credential derived like the signal
-    # token. Stored before dispatch; a run the keeper cannot maintain is never
-    # submitted.
-    if signals_armed and run_tokens.keeper_configured():
-        run_token_value = str((args.get("tapis_token") or {}).get("value") or "")
-        if run_token_value:
-            dispatch_estimate = datetime.now(tz=timezone.utc)
-            try:
-                ciphertext = run_tokens.encrypt_run_token(run["id"], run_token_value)
-            except Exception as exc:  # noqa: BLE001 — never echo key material
-                await h.execute(UPDATE_RUN, {"id": run["id"], "set": {
-                    "status": "failed", "error_message": "run-token keeper could not store the token"}})
-                raise HTTPException(502, detail={"code": "RUN_TOKEN_STORE_FAILED",
-                                                 "message": safe_error_message(exc)})
-            token_exp = run_tokens.token_expires_at(run_token_value)
-            deadline = run_tokens.keeper_deadline(dispatch_estimate)
-            await h.execute(UPDATE_RUN, {"id": run["id"], "set": {
-                "run_token_enc": ciphertext,
-                "run_token_expires_at": token_exp.isoformat() if token_exp else None,
-                "run_token_deadline_at": deadline.isoformat(),
-                "run_token_renewals": 0,
-            }})
-            fetch_expires = run_state.token_fetch_expiry(dispatch_estimate)
-            args["token_url"] = {"value": run_state.token_url(run["id"])}
-            args["token_fetch_token"] = {"value": run_state.make_token_fetch_credential(run["id"], fetch_expires)}
-            args["token_fetch_expires"] = {"value": str(fetch_expires)}
-            # A task that starts after the signal credential's normal lifetime
-            # must still be able to report `started`; let it live as long as
-            # the keeper does.
-            if fetch_expires > expires:
-                args["signal_token"] = {"value": run_state.make_signal_token(run["id"], fetch_expires)}
-                args["signal_expires"] = {"value": str(fetch_expires)}
-            await h.execute(INSERT_PROVENANCE, {"obj": {
-                "workflow_run_id": run["id"], "event_type": "run.token.stored",
-                "payload_json": {"expires_at": token_exp.isoformat() if token_exp else None,
-                                 "deadline_at": deadline.isoformat()},
-            }})
+    # token. A composite model run has it when signals are armed; a flow with a
+    # Tapis app step always has it (its job may queue for hours). Stored before
+    # dispatch; a run the keeper cannot maintain is never submitted.
+    if (signals_armed or tapis.flow_app_steps(submit_plan_json)) and run_tokens.keeper_configured():
+        fetch_expires = await _store_run_token(h, run["id"], args)
+        # A task that starts after the signal credential's normal lifetime
+        # must still be able to report `started`; let it live as long as
+        # the keeper does.
+        if signals_armed and fetch_expires > expires:
+            args["signal_token"] = {"value": run_state.make_signal_token(run["id"], fetch_expires)}
+            args["signal_expires"] = {"value": str(fetch_expires)}
 
     try:
         result = await run_in_threadpool(
@@ -3581,7 +6810,12 @@ async def submit_workflow(
             recreate=body.recreate or bool(bound_plan_id) or body.model_task is not None,
         )
     except Exception as exc:  # surface the Tapis error, mark the run failed
-        error_message = safe_error_message(f"{type(exc).__name__}: {exc}")
+        refused = None
+        if isinstance(exc, tapis.RunGroupAccessError):
+            code, error_message, refused = _run_group_refusal(exc, submitted_by, run["id"])
+        else:
+            code = "TAPIS_WORKFLOW_SUBMISSION_FAILED"
+            error_message = safe_error_message(f"{type(exc).__name__}: {exc}")
         # The keeper stored the run token before dispatch; a run that never
         # dispatched must not leave a live token behind.
         from . import poller  # noqa: PLC0415 — deferred, as in lifespan
@@ -3594,10 +6828,12 @@ async def submit_workflow(
             "workflow_run_id": run["id"],
             "event_type": "workflow_submit_failed",
             "payload_json": {
-                "code": "TAPIS_WORKFLOW_SUBMISSION_FAILED",
+                "code": code,
                 "error_message": error_message,
             },
         }})
+        if refused is not None:
+            raise refused
         raise HTTPException(502, detail={
             "code": "TAPIS_WORKFLOW_SUBMISSION_FAILED",
             "message": "Tapis Workflows submission failed",
@@ -3708,8 +6944,21 @@ async def poll_run(
         raise HTTPException(401, "log in with a Tapis token to poll this run")
 
     detail = await run_in_threadpool(tapis.get_run_detail, pipeline_id, run_uuid, token=token)
+    status_before = str(run.get("status") or "")
     tapis_status = str(detail.get("status") or "").upper()
-    adapter_status, update = _terminal_update_set(tapis_status, detail)
+    plan_row = (await h.execute(GET_PLAN, {"id": run.get("workflow_plan_id")}))["adapter_workflow_plan_by_pk"] \
+        if run.get("workflow_plan_id") else None
+    plan_json_now = (plan_row or {}).get("plan_json") or {}
+    if isinstance(plan_json_now.get("graph"), dict):
+        # A task Tapis lost track of does not complete the run (see graph_run).
+        reused = await graph_reuse.load_reused(h, run_id)
+        adapter_status, update = graph_terminal(plan_json_now, tapis_status, detail, reused=reused)
+    else:
+        adapter_status, update = _terminal_update_set(tapis_status, detail)
+    if run.get("completed_at"):
+        # Set when the run first ended and kept: a run paused for an edit is
+        # polled for days, and its timeout counts from the moment it paused.
+        update.pop("completed_at", None)
     if adapter_status is None and tapis_status and str(run.get("status") or "").lower() in {
         "submitting", "generated"
     }:
@@ -3738,15 +6987,48 @@ async def poll_run(
                 h, get_client(None), {**run, **update}, token
             )
             run = {**run, "auto_bind": bind_result}
-    response = {**run, **detail}
-    plan_row = (await h.execute(GET_PLAN, {"id": run.get("workflow_plan_id")}))["adapter_workflow_plan_by_pk"] \
-        if run.get("workflow_plan_id") else None
-    flow_view = flow_run.view((plan_row or {}).get("plan_json") or {}, detail)
+    # `detail` carries Tapis's own pipeline-run status under "status", which would
+    # replace the run's. The adapter's status is the run's; Tapis's is `tapis_status`.
+    response = {**run, **detail, "status": run.get("status"), "tapis_status": detail.get("status")}
+    awaiting = await _awaiting_state(h, run)
+    if (adapter_status == "completed" and status_before != "completed"
+            and run.get("paused_after_step") is not None and awaiting is not None):
+        await h.execute(INSERT_PROVENANCE, {"obj": {
+            "workflow_run_id": run_id, "event_type": "run.paused",
+            "payload_json": {"after_step": run.get("paused_after_step")}}})
+    view_detail = detail
+    segment: dict[str, Any] | None = None
+    if run.get("parent_run_id"):
+        # A resumed run shows the whole flow: its parent's steps, then its own.
+        view_detail = await _with_parent_detail(h, run, detail, token)
+        segment = (await h.execute(GET_RUN_SEGMENT, {"id": run_id}))["adapter_workflow_run_by_pk"]
+        await _record_replacement(h, segment, detail)
+    flow_view = flow_run.view(plan_json_now, view_detail, awaiting_edit=awaiting is not None)
     if flow_view is not None:
         # One entry per step with its status, and where each of the flow's outputs is.
         # The run's status in the adapter's own words: Tapis's raw status is also
         # in this response, and a caller following a flow must not have to map it.
         response["flow"] = {**flow_view, "status": str(run.get("status") or "")}
+        if awaiting is None and run.get("paused_after_step") is not None and run.get("resumed_run_id") \
+                and str(run.get("status") or "") == "completed":
+            # This run paused and has been resumed: what follows is the other run.
+            response["flow"]["status"] = "resumed"
+            response["flow"]["resumed_run_id"] = run["resumed_run_id"]
+        if awaiting is not None:
+            response["flow"]["status"] = "awaiting_edit"
+            response["flow"]["paused_after_step"] = run.get("paused_after_step")
+            response["flow"]["paused_at"] = run.get("completed_at") or update.get("completed_at")
+            if awaiting.get("error"):
+                response["flow"]["resume_error"] = awaiting["error"]
+        replacement = ((segment or {}).get("segment_json") or {}).get("replacement")
+        if replacement:
+            response["flow"]["replacement"] = replacement
+    graph_view = graph_run.view(plan_json_now, view_detail, run_finished=tapis_status in _TERMINAL, run=run,
+                                reused=await graph_reuse.load_reused(h, run_id) if isinstance(plan_json_now.get("graph"), dict) else None)
+    if graph_view is not None:
+        # Each node of a graph run with its status, steps and outputs, beside the whole run's `flow`.
+        response["graph"] = graph_view
+        await sync_graph_nodes(h, run_id, graph_view)
     outcome = await _record_run_publication(h, run, detail)
     if outcome:
         response["publication"] = outcome
@@ -3772,6 +7054,61 @@ async def poll_run(
         if output_uri:
             response["output_uri"] = output_uri
     return response
+
+
+async def _awaiting_state(h: Any, run: dict[str, Any]) -> dict[str, Any] | None:
+    """Whether a run is stopped at its pause for an edit, and why a resume failed.
+
+    A run that paused is ``completed`` in the adapter's words (its Tapis run did
+    finish). It is waiting while nothing has resumed it, and again when what resumed
+    it failed. Returns None for any other run, else ``{"error": <message or None>}``.
+    """
+    if run.get("paused_after_step") is None or str(run.get("status") or "") != "completed":
+        return None
+    child_id = run.get("resumed_run_id")
+    if not child_id:
+        return {"error": None}
+    child = (await h.execute(GET_RUN, {"id": child_id}))["adapter_workflow_run_by_pk"]
+    if not child:
+        # The claim was made but the run after it was never recorded: still paused.
+        return {"error": "the run after the edit was not started"}
+    if str(child.get("status") or "") == "failed":
+        return {"error": child.get("error_message") or "the run after the edit failed"}
+    return None
+
+
+async def _with_parent_detail(h: Any, run: dict[str, Any], detail: dict[str, Any], token: str | None) -> dict[str, Any]:
+    """This segment's task detail joined to its parent's, so the steps that ran
+    before the pause still show. If the parent cannot be read, this segment alone."""
+    parent = (await h.execute(GET_RUN, {"id": run["parent_run_id"]}))["adapter_workflow_run_by_pk"]
+    if not (parent and parent.get("tapis_workflow_id") and parent.get("tapis_run_id") and token):
+        return detail
+    try:
+        earlier = await run_in_threadpool(
+            tapis.get_run_detail, parent["tapis_workflow_id"], parent["tapis_run_id"], token=token)
+    except Exception:  # noqa: BLE001 — the view is best effort; this segment's own status is not
+        return detail
+    return flow_segments.merged_detail(earlier, detail)
+
+
+async def _record_replacement(h: Any, segment: dict[str, Any] | None, detail: dict[str, Any]) -> None:
+    """Once the gather step has fetched the edited file, record what it fetched: its
+    hash and size, with who replaced what and when. Recorded once."""
+    replacement = ((segment or {}).get("segment_json") or {}).get("replacement")
+    if not replacement or replacement.get("sha256"):
+        return
+    task = next((t for t in detail.get("tasks") or []
+                 if isinstance(t, dict) and t.get("task_id") == flow_run.EDIT_GATHER_ID), None)
+    reported = flow_run.reported_outputs((task or {}).get("stdout"))
+    digest = reported.get("sha256")
+    if not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+        return
+    recorded = {**replacement, "sha256": digest, "bytes": reported.get("bytes"),
+                "stored_as": reported.get("result")}
+    await h.execute(UPDATE_RUN, {"id": segment["id"], "set": {
+        "segment_json": {**segment["segment_json"], "replacement": recorded}}})
+    await h.execute(INSERT_PROVENANCE, {"obj": {
+        "workflow_run_id": segment["id"], "event_type": "run.input.replaced", "payload_json": recorded}})
 
 
 async def _published_model_output(h, run: dict[str, Any]) -> str | None:
@@ -3947,7 +7284,9 @@ async def fetch_run_credentials(
     if not run:
         raise HTTPException(401, detail={"code": "RUN_SIGNAL_REJECTED"})
     bound = run.get("bound_secrets") or []
-    if not bound:
+    if not bound or not isinstance(bound, list):
+        # A flow run's bound_secrets (a runner's own secrets, bound per step) is not a
+        # list and is never served here: this route is the model owner's path only.
         raise HTTPException(404, detail={"code": "RUN_CREDENTIAL_UNAVAILABLE"})
     if str(run.get("status") or "") not in {"running", "submitting"} or not run.get("signals_armed"):
         raise HTTPException(409, detail={"code": "RUN_NOT_ACTIVE"})
@@ -3964,6 +7303,10 @@ async def fetch_run_credentials(
         if found is None:
             raise HTTPException(409, detail={"code": "SECRET_REMOVED", "name": item.get("name")})
         row, fields = found
+        if row.get("scope") != secrets_store.SCOPE_MODEL_OWNER:
+            # Defence in depth: whatever a bound id points at, a runner's own secret
+            # is never handed to the model task.
+            raise HTTPException(409, detail={"code": "SECRET_REMOVED", "name": item.get("name")})
         if f"{row.get('pinned_app_id')}@{row.get('pinned_app_version')}" != item.get("app"):
             await secrets_store.record_event(h, "mismatch", row, run_id=run_id, actor="credentials")
             raise HTTPException(403, detail={"code": "SECRET_APP_MISMATCH", "name": item.get("name")})
@@ -4005,6 +7348,199 @@ async def fetch_run_credentials(
     return JSONResponse({"env": env}, headers={"Cache-Control": "no-store"})
 
 
+# --- a flow step fetches its runner's own secrets ----------------------------
+_STEP_SECRET_ACTIVE = frozenset({"submitting", "running"})
+
+
+def _bound_event_row(item: dict[str, Any], submitter: str | None) -> dict[str, Any]:
+    """The audit row for one bound secret: the runner's own, or a piece owner's (whose
+    owner and repository the item records)."""
+    if item.get("scope") == secrets_store.SCOPE_PIECE_OWNER:
+        return {"id": item["id"], "scope": secrets_store.SCOPE_PIECE_OWNER, "name": item["name"],
+                "owner_username": item.get("owner"), "configuration_id": item.get("repository") or ""}
+    return {"id": item["id"], "scope": secrets_store.SCOPE_USER, "name": item["name"],
+            "owner_username": submitter, "configuration_id": ""}
+
+
+def _refuse(status: int, code: str, **extra: Any) -> HTTPException:
+    """A refusal with a code and nothing else about secrets, whoever asks."""
+    return HTTPException(status, detail={"code": code, **extra}, headers=_NO_STORE)
+
+
+# The step fetch's own rate limit, keyed by (caller, run) and kept small.
+_STEP_FETCH_RATE: dict[tuple[str, str], list[float]] = {}
+_STEP_FETCH_RATE_MAX_KEYS = 4096
+
+
+def _step_fetch_limit(run: dict[str, Any]) -> int:
+    """How many step fetches a run may make per window: two for each step bound to
+    secrets (each step is served once; the second covers a retried task), and never
+    fewer than the flat limit. A graph run binds every step that loads a private
+    library, so a flat 10 refused its later steps."""
+    entries = step_secrets.bound_steps(run.get("bound_secrets")) or []
+    return max(_CREDENTIALS_RATE_LIMIT, 2 * len(entries))
+
+
+def _step_fetch_rate_ok(caller: str, run_id: str, now_ts: float, limit: int = _CREDENTIALS_RATE_LIMIT) -> bool:
+    if len(_STEP_FETCH_RATE) >= _STEP_FETCH_RATE_MAX_KEYS:
+        for key in [k for k, stamps in _STEP_FETCH_RATE.items()
+                    if not stamps or now_ts - stamps[-1] >= _CREDENTIALS_RATE_WINDOW]:
+            del _STEP_FETCH_RATE[key]
+        while len(_STEP_FETCH_RATE) >= _STEP_FETCH_RATE_MAX_KEYS:  # still full: drop the oldest
+            del _STEP_FETCH_RATE[min(_STEP_FETCH_RATE, key=lambda k: _STEP_FETCH_RATE[k][-1])]
+    key = (caller, run_id)
+    stamps = [t for t in _STEP_FETCH_RATE.get(key, []) if now_ts - t < _CREDENTIALS_RATE_WINDOW]
+    ok = len(stamps) < limit
+    if ok:
+        stamps.append(now_ts)
+    _STEP_FETCH_RATE[key] = stamps
+    return ok
+
+
+@app.get("/runs/{run_id}/steps/{step}/secrets", tags=["Core: Runs"])
+async def fetch_step_secrets(
+    run_id: str,
+    step: int,
+    authorization: str | None = Header(None),
+    step_credential: str | None = Header(None, alias="X-Step-Secret-Token"),
+):
+    """Hand one step of a flow run the runner's own secrets bound to it.
+
+    Needs both the runner's Tapis token (Tapis says who it is; it must be the run's
+    submitter) and the step's own fetch credential made at submit for exactly this
+    run and step. Only while the run is active, only for a step bound to secrets,
+    only while its piece (and every piece of the run) still passes the trust rule,
+    only while each secret is still the submitter's row at the bound version, only
+    once, and within the per-run rate limit. Values appear in this response only,
+    which is marked uncacheable; events record ids and names.
+    """
+    if not (step_secrets.configured(settings.step_secret_key, settings.public_base_url)
+            and secrets_store.secrets_configured()):
+        raise _refuse(503, "STEP_SECRETS_NOT_CONFIGURED")
+    token = _bearer(authorization)
+    caller = await _caller_or_none(token)
+    if not caller or not step_credential:
+        raise _refuse(401, "STEP_SECRET_AUTH_REQUIRED")
+    now = datetime.now(tz=timezone.utc)
+    h = get_client(None)
+    run = (await h.execute(GET_RUN_STEP_SECRETS, {"id": run_id}))["adapter_workflow_run_by_pk"]
+    if not run or run.get("submitted_by") != caller:
+        # The same answer whether the run is someone else's or does not exist.
+        raise _refuse(403, "STEP_SECRET_REFUSED")
+    # After ownership, so that nobody can spend another user's bucket.
+    if not _step_fetch_rate_ok(caller, run_id, now.timestamp(), _step_fetch_limit(run)):
+        raise _refuse(429, "RUN_CREDENTIALS_RATE_LIMITED")
+    if str(run.get("status") or "") not in _STEP_SECRET_ACTIVE:
+        raise _refuse(409, "RUN_NOT_ACTIVE")
+    entries = step_secrets.bound_steps(run.get("bound_secrets"))
+    entry = next((e for e in entries or [] if e.get("step") == step), None)
+    if entry is None:
+        raise _refuse(404, "STEP_SECRET_NOT_BOUND")
+    if not step_secrets.verify_credential(
+            settings.step_secret_key, step_credential, run_id, step, entry.get("secrets") or [], now=now):
+        raise _refuse(401, "STEP_SECRET_CREDENTIAL_REJECTED")
+    if entry.get("issued"):
+        raise _refuse(409, "STEP_SECRET_ALREADY_ISSUED")
+
+    plan = (await h.execute(GET_PLAN, {"id": run.get("workflow_plan_id")}))["adapter_workflow_plan_by_pk"]
+    plan_json = (plan or {}).get("plan_json") or {}
+    plan_step = next((st for st in plan_json.get("steps") or [] if st.get("step") == step), None)
+    if plan_step is None or not plan_step.get("secrets"):
+        raise _refuse(404, "STEP_SECRET_NOT_BOUND")
+    # The pieces the runner may see, as the submit-time check saw them. ``h`` holds no
+    # token, so without ``seen_by`` a scoped read was anonymous, saw only public pieces,
+    # and refused every run holding a private piece of the runner's own.
+    registry = await _registry(h, plannable=False, seen_by=caller)
+    try:
+        # Checked now, not as it was at submit: the trust rule over every step of the
+        # run, the piece's declaration, and the destination rule on what the step
+        # finally receives.
+        if stored_source.check_plan(plan_json, registry, caller, ()):
+            raise _refuse(403, "SECRET_PIECE_NOT_TRUSTED", step=step)
+        _check_secret_run_trust(plan_json, registry, caller)
+        await _check_run_conflict(h, caller, registry, this_run=run_id, secrets_here=True,
+                                  untrusted_here=False)
+        tapis.generate_tapis_workflow({"id": run_id, "plan_json": plan_json})
+    except HTTPException as refusal:
+        raise _refuse(refusal.status_code, refusal.detail["code"], step=step)
+    except step_secrets.StepSecretError as refusal:
+        raise _refuse(refusal.status, refusal.detail["code"], step=step)
+    except (ValueError, KeyError, TypeError):
+        raise _refuse(409, "STEP_SECRET_PLAN_UNBUILDABLE", step=step)
+
+    store = secrets_store.FernetSecretStore(h)
+    values: dict[str, str] = {}
+    rows: list[tuple[dict[str, Any], int]] = []
+    specs = {str(spec.get("id")): spec for spec in registry}
+    for item in entry["secrets"]:
+        owner_provided = item.get("scope") == secrets_store.SCOPE_PIECE_OWNER
+        try:
+            # A piece owner's credential is read at the version the run bound, which a
+            # replacement since then may have moved to a retained earlier version.
+            found = await store.get(item["id"], int(item["version"]) if owner_provided else None)
+        except secrets_store.SecretError:
+            raise _refuse(503, "SECRET_UNREADABLE")
+        if found is None:
+            raise _refuse(409, "SECRET_REMOVED")
+        row, fields = found
+        if owner_provided:
+            # Not the caller's row: the owner's, handed over only while the piece is
+            # still the approved piece the plan bound (rules in piece_secrets).
+            refusal = piece_secrets.check_at_fetch(item, row, specs.get(str(item.get("spec_id"))), caller)
+            if refusal:
+                raise _refuse(409 if refusal.endswith(("CHANGED", "MISMATCH")) else 403, refusal, step=step)
+            if piece_secrets._expired(row) and int(row["version"]) == int(item["version"]):
+                raise _refuse(409, "PIECE_OWNER_CREDENTIAL_EXPIRED", step=step)
+        elif (row.get("scope") != secrets_store.SCOPE_USER or row.get("owner_username") != caller
+                or row.get("name") != item.get("name") or row.get("configuration_id") != ""
+                or int(row["version"]) != int(item["version"])):
+            raise _refuse(409, "FLOW_SECRET_CHANGED")
+        try:
+            skippable = set(item.get("optional") or [])
+            for env_key, field_name in (item.get("env") or {}).items():  # task input -> field
+                if field_name in skippable and field_name not in fields:
+                    continue  # an optional field the stored secret lacks: leave the input out
+                values[env_key] = fields[field_name]
+        except KeyError:
+            raise _refuse(409, "SECRET_FIELDS_INCOMPLETE")
+        rows.append((row, int(item["version"])))
+
+    # The audit event is written first, as the intent to release: a failure after the
+    # claim can never leave a release unrecorded. A response lost after the claim is
+    # not retried; the credential is spent, the step fails, and submitting the flow
+    # again is the recovery (see docs/api.md).
+    for row, version in rows:
+        await secrets_store.record_event(h, "issued", row, run_id=run_id, actor="step",
+                                         token_kind="step_secret", version=version)
+
+    # Consumed only once the answer is fully assembled, so a transient failure above
+    # never burns the credential. Compare-and-set on the whole column; a concurrent
+    # change by another step's fetch is read again and tried once more.
+    for attempt in range(3):
+        claimed = await h.execute(ISSUE_STEP_SECRETS_IF, {
+            "id": run_id, "was": run["bound_secrets"],
+            "now": step_secrets.mark_issued(run["bound_secrets"], step, now.isoformat())})
+        if (claimed.get("update_adapter_workflow_run") or {}).get("affected_rows", 0) == 1:
+            break
+        fresh = (await h.execute(GET_RUN_STEP_SECRETS, {"id": run_id}))["adapter_workflow_run_by_pk"] or {}
+        again = next((e for e in step_secrets.bound_steps(fresh.get("bound_secrets")) or []
+                      if e.get("step") == step), None)
+        if again is None or again.get("issued") or str(fresh.get("status")) not in _STEP_SECRET_ACTIVE:
+            raise _refuse(409, "STEP_SECRET_ALREADY_ISSUED")
+        run = fresh
+    else:
+        raise _refuse(409, "STEP_SECRET_ALREADY_ISSUED")
+
+    for row, _version in rows:
+        await store.touch(row["id"])
+    await h.execute(INSERT_PROVENANCE, {"obj": {
+        "workflow_run_id": run_id, "event_type": "run.step_secret.issued",
+        "payload_json": {"step": step, "secrets": [f"{r['name']}@v{v}" for r, v in rows]},
+    }})
+    secrets_store.register_values(values.values())
+    return JSONResponse({"inputs": values}, headers=_NO_STORE)
+
+
 # --- admin seeding of model-owner secrets (Phase A) -------------------------
 class AdminSecretIn(BaseModel):
     scope: str = "model_owner"
@@ -4022,12 +7558,18 @@ class AdminSecretRefIn(BaseModel):
     name: str
 
 
+@app.exception_handler(step_secrets.StepSecretError)
+async def _step_secret_error_handler(request: Request, exc: step_secrets.StepSecretError):
+    """A refusal about a step's secrets: its status and code, never a value."""
+    return JSONResponse({"detail": exc.detail}, status_code=exc.status, headers=_NO_STORE)
+
+
 @app.exception_handler(RequestValidationError)
 async def _validation_error_handler(request: Request, exc: RequestValidationError):
     """FastAPI's default 422 echoes each offending ``input``; on the secret
     routes that would reflect the credential back, so strip it (and ``ctx``)."""
     errors = exc.errors()
-    if request.url.path.startswith(("/admin/secrets", "/secrets")):
+    if request.url.path.startswith(("/admin/secrets", "/secrets", "/piece-secrets")):
         errors = [{k: v for k, v in e.items() if k not in {"input", "ctx", "url"}} for e in errors]
     return JSONResponse({"detail": jsonable_encoder(errors)}, status_code=422)
 
@@ -4046,6 +7588,14 @@ def _admin_secret_guard(admin_secret: str | None) -> None:
                                          "message": "no secrets encryption key is configured"})
 
 
+def _require_owner_configuration(configuration_id: str) -> None:
+    """A model owner's secret always belongs to a configuration. An empty one
+    would mean the same as a runner's own secret (``scope='user'``)."""
+    if not configuration_id.strip():
+        raise HTTPException(422, detail={"code": "SECRET_CONFIGURATION_REQUIRED",
+                                         "message": "a model-owner secret needs a configuration_id"})
+
+
 @app.put("/admin/secrets", tags=["Integrations"])
 async def admin_put_secret(
     body: AdminSecretIn,
@@ -4056,6 +7606,7 @@ async def admin_put_secret(
     _admin_secret_guard(internal_secret)
     if body.scope != secrets_store.SCOPE_MODEL_OWNER:
         raise HTTPException(422, detail={"code": "SECRET_SCOPE_UNSUPPORTED"})
+    _require_owner_configuration(body.configuration_id)
     if not body.acknowledged:
         raise HTTPException(422, detail={
             "code": "ACKNOWLEDGEMENT_REQUIRED",
@@ -4103,12 +7654,298 @@ async def admin_delete_secret(
 ):
     """Delete a stored secret. Returns metadata of the removed row."""
     _admin_secret_guard(internal_secret)
+    if body.scope == secrets_store.SCOPE_MODEL_OWNER:
+        _require_owner_configuration(body.configuration_id)
     store = secrets_store.FernetSecretStore(get_client(None))
     row = await store.find(body.scope, body.owner_username, body.name, body.configuration_id)
     if not row:
         raise HTTPException(404, detail={"code": "SECRET_NOT_FOUND"})
     await store.delete(row, actor="admin")
     return row
+
+
+# --- a runner's own secrets (scope 'user') ----------------------------------
+# Stored, listed and deleted with the runner's own Tapis token. No route returns a
+# value. The adapter reads and writes the tables with its admin client; no Hasura
+# role has any permission on them (graphql_engine/tests/test_adapter_secret_metadata.py).
+class UserSecretIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fields: dict[str, StrictStr]
+
+
+_SECRET_CHANGE_RATE: dict[str, list[float]] = {}
+_SECRET_CHANGE_RATE_WINDOW = 600.0
+_SECRET_CHANGE_RATE_LIMIT = 20
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _secret_change_rate_ok(username: str, now_ts: float) -> bool:
+    stamps = [t for t in _SECRET_CHANGE_RATE.get(username, []) if now_ts - t < _SECRET_CHANGE_RATE_WINDOW]
+    ok = len(stamps) < _SECRET_CHANGE_RATE_LIMIT
+    if ok:
+        stamps.append(now_ts)
+    _SECRET_CHANGE_RATE[username] = stamps
+    return ok
+
+
+async def _secret_caller(authorization: str | None) -> str:
+    """The signed-in caller (Tapis says who the token belongs to), or 401; 503
+    when the store has no encryption key."""
+    username = await _require_signed_in(_bearer(authorization))
+    if not username:
+        raise HTTPException(401, detail={"code": "TAPIS_AUTH_REQUIRED",
+                                         "message": "a valid Tapis bearer token is required"})
+    if not secrets_store.secrets_configured():
+        raise HTTPException(503, detail={"code": "SECRETS_NOT_CONFIGURED",
+                                         "message": "no secrets encryption key is configured"})
+    return username
+
+
+async def _guard_secret_change(h, username: str, token: str | None) -> None:
+    """Rate limit, then refuse while the caller has a run in progress: a step of
+    that run holds the same token and could otherwise swap the stored secret.
+
+    A run stored as active may have finished in Tapis long ago, so the caller's open
+    runs are reconciled first (bounded: poller.reconcile_open_runs) and only those
+    Tapis still reports active block the change. A run that cannot be checked, for
+    any reason, stays open and blocks it: this never fails open."""
+    if not _secret_change_rate_ok(username, time.time()):
+        raise HTTPException(429, detail={"code": "SECRET_RATE_LIMITED"}, headers=_NO_STORE)
+    await _refuse_while_own_run(h, username, token)
+
+
+async def _refuse_while_own_run(h, username: str, token: str | None) -> None:
+    """409 SECRET_LOCKED_BY_RUN while ``username`` has a run Tapis still reports active
+    (their open runs are reconciled first; one that cannot be checked blocks)."""
+    runs = await secrets_store.user_active_runs(h, username)
+    if runs and token:
+        from . import poller  # noqa: PLC0415 — deferred, as in lifespan
+        await poller.reconcile_open_runs(h, runs, token)
+        runs = await secrets_store.user_active_runs(h, username)
+    if runs:
+        run_id = runs[0]["id"]
+        raise HTTPException(409, detail={
+            "code": "SECRET_LOCKED_BY_RUN", "run_id": run_id,
+            "message": f"you have a run in progress (run {run_id}); "
+                       "change this credential when it has finished"},
+            headers=_NO_STORE)
+
+
+def _user_secret_summary(row: dict[str, Any], *, last_used: bool = False) -> dict[str, Any]:
+    out = {"name": row["name"], "fields": secrets_store.text_array(row.get("fields")),
+           "version": row["version"], "created_at": row.get("created_at"),
+           "updated_at": row.get("updated_at")}
+    if last_used:
+        out["last_used_at"] = row.get("last_used_at")
+    return out
+
+
+@app.put("/secrets/{name}", tags=["Integrations"])
+async def put_user_secret(
+    name: str,
+    body: UserSecretIn,
+    authorization: str | None = Header(None),
+):
+    """Store or replace the caller's own secret. Returns names and dates, never values."""
+    secrets_store.register_values(body.fields.values())
+    username = await _secret_caller(authorization)
+    h = get_client(None)
+    await _guard_secret_change(h, username, _bearer(authorization))
+    try:
+        secrets_store.validate_name(name)
+        secrets_store.validate_fields(body.fields)
+        saved = await secrets_store.FernetSecretStore(h).put(
+            scope=secrets_store.SCOPE_USER, owner=username, name=name, configuration_id="",
+            pinned_app_id="", pinned_app_version="", fields=body.fields, actor=username)
+    except secrets_store.SecretError as exc:
+        raise HTTPException(422, detail={"code": "SECRET_INVALID", "message": str(exc)})
+    return JSONResponse(jsonable_encoder(_user_secret_summary(saved)), headers=_NO_STORE)
+
+
+@app.get("/secrets", tags=["Integrations"])
+async def list_user_secrets(authorization: str | None = Header(None)):
+    """The caller's own secrets: name, field names and dates. Never values."""
+    username = await _secret_caller(authorization)
+    rows = await secrets_store.list_user_secrets(get_client(None), username)
+    return JSONResponse(jsonable_encoder([_user_secret_summary(r, last_used=True) for r in rows]), headers=_NO_STORE)
+
+
+@app.delete("/secrets/{name}", tags=["Integrations"])
+async def delete_user_secret(name: str, authorization: str | None = Header(None)):
+    """Delete the caller's own secret. 404 when they have none by that name."""
+    username = await _secret_caller(authorization)
+    h = get_client(None)
+    await _guard_secret_change(h, username, _bearer(authorization))
+    store = secrets_store.FernetSecretStore(h)
+    row = await store.find(secrets_store.SCOPE_USER, username, name, "")
+    if not row:
+        raise HTTPException(404, detail={"code": "SECRET_NOT_FOUND"}, headers=_NO_STORE)
+    await store.delete(row, actor=username)
+    return JSONResponse(jsonable_encoder(_user_secret_summary(row)), headers=_NO_STORE)
+
+
+# --- a piece owner's credential for a private repository ----------------------------
+# Design: docs/design/2026-12-08-owner-credentials-for-flow-pieces.md. The owner stores one
+# read-only credential per repository and name; the steps of every approved run of their
+# pieces use it, and no runner stores it. Values are never returned by a route; a runner could
+# still obtain it from the run's own arguments (design R2).
+class PieceOwnerSecretIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fields: dict[str, StrictStr]
+    # The owner's confirmation that the token is fine-grained, read-only on contents and
+    # limited to this repository. GitHub's repository "permissions" cannot show it.
+    read_only_confirmed: bool = False
+    # Once, on first store: that anyone who runs the owner's approved pieces could obtain the token.
+    acknowledged: bool = False
+
+
+def _piece_secret_target(github_owner: str, repo: str, name: str) -> tuple[str, str]:
+    """(repository, name) from a route, or a 422."""
+    try:
+        secrets_store.validate_name(name)
+        return piece_secrets.normalize_repository(f"{github_owner}/{repo}"), name
+    except secrets_store.SecretError as exc:
+        raise HTTPException(422, detail={"code": "SECRET_INVALID", "message": str(exc)})
+
+
+async def _owner_secret_view(h, row: dict[str, Any], *, usage: bool = False) -> dict[str, Any]:
+    out = {**piece_secrets.summary(row),
+           "active_runs": len(await secrets_store.active_runs_bound(h, row["id"]))}
+    if usage:
+        issued = await secrets_store.issued_events(h, row["id"])
+        out["issued"] = [{"run_id": e.get("run_id"), "at": e.get("at"), "version": e.get("secret_version")}
+                         for e in issued]
+        out["issued_count"] = len(issued)
+    return out
+
+
+@app.put("/piece-secrets/{github_owner}/{repo}/{name}", tags=["Integrations"])
+async def put_piece_owner_secret(
+    github_owner: str, repo: str, name: str, body: PieceOwnerSecretIn,
+    authorization: str | None = Header(None),
+):
+    """Store or replace the caller's credential for a repository. Returns names and
+    dates, never values.
+
+    The token is checked against GitHub first (it must read the repository, and must not be
+    a classic token; its expiry is recorded when GitHub reports one). Refused while the
+    caller has a run of their own in progress. Other people's runs never block a replacement:
+    runs already planned keep the version they bound, which stays until the last of them ends."""
+    secrets_store.register_values(body.fields.values())
+    username = await _secret_caller(authorization)
+    repository, name = _piece_secret_target(github_owner, repo, name)
+    if not _secret_change_rate_ok(username, time.time()):
+        raise HTTPException(429, detail={"code": "SECRET_RATE_LIMITED"}, headers=_NO_STORE)
+    token = body.fields.get(piece_secrets.TOKEN_FIELD)
+    if not isinstance(token, str) or not piece_secrets.TOKEN_RE.fullmatch(token.strip()):
+        raise HTTPException(422, detail={
+            "code": "PIECE_OWNER_TOKEN_INVALID",
+            "message": f"the credential needs a {piece_secrets.TOKEN_FIELD!r} field holding a GitHub token"})
+    if piece_secrets.is_classic_token(token):
+        raise HTTPException(422, detail={
+            "code": "PIECE_OWNER_TOKEN_CLASSIC", "message": piece_secrets.CLASSIC_TOKEN_MESSAGE})
+    if not body.read_only_confirmed:
+        raise HTTPException(422, detail={
+            "code": "PIECE_OWNER_CONFIRMATION_REQUIRED",
+            "message": "confirm that the token is fine-grained, read-only on contents, limited to this "
+                       "repository and has an expiry date"})
+    h = get_client(None)
+    store = secrets_store.FernetSecretStore(h)
+    existing = await store.find(secrets_store.SCOPE_PIECE_OWNER, username, name, repository)
+    if existing is None and not body.acknowledged:
+        raise HTTPException(422, detail={
+            "code": "PIECE_OWNER_ACKNOWLEDGEMENT_REQUIRED",
+            "message": "acknowledge that anyone who runs your approved pieces could obtain this token, "
+                       "and that every such run holds it while its steps run"})
+    # A step of the owner's own run holds the owner's Tapis token and could swap what is
+    # stored, so the credential changes only while the owner has no run in progress. Other
+    # people's runs never block a replacement: they keep the version they bound.
+    await _refuse_while_own_run(h, username, _bearer(authorization))
+    try:
+        checked = await run_in_threadpool(piece_authoring.probe_repository, repository, token.strip())
+        saved = await store.put(
+            scope=secrets_store.SCOPE_PIECE_OWNER, owner=username, name=name, configuration_id=repository,
+            pinned_app_id="", pinned_app_version="", fields=body.fields, actor=username,
+            repository=repository, expires_at=checked.get("expires_at"))
+    except piece_authoring.PieceError as error:
+        raise _piece_error(error)
+    except secrets_store.SecretError as exc:
+        raise HTTPException(422, detail={"code": "SECRET_INVALID", "message": str(exc)})
+    try:
+        await secrets_store.purge_superseded(h)
+    except Exception as error:  # noqa: BLE001 — the poller purges too
+        log.warning("superseded secret purge failed: %s", safe_error_message(error, limit=200))
+    return JSONResponse(jsonable_encoder(await _owner_secret_view(h, saved)), headers=_NO_STORE)
+
+
+@app.get("/piece-secrets", tags=["Integrations"])
+async def list_piece_owner_secrets(authorization: str | None = Header(None)):
+    """The caller's credentials for their pieces: repository, name, field names, dates,
+    expiry and how many runs are bound to each. Never values."""
+    username = await _secret_caller(authorization)
+    h = get_client(None)
+    rows = await secrets_store.list_owner_secrets(h, username)
+    return JSONResponse(jsonable_encoder([await _owner_secret_view(h, r) for r in rows]), headers=_NO_STORE)
+
+
+@app.get("/piece-secrets/{github_owner}/{repo}/{name}", tags=["Integrations"])
+async def get_piece_owner_secret(
+    github_owner: str, repo: str, name: str, authorization: str | None = Header(None),
+):
+    """One credential and its use: when it was handed to a step (run id, time, version) and
+    how many runs are bound to it now. Not who ran them."""
+    username = await _secret_caller(authorization)
+    repository, name = _piece_secret_target(github_owner, repo, name)
+    h = get_client(None)
+    row = await secrets_store.FernetSecretStore(h).find(
+        secrets_store.SCOPE_PIECE_OWNER, username, name, repository)
+    if not row:
+        raise HTTPException(404, detail={"code": "SECRET_NOT_FOUND"}, headers=_NO_STORE)
+    return JSONResponse(jsonable_encoder(await _owner_secret_view(h, row, usage=True)), headers=_NO_STORE)
+
+
+@app.delete("/piece-secrets/{github_owner}/{repo}/{name}", tags=["Integrations"])
+async def delete_piece_owner_secret(
+    github_owner: str, repo: str, name: str, revoke: bool = False,
+    authorization: str | None = Header(None),
+):
+    """Delete the caller's credential.
+
+    Refused while the caller has a run of their own in progress, and while any other run is
+    bound to any version of it (open runs are reconciled with Tapis first, so a run that has
+    ended does not block); the answer carries a count, never who. ``revoke=true`` is the
+    owner's way out when the token has leaked: it deletes the credential and every retained
+    version at once, whatever is bound, and the steps of runs that were bound then fail
+    closed with SECRET_REMOVED."""
+    username = await _secret_caller(authorization)
+    repository, name = _piece_secret_target(github_owner, repo, name)
+    if not _secret_change_rate_ok(username, time.time()):
+        raise HTTPException(429, detail={"code": "SECRET_RATE_LIMITED"}, headers=_NO_STORE)
+    h = get_client(None)
+    store = secrets_store.FernetSecretStore(h)
+    row = await store.find(secrets_store.SCOPE_PIECE_OWNER, username, name, repository)
+    if not row:
+        raise HTTPException(404, detail={"code": "SECRET_NOT_FOUND"}, headers=_NO_STORE)
+    stopped = 0
+    if revoke:
+        stopped = len(await secrets_store.active_runs_bound(h, row["id"]))
+    else:
+        await _refuse_while_own_run(h, username, _bearer(authorization))
+        bound = await secrets_store.active_run_rows_bound(h, row["id"])
+        if bound:
+            from . import poller  # noqa: PLC0415 — deferred, as in lifespan
+            await poller.reconcile_open_runs(h, bound, _bearer(authorization))
+            bound = await secrets_store.active_run_rows_bound(h, row["id"])
+        if bound:
+            raise HTTPException(409, detail={
+                "code": "PIECE_OWNER_CREDENTIAL_IN_USE", "active_runs": len(bound),
+                "message": f"{len(bound)} run(s) are using this credential; delete it when they have "
+                           "finished, or revoke it to stop them using it now"},
+                headers=_NO_STORE)
+    await store.delete(row, actor=username, event="revoked" if revoke else "deleted")
+    return JSONResponse(jsonable_encoder({
+        **piece_secrets.summary(row), **({"revoked": True, "runs_cut_off": stopped} if revoke else {})}),
+        headers=_NO_STORE)
 
 
 _TOKEN_FETCH_RATE: dict[str, list[float]] = {}
@@ -4227,7 +8064,9 @@ async def cancel_run(run_id: str, request: Request, authorization: str | None = 
     if not run:
         raise HTTPException(404, "run not found")
     status = str(run.get("status") or "")
-    if status in run_state.TERMINAL_STATUSES:
+    # A run stopped at its pause is `completed` in the adapter's words but is not over.
+    awaiting = await _awaiting_state(h, run)
+    if status in run_state.TERMINAL_STATUSES and awaiting is None:
         return {"run_id": run_id, "status": status, "already_terminal": True}
 
     username = await run_in_threadpool(tapis.userinfo_username, token)
@@ -4237,6 +8076,18 @@ async def cancel_run(run_id: str, request: Request, authorization: str | None = 
     if not run_state.may_cancel(run, username):
         raise HTTPException(403, detail={"code": "RUN_CANCEL_FORBIDDEN",
                                          "message": "only the submitter or a cancel admin may cancel this run"})
+    if awaiting is not None:
+        # No Tapis run is open during a pause, so there is nothing to terminate.
+        now = datetime.now(tz=timezone.utc)
+        claimed = await h.execute(UPDATE_RUN_IF, {"id": run_id, "status": status, "set": {
+            "status": "cancelled", "error_message": f"Cancelled by {username}"}})
+        if (claimed.get("update_adapter_workflow_run") or {}).get("affected_rows", 0) != 1:
+            raise HTTPException(409, detail={"code": "RUN_STATUS_CHANGED",
+                                             "message": "the run changed state; reload and retry"})
+        await h.execute(INSERT_PROVENANCE, {"obj": {
+            "workflow_run_id": run_id, "event_type": "run.cancelled",
+            "payload_json": {"username": username, "awaiting_edit": True, "requested_at": now.isoformat()}}})
+        return {"run_id": run_id, "status": "cancelled", "terminated": False, "awaiting_edit": True}
     pipeline_id = run.get("tapis_workflow_id")
     run_uuid = run.get("tapis_run_id")
     if not (pipeline_id and run_uuid):
@@ -4295,6 +8146,295 @@ async def cancel_run(run_id: str, request: Request, authorization: str | None = 
     })
 
 
+_CKAN_DOWNLOAD = re.compile(r"^/dataset/([^/]+)/resource/([^/]+)/download/([^/]+)$")
+
+
+_CATALOG_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+def _replacement_url_problem(url: str, dataset_id: str | None, resource_id: str | None) -> str | None:
+    """Why an edited file's address is not accepted (the one rule for a resume's replacement and a
+    graph's edit), or None. The file must be exactly a data-catalog resource download: an https
+    address on the catalog's own host (the one host the gather step sends the runner's
+    token to), ``/dataset/<dataset>/resource/<resource id>/download/<file>``, with the
+    resource id given and the same as the address's, and the dataset the same as ``dataset_id``
+    when it is given and both are of one kind (an id, or a name; a name and an id cannot be
+    compared). No query, no fragment: a signed link is not accepted. The path is decoded before
+    it is judged, so ``%2e%2e`` and ``%2f`` are what they would be."""
+    catalog = (settings.flow_collection_catalog_host or "").strip().lower()
+    try:
+        place = gather_fetch.check_url(url)
+    except ValueError as error:
+        return f"the edited file's address is not allowed: {error}"
+    if place["scheme"] != "https" or not catalog or place["host"] != catalog:
+        return "the edited file must be uploaded to the data catalog, and given by its catalog address"
+    if "?" in url or "#" in url or "?" in place["target"]:
+        return "the edited file's address may not carry a query or a fragment"
+    for name, value in (("dataset_id", dataset_id), ("resource_id", resource_id)):
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}", value):
+            return f"{name} is not a catalog id"
+    if not resource_id:
+        return "resource_id is required: it is the resource at the address"
+    if re.search(r"%(2f|5c|2e|00)", place["target"], re.IGNORECASE):
+        # An encoded slash, backslash, dot or NUL has no place in a catalog file address.
+        return ("the edited file's address must be a catalog resource download: "
+                "/dataset/<dataset>/resource/<resource id>/download/<file>")
+    decoded = urllib.parse.unquote(place["target"])
+    found = _CKAN_DOWNLOAD.match(decoded)
+    if not found or any(part in (".", "..") for part in found.groups()) or "\\" in decoded:
+        return ("the edited file's address must be a catalog resource download: "
+                "/dataset/<dataset>/resource/<resource id>/download/<file>")
+    if found.group(2) != resource_id:
+        return "resource_id is not the resource at that address"
+    if dataset_id is not None and bool(_CATALOG_UUID.match(dataset_id)) == bool(_CATALOG_UUID.match(found.group(1))) \
+            and found.group(1).lower() != dataset_id.lower():
+        return "dataset_id is not the dataset at that address"
+    return None
+
+
+def _check_replacement_url(url: str, replacement: Any) -> None:
+    """Refuse (``FLOW_REPLACEMENT_REFUSED``) a resume's edited file whose address is not accepted
+    (``_replacement_url_problem``)."""
+    problem = _replacement_url_problem(url, replacement.dataset_id, replacement.resource_id)
+    if problem:
+        raise HTTPException(422, detail={"code": "FLOW_REPLACEMENT_REFUSED", "message": problem})
+
+
+@app.post("/runs/{run_id}/resume", tags=["Core: Runs"])
+async def resume_run(run_id: str, body: ResumeRunIn, request: Request, authorization: str | None = Header(None)):
+    """Continue a run stopped at its pause, on the user's edited copy of its file.
+
+    Only the run's submitter may resume it. The edit is a file the submitter
+    uploaded to the data catalog; the next segment's first step fetches it as the
+    runner, refuses a file the pieces could not load, and stores it in the run's
+    folder. Segment 2 is its own pipeline and its own run, started under a token
+    minted now, with the secrets of its own steps bound now. A resume after a
+    failed continuation starts another segment 2; the earlier one stays on record.
+    """
+    if not settings.flow_pause_enabled:
+        raise HTTPException(422, detail={"code": "FLOW_PAUSE_DISABLED",
+                                         "message": "this service is not set up to pause flows"})
+    token = _bearer(authorization)
+    if not token:
+        raise HTTPException(401, "log in with a Tapis token to resume this run")
+    h = get_client(token)
+    run = (await h.execute(GET_RUN_SEGMENT, {"id": run_id}))["adapter_workflow_run_by_pk"]
+    if not run:
+        raise HTTPException(404, "run not found")
+    username = await _caller_or_none(token)
+    if not username:
+        raise HTTPException(401, detail={"code": "TAPIS_AUTH_REQUIRED",
+                                         "message": "Tapis did not confirm the caller's identity"})
+    if run.get("submitted_by") != username:
+        raise HTTPException(403, detail={"code": "RUN_RESUME_FORBIDDEN",
+                                         "message": "only the user who started this run may resume it"})
+    # What the claim below is made against: the run as it was when it was found paused.
+    previous = run.get("resumed_run_id")
+    awaiting = await _awaiting_state(h, run)
+    if awaiting is None:
+        raise HTTPException(409, detail={"code": "RUN_NOT_AWAITING_EDIT",
+                                         "message": "this run is not stopped at a pause"})
+
+    plan = (await h.execute(GET_PLAN, {"id": run.get("workflow_plan_id")}))["adapter_workflow_plan_by_pk"]
+    plan_json = (plan or {}).get("plan_json") or {}
+    pause = run.get("paused_after_step")
+    refused = flow_segments.problem(plan_json)
+    if refused or flow_segments.pause_of(plan_json) != pause:
+        raise HTTPException(422, detail=refused or {
+            "code": flow_segments.CODE_INVALID, "message": "the plan no longer pauses where this run did"})
+    declared = next(d for d in flow_segments.editable_outputs(plan_json) if d.get("step") == pause)
+    key = flow_segments.output_key(declared)
+    if set(body.replacements) != {key}:
+        raise HTTPException(422, detail={
+            "code": "FLOW_REPLACEMENT_NOT_EDITABLE", "editable": [key],
+            "message": "a resume replaces the one editable output of the paused step, and nothing else"})
+    replacement = body.replacements[key]
+    _check_replacement_url(replacement.url, replacement)
+
+    # What the first segment reported, read as the runner.
+    if not (run.get("tapis_workflow_id") and run.get("tapis_run_id")):
+        raise HTTPException(409, detail={"code": "RUN_NOT_DISPATCHED", "message": "this run has no Tapis run to read"})
+    try:
+        detail = await run_in_threadpool(
+            tapis.get_run_detail, run["tapis_workflow_id"], run["tapis_run_id"], token=token)
+    except Exception as error:  # noqa: BLE001
+        raise HTTPException(502, detail={
+            "code": "FLOW_RESUME_REPORT_UNAVAILABLE",
+            "message": safe_error_message(f"could not read what the first part of the run reported: {error}")})
+    steps = {int(step["step"]): step for step in plan_json.get("steps") or []}
+    edited_id = (tapis.flow_output_ids(steps[pause]) or {"outputs": {}})["outputs"].get(str(declared["output"]))
+    task = next((t for t in detail.get("tasks") or []
+                 if isinstance(t, dict) and t.get("task_id") == flow_run.task_id(steps[pause])), None)
+    paused_value = flow_run.reported_outputs((task or {}).get("stdout")).get(edited_id)
+    try:
+        later, needed = flow_segments.second_segment(
+            plan_json, pause, merge_key=flow_segments.merge_key_for(plan_json, pause, paused_value))
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(422, detail={"code": "FLOW_DOES_NOT_BUILD", "message": str(error)}) from error
+    values, missing = flow_segments.resume_values(plan_json, needed, detail)
+    if missing or not isinstance(paused_value, str):
+        raise HTTPException(409, detail={
+            "code": "FLOW_RESUME_VALUE_MISSING", "arguments": missing,
+            "message": "the first part of the run did not report a value the rest needs"})
+    # What the first segment printed is data from a piece: it is passed on only if it
+    # is a location the gather rules allow, and holds nothing that looks like a credential.
+    unusable = flow_segments.refused_values(values, needed)
+    if unusable:
+        raise HTTPException(409, detail={
+            "code": "FLOW_RESUME_VALUE_REFUSED", "arguments": unusable,
+            "message": "the first part of the run reported a value that cannot be passed on"})
+
+    # The checks a submit makes, on the steps this segment runs and the pieces as
+    # they are now: stored source, then secrets and conflicts.
+    registry = await _registry(h, plannable=False)
+    recorded = plan_json.get("stored_source_opt_in") or {}
+    opt_in = recorded.get("piece_ids") or [] if recorded.get("username") == username else []
+    problems = stored_source.check_plan(plan_json, registry, username, opt_in)
+    if problems:
+        raise HTTPException(403, detail={"code": "STORED_SOURCE_REFUSED", "problems": problems})
+    flow_bound = await _bind_flow_secrets_and_check_conflict(
+        h, token, later, has_model_task=False, dry_run=False, resume=True)
+    await _check_app_step_renewal(h, tapis.flow_app_steps(later), token, digest=True)
+
+    service_args = dict((run.get("segment_json") or {}).get("args") or {})
+    taken = sorted((set(values) | {flow_segments.EDIT_URL_ARG}) & set(service_args))
+    if taken:
+        # A user's value is never replaced by a reported one.
+        raise HTTPException(409, detail={
+            "code": "FLOW_RESUME_ARGUMENT_CLASH", "arguments": taken,
+            "message": "the run was started with a value for an argument the resume sets itself"})
+    service_args.update(values)
+    service_args[flow_segments.EDIT_URL_ARG] = replacement.url
+    service_args["tapis_base_url"] = settings.tapis_base_url
+    if not _staging_given(service_args):
+        raise HTTPException(409, detail={"code": "FLOW_STAGING_UNRESOLVED",
+                                         "message": "the first part of the run left no staging folder to continue in"})
+    child_id = str(uuid.uuid4())
+    pipeline = tapis.generate_tapis_workflow({
+        **plan, "id": flow_segments.segment_pipeline_id(plan["id"], 2), "plan_json": later})
+    args = _validate_plan_args(later, service_args, token, require_required=True)
+
+    # Claim the resume before anything is recorded or submitted: of two at once, one wins.
+    claimed = await h.execute(
+        RESUME_RETRY_IF if previous else RESUME_RUN_IF,
+        {"id": run_id, "child": child_id, **({"was": previous} if previous else {})})
+    if (claimed.get("update_adapter_workflow_run") or {}).get("affected_rows", 0) != 1:
+        raise HTTPException(409, detail={"code": "RUN_STATUS_CHANGED",
+                                         "message": "the run was resumed or cancelled meanwhile; reload"})
+    try:
+        return await _start_second_segment(
+            h, token, username, run, run_id, previous, child_id, pipeline, args, later, flow_bound,
+            plan_json, detail, key, declared, replacement)
+    except BaseException:
+        # Whatever went wrong before the next segment was handed to Tapis, the run is
+        # let go: it is paused again, and the user may try again. (A refusal by Tapis
+        # itself is recorded as a failed segment two, which also pauses it again.)
+        await _release_resume_claim(h, run_id, child_id, previous)
+        raise
+
+
+async def _release_resume_claim(h: Any, run_id: str, child_id: str, previous: str | None) -> None:
+    """Undo the claim of a resume that did not get as far as a submitted segment. The
+    child row, if it was written, is marked failed; the guarded write only moves the
+    claim this resume made."""
+    try:
+        await h.execute(UPDATE_RUN_IF, {"id": child_id, "status": "submitting", "set": {
+            "status": "failed", "error_message": "the resume did not complete"}})
+    except Exception:  # noqa: BLE001 — there may be no such row
+        pass
+    try:
+        await h.execute(RESUME_ROLLBACK_IF, {"id": run_id, "child": child_id, "was": previous})
+    except Exception:  # noqa: BLE001 — the awaiting state also treats a missing child as paused
+        log.warning("could not release the resume claim of run %s", run_id)
+
+
+async def _start_second_segment(
+    h: Any, token: str | None, username: str, run: dict[str, Any], run_id: str, previous: str | None,
+    child_id: str, pipeline: dict[str, Any], args: dict[str, Any], later: dict[str, Any],
+    flow_bound: list[dict[str, Any]], plan_json: dict[str, Any], detail: dict[str, Any], key: str,
+    declared: dict[str, Any], replacement: Any,
+) -> dict[str, Any]:
+    """Record segment two, bind its credentials and hand it to Tapis. Called after the
+    claim, so that the run token is minted only for a resume that won it."""
+    args = await _with_run_token(args, token)
+    now = datetime.now(tz=timezone.utc)
+    shown = flow_run.view(plan_json, detail, awaiting_edit=True) or {"outputs": []}
+    original = next((o.get("file_location") for o in shown["outputs"] if o.get("key") == key), None)
+    edit = {"output": key, "file": declared["editable"].get("file"),
+            "check": declared["editable"].get("check") or None, "url": replacement.url.split("?", 1)[0],
+            "dataset_id": replacement.dataset_id, "resource_id": replacement.resource_id,
+            "replaced_by": username, "replaced_at": now.isoformat(),
+            "original": original}
+    run_obj: dict[str, Any] = {
+        "id": child_id, "workflow_plan_id": run["workflow_plan_id"], "tapis_workflow_id": pipeline["id"],
+        "status": "submitting", "submitted_by": username, "parent_run_id": run_id,
+        "segment_json": {"replacement": edit},
+    }
+    if run.get("execution_id"):
+        run_obj["execution_id"] = run["execution_id"]
+    if flow_bound:
+        run_obj["bound_secrets"] = {"steps": flow_bound}
+    child = (await h.execute(INSERT_RUN, {"obj": run_obj}))["insert_adapter_workflow_run_one"]
+    for entry in flow_bound:
+        for item in entry["secrets"]:
+            await secrets_store.record_event(
+                h, "bound", _bound_event_row(item, username),
+                run_id=child["id"], actor=username, version=item["version"])
+    await h.execute(INSERT_PROVENANCE, {"obj": {
+        "workflow_run_id": run_id, "event_type": "run.resumed",
+        "payload_json": {"resumed_by": username, "run_id": child["id"], "at": now.isoformat(),
+                         "retry_of": previous}}})
+    await h.execute(INSERT_PROVENANCE, {"obj": {
+        "workflow_run_id": child["id"], "event_type": "workflow_submit_requested",
+        "payload_json": {"plan_id": run["workflow_plan_id"], "dry_run": False, "resumes": run_id}}})
+    if flow_bound:
+        expires = int(time.time()) + step_secrets.pipeline_seconds(
+            pipeline, settings.stored_source_max_exec_seconds) + step_secrets.CREDENTIAL_SLACK_SECONDS
+        args[step_secrets.RUN_ID_ARG] = {"value": child["id"]}
+        args[step_secrets.ADAPTER_URL_ARG] = {"value": settings.public_base_url.rstrip("/")}
+        for entry in flow_bound:
+            args[f"{step_secrets.TOKEN_ARG_PREFIX}{entry['step']}"] = {"value": step_secrets.make_credential(
+                settings.step_secret_key, child["id"], entry["step"], entry["secrets"], expires)}
+    if tapis.flow_app_steps(later) and run_tokens.keeper_configured():
+        # A Tapis app step in the second segment renews its token like one in the first.
+        await _store_run_token(h, child["id"], args)
+    try:
+        # The edited file is part of this segment's gather task, so it is registered
+        # afresh every time: a retry after a failed edit must not run the old one.
+        result = await run_in_threadpool(
+            tapis.submit_tapis_workflow, pipeline, args, token=token, run_name=None, recreate=True)
+    except Exception as exc:  # noqa: BLE001
+        refused = None
+        if isinstance(exc, tapis.RunGroupAccessError):
+            code, error_message, refused = _run_group_refusal(exc, username, child["id"])
+        else:
+            code = "TAPIS_WORKFLOW_SUBMISSION_FAILED"
+            error_message = safe_error_message(f"{type(exc).__name__}: {exc}")
+        await h.execute(UPDATE_RUN, {"id": child["id"], "set": {"status": "failed", "error_message": error_message}})
+        await h.execute(INSERT_PROVENANCE, {"obj": {
+            "workflow_run_id": child["id"], "event_type": "workflow_submit_failed",
+            "payload_json": {"code": code, "error_message": error_message}}})
+        if refused is not None:
+            raise refused
+        raise HTTPException(502, detail={
+            "code": "TAPIS_WORKFLOW_SUBMISSION_FAILED", "message": "Tapis Workflows submission failed",
+            "error_message": error_message, "run_id": child["id"]})
+    try:
+        await h.execute(UPDATE_RUN, {"id": child["id"], "set": {
+            "status": "running", "tapis_run_id": result.get("uuid"),
+            "dispatched_at": datetime.now(tz=timezone.utc).isoformat()}})
+    except Exception:  # noqa: BLE001
+        # Segment two is running in Tapis. Nothing after this point may undo the claim.
+        log.warning("could not record the dispatch of resumed run %s", child["id"])
+    return {"run_id": child["id"], "paused_run_id": run_id, "status": "running", **result}
+
+
+def _staging_given(args: dict[str, Any]) -> bool:
+    """Whether the replayed arguments carry the run's staging folder."""
+    entry = args.get("flow_staging_uri")
+    return bool(entry.get("value") if isinstance(entry, dict) else entry)
+
+
 @app.get("/runs/{run_id}/provenance", tags=["Core: Runs"])
 async def get_run_provenance(
     run_id: str,
@@ -4312,9 +8452,25 @@ async def get_run_provenance(
 
 
 @app.post("/runs/{run_id}/register-output", tags=["Core: Runs"])
-async def register_output(run_id: str, body: RegisterOutputIn, authorization: str | None = Header(None)):
-    h = get_client(_bearer(authorization))
-    obj = body.output_data_object.model_dump(exclude_none=True)
+async def register_output(
+    run_id: str,
+    body: RegisterOutputIn,
+    authorization: str | None = Header(None),
+    internal_secret: str | None = Header(None, alias="X-Ensemble-Manager-Secret"),
+):
+    _require_internal_service(
+        internal_secret, "output registration is an internal Ensemble Manager operation")
+    token = _bearer(authorization)
+    h = get_client(token)
+    owner = await _caller_or_none(token)
+    output = body.output_data_object
+    if output.id:
+        _refuse_data_object_clash(
+            (await h.execute(GET_DATA_OBJECT, {"id": output.id}))["adapter_data_object_by_pk"],
+            owner, output.owner_execution_id)
+    obj = output.model_dump(exclude_none=True)
+    if owner:
+        obj["owner_username"] = owner
     variables = obj.pop("variables", [])
     if variables:
         obj["variables"] = {"data": variables}
@@ -4406,6 +8562,7 @@ async def ntgam_scenario(body: dict[str, Any], authorization: str | None = Heade
     then EXECUTE each resolved branch's ETL on its source to fill the scenario — plus
     registered scalar params + physical derivations + provenance + honest ``missing``.
     No hardcoded source selection."""
+    await _caller_or_demo(_bearer(authorization))
     if "lat" not in body or "lon" not in body:
         raise HTTPException(422, "lat and lon are required")
     lat, lon = float(body["lat"]), float(body["lon"])
@@ -4427,9 +8584,11 @@ async def ntgam_scenario(body: dict[str, Any], authorization: str | None = Heade
 
 
 @app.post("/forecast/run", tags=["NTGAM forecast"])
-async def ntgam_run(body: dict[str, Any]):
+async def ntgam_run(body: dict[str, Any], authorization: str | None = Header(None)):
     """Run the SUBSIDE screening model on an assembled scenario (returns risk score,
-    risk factors, and the annual subsidence projection)."""
+    risk factors, and the annual subsidence projection). Needs a signed-in user: it
+    runs the model on this service's own compute."""
+    await _caller_or_demo(_bearer(authorization))
     scenario = body.get("scenario") or body
     if not isinstance(scenario, dict) or not scenario:
         raise HTTPException(422, "a scenario object is required")
@@ -4446,6 +8605,7 @@ async def ntgam_run_tapis(body: dict[str, Any], authorization: str | None = Head
     register + run it. ``dry_run`` returns the exact pipeline definition + run args
     without submitting. Live submission forwards the caller's Tapis bearer token and
     requires the tenant ``workflows`` service grant (the documented SUBSIDE blocker)."""
+    await _caller_or_demo(_bearer(authorization))
     scenario = body.get("scenario")
     if not isinstance(scenario, dict) or not scenario:
         raise HTTPException(422, "a scenario object is required")
@@ -4491,7 +8651,7 @@ async def _resolve_forecast_plan(h, lat: float, lon: float,
                                  "run ntgam/register_forecast_planner.py")
     detected = await run_in_threadpool(ntgam.detect_aquifer, lat, lon)
     nearest_well = await run_in_threadpool(stac.nearest_well, lat, lon)
-    rows = (await h.execute(LIST_DATA_OBJECTS_QUERY))["adapter_data_object"]
+    rows = await _discoverable_objects(h)
 
     def _layer(r):
         for v in (r.get("variables") or []):
@@ -4532,6 +8692,7 @@ async def _resolve_forecast_plan(h, lat: float, lon: float,
 @app.post("/forecast/plan", tags=["NTGAM forecast"])
 async def ntgam_forecast_plan(body: dict[str, Any], authorization: str | None = Header(None)):
     """Query by the forecast -> the files + ETLs (DAG) needed to run it, from the registry."""
+    await _caller_or_demo(_bearer(authorization))
     if "lat" not in body or "lon" not in body:
         raise HTTPException(422, "lat and lon are required")
     h = get_client(_bearer(authorization))
@@ -4553,12 +8714,11 @@ async def ntgam_run_tapis_detail(run_uuid: str, pipeline_id: str,
         raise HTTPException(502, f"could not fetch run: {exc}")
 
 
-# --- bundled standalone UI -------------------------------------------------
-# Serve the demo single-page app (static/index.html) and redirect / to it.
-_STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
-if _STATIC_DIR.is_dir():
-    app.mount("/ui", StaticFiles(directory=str(_STATIC_DIR), html=True), name="ui")
-
-    @app.get("/")
-    async def _root() -> RedirectResponse:
-        return RedirectResponse("/ui/")
+# --- service root ------------------------------------------------------------
+@app.get("/", include_in_schema=False)
+async def root() -> dict[str, Any]:
+    return {
+        "service": "svo-adapter-service",
+        "docs": "See /docs for the API reference.",
+        "health": "/health",
+    }

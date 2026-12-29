@@ -64,6 +64,17 @@ describe('buildEnvConfig', () => {
     expect(buildEnvConfig({ BRANDING: '' }).BRANDING).toBe('none');
   });
 
+  it('emits SUPPORT_CONTACT, defaulting to the DSO mailbox', () => {
+    expect(buildEnvConfig({}).SUPPORT_CONTACT).toBe('dso@tacc.utexas.edu');
+    expect(buildEnvConfig({ SUPPORT_CONTACT: 'a@example.org' }).SUPPORT_CONTACT).toBe(
+      'a@example.org',
+    );
+    expect(buildEnvConfig({ VITE_SUPPORT_CONTACT: 'b@example.org' }).SUPPORT_CONTACT).toBe(
+      'b@example.org',
+    );
+    expect(buildEnvConfig({ SUPPORT_CONTACT: '' }).SUPPORT_CONTACT).toBe('dso@tacc.utexas.edu');
+  });
+
   it('emits MODEL_CATALOG_API — the component location picker calls its Tapis proxy', () => {
     expect(buildEnvConfig({}).MODEL_CATALOG_API).toBe('http://api.models.mint.local/v2.0.0');
     expect(

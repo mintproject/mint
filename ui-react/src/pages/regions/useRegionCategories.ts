@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import { useListRegionCategoriesQuery } from '@/graphql/generated/graphql';
+import { withoutDatasetAreaCategory } from '@/graphql/queries/regions';
 
 interface CategoryItem {
   id: string;
@@ -13,7 +14,18 @@ interface CategoryItem {
  *  - subcategoriesFor(categoryId): subcategories of the given category
  */
 export function useListRegionCategoriesWithHierarchy() {
-  const { data, loading, error, refetch } = useListRegionCategoriesQuery();
+  const { data: allCategories, loading, error, refetch } = useListRegionCategoriesQuery();
+  // Dataset areas are made by Guided setup, never listed or picked as a category.
+  const data = useMemo(
+    () =>
+      allCategories
+        ? {
+            ...allCategories,
+            region_category: withoutDatasetAreaCategory(allCategories.region_category),
+          }
+        : allCategories,
+    [allCategories],
+  );
 
   const { categories, subCategoryMap } = useMemo(() => {
     if (!data?.region_category) {

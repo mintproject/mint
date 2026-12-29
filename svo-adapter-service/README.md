@@ -192,7 +192,8 @@ Apply the migrations before testing this path, including the adapter
 workflow-run idempotency migration.
 
 For a non-demo deployment, set `SVO_ADAPTER_INTERNAL_SERVICE_SECRET` on both
-services. Ensemble Manager sends it only on its server-to-server adapter calls;
+services, to a value of its own (it never falls back to the Hasura admin secret, and
+the adapter answers 503 where it is missing). Ensemble Manager sends it only on its server-to-server adapter calls;
 the adapter rejects client attempts to claim an owned model-output object.
 
 Adapter workflows default their Tapis allocation to `PT2050-DataX`, matching
@@ -256,6 +257,9 @@ submitting again, so a late start never duplicates a job.
 - Provenance: `run.token.stored`, `run.token.fetched`, `run.token.renewed`,
   `run.token.renew_failed`, `run.token.refused`, `run.token.cleared`,
   `run.token.expired_unrenewed`. None carries a token.
+- A flow's Tapis app step uses the keeper too (see `docs/api.md`, "A piece that runs as
+  a Tapis app"): a flow with one is refused at plan and submit unless the keeper is
+  configured, and there is no setting that turns that off.
 - Needs the `1771300000035_adapter_workflow_run_token_keeper` migration. A task
   whose baked token has expired and that cannot fetch fails with
   `RUN_TOKEN_EXPIRED_BEFORE_START`.
@@ -278,6 +282,15 @@ app id and version, and never returned by any API.
 
 ```
 SVO_ADAPTER_SECRETS_ENCRYPTION_KEYS=<comma-separated Fernet keys; first encrypts>
+```
+
+A flow step bound to a runner's own secret also needs a key for its per-step fetch
+credential and the address a step fetches from (see `docs/api.md`, "Using your secrets in
+a flow"):
+
+```
+SVO_ADAPTER_STEP_SECRET_KEY=<random string; signs the per-step fetch credential>
+SVO_ADAPTER_PUBLIC_URL=<this service's address as a Workflows task reaches it>
 ```
 
 This ring is separate from the run-token keeper's. An empty ring fails closed:
@@ -348,44 +361,45 @@ it holds (`POST /v3/tokens`, same TTL as the run token) in the last quarter of t
 token's life, so a wait of any length keeps authenticating. A failed renewal is
 retried every 30 seconds and the current token is used until Tapis rejects it
 (`MODEL_PROVIDER_AUTH_FAILED`). Network errors, timeouts, HTTP 5xx and 429
-while polling are retried every 15 seconds; the stage fails with
-`MODEL_PROVIDER_REQUEST_FAILED` only if Tapis stays unreachable for
-`SVO_ADAPTER_MODEL_POLL_OUTAGE_SECONDS` (default 1800). Auth failures (401/403)
-still end the stage at once. The pipeline task's `max_exec_time` is
+while polling never end the stage: an outage says nothing about the job, so the
+stage keeps asking, waiting 15 s, then 30 s, and so on up to 5 minutes between
+tries, and back to the normal poll once Tapis answers. The stage ends only when
+the job does (FINISHED, or FAILED/CANCELLED with Tapis's status), when Tapis
+refuses the token (401 after a renewal, or 403), or when Tapis does not know the
+job. A flow step that runs a Tapis app polls the same way, and also renews its
+token from the token keeper when it is within five minutes of expiring. It ends by
+handing the keeper's live token on as its `token` output, and every hosted step
+after it takes that token instead of the run's starting `tapis_token`, which a
+long queue outlives (the steps after a model stage take the model's token the same
+way). The pipeline task's `max_exec_time` is
 `SVO_ADAPTER_MODEL_TASK_MAX_EXEC_SECONDS` (default 172800).
 
-## Demo UI (zero infra)
+## Running locally (demo mode)
 
-A bundled standalone single-page UI (`static/index.html`) walks the whole flow —
-register the ETL pieces, check readiness, plan, generate, and run a Tapis
-Workflows pipeline. **Demo mode** backs every Hasura call with an in-memory store
-so it runs with no Hasura/Postgres/Tapis:
+The old bundled browser console has been removed; the DYNAMO web app replaces it.
+`GET /` now returns a small JSON pointer (service name, `/docs`, `/health`).
+
+**Demo mode** backs every Hasura call with an in-memory store so the API runs with
+no Hasura/Postgres/Tapis:
 
 ```bash
 cd svo-adapter-service
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 SVO_ADAPTER_DEMO_MODE=1 uvicorn app.main:app --reload --port 8090
-# open http://localhost:8090/  -> click "Load SUBSIDE WERC pieces" -> step through 1-6
+# open http://localhost:8090/docs
 ```
 
-Click **Load SUBSIDE WERC pieces** to seed the SUBSIDE pipeline as `transform_spec`s
-(`POST /admin/seed-subside-werc`), then walk steps 1–6. "Submit run" defaults to
-**dry-run** (registers + returns the pipeline definition without triggering Tapis —
-no `workflows` grant needed). Headless equivalent: `python tests/test_demo_api.py`.
-
-Same UI, real backend: drop `SVO_ADAPTER_DEMO_MODE` and point at a live Hasura
-(the readiness/plan target can still be supplied inline via `target_contract`, so
-a populated model catalog is optional).
-
-The UI is live-only: it reads the persistent transform/data-object registry from
-Hasura and submits forecast and DFC workflows to Tapis. Start Hasura and apply the
-schema before opening `http://localhost:8000/ui/`.
+Seed the SUBSIDE pipeline as `transform_spec`s with `POST /admin/seed-subside-werc`.
+"Submit run" defaults to **dry-run** (registers + returns the pipeline definition
+without triggering Tapis; no `workflows` grant needed). Headless equivalent:
+`python tests/test_demo_api.py`. Without `SVO_ADAPTER_DEMO_MODE` the adapter reads
+the registry from a live Hasura.
 
 ## Registering reusable ETL pieces
 
-Open the **ETL Pieces** tab to register a transform through the same
-`POST /transform-specs` registry flow used by the backend. A piece may include
+Register a transform through the
+`POST /transform-specs` registry flow. A piece may include
 Python source and an entrypoint for a lightweight inline Tapis/OWE `function` task,
 or a `tapis_app_id`/version for a heavier `tapis_job`. Generated workflows can mix
 both task types. The adapter stores the definition and materializes function tasks

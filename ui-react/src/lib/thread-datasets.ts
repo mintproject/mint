@@ -35,6 +35,21 @@ export function hashResourceId(url: string): string {
   return Md5.hashStr(url);
 }
 
+/** The most files one collection input can hold (the Ensemble Manager's limit). */
+export const COLLECTION_FILE_CAP = 500;
+
+/** Only https and Tapis storage locations can be gathered; http is refused. */
+export function isGatherableUrl(url: string | null | undefined): boolean {
+  return /^(https|tapis):\/\//i.test((url ?? '').trim());
+}
+
+/** What a collection input keeps from a dataset's files: gatherable ones, up to the cap. */
+export function collectionDefaultSelection(
+  resources: DataCatalogResource[],
+): DataCatalogResource[] {
+  return resources.filter((r) => isGatherableUrl(r.url)).slice(0, COLLECTION_FILE_CAP);
+}
+
 function isoDate(d: Date | null | undefined): string | null {
   if (!d) return null;
   return d.toISOString().split('T')[0] ?? null;
@@ -44,6 +59,24 @@ function isoDate(d: Date | null | undefined): string | null {
  * One `thread_data` row: a dataslice of the chosen dataset, narrowed to the
  * resources the caller kept, with the dataset and resources upserted alongside.
  */
+/**
+ * The region a thread's dataslice is filed under. A dataslice must name an
+ * existing region, and a thread may have none of its own (framed for "any
+ * region"); its task's or problem statement's region is used then. Null when
+ * none of them has one.
+ */
+export function datasliceRegionId(thread: {
+  region_id?: string | null;
+  task?: {
+    region_id?: string | null;
+    problem_statement?: { region_id?: string | null } | null;
+  } | null;
+}): string | null {
+  return (
+    thread.region_id || thread.task?.region_id || thread.task?.problem_statement?.region_id || null
+  );
+}
+
 export function buildThreadDataInsert(params: {
   threadId: string;
   threadName?: string | null;
@@ -63,6 +96,8 @@ export function buildThreadDataInsert(params: {
       data: {
         id: params.datasliceId,
         name: `${dataset.name} for thread: ${params.threadName ?? ''}`,
+        // NOT NULL and a foreign key to region: an empty id is refused. The caller
+        // passes the nearest region that exists (see datasliceRegionId).
         region_id: params.regionId ?? '',
         start_date: params.startDate ?? null,
         end_date: params.endDate ?? null,
@@ -91,7 +126,9 @@ export function buildThreadDataInsert(params: {
           })),
           on_conflict: {
             constraint: 'dataslice_resource_pkey',
-            update_columns: ['dataslice_id'],
+            // Do nothing on a repeat: the link's columns are its key, and the slice id is
+            // not updatable (it would move the link to another slice).
+            update_columns: [],
           },
         },
       },

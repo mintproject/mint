@@ -18,6 +18,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from . import flow_settings, gather_fetch
 from .models import DataObjectContract, ReadinessStatus
 from .planner import _contract_from_registry, compatibility
 
@@ -154,17 +155,18 @@ def check(
     flow: dict[str, Any],
     *,
     refused_settings: Iterable[str] = (),
+    max_steps: int = MAX_STEPS,
 ) -> Checked:
     """Check a flow against its pieces. Never raises: a flow this module cannot
     read is reported as a problem, not as a server error for whoever plans it."""
     try:
-        return _check(flow, refused_settings)
+        return _check(flow, refused_settings, max_steps)
     except Exception as error:  # noqa: BLE001 — a flow is user-written JSON
         return Checked(problems=[Problem(
             "FLOW_MALFORMED", f"the flow could not be read: {type(error).__name__}")])
 
 
-def _check(flow: dict[str, Any], refused_settings: Iterable[str]) -> Checked:
+def _check(flow: dict[str, Any], refused_settings: Iterable[str], max_steps: int = MAX_STEPS) -> Checked:
     """Check a flow against its pieces.
 
     ``flow`` holds:
@@ -177,13 +179,15 @@ def _check(flow: dict[str, Any], refused_settings: Iterable[str]) -> Checked:
       the piece's catalog row with its contracts, or ``None`` when it was deleted;
     - ``outputs``: which step outputs are the flow's outputs;
     - ``thread_bindings``: which inputs and parameters the thread's region and
-      dates fill in.
+      dates fill in, and ``collections``, the inputs that each take a collection;
+    - ``settings``: what the author decided about each setting (see ``flow_settings``).
 
     ``refused_settings`` are argument names a flow may neither set nor wire: the
     ones the adapter manages and the ones that carry a secret.
     """
     result = Checked()
     problems = result.problems
+    wired_by_position: dict[int, set[str]] = {}
     # Compared without regard to case: TAPIS_TOKEN is refused as tapis_token is.
     refused = {str(name).lower() for name in refused_settings}
 
@@ -193,6 +197,10 @@ def _check(flow: dict[str, Any], refused_settings: Iterable[str]) -> Checked:
             return result
 
     flow_inputs: dict[str, DataObjectContract] = {}
+    # Inputs the flow's author made optional: a run may leave one empty, so it may feed
+    # only settings (which keep their default), never a piece's input.
+    optional_inputs = {item["id"] for item in flow.get("inputs") or []
+                       if isinstance(item, dict) and _is_name(item.get("id")) and item.get("optional") is True}
     for item in flow.get("inputs") or []:
         if isinstance(item, dict) and _is_name(item.get("id")):
             contract = item.get("contract") or {}
@@ -209,8 +217,8 @@ def _check(flow: dict[str, Any], refused_settings: Iterable[str]) -> Checked:
     if not steps:
         problems.append(Problem("FLOW_EMPTY", "a flow needs at least one step"))
         return result
-    if len(steps) > MAX_STEPS:
-        problems.append(Problem("FLOW_TOO_LONG", f"a flow has at most {MAX_STEPS} steps"))
+    if len(steps) > max_steps:
+        problems.append(Problem("FLOW_TOO_LONG", f"a flow has at most {max_steps} steps"))
         return result
 
     by_position: dict[int, dict[str, Any]] = {}
@@ -219,8 +227,8 @@ def _check(flow: dict[str, Any], refused_settings: Iterable[str]) -> Checked:
         if not isinstance(step, dict):
             problems.append(Problem("FLOW_MALFORMED", "a step is an object"))
             continue
-        if not _is_position(position) or not 1 <= position <= MAX_STEPS:
-            problems.append(Problem("FLOW_STEP_POSITION", f"a step position is a whole number from 1 to {MAX_STEPS}"))
+        if not _is_position(position) or not 1 <= position <= max_steps:
+            problems.append(Problem("FLOW_STEP_POSITION", f"a step position is a whole number from 1 to {max_steps}"))
             continue
         if position in by_position:
             problems.append(Problem("FLOW_STEP_POSITION", "two steps share this position", step=position))
@@ -320,6 +328,12 @@ def _check(flow: dict[str, Any], refused_settings: Iterable[str]) -> Checked:
                     problems.append(Problem(
                         "FLOW_WIRE_DOES_NOT_FIT", "an input takes data, not a value", position, index))
                     continue
+                if source.get("flow_input") in optional_inputs:
+                    problems.append(Problem(
+                        "FLOW_OPTIONAL_INPUT_TO_INPUT",
+                        "an optional flow input may feed only a setting: the piece's input would be empty "
+                        "when the run gives it nothing", position, index))
+                    continue
                 readiness = compatibility(data, _contract_from_registry(target))
                 if readiness.status != ReadinessStatus.ready:
                     reasons = "; ".join(readiness.missing_requirements) or readiness.status.value
@@ -368,10 +382,86 @@ def _check(flow: dict[str, Any], refused_settings: Iterable[str]) -> Checked:
             for output_position, contract in piece_outputs(piece).items()
         }
         result.depends_on[position] = sorted(after)
+        wired_by_position[position] = wired_settings
 
+    _check_settings(flow, by_position, wired_by_position, problems, refused)
     _check_outputs(flow, by_position, result)
+    _check_pause(flow, by_position, result)
     _check_thread_bindings(flow, flow_inputs, flow_parameters, problems)
     return result
+
+
+def _check_settings(
+    flow: dict[str, Any],
+    by_position: dict[int, dict[str, Any]],
+    wired_by_position: dict[int, set[str]],
+    problems: list[Problem],
+    refused: set[str],
+) -> None:
+    """The author's decisions about settings, and what the pieces say about them.
+
+    - a setting may not be described two ways by the pieces that share its name;
+    - no credential-like setting may have a value, since a flow's settings are readable
+      even when hidden;
+    - decisions must name settings of the flow's pieces;
+    - a setting that is hidden or fixed must still have a value to run on, and must not
+      be one the thread fills in (a runner cannot change what a thread fills in either).
+    """
+    rules = flow.get("settings")
+    pieces = {position: step["piece"] for position, step in by_position.items()
+              if isinstance(step.get("piece"), dict)}
+
+    seen: dict[str, tuple[int, tuple[Any, ...]]] = {}
+    for position in sorted(pieces):
+        properties = (pieces[position].get("parameters_schema_json") or {}).get("properties") or {}
+        for name in sorted(properties):
+            key = flow_settings.description_key(properties[name])
+            first = seen.setdefault(name, (position, key))
+            if first[1] != key:
+                problems.append(Problem(
+                    "FLOW_SETTING_CONFLICT",
+                    f"{name} has different choices or limits in step {first[0]} and step {position}, "
+                    "but a setting with one name is one setting of the flow", position))
+    for position in sorted(by_position):
+        values = by_position[position].get("settings")
+        for name in sorted(values if isinstance(values, dict) else {}, key=str):
+            if flow_settings.looks_secret(name) and str(name).lower() not in refused:
+                problems.append(Problem(
+                    "FLOW_SETTING_LOOKS_SECRET",
+                    f"{name} looks like a credential. A flow's settings can be read by anyone who can "
+                    "read the flow, even a hidden one: use a stored credential the piece declares instead",
+                    position))
+
+    known = {name for piece in pieces.values() for name in piece_arguments(piece)}
+    shape = flow_settings.rules_problems(rules, known)
+    for message in shape:
+        problems.append(Problem("FLOW_SETTING_INVALID", message))
+    if shape or not rules:
+        return
+    given = {name for step in by_position.values() if isinstance(step.get("settings"), dict)
+             for name in step["settings"]}
+    for position in sorted(pieces):
+        wired = wired_by_position.get(position, set())
+        for name in flow_settings.hidden_without_value(rules, pieces[position], given, wired):
+            problems.append(Problem(
+                "FLOW_SETTING_HIDDEN_WITHOUT_VALUE",
+                f"The setting {name} (step {position}) is hidden from the runner, but the piece needs it "
+                "and nothing gives it a value: set a value or a default, or show it", position))
+    thread_bound = flow_settings.comparable(
+        [*flow_settings.thread_bound_names(flow.get("thread_bindings")),
+         *(n for n in flow.get("thread_settings") or [] if isinstance(n, str))])
+    for name in sorted(n for n in rules if flow_settings.is_fixed(rules, n)):
+        has_value = name in given or any(
+            flow_settings.piece_default(piece, name) is not None for piece in pieces.values())
+        if not has_value:
+            problems.append(Problem(
+                "FLOW_SETTING_FIXED_WITHOUT_VALUE", f"{name} is fixed but has no value to fix it to"))
+    for name in sorted(rules):
+        if ((flow_settings.is_fixed(rules, name) or flow_settings.visibility_of(rules, name) == "hidden")
+                and flow_settings.comparable([name]) & thread_bound):
+            problems.append(Problem(
+                "FLOW_THREAD_BINDING_FIXED",
+                f"{name} is filled in by the thread (a date), so it cannot also be fixed or hidden"))
 
 
 def _check_outputs(flow: dict[str, Any], by_position: dict[int, dict[str, Any]], result: Checked) -> None:
@@ -392,7 +482,95 @@ def _check_outputs(flow: dict[str, Any], by_position: dict[int, dict[str, Any]],
             result.problems.append(Problem("FLOW_OUTPUT", f"flow output {index}: the step returns no such value", position))
 
 
+_EDIT_KEY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def editable_problem(spec: Any) -> str | None:
+    """Why ``editable`` on a flow output is malformed, or None. It names the file the
+    person edits (``file``, a plain name), may name a check the edited file must pass
+    (``check``) and the key of the step's reported summary that names the file
+    (``key``)."""
+    if not isinstance(spec, dict) or set(spec) - {"file", "check", "key"}:
+        return "editable is an object with a file, and optionally a check and a key"
+    name = spec.get("file")
+    if (not isinstance(name, str) or not name or "/" in name or "\\" in name or name.startswith(".")
+            or len(name) > gather_fetch.MAX_NAME):
+        return "editable.file must be a plain file name"
+    if spec.get("check") not in (None, "", *gather_fetch.EDIT_CHECKS):
+        return f"editable.check must be one of {', '.join(gather_fetch.EDIT_CHECKS)}"
+    if spec.get("key") is not None and not (isinstance(spec["key"], str) and _EDIT_KEY.match(spec["key"])):
+        return "editable.key must be a lower-case name such as lexicon_uri"
+    return None
+
+
+def _check_pause(flow: dict[str, Any], by_position: dict[int, dict[str, Any]], result: Checked) -> None:
+    """A flow may stop after a step for the person to edit one of its files. The
+    first cut: one pause, one editable file output on the paused step, and a later
+    step that reads it."""
+    problems = result.problems
+    pauses = sorted(position for position, step in by_position.items() if step.get("pause_after") is True)
+    outputs = [o for o in flow.get("outputs") or [] if isinstance(o, dict) and "editable" in o]
+    for output in outputs:
+        why = editable_problem(output["editable"])
+        if why:
+            problems.append(Problem("FLOW_PAUSE", why, output.get("step") if _is_position(output.get("step")) else None))
+    if not pauses:
+        if outputs:
+            problems.append(Problem("FLOW_PAUSE", "an output is marked editable but no step pauses"))
+        return
+    if len(pauses) > 1:
+        problems.append(Problem("FLOW_PAUSE", "a flow may pause only once", pauses[1]))
+        return
+    pause = pauses[0]
+    here = [o for o in outputs if o.get("step") == pause and "output" in o]
+    if len(here) != 1 or len(outputs) != 1:
+        problems.append(Problem(
+            "FLOW_PAUSE", "a paused step needs exactly one file output marked editable, naming the file to edit; "
+                          "no other output may be editable", pause))
+        return
+    ancestors: set[int] = set()
+    todo = [pause]
+    while todo:
+        number = todo.pop()
+        if number not in ancestors:
+            ancestors.add(number)
+            todo.extend(result.depends_on.get(number, []))
+    later = [position for position in by_position if position not in ancestors]
+    if not later:
+        problems.append(Problem("FLOW_PAUSE", "no step runs after the pause", pause))
+        return
+    reads = any(
+        isinstance(wire, dict) and (wire.get("from") or {}).get("step") == pause
+        and (wire.get("from") or {}).get("output") == here[0]["output"]
+        for position in later for wire in by_position[position].get("wires") or [])
+    if not reads:
+        problems.append(Problem("FLOW_PAUSE", "no step after the pause reads the editable output", pause))
+
+
 _THREAD_ROLES = ("region", "start_date", "end_date")
+# Not a role either: the author's per-input limits for a collection input,
+# ``{input: {"max_bytes": n, "resource_seconds": n}}``. The server holds them to its caps
+# when a flow is planned (main._flow_collection_limits); here only their form is checked.
+COLLECTION_LIMITS = "collection_limits"
+COLLECTION_LIMIT_KEYS = ("max_bytes", "resource_seconds")
+
+
+def _check_collection_limits(bindings: dict[str, Any], collections: list[Any], problems: list[Problem]) -> None:
+    limits = bindings.get(COLLECTION_LIMITS)
+    if limits is None:
+        return
+    if not isinstance(limits, dict):
+        problems.append(Problem("FLOW_THREAD_BINDING", f"{COLLECTION_LIMITS}: an object, one entry per collection input"))
+        return
+    for input_id, entry in sorted(limits.items(), key=lambda item: str(item[0])):
+        if input_id not in collections:
+            problems.append(Problem(
+                "FLOW_THREAD_BINDING", f"{COLLECTION_LIMITS}.{input_id}: not one of the flow's collection inputs"))
+        elif not (isinstance(entry, dict) and entry and set(entry) <= set(COLLECTION_LIMIT_KEYS)
+                  and all(type(value) is int and value > 0 for value in entry.values())):
+            problems.append(Problem(
+                "FLOW_THREAD_BINDING",
+                f"{COLLECTION_LIMITS}.{input_id}: {' and/or '.join(COLLECTION_LIMIT_KEYS)}, each a whole number above 0"))
 
 
 def _check_thread_bindings(
@@ -405,7 +583,14 @@ def _check_thread_bindings(
     if not isinstance(bindings, dict):
         problems.append(Problem("FLOW_THREAD_BINDING", "thread bindings are an object"))
         return
-    for role, target in sorted(bindings.items()):
+    # Not a role: the flow inputs that each take a collection of files.
+    collections = bindings.get("collections", [])
+    if not (isinstance(collections, list) and len(set(map(str, collections))) == len(collections)
+            and all(_is_name(item) and item in flow_inputs for item in collections)):
+        problems.append(Problem(
+            "FLOW_THREAD_BINDING", "collections: a list of the flow's inputs, each named once"))
+    _check_collection_limits(bindings, collections if isinstance(collections, list) else [], problems)
+    for role, target in sorted((r, t) for r, t in bindings.items() if r not in ("collections", COLLECTION_LIMITS)):
         known = isinstance(target, dict) and (
             (set(target) == {"input"} and _is_name(target["input"]) and target["input"] in flow_inputs)
             or (set(target) == {"parameter"} and _is_name(target["parameter"])

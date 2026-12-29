@@ -1,6 +1,13 @@
 import { Router, Request, Response } from "express";
 import executionOutputsService from "@/api/api-v1/services/tapis/executionOutputsService";
-import { BadRequestError, NotFoundError, UnprocessableEntityError } from "@/classes/common/errors";
+import {
+    BadRequestError,
+    ForbiddenError,
+    NotFoundError,
+    UnauthorizedError,
+    UnprocessableEntityError
+} from "@/classes/common/errors";
+import { requireThreadAccess } from "@/api/api-v1/services/threadAccess";
 import { getTokenFromAuthorizationHeader } from "@/utils/authUtils";
 import { getSubtask } from "@/classes/graphql/graphql_functions_v2";
 import { Thread as GraphQLThread } from "@/classes/graphql/graphql";
@@ -125,10 +132,7 @@ export const executionsRouter = (): Router => {
                                 // Add parameter bindings
                                 if (threadModel.parameter_bindings) {
                                     for (const binding of threadModel.parameter_bindings) {
-                                        if (
-                                            binding.model_parameter_id &&
-                                            binding.parameter_value
-                                        ) {
+                                        if (binding.model_parameter_id && binding.parameter_value) {
                                             bindings[binding.model_parameter_id] =
                                                 binding.parameter_value;
                                         }
@@ -138,7 +142,9 @@ export const executionsRouter = (): Router => {
                                 const execution: Execution = {
                                     id: graphqlExecution.id,
                                     modelid:
-                                        threadModel.modelcatalog_configuration?.id || graphqlExecution.modelcatalog_configuration_id || "",
+                                        threadModel.modelcatalog_configuration?.id ||
+                                        graphqlExecution.modelcatalog_configuration_id ||
+                                        "",
                                     bindings: bindings,
                                     runid: graphqlExecution.run_id || graphqlExecution.id,
                                     start_time: graphqlExecution.start_time
@@ -148,15 +154,9 @@ export const executionsRouter = (): Router => {
                                         ? new Date(graphqlExecution.end_time)
                                         : undefined,
                                     execution_engine: graphqlExecution.execution_engine as
-                                        | "wings"
-                                        | "localex"
-                                        | "tapis"
-                                        | undefined,
+                                        "wings" | "localex" | "tapis" | undefined,
                                     status: (graphqlExecution.status || "WAITING") as
-                                        | "FAILURE"
-                                        | "SUCCESS"
-                                        | "RUNNING"
-                                        | "WAITING",
+                                        "FAILURE" | "SUCCESS" | "RUNNING" | "WAITING",
                                     run_progress: Number(graphqlExecution.run_progress) || 0,
                                     results: graphqlExecution.results || [],
                                     selected: false
@@ -229,6 +229,34 @@ export const executionsRouter = (): Router => {
      *               properties:
      *                 message:
      *                   type: string
+     *       401:
+     *         description: No authorization header, or one the service does not accept
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     *               properties:
+     *                 message:
+     *                   type: string
+     *       403:
+     *         description: The caller may read the subtask but not edit it
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     *               properties:
+     *                 message:
+     *                   type: string
+     *       404:
+     *         description: >
+     *           The subtask is missing or unreadable, or the execution is not one of its own
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     *               properties:
+     *                 message:
+     *                   type: string
      *       422:
      *         description: >
      *           The execution succeeded, but the model configuration declares no
@@ -258,12 +286,24 @@ export const executionsRouter = (): Router => {
         if (!authorizationHeader) {
             return res.status(401).json({ message: "Authorization header is required" });
         }
-        const access_token = getTokenFromAuthorizationHeader(authorizationHeader);
         const { subtaskId, executionId } = req.params;
         try {
-            const subtaskRespose: GraphQLThread = await getSubtask(subtaskId, access_token);
-            if (!subtaskRespose) {
-                return res.status(404).json({ message: "Subtask not found" });
+            // Publishing writes results with the service's credentials: the caller needs
+            // Edit on the subtask, and the execution must be one of the subtask's own.
+            const { thread, token: access_token } = await requireThreadAccess(
+                subtaskId,
+                authorizationHeader,
+                "write",
+                "You may not publish this subtask's outputs"
+            );
+            const subtaskRespose = thread as unknown as GraphQLThread;
+            const ownsExecution = (subtaskRespose.thread_models || []).some((threadModel) =>
+                (threadModel.executions || []).some(
+                    (wrapper) => wrapper.execution?.id === executionId
+                )
+            );
+            if (!ownsExecution) {
+                return res.status(404).json({ message: "Execution not found in this subtask" });
             }
             const subtask: Thread = threadFromGQL(subtaskRespose);
 
@@ -282,7 +322,9 @@ export const executionsRouter = (): Router => {
 
             res.status(200).json(executionResults);
         } catch (error) {
-            if (error instanceof UnprocessableEntityError) {
+            if (error instanceof UnauthorizedError || error instanceof ForbiddenError) {
+                res.status(error.statusCode).json({ message: error.message });
+            } else if (error instanceof UnprocessableEntityError) {
                 res.status(error.statusCode).json({
                     code: error.code,
                     message: error.message

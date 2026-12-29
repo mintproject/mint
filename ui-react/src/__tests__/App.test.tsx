@@ -1,5 +1,5 @@
 import { screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { App } from '../App';
 import { renderWithProviders } from '../test/utils/render';
@@ -66,4 +66,21 @@ describe('App', () => {
       expect(screen.queryByText('Page not found')).not.toBeInTheDocument();
     },
   );
+
+  describe('access page', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('serves the Access page at /admin/access', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')));
+      renderApp(['/admin/access']);
+      expect(await screen.findByRole('heading', { level: 1, name: 'Access' })).toBeInTheDocument();
+    });
+
+    it('redirects the old /datasets/access address to it', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')));
+      renderApp(['/datasets/access']);
+      expect(await screen.findByRole('heading', { level: 1, name: 'Access' })).toBeInTheDocument();
+      expect(screen.queryByText('Page not found')).not.toBeInTheDocument();
+    });
+  });
 });

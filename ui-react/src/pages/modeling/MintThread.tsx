@@ -13,11 +13,16 @@
  */
 import { Maximize2, Minimize2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useApolloClient } from '@apollo/client';
+import { useApolloClient, useQuery } from '@apollo/client';
 import { useParams } from 'react-router-dom';
 
 import { Skeleton } from '@/components/ui/skeleton';
-import { getUserPermission, useGetThreadQuery } from '@/graphql/generated/modeling';
+import { useGetThreadQuery } from '@/graphql/generated/modeling';
+import {
+  GET_PROBLEM_STATEMENT_TEXT,
+  type GetProblemStatementTextData,
+} from '@/graphql/queries/problem-statement';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import {
   ExecutionSummaryMap,
   ModelEnsembleMap,
@@ -34,7 +39,10 @@ import {
   type ThreadModelSummaryInsert,
 } from '@/graphql/generated/thread-execution';
 import {
+  anyResults,
+  changedParameterModelIds,
   datasetsComplete,
+  finishedModelCount,
   executionFromGQL,
   hasUnfinishedRuns,
   parametersComplete,
@@ -46,11 +54,14 @@ import {
   createExecutionPlan,
   EnsembleManagerError,
   cancelUnifiedRun,
+  resumeUnifiedRun,
+  fetchRunHistory,
   fetchUnifiedRun,
   isUnifiedRunTerminal,
   publishExecution,
   publishResults,
   submitExecutionPlan,
+  type ThreadGraph,
   type UnifiedRunSnapshot,
 } from '@/lib/ensemble-manager';
 import {
@@ -70,19 +81,29 @@ import {
 import { useAuth } from '@/lib/auth/useAuth';
 import { cn } from '@/lib/utils';
 
-import { MintSummary } from './thread/MintSummary';
+import { FlowSettingsDialog, type FlowRunGate } from './thread/FlowSettingsDialog';
+import {
+  FlowSettingsMissingError,
+  missingFlowSettings,
+  type MissingRunSetting,
+} from '@/lib/flow-errors';
 import { MintParameters } from './thread/MintParameters';
 import type { PublishRequest } from '@/lib/publish-outputs';
 import type { SpatialSelection } from './thread/SpatialScopeMap';
 import { MintRuns } from './thread/MintRuns';
+import { GRAPH_RUN_KEY, findGraphRun, linkedInputs, type LinkedInputs } from '@/lib/thread-graph';
+import { useThreadGraph } from '@/hooks/useThreadGraph';
+import type { RestartOptions } from './thread/RestartRun';
 import { MintResults } from './thread/MintResults';
-import { WizardRail } from './thread/wizard/WizardRail';
+import { StepHeaderSlot } from './thread/wizard/stepHeaderSlot';
+import { WizardRail, type ThreadStepNav } from './thread/wizard/WizardRail';
 import { deriveStepStates } from './thread/wizard/deriveStepStates';
 import { WIZARD_STEPS, type WizardStepId } from './thread/wizard/types';
 import { FramingStep } from './thread/wizard/FramingStep';
-import { VariablesStep } from './thread/wizard/VariablesStep';
+import { StepShell } from './thread/wizard/StepShell';
 import { ModelsStep } from './thread/wizard/ModelsStep';
 import { DatasetsStep } from './thread/wizard/DatasetsStep';
+import { ReviewRunStep } from './thread/wizard/ReviewRunStep';
 
 // ─── Step order (module scope so nav helpers have a stable reference) ───────────
 
@@ -106,6 +127,34 @@ interface MintThreadProps {
   initialDatasetIds?: string[];
   /** Compatibility fallback for threads created before region propagation was fixed. */
   fallbackSpatialScopeId?: string | null;
+  /**
+   * When provided, the step rail is not rendered. The embedding page gets the
+   * step state (derived here, once) through this callback and renders the steps
+   * itself, e.g. nested in its task tree. Called with null on unmount.
+   */
+  onStepNavChange?: (nav: ThreadStepNav | null) => void;
+}
+
+/**
+ * Publishes the step navigation to the embedding page. Lives in its own
+ * component so the effect sits outside MintThread's early returns, and keys on
+ * the serialised states so a fresh object per render cannot loop the parent.
+ */
+function StepNavPublisher({
+  nav,
+  onChange,
+}: {
+  nav: ThreadStepNav;
+  onChange: (nav: ThreadStepNav | null) => void;
+}) {
+  const key = `${nav.currentStep}|${JSON.stringify(nav.states)}`;
+  const latest = useRef(nav);
+  latest.current = nav;
+  useEffect(() => {
+    onChange(latest.current);
+  }, [key, onChange]);
+  useEffect(() => () => onChange(null), [onChange]);
+  return null;
 }
 
 export function MintThread({
@@ -113,13 +162,47 @@ export function MintThread({
   taskName,
   initialDatasetIds = [],
   fallbackSpatialScopeId,
+  onStepNavChange,
 }: MintThreadProps = {}) {
   const { id: routeThreadId } = useParams<{ id: string }>();
   const threadId = threadIdProp ?? routeThreadId;
   const { user } = useAuth();
   const apollo = useApolloClient();
   const [maximized, setMaximized] = useState(false);
+  const [stepHeader, setStepHeader] = useState<HTMLDivElement | null>(null);
   const [currentSection, setCurrentSection] = useState<WizardStepId>('framing');
+
+  // The saved graph decides which inputs take data: an input a link feeds reads
+  // another model's output. The Models step edits the graph, so it is read again on
+  // entering Datasets. The last answer is kept while a reread is in flight, so the
+  // rail does not flicker; a failed read leaves every input needing data.
+  const {
+    graph: fetchedGraph,
+    loaded: fetchedGraphLoaded,
+    refetch: refetchThreadGraph,
+  } = useThreadGraph(threadId);
+  // The latest graph either source knows: a fresh read, or what the Models step's editor last
+  // saved (it does not reach this copy otherwise). Kept while a reread is in flight.
+  const [latestGraph, setLatestGraph] = useState<{
+    threadId: string | undefined;
+    graph: ThreadGraph | null;
+  } | null>(null);
+  useEffect(() => {
+    if (fetchedGraphLoaded) setLatestGraph({ threadId, graph: fetchedGraph });
+  }, [threadId, fetchedGraph, fetchedGraphLoaded]);
+  const handleEditorGraph = useCallback(
+    (graph: ThreadGraph | null) => setLatestGraph({ threadId, graph }),
+    [threadId],
+  );
+  const threadGraphLoaded = latestGraph !== null && latestGraph.threadId === threadId;
+  const threadGraph = threadGraphLoaded ? latestGraph.graph : null;
+  const [linked, setLinked] = useState<LinkedInputs>({});
+  useEffect(() => {
+    if (threadGraphLoaded) setLinked(linkedInputs(threadGraph));
+  }, [threadGraph, threadGraphLoaded]);
+  useEffect(() => {
+    if (currentSection === 'datasets') refetchThreadGraph();
+  }, [currentSection, refetchThreadGraph]);
 
   const goNext = useCallback(() => {
     setCurrentSection(
@@ -143,6 +226,30 @@ export function MintThread({
   const [adapterPlanError, setAdapterPlanError] = useState<string | null>(null);
   const [adapterPlansLoading, setAdapterPlansLoading] = useState(false);
   const [spatialSelection, setSpatialSelection] = useState<SpatialSelection | null>(null);
+  // Required flow settings the prepared run found empty ("Flow: setting"), from Review & run.
+  const [missingRunSettings, setMissingSettings] = useState<MissingRunSetting[]>([]);
+  const updateMissingSettings = useCallback((next: MissingRunSetting[]) => {
+    setMissingSettings((current) =>
+      current.length === next.length &&
+      current.every(
+        (item, i) =>
+          item.label === next[i]!.label &&
+          item.modelId === next[i]!.modelId &&
+          item.setting === next[i]!.setting,
+      )
+        ? current
+        : next,
+    );
+  }, []);
+  const missingSettings = useMemo(
+    () => missingRunSettings.map((item) => item.label),
+    [missingRunSettings],
+  );
+  // What the user must settle before the flow run starts, while they decide.
+  const [flowAcceptance, setFlowAcceptance] = useState<{
+    gate: FlowRunGate;
+    resolve: (accepted: boolean) => void;
+  } | null>(null);
   const discoveredAdapterSources = useRef<string | null>(null);
   const hydratedWorkflowIdentity = useRef<string | null>(null);
 
@@ -266,6 +373,7 @@ export function MintThread({
       try {
         const refreshed = await fetchUnifiedRun(ensembleManagerApi, runId);
         rememberUnifiedRun(modelId, refreshed);
+        return refreshed;
       } catch (error) {
         // Keep the cached workflow visible when the service is temporarily
         // unavailable; the error tells the user the displayed state is stale.
@@ -300,8 +408,9 @@ export function MintThread({
     }
     hydratedWorkflowIdentity.current = workflowIdentity;
 
+    // The graph run is kept under its own key, beside one per model.
     const restored = Object.fromEntries(
-      Object.keys(baseThreadExecutionData.models)
+      [...Object.keys(baseThreadExecutionData.models), GRAPH_RUN_KEY]
         .map((modelId) => [modelId, loadUnifiedRunSnapshot(workflowUserKey, threadId, modelId)])
         .filter((entry): entry is [string, UnifiedRunSnapshot] => entry[1] !== null),
     );
@@ -311,6 +420,48 @@ export function MintThread({
       void refreshUnifiedRun(modelId, snapshot).catch(() => undefined);
     }
   }, [baseThreadExecutionData, refreshUnifiedRun, threadId, workflowIdentity, workflowUserKey]);
+
+  // The browser may not hold the graph run: another browser, cleared storage, or a run started
+  // before it was saved here. Ask the server for the sub-task's latest graph run, once.
+  const askedGraphRun = useRef<string | null>(null);
+  const graphRunIdRef = useRef<string | undefined>(undefined);
+  graphRunIdRef.current = unifiedRuns[GRAPH_RUN_KEY]?.run_id;
+  useEffect(() => {
+    const ensembleManagerApi = window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? '';
+    if (
+      !ensembleManagerApi ||
+      !threadId ||
+      !workflowIdentity ||
+      !baseThreadExecutionData ||
+      !threadGraphLoaded ||
+      (threadGraph?.nodes?.length ?? 0) === 0 ||
+      // Wait for the saved runs to be restored, so a newer saved copy is not overwritten.
+      hydratedWorkflowIdentity.current !== workflowIdentity ||
+      askedGraphRun.current === workflowIdentity
+    ) {
+      return;
+    }
+    askedGraphRun.current = workflowIdentity;
+    void fetchRunHistory(ensembleManagerApi, threadId, { modelId: GRAPH_RUN_KEY, limit: 1 })
+      .then(async (history) => {
+        const latest = history.runs[0];
+        const runId = latest?.parent_execution_id;
+        if (!latest || !runId || graphRunIdRef.current === runId) return;
+        try {
+          rememberUnifiedRun(GRAPH_RUN_KEY, await fetchUnifiedRun(ensembleManagerApi, runId));
+        } catch {
+          rememberUnifiedRun(GRAPH_RUN_KEY, { run_id: runId, status: latest.status });
+        }
+      })
+      .catch(() => undefined);
+  }, [
+    baseThreadExecutionData,
+    rememberUnifiedRun,
+    threadGraph,
+    threadGraphLoaded,
+    threadId,
+    workflowIdentity,
+  ]);
 
   // Existing executions already retain the Ensemble Manager parent id in
   // Hasura. Recover the workflow snapshot from that durable id when the Runs
@@ -337,6 +488,26 @@ export function MintThread({
     }
   }, [modelExecutions, rememberUnifiedRun, unifiedRuns]);
 
+  // Follow a graph run already in progress: load it, then open Monitor & results on it.
+  const followGraphRun = useCallback(
+    async (runId: string) => {
+      const ensembleManagerApi = window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? '';
+      try {
+        rememberUnifiedRun(GRAPH_RUN_KEY, await fetchUnifiedRun(ensembleManagerApi, runId));
+      } catch {
+        // Show it as running; the Monitor step's refresh fills in the rest.
+        if (findGraphRun(unifiedRuns)?.run_id !== runId) {
+          rememberUnifiedRun(GRAPH_RUN_KEY, { run_id: runId, status: 'running' });
+        }
+      }
+      setCurrentSection('runs');
+    },
+    [rememberUnifiedRun, unifiedRuns],
+  );
+  const graphRun = unifiedRuns[GRAPH_RUN_KEY];
+  const activeGraphRunId =
+    graphRun?.run_id && !isUnifiedRunTerminal(graphRun) ? graphRun.run_id : undefined;
+
   // Keep an open Runs step honest. Ensemble Manager reconciles a unified run
   // against Tapis with this user's token every time it is fetched, so while
   // any run is still moving, fetch it every 60 s; this is also what settles a
@@ -351,8 +522,12 @@ export function MintThread({
         const backoff = refreshBackoff.current[modelId];
         if (backoff && backoff.nextAt > now) continue;
         void refreshUnifiedRun(modelId, snapshot)
-          .then(() => {
+          .then((refreshed) => {
             delete refreshBackoff.current[modelId];
+            // The run settled while the user watched. Read the thread's record
+            // once, so the Results step is not left stale for a run that
+            // outlived the submit-time loop.
+            if (isUnifiedRunTerminal(refreshed)) void refetchExecution();
           })
           .catch(() => {
             const failures = (refreshBackoff.current[modelId]?.failures ?? 0) + 1;
@@ -364,7 +539,7 @@ export function MintThread({
       }
     }, 60_000);
     return () => window.clearInterval(timer);
-  }, [currentSection, refreshUnifiedRun, unifiedRuns]);
+  }, [currentSection, refetchExecution, refreshUnifiedRun, unifiedRuns]);
 
   const threadExecutionData = useMemo(() => {
     if (!baseThreadExecutionData) return null;
@@ -386,6 +561,21 @@ export function MintThread({
       ),
     };
   }, [adapterPlanRows, adapterSpatialContext, baseThreadExecutionData]);
+
+  // The problem statement's text, read only where the Settings step can offer it: a flow is
+  // on the thread and the step is open.
+  const problemStatementId = thread?.task?.problem_statement_id;
+  const hasFlowModel = Object.values(threadExecutionData?.models ?? {}).some(
+    (model) => model.isFlow,
+  );
+  const { data: statementData } = useQuery<GetProblemStatementTextData>(
+    GET_PROBLEM_STATEMENT_TEXT,
+    {
+      variables: { id: problemStatementId },
+      skip: currentSection !== 'parameters' || !problemStatementId || !hasFlowModel,
+    },
+  );
+  const problemStatementText = statementData?.problem_statement_by_pk?.name?.trim() || null;
 
   const loadAdapterPlans = useCallback(async () => {
     if (!threadId || !adapterPlanningEnabled) {
@@ -431,6 +621,18 @@ export function MintThread({
     return () => stopPolling();
   }, [runsInFlight, startPolling, stopPolling]);
 
+  // The Build the run step reads the execution data fresh before Remove counts what it would lose.
+  const refetchRunEditorData = useCallback(async () => {
+    const result = await refetchExecution();
+    const fresh = threadExecutionFromGQL(result.data?.thread_by_pk);
+    if (!fresh) return undefined;
+    return {
+      summary: fresh.execution_summary,
+      ensembles: fresh.model_ensembles,
+      runActive: hasUnfinishedRuns(fresh.execution_summary) || activeGraphRunId !== undefined,
+    };
+  }, [activeGraphRunId, refetchExecution]);
+
   const handleThreadUpdated = useCallback(async () => {
     await Promise.all([refetch(), refetchExecution(), loadAdapterPlans()]);
   }, [loadAdapterPlans, refetch, refetchExecution]);
@@ -449,12 +651,15 @@ export function MintThread({
       if (!threadId || !threadExecutionData) return;
       const modelParams: ThreadModelParameterInsert[] = [];
       const summaries: ThreadModelSummaryInsert[] = [];
+      // Only models whose parameters changed are rewritten; the rest keep their
+      // runs and counts (see UpdateThreadParametersDocument).
+      const changedIds = new Set(changedParameterModelIds(threadExecutionData, ensembles, summary));
 
       for (const [modelId, ensemble] of Object.entries(ensembles)) {
         const model = threadExecutionData.models[modelId];
         // `bindings` holds data and parameter bindings side by side; only the
         // adjustable parameters belong in thread_model_parameter.
-        if (!model || !ensemble.id) continue;
+        if (!model || !ensemble.id || !changedIds.has(ensemble.id)) continue;
         for (const param of userParameters(model).filter((p) => !p.value)) {
           for (const value of ensemble.bindings[param.id] ?? []) {
             modelParams.push({
@@ -474,15 +679,17 @@ export function MintThread({
         });
       }
 
+      // Provenance is written in the signed-in user's own name only.
+      if (!user?.username) throw new Error('Sign in to save your changes.');
       await updateThreadParameters({
         variables: {
-          threadId,
           event: {
             thread_id: threadId,
             event: 'SELECT_PARAMETERS',
-            userid: user?.username ?? 'anonymous',
+            userid: user.username,
             notes: notes || null,
           },
+          changedThreadModelIds: [...changedIds],
           summaries,
           modelParams,
         },
@@ -492,6 +699,8 @@ export function MintThread({
         setAdapterPlanRows(savedPlans);
       }
       await handleThreadUpdated();
+      // A saved value may fill what the last prepared run found empty: prepare again to check.
+      setMissingSettings([]);
     },
     [
       adapterPlanningEnabled,
@@ -506,33 +715,33 @@ export function MintThread({
 
   const adapterSourceFingerprint = useMemo(() => {
     if (!baseThreadExecutionData) return '';
-    const inputSources = Object.entries(baseThreadExecutionData.models).flatMap(
-      ([modelId, model]) =>
-        model.input_files.flatMap((input) => {
-          const slices = baseThreadExecutionData.model_ensembles[modelId]?.bindings[input.id] ?? [];
-          return slices.flatMap((sliceId) => {
-            const resources = baseThreadExecutionData.data[sliceId]?.resources as
-              | Array<{ id: string; selected?: boolean }>
-              | undefined;
-            return (resources ?? [])
-              .filter((resource) => resource.selected !== false)
-              .map((resource) => {
-                const threadModelId =
-                  baseThreadExecutionData.model_ensembles[modelId]?.id ?? modelId;
-                return `${threadModelId}:${input.id}:${resource.id}`;
-              });
-          });
-        }),
+    // A flow is planned once, at Run: it has no per-input or per-output plans.
+    const adapterModels = Object.entries(baseThreadExecutionData.models).filter(
+      ([, model]) => !model.isFlow,
+    );
+    const inputSources = adapterModels.flatMap(([modelId, model]) =>
+      model.input_files.flatMap((input) => {
+        const slices = baseThreadExecutionData.model_ensembles[modelId]?.bindings[input.id] ?? [];
+        return slices.flatMap((sliceId) => {
+          const resources = baseThreadExecutionData.data[sliceId]?.resources as
+            | Array<{ id: string; selected?: boolean }>
+            | undefined;
+          return (resources ?? [])
+            .filter((resource) => resource.selected !== false)
+            .map((resource) => {
+              const threadModelId = baseThreadExecutionData.model_ensembles[modelId]?.id ?? modelId;
+              return `${threadModelId}:${input.id}:${resource.id}`;
+            });
+        });
+      }),
     );
     const target = baseThreadExecutionData.response_variables?.[0] ?? '';
-    const outputSources = Object.entries(baseThreadExecutionData.models).flatMap(
-      ([modelId, model]) => {
-        const threadModelId = baseThreadExecutionData.model_ensembles[modelId]?.id ?? modelId;
-        return model.output_files
-          .filter((output) => !output.variables?.length || !output.variables.includes(target))
-          .map((output) => `${threadModelId}:post_model:${output.id}:${target}`);
-      },
-    );
+    const outputSources = adapterModels.flatMap(([modelId, model]) => {
+      const threadModelId = baseThreadExecutionData.model_ensembles[modelId]?.id ?? modelId;
+      return model.output_files
+        .filter((output) => !output.variables?.length || !output.variables.includes(target))
+        .map((output) => `${threadModelId}:post_model:${output.id}:${target}`);
+    });
     return [...inputSources, ...outputSources].sort().join('|');
   }, [baseThreadExecutionData]);
 
@@ -563,7 +772,7 @@ export function MintThread({
 
       for (const [modelId, model] of Object.entries(baseThreadExecutionData.models)) {
         const threadModelId = baseThreadExecutionData.model_ensembles[modelId]?.id;
-        if (!threadModelId) continue;
+        if (!threadModelId || model.isFlow) continue;
         for (const input of model.input_files) {
           const slices = baseThreadExecutionData.model_ensembles[modelId]?.bindings[input.id] ?? [];
           for (const sliceId of slices) {
@@ -713,7 +922,7 @@ export function MintThread({
       !adapterPlanningEnabled ||
       !adapterPlansLoaded ||
       !baseThreadExecutionData ||
-      !datasetsComplete(baseThreadExecutionData) ||
+      !datasetsComplete(baseThreadExecutionData, linked) ||
       !adapterSourceFingerprint ||
       savedAdapterPlansMatchSources ||
       discoveredAdapterSources.current === adapterSourceFingerprint
@@ -732,6 +941,7 @@ export function MintThread({
     baseThreadExecutionData,
     currentSection,
     discoverAdapterPlans,
+    linked,
     savedAdapterPlansMatchSources,
   ]);
 
@@ -768,12 +978,32 @@ export function MintThread({
     [apollo, threadExecutionData],
   );
 
+  // Ask the user about the run; resolves with their answer.
+  const askFlowAcceptance = useCallback(
+    (gate: FlowRunGate) => new Promise<boolean>((resolve) => setFlowAcceptance({ gate, resolve })),
+    [],
+  );
+  const answerFlowAcceptance = useCallback(
+    (accepted: boolean) => {
+      flowAcceptance?.resolve(accepted);
+      setFlowAcceptance(null);
+    },
+    [flowAcceptance],
+  );
+
+  /** Send a model's runs. Resolves true once a run is sent, false when the user declines. */
   const handleSubmitRuns = useCallback(
-    async (modelId: string, maxMinutes: number, publish?: PublishRequest) => {
-      if (adapterPlansLoading || adapterPlanError) {
+    async (
+      modelId: string,
+      maxMinutes: number,
+      publish?: PublishRequest,
+      queue?: string,
+    ): Promise<boolean> => {
+      const isFlow = Boolean(threadExecutionData?.models[modelId]?.isFlow);
+      if (!isFlow && (adapterPlansLoading || adapterPlanError)) {
         throw new Error('SVO adapter plan discovery must complete before workflow submission.');
       }
-      const adapterPlans = threadExecutionData?.adapter_plans?.[modelId] ?? [];
+      const adapterPlans = isFlow ? [] : (threadExecutionData?.adapter_plans?.[modelId] ?? []);
       // POST to the ensemble manager REST API
       const ensembleManagerApi = window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? '';
       // Which backend this deployment's Ensemble Manager runs. Read at call
@@ -814,6 +1044,70 @@ export function MintThread({
           'Set both a start date and an end date from the selected archive before sending runs.',
         );
       }
+      if (isFlow) {
+        // A flow is planned once, here, and the same plan is submitted: a plan
+        // can be run only once and planning registers the flow's datasets. The
+        // Ensemble Manager reads the thread's own stored values itself.
+        const flowPlan = await createExecutionPlan(ensembleManagerApi, {
+          executor: 'ensemble_manager',
+          thread_id: threadId,
+          model_id: modelId,
+        });
+        if (!flowPlan.plan_id)
+          throw new Error('Ensemble Manager did not return an execution plan.');
+        // Settings the run must supply and the thread has no value for. Asked
+        // of the plan, before anything is submitted, so that a missing output
+        // folder is a message and not a failed run.
+        const missing = missingFlowSettings(flowPlan);
+        if (missing.length > 0) throw new FlowSettingsMissingError(missing);
+        const authorSettings = flowPlan.flow_settings;
+        const hasAuthorSettings =
+          Object.keys(authorSettings?.defaults ?? {}).length > 0 ||
+          (authorSettings?.links ?? []).length > 0;
+        // An older server sends none of these fields; absent means nothing to do.
+        const sendsDataTo = flowPlan.sends_data_to ?? [];
+        const secretsNotReady = flowPlan.secrets_ready === false;
+        // A step that takes the piece owner's credential: the run waits when the owner has not
+        // provided it, and the user can do nothing but ask them.
+        const ownerCredentials = flowPlan.owner_credentials ?? [];
+        const ownerNotReady = flowPlan.owner_credentials_ready === false;
+        if (secretsNotReady || ownerNotReady || hasAuthorSettings || sendsDataTo.length > 0) {
+          const proceed = await askFlowAcceptance({
+            ...(hasAuthorSettings
+              ? { settings: authorSettings, steps: flowPlan.flow_steps ?? [] }
+              : {}),
+            ...(sendsDataTo.length > 0 ? { sendsDataTo } : {}),
+            ...(secretsNotReady ? { requiredSecrets: flowPlan.required_secrets ?? [] } : {}),
+            ...(ownerCredentials.length > 0 ? { ownerCredentials } : {}),
+          });
+          // Not ready is never submitted: the dialog only offers to close.
+          if (!proceed || secretsNotReady || ownerNotReady) return false;
+        }
+        const flowRun = await submitExecutionPlan(ensembleManagerApi, {
+          plan_id: flowPlan.plan_id,
+          accept_flow_settings: hasAuthorSettings,
+        });
+        const flowRunId = flowRun.run_id?.startsWith('ue_') ? flowRun.run_id : null;
+        if (flowRunId) {
+          rememberUnifiedRun(modelId, flowRun);
+          // A flow's steps move on only when the run is asked about. Follow it
+          // closely for ten minutes, as a model's run is; after that the Runs
+          // step's own slower check takes over.
+          void (async () => {
+            for (let attempt = 0; attempt < 120; attempt += 1) {
+              await new Promise((resolve) => window.setTimeout(resolve, 5000));
+              const state = await fetchUnifiedRun(ensembleManagerApi, flowRunId);
+              rememberUnifiedRun(modelId, state);
+              if (isUnifiedRunTerminal(state)) {
+                await refetchExecution();
+                return;
+              }
+            }
+          })().catch(() => undefined);
+        }
+        await refetchExecution();
+        return true;
+      }
       const plan = await createExecutionPlan(ensembleManagerApi, {
         executor: 'ensemble_manager',
         execution_engine: executionEngine,
@@ -850,6 +1144,7 @@ export function MintThread({
       const submitted = await submitExecutionPlan(ensembleManagerApi, {
         plan_id: plan.plan_id,
         max_minutes: maxMinutes,
+        ...(queue ? { queue } : {}),
         adapter_parameter_values: adapterParameterValues,
         ...(publish && Object.keys(publish.values).length > 0
           ? { parameter_values: publish.values }
@@ -890,10 +1185,12 @@ export function MintThread({
       // The engine writes the counters itself; read them back rather than
       // guessing at them locally.
       await refetchExecution();
+      return true;
     },
     [
       adapterPlanError,
       adapterPlansLoading,
+      askFlowAcceptance,
       refetchExecution,
       rememberUnifiedRun,
       thread?.end_date,
@@ -902,6 +1199,35 @@ export function MintThread({
       thread?.start_date,
       workflowUserKey,
     ],
+  );
+
+  // A restart of a model, from the Runs or the Results step. Kept here so that a
+  // send started in one step shows as in flight in the other, and a second one
+  // for the same model is ignored until the first is done.
+  const [restartingModels, setRestartingModels] = useState<Record<string, boolean>>({});
+  const restartingNow = useRef<Record<string, boolean>>({});
+  const handleRestartRuns = useCallback(
+    async (modelId: string, options: RestartOptions) => {
+      if (restartingNow.current[modelId]) return;
+      restartingNow.current[modelId] = true;
+      setRestartingModels((current) => ({ ...current, [modelId]: true }));
+      try {
+        await handleSubmitRuns(modelId, options.maxMinutes, options.publish, options.queue);
+      } finally {
+        restartingNow.current[modelId] = false;
+        setRestartingModels((current) => ({ ...current, [modelId]: false }));
+      }
+    },
+    [handleSubmitRuns],
+  );
+
+  // Show the run a flow refused to duplicate, so the user can follow it.
+  const handleOpenFlowRun = useCallback(
+    async (modelId: string, runId: string) => {
+      const ensembleManagerApi = window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? '';
+      rememberUnifiedRun(modelId, await fetchUnifiedRun(ensembleManagerApi, runId));
+    },
+    [rememberUnifiedRun],
   );
 
   const handleRefreshWorkflow = useCallback(
@@ -942,6 +1268,24 @@ export function MintThread({
       } finally {
         setUnifiedRunCancelling((current) => ({ ...current, [modelId]: false }));
       }
+    },
+    [rememberUnifiedRun, unifiedRuns],
+  );
+
+  /**
+   * Send a flow run's edited file on. The run was started by this user, and the
+   * Ensemble Manager and the adapter check that again. A refusal is thrown to the
+   * paused panel, which says why in its own words; the run stays paused.
+   */
+  const handleResumeWorkflow = useCallback(
+    async (modelId: string, edit: { url: string; dataset_id: string; resource_id: string }) => {
+      const run = unifiedRuns[modelId];
+      const ensembleManagerApi = window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? '';
+      if (!run?.run_id?.startsWith('ue_') || !run.pause || !ensembleManagerApi) return;
+      rememberUnifiedRun(
+        modelId,
+        await resumeUnifiedRun(ensembleManagerApi, run.run_id, run.pause.output_key, edit),
+      );
     },
     [rememberUnifiedRun, unifiedRuns],
   );
@@ -1025,7 +1369,7 @@ export function MintThread({
     );
   }
 
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   // Until the execution query resolves, the pipeline is empty rather than
   // wrong: the steps that read it show their "nothing selected yet" state.
@@ -1040,11 +1384,24 @@ export function MintThread({
   };
 
   const stepStates = deriveStepStates(thread, {
-    datasetsComplete: datasetsComplete(threadExecutionData),
+    ...(threadGraph ? { graphLinks: threadGraph.links.length } : {}),
+    missingSettings,
+    datasetsComplete: datasetsComplete(threadExecutionData, linked),
     parametersComplete:
       !adapterPlansLoading && !adapterPlanError && parametersComplete(threadExecutionData),
     runsComplete: runsComplete(threadExecutionData),
+    resultsAvailable: anyResults(threadExecutionData),
+    finishedModels: finishedModelCount(threadExecutionData),
+    runStarted:
+      Object.keys(unifiedRuns).length > 0 ||
+      Object.values(threadExecutionData?.execution_summary ?? {}).some((summary) =>
+        Boolean(summary?.submitted_for_execution || summary?.submission_time),
+      ),
   });
+
+  // Results and runs share one step: a result's "open runs" scrolls to them.
+  const scrollToRuns = () =>
+    document.getElementById('monitor-runs')?.scrollIntoView({ behavior: 'smooth' });
 
   function renderStep() {
     switch (currentSection) {
@@ -1056,16 +1413,8 @@ export function MintThread({
             onContinue={goNext}
             spatialSelection={spatialSelection}
             onSpatialSelectionChange={setSpatialSelection}
-          />
-        );
-      case 'variables':
-        return (
-          <VariablesStep
-            thread={thread!}
             taskName={taskName}
-            onUpdated={() => void handleThreadUpdated()}
-            onContinue={goNext}
-            onBack={goBack}
+            hasPlainModel={Object.values(execData.models).some((model) => !model.isFlow)}
           />
         );
       case 'models':
@@ -1075,8 +1424,16 @@ export function MintThread({
             onUpdated={() => void handleThreadUpdated()}
             onContinue={goNext}
             onBack={goBack}
-            onEditIndicator={() => setCurrentSection('variables')}
+            onEditIndicator={() => setCurrentSection('framing')}
+            onGraphChange={handleEditorGraph}
             regionGeometry={regionGeometry}
+            execution={{
+              summary: execData.execution_summary,
+              ensembles: execData.model_ensembles,
+              persistedData: execData.data,
+              runActive: runsInFlight || activeGraphRunId !== undefined,
+            }}
+            refetchExecution={refetchRunEditorData}
           />
         );
       case 'datasets':
@@ -1089,6 +1446,7 @@ export function MintThread({
             regionGeometry={regionGeometry}
             spatialScopeName={spatialSelection?.feature?.label ?? thread?.region?.name ?? null}
             initialDatasetIds={initialDatasetIds}
+            linkedInputs={linked}
             onUpdated={handleThreadUpdated}
             onContinue={goNext}
             onBack={goBack}
@@ -1096,59 +1454,127 @@ export function MintThread({
         );
       case 'parameters':
         return (
-          <MintParameters
+          <StepShell
+            title="Settings"
+            description="Set each model's values. Defaults are a valid starting point."
+            onBack={goBack}
+          >
+            <MintParameters
+              threadData={execData}
+              canWrite={perm.write}
+              canExecute={perm.write}
+              onSave={handleSaveParameters}
+              onContinue={goNext}
+              adapterPlanError={adapterPlanError}
+              adapterPlanLoading={adapterPlansLoading}
+              spatialScopeName={thread?.region?.name ?? spatialScopeId}
+              spatialScopeId={spatialScopeId}
+              spatialSelection={spatialSelection}
+              problemStatementText={problemStatementText}
+              missingSettings={missingRunSettings}
+            />
+          </StepShell>
+        );
+      case 'review':
+        return (
+          <ReviewRunStep
+            threadId={threadId ?? ''}
             threadData={execData}
-            canWrite={perm.write}
-            canExecute={perm.write}
-            onSave={handleSaveParameters}
-            onContinue={goNext}
-            adapterPlanError={adapterPlanError}
-            adapterPlanLoading={adapterPlansLoading}
-            spatialScopeName={thread?.region?.name ?? spatialScopeId}
-            spatialScopeId={spatialScopeId}
-            spatialSelection={spatialSelection}
+            graph={threadGraph}
+            graphLoaded={threadGraphLoaded}
+            linked={linked}
+            api={window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? ''}
+            canRun={perm.write}
+            hasGraphRun={Boolean(findGraphRun(unifiedRuns))}
+            activeGraphRunId={activeGraphRunId}
+            onFollowRun={(runId) => void followGraphRun(runId)}
+            onEdit={setCurrentSection}
+            onBack={goBack}
+            missingSettings={missingSettings}
+            onMissingSettingsChange={updateMissingSettings}
+            onGraphRunStarted={(run) => {
+              rememberUnifiedRun(GRAPH_RUN_KEY, run);
+              setCurrentSection('runs');
+            }}
+            perModelControls={
+              <MintRuns
+                mode="submit"
+                threadId={threadId}
+                threadData={execData}
+                executions={modelExecutions}
+                canWrite={perm.write}
+                canExecute={perm.write}
+                ensembleManagerApi={window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? ''}
+                unifiedRuns={unifiedRuns}
+                onContinue={goNext}
+                onFetchRuns={handleFetchRuns}
+                onSubmitRuns={async (...args) => {
+                  // A sent run is followed on the Runs step.
+                  if (await handleSubmitRuns(...args)) setCurrentSection('runs');
+                }}
+                onOpenFlowRun={handleOpenFlowRun}
+                currentUsername={user?.username ?? ''}
+                adapterPlansLoading={adapterPlansLoading}
+                adapterPlanError={adapterPlanError}
+              />
+            }
           />
         );
       case 'runs':
         return (
-          <MintRuns
-            threadId={threadId}
-            threadData={execData}
-            executions={modelExecutions}
-            canWrite={perm.write}
-            canExecute={perm.write}
-            ensembleManagerApi={window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? ''}
-            unifiedRuns={unifiedRuns}
-            onContinue={goNext}
-            onFetchRuns={handleFetchRuns}
-            onSubmitRuns={handleSubmitRuns}
-            onRefreshWorkflow={handleRefreshWorkflow}
-            workflowRefreshErrors={unifiedRunErrors}
-            workflowRefreshing={unifiedRunRefreshing}
-            onCancelWorkflow={handleCancelWorkflow}
-            workflowCancelling={unifiedRunCancelling}
-            onPublishExecution={handlePublishExecution}
-            onOutputsChanged={handleOutputsChanged}
-            adapterPlansLoading={adapterPlansLoading}
-            adapterPlanError={adapterPlanError}
-          />
+          <StepShell
+            title="Monitor & results"
+            description="Follow the runs, then open, compare and publish what they produced."
+            onBack={goBack}
+          >
+            <div id="monitor-runs">
+              <MintRuns
+                mode="monitor"
+                graphModelIds={(threadGraph?.nodes ?? []).map((node) => node.model_id)}
+                onOpenReview={() => setCurrentSection('review')}
+                threadId={threadId}
+                threadData={execData}
+                executions={modelExecutions}
+                canWrite={perm.write}
+                canExecute={perm.write}
+                ensembleManagerApi={window.__MINT_CONFIG__?.ENSEMBLE_MANAGER_API ?? ''}
+                unifiedRuns={unifiedRuns}
+                onFetchRuns={handleFetchRuns}
+                onSubmitRuns={handleSubmitRuns}
+                onRestartRuns={perm.write ? handleRestartRuns : undefined}
+                restartingModels={restartingModels}
+                onOpenFlowRun={handleOpenFlowRun}
+                onRefreshWorkflow={handleRefreshWorkflow}
+                workflowRefreshErrors={unifiedRunErrors}
+                workflowRefreshing={unifiedRunRefreshing}
+                onCancelWorkflow={handleCancelWorkflow}
+                workflowCancelling={unifiedRunCancelling}
+                onResumeWorkflow={handleResumeWorkflow}
+                currentUsername={user?.username ?? ''}
+                onPublishExecution={handlePublishExecution}
+                onOutputsChanged={handleOutputsChanged}
+                adapterPlansLoading={adapterPlansLoading}
+                adapterPlanError={adapterPlanError}
+              />
+            </div>
+            <div className="mt-6 border-t pt-4" data-testid="monitor-results">
+              <MintResults
+                graphModelIds={(threadGraph?.nodes ?? []).map((node) => node.model_id)}
+                threadData={execData}
+                executions={modelExecutions}
+                unifiedRuns={unifiedRuns}
+                canWrite={perm.write}
+                ingestionApiAvailable={false}
+                onFetchRuns={handleFetchRuns}
+                onPublishResults={handlePublishResults}
+                onPromoteOutputs={scrollToRuns}
+                onOpenRuns={scrollToRuns}
+                onRestartRuns={perm.write ? handleRestartRuns : undefined}
+                restartingModels={restartingModels}
+              />
+            </div>
+          </StepShell>
         );
-      case 'results':
-        return (
-          <MintResults
-            threadData={execData}
-            executions={modelExecutions}
-            unifiedRuns={unifiedRuns}
-            canWrite={perm.write}
-            ingestionApiAvailable={false}
-            onContinue={goNext}
-            onFetchRuns={handleFetchRuns}
-            onPublishResults={handlePublishResults}
-            onPromoteOutputs={() => setCurrentSection('runs')}
-          />
-        );
-      case 'summary':
-        return <MintSummary thread={thread!} />;
     }
   }
 
@@ -1164,7 +1590,9 @@ export function MintThread({
         maximized ? 'fixed inset-0 z-50 bg-white p-4' : 'h-full',
       )}
     >
-      <div className="mb-2 flex items-center justify-end">
+      <div className="mb-3 flex items-start gap-3">
+        {/* The current step's title and description are drawn here, beside the button. */}
+        <div ref={setStepHeader} className="min-w-0 flex-1" data-testid="step-header" />
         <button
           type="button"
           aria-label={maximized ? 'Restore size' : 'Maximize'}
@@ -1175,14 +1603,28 @@ export function MintThread({
         </button>
       </div>
       <div className="flex min-h-0 flex-1 gap-3 overflow-hidden">
-        <aside
-          className="w-56 shrink-0 overflow-y-auto border-r border-gray-200 pr-3"
-          aria-label="Sub-task step navigation"
-        >
-          {stepNavigation}
-        </aside>
-        <main className="min-w-0 flex-1 overflow-y-auto pr-1">{renderStep()}</main>
+        {onStepNavChange ? (
+          <StepNavPublisher
+            nav={{ states: stepStates, currentStep: currentSection, onSelect: setCurrentSection }}
+            onChange={onStepNavChange}
+          />
+        ) : (
+          <aside
+            className="w-56 shrink-0 overflow-y-auto border-r border-gray-200 pr-3"
+            aria-label="Sub-task step navigation"
+          >
+            {stepNavigation}
+          </aside>
+        )}
+        <main className="min-w-0 flex-1 overflow-y-auto pr-1">
+          <StepHeaderSlot.Provider value={stepHeader}>{renderStep()}</StepHeaderSlot.Provider>
+        </main>
       </div>
+      <FlowSettingsDialog
+        gate={flowAcceptance?.gate ?? null}
+        onConfirm={() => answerFlowAcceptance(true)}
+        onCancel={() => answerFlowAcceptance(false)}
+      />
     </div>
   );
 }

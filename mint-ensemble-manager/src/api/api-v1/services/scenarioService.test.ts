@@ -1,4 +1,4 @@
-import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { createHash } from "crypto";
@@ -11,9 +11,43 @@ import {
     createScenarioService,
     problemStatementReader,
     ScenarioDeps,
+    standingOwnersFromGraphql,
     standingProblemStatementId
 } from "./scenarioService";
 import { UnifiedExecutionRecord } from "./unifiedExecutionStore";
+import type { UnifiedRequestBody } from "./unifiedExecutionService";
+
+/** A task as the fake problem statements keep it. */
+interface FakeTask {
+    id: string;
+    regionid?: string;
+    threads: Record<string, { id?: string; events?: unknown[]; [key: string]: unknown }>;
+}
+
+/** A problem statement as the fake service keeps it. */
+interface FakeProblemStatement {
+    id: string;
+    permissions?: unknown;
+    owner?: string | null;
+    tasks: Record<string, FakeTask>;
+}
+
+/** The fields of a thrown step error that the tests read. */
+interface StepError {
+    statusCode?: number;
+    code?: string;
+    message?: unknown;
+    details?: { step?: string; [key: string]: unknown };
+}
+
+/** The options a fake create call receives. */
+interface CreateOptions {
+    id?: string;
+    permissions?: unknown;
+    asService?: boolean;
+}
+
+type RouterScenario = Parameters<typeof unifiedExecutionRouter>[1];
 
 jest.mock("@/classes/mint/mint-functions", () => ({
     getConfiguration: jest.fn().mockReturnValue({
@@ -27,6 +61,9 @@ const tokenFor = (username: string) =>
     `Bearer ${jwt.sign({ "tapis/username": username }, "test-key", { algorithm: "HS256" })}`;
 const alice = tokenFor("alice");
 const bob = tokenFor("bob");
+// Who a fake write runs as, the way Hasura reads the session: the token's user.
+const callerOf = (authorization: string) =>
+    (jwt.decode(authorization.replace(/^Bearer /, "")) as Record<string, string>)["tapis/username"];
 
 const scoped = (username: string, key: string) =>
     `${createHash("sha256").update(username).digest("hex").slice(0, 12)}:${key}`;
@@ -47,14 +84,14 @@ const SQUARE = {
 
 function build(overrides: Partial<ScenarioDeps> = {}) {
     const calls: string[] = [];
-    const problemStatements = new Map<string, any>();
+    const problemStatements = new Map<string, FakeProblemStatement>();
     const records: UnifiedExecutionRecord[] = [];
     let threadCounter = 0;
     let planCounter = 0;
 
     const deps: ScenarioDeps = {
         unified: {
-            createPlan: jest.fn(async (body: any) => {
+            createPlan: jest.fn(async (body: UnifiedRequestBody) => {
                 calls.push("plan");
                 planCounter += 1;
                 return {
@@ -64,13 +101,13 @@ function build(overrides: Partial<ScenarioDeps> = {}) {
                     body
                 };
             }),
-            submit: jest.fn(async (body: any) => {
+            submit: jest.fn(async (body: UnifiedRequestBody) => {
                 calls.push("submit");
                 const record = {
                     id: `exec-${records.length + 1}`,
                     plan_id: body.plan_id,
                     thread_id: [...problemStatements.values()]
-                        .flatMap((ps) => Object.values<any>(ps.tasks))
+                        .flatMap((ps) => Object.values(ps.tasks))
                         .flatMap((task) => Object.keys(task.threads))
                         .pop(),
                     model_id: MODEL,
@@ -91,41 +128,58 @@ function build(overrides: Partial<ScenarioDeps> = {}) {
             listByThreads: jest.fn(async (ids: string[]) =>
                 records.filter((record) => ids.includes(record.thread_id))
             )
-        } as any,
+        } as unknown as ScenarioDeps["store"],
         problemStatements: {
-            createProblemStatement: jest.fn(async (ps: any, _auth: string, options: any = {}) => {
-                calls.push("problem_statement");
-                if (!problemStatements.has(options.id)) {
-                    problemStatements.set(options.id, {
-                        id: options.id,
-                        permissions: options.permissions,
-                        tasks: {}
-                    });
+            createProblemStatement: jest.fn(
+                async (_ps: unknown, auth: string, options: CreateOptions = {}) => {
+                    calls.push("problem_statement");
+                    if (!problemStatements.has(options.id)) {
+                        problemStatements.set(options.id, {
+                            id: options.id,
+                            permissions: options.permissions,
+                            owner: options.asService ? null : callerOf(auth),
+                            tasks: {}
+                        });
+                    }
+                    return options.id;
                 }
-                return options.id;
-            }),
+            ),
             getProblemStatementById: jest.fn(async (id: string) => {
                 const ps = problemStatements.get(id);
                 if (!ps) throw new NotFoundError("Problem statement not found");
                 return ps;
             })
-        } as any,
+        } as unknown as ScenarioDeps["problemStatements"],
         tasks: {
-            createTask: jest.fn(async (psId: string, task: any, _auth: string, options: any) => {
-                calls.push("task");
-                const ps = problemStatements.get(psId);
-                ps.tasks[options.id] ||= { id: options.id, regionid: task.regionid, threads: {} };
-                return options.id;
-            })
-        } as any,
+            createTask: jest.fn(
+                async (
+                    psId: string,
+                    task: { regionid?: string },
+                    _auth: string,
+                    options: CreateOptions
+                ) => {
+                    calls.push("task");
+                    const ps = problemStatements.get(psId);
+                    ps.tasks[options.id] ||= {
+                        id: options.id,
+                        regionid: task.regionid,
+                        threads: {}
+                    };
+                    return options.id;
+                }
+            )
+        } as unknown as ScenarioDeps["tasks"],
         subTasks: {
             createSubtask: jest.fn(
                 async (
                     psId: string,
                     taskId: string,
-                    thread: any,
-                    _auth: string,
-                    options: any = {}
+                    thread: {
+                        name: string;
+                        dates: { start_date: string; end_date: string };
+                    },
+                    auth: string,
+                    options: CreateOptions = {}
                 ) => {
                     calls.push("thread");
                     threadCounter += 1;
@@ -134,8 +188,9 @@ function build(overrides: Partial<ScenarioDeps> = {}) {
                         id,
                         name: thread.name,
                         regionid: undefined,
-                        permissions: options.permissions,
-                        events: [{ event: "CREATE", userid: options.createdBy ?? "system" }],
+                        permissions: options.permissions ?? [],
+                        owner: options.asService ? null : callerOf(auth),
+                        events: [{ event: "CREATE", userid: callerOf(auth) }],
                         dates: {
                             start_date: new Date(`${thread.dates.start_date}T00:00:00Z`),
                             end_date: new Date(`${thread.dates.end_date}T00:00:00Z`)
@@ -147,7 +202,7 @@ function build(overrides: Partial<ScenarioDeps> = {}) {
             setupModelConfigurationAndBindings: jest.fn(async () => {
                 calls.push("bindings");
             })
-        } as any,
+        } as unknown as ScenarioDeps["subTasks"],
         regions: {
             createRegion: jest.fn(async () => {
                 calls.push("region");
@@ -174,6 +229,7 @@ function build(overrides: Partial<ScenarioDeps> = {}) {
                 geometries: [{ geometry: SQUARE }]
             }))
         },
+        standingOwners: jest.fn(async () => ({ problem_statement: null, task: null })),
         ...overrides
     };
     return { deps, calls, problemStatements, records, service: createScenarioService(deps) };
@@ -217,32 +273,25 @@ describe("scenarioService.createScenario", () => {
         expect(result.task_id).toMatch(/^task-[0-9a-f]{16}$/);
     });
 
-    it("shares the standing statement, task and thread with every user and stamps the caller as creator", async () => {
+    it("shares the standing statement with every user, owned by nobody, and gives the caller the thread", async () => {
         const { service, deps } = build();
         await service.createScenario(body(), alice);
         const permissions = [{ userid: "*", read: true, write: true, execute: true, owner: false }];
+        // The statement and its per-region task are written with the service's
+        // credentials, so no user owns them; the statement carries the `*` grant.
         expect(
             (deps.problemStatements.createProblemStatement as jest.Mock).mock.calls[0][2]
-        ).toMatchObject({
+        ).toEqual({ id: expect.any(String), ifAbsent: true, permissions, asService: true });
+        expect((deps.tasks.createTask as jest.Mock).mock.calls[0][3]).toEqual({
+            id: expect.stringMatching(/^task-[0-9a-f]{16}$/),
             ifAbsent: true,
-            permissions
+            asService: true
         });
-        expect((deps.tasks.createTask as jest.Mock).mock.calls[0][3]).toMatchObject({
-            ifAbsent: true,
-            permissions
-        });
-        expect((deps.subTasks.createSubtask as jest.Mock).mock.calls[0][4]).toEqual({
-            permissions,
-            createdBy: "alice"
-        });
-        // Hasura shows a row to its creator through the CREATE event, so every
-        // level names the caller (the per-user permission row alone is not enough).
-        expect(
-            (deps.problemStatements.createProblemStatement as jest.Mock).mock.calls[0][2]
-        ).toMatchObject({ createdBy: "alice" });
-        expect((deps.tasks.createTask as jest.Mock).mock.calls[0][3]).toMatchObject({
-            createdBy: "alice"
-        });
+        // The thread is written as the caller, with no grants of its own: it
+        // inherits the statement's, and the caller owns it.
+        const threadCall = (deps.subTasks.createSubtask as jest.Mock).mock.calls[0];
+        expect(threadCall[3]).toBe(alice);
+        expect(threadCall[4]).toBeUndefined();
     });
 
     it("creates the standing problem statement once across concurrent calls", async () => {
@@ -337,6 +386,32 @@ describe("scenarioService.createScenario", () => {
         expect(keys).toEqual([scoped("alice", "key-1"), scoped("bob", "key-1")]);
     });
 
+    it.each([
+        ["statement", { problem_statement: "mallory", task: null }],
+        ["task", { problem_statement: null, task: "mallory" }]
+    ])("refuses a standing %s a user owns, and writes nothing under it", async (_level, owners) => {
+        const { service, deps } = build({ standingOwners: jest.fn(async () => owners) });
+        const error: StepError = await service.createScenario(body(), alice).catch((e) => e);
+        expect(error.statusCode).toBe(500);
+        expect(error.code).toBe("STANDING_ROW_OWNED");
+        expect(error.details.step).toBe("standing");
+        expect(JSON.stringify(error.message) + JSON.stringify(error.details)).not.toMatch(
+            /mallory/
+        );
+        expect(deps.subTasks.createSubtask).not.toHaveBeenCalled();
+        expect(deps.unified.submit).not.toHaveBeenCalled();
+    });
+
+    it("checks the owners of the standing statement and task it just created or found", async () => {
+        const { service, deps } = build();
+        await service.createScenario(body(), alice);
+        const [psId, taskId] = (deps.standingOwners as jest.Mock).mock.calls[0];
+        expect(psId).toBe(
+            (deps.problemStatements.createProblemStatement as jest.Mock).mock.calls[0][2].id
+        );
+        expect(taskId).toBe((deps.tasks.createTask as jest.Mock).mock.calls[0][3].id);
+    });
+
     it("does not leak server-side error text from a 5xx step", async () => {
         const { service, deps } = build();
         (deps.subTasks.createSubtask as jest.Mock).mockRejectedValueOnce(
@@ -344,7 +419,7 @@ describe("scenarioService.createScenario", () => {
                 statusCode: 500
             })
         );
-        const error: any = await service.createScenario(body(), alice).catch((e) => e);
+        const error: StepError = await service.createScenario(body(), alice).catch((e) => e);
         expect(error.statusCode).toBe(500);
         expect(JSON.stringify(error.message) + JSON.stringify(error.details)).not.toMatch(
             /constraint/
@@ -564,22 +639,24 @@ describe("scenarioService.listRuns", () => {
         expect((deps.store.listByThreads as jest.Mock).mock.calls[0][1]).toBe(7);
     });
 
-    it("lists only the threads the caller created, not every thread of the shared statement", async () => {
+    it("lists only the threads the caller owns, not every thread of the shared statement", async () => {
         const { service, problemStatements } = build();
         const created = await service.createScenario(body(), alice);
         const ps = problemStatements.get(created.problem_statement_id);
-        const task: any = Object.values(ps.tasks)[0];
-        // Everyone can read every thread (shared permissions); ownership is the CREATE event.
+        const task = Object.values(ps.tasks)[0];
+        // Everyone can read every thread (shared statement); ownership is owner_username.
         task.threads["thread-foreign"] = {
             id: "thread-foreign",
             name: "someone else",
-            permissions: [{ userid: "*", read: true }],
+            permissions: [],
+            owner: "carol",
             events: [{ event: "CREATE", userid: "carol" }]
         };
         const { runs } = await service.listRuns({ app_label: "SUBSIDE" }, alice);
         expect(runs.map((run) => run.thread_id)).toEqual([created.thread_id]);
-        // A thread with no CREATE event belongs to nobody.
-        task.threads[created.thread_id].events = [];
+        // A CREATE event naming the caller does not make a thread theirs.
+        task.threads[created.thread_id].owner = null;
+        task.threads[created.thread_id].events = [{ event: "CREATE", userid: "alice" }];
         const none = await service.listRuns({ app_label: "SUBSIDE" }, alice);
         expect(none.runs).toEqual([]);
     });
@@ -607,7 +684,9 @@ describe("scenarioService.listRuns", () => {
         (deps.store.listByThreads as jest.Mock).mockRejectedValueOnce(
             new Error("hasura: secret detail")
         );
-        const error: any = await service.listRuns({ app_label: "SUBSIDE" }, alice).catch((e) => e);
+        const error: StepError = await service
+            .listRuns({ app_label: "SUBSIDE" }, alice)
+            .catch((e) => e);
         expect(error).toMatchObject({ statusCode: 500, code: "RUNS_LIST_FAILED" });
         expect(error.message).not.toMatch(/secret detail/);
     });
@@ -664,9 +743,14 @@ describe("route order", () => {
             createScenario: jest.fn(async () => ({ from: "scenario" })),
             listRuns: jest.fn(async () => ({ from: "list" }))
         };
-        const app = express()
-            .use(express.json())
-            .use("/plans", unifiedExecutionRouter(unified, scenario as any));
+        const app = validatedApp(
+            (server) =>
+                server.use(
+                    "/plans",
+                    unifiedExecutionRouter(unified, scenario as unknown as RouterScenario)
+                ),
+            ""
+        );
 
         const created = await request(app).post("/plans/scenario").send({ idempotency_key: "k" });
         const listed = await request(app).get("/plans/runs?app_label=SUBSIDE&limit=5");
@@ -675,8 +759,9 @@ describe("route order", () => {
 
         expect(created.body).toEqual({ from: "scenario" });
         expect(listed.body).toEqual({ from: "list" });
+        // The OpenAPI validator coerces the query to the spec's types before the route.
         expect(scenario.listRuns).toHaveBeenCalledWith(
-            { app_label: "SUBSIDE", limit: "5" },
+            { app_label: "SUBSIDE", limit: 5 },
             undefined
         );
         expect(one.body).toEqual({ from: "getRun" });
@@ -692,9 +777,14 @@ describe("route order", () => {
             }),
             listRuns: jest.fn()
         };
-        const app = express()
-            .use(express.json())
-            .use("/plans", unifiedExecutionRouter({}, scenario as any));
+        const app = validatedApp(
+            (server) =>
+                server.use(
+                    "/plans",
+                    unifiedExecutionRouter({}, scenario as unknown as RouterScenario)
+                ),
+            ""
+        );
         const response = await request(app).post("/plans/scenario").send({});
         expect(response.status).toBe(422);
         expect(response.body).toEqual({
@@ -711,9 +801,10 @@ describe("authentication on the new routes", () => {
     it("answers 401 to a forged JWT before reading the body or touching any dependency", async () => {
         const { deps, service } = build();
         const unified = { getPlan: jest.fn(), getRun: jest.fn() };
-        const app = express()
-            .use(express.json())
-            .use("/plans", unifiedExecutionRouter(unified, service));
+        const app = validatedApp(
+            (server) => server.use("/plans", unifiedExecutionRouter(unified, service)),
+            ""
+        );
 
         const scenario = await request(app)
             .post("/plans/scenario")
@@ -762,6 +853,7 @@ describe("scenarioService.listRuns against the production reader", () => {
             { event: "CREATE", timestamp: "2026-11-08T15:30:10Z", userid: "alice", notes: "" }
         ],
         permissions: [{ user_id: "*", read: true, write: true }],
+        owner_username: null,
         tasks: [
             {
                 id: "task-1",
@@ -784,6 +876,7 @@ describe("scenarioService.listRuns against the production reader", () => {
                         driving_variable_id: null,
                         response_variable_id: null,
                         dataset_id: null,
+                        owner_username: "alice",
                         events: [
                             {
                                 event: "CREATE",
@@ -810,6 +903,7 @@ describe("scenarioService.listRuns against the production reader", () => {
                         driving_variable_id: null,
                         response_variable_id: null,
                         dataset_id: null,
+                        owner_username: "bob",
                         events: [
                             {
                                 event: "CREATE",
@@ -866,5 +960,31 @@ describe("scenarioService.listRuns against the production reader", () => {
         await expect(problemStatementReader("ps-x", "Bearer t")).rejects.toBeInstanceOf(
             NotFoundError
         );
+    });
+});
+
+describe("standingOwnersFromGraphql", () => {
+    afterEach(() => jest.clearAllMocks());
+
+    it("reads the statement and its task with the service's credentials", async () => {
+        (getProblemStatement as jest.Mock).mockResolvedValueOnce({
+            id: "ps-0123456789abcdef",
+            owner: null,
+            tasks: { "task-0123456789abcdef": { id: "task-0123456789abcdef", owner: "mallory" } }
+        });
+
+        await expect(
+            standingOwnersFromGraphql("ps-0123456789abcdef", "task-0123456789abcdef")
+        ).resolves.toEqual({ problem_statement: null, task: "mallory" });
+        expect(getProblemStatement).toHaveBeenCalledWith("ps-0123456789abcdef");
+    });
+
+    it("answers no owner for rows that are not there", async () => {
+        (getProblemStatement as jest.Mock).mockResolvedValueOnce(null);
+
+        await expect(standingOwnersFromGraphql("ps-x", "task-x")).resolves.toEqual({
+            problem_statement: null,
+            task: null
+        });
     });
 });

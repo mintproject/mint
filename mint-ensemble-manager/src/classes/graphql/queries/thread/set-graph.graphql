@@ -1,0 +1,5 @@
+mutation set_thread_graph($id: String!, $graph: jsonb!) {
+    update_thread_by_pk(pk_columns: { id: $id }, _set: { graph_json: $graph }) {
+        id
+    }
+}

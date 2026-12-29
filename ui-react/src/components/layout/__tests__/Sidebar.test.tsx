@@ -1,9 +1,14 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { Sidebar } from '../Sidebar';
+let showAccess = false;
+vi.mock('@/hooks/useAccessAdminVisibility', () => ({
+  useAccessAdminVisibility: () => showAccess,
+}));
+
+import { Sidebar, activeItemHref } from '../Sidebar';
 
 function renderSidebar(collapsed = false, initialRoute = '/') {
   return render(
@@ -15,6 +20,10 @@ function renderSidebar(collapsed = false, initialRoute = '/') {
     </MemoryRouter>,
   );
 }
+
+beforeEach(() => {
+  showAccess = false;
+});
 
 describe('Sidebar', () => {
   describe('expanded mode', () => {
@@ -44,7 +53,7 @@ describe('Sidebar', () => {
       expect(screen.getByRole('link', { name: /browse models/i })).toBeInTheDocument();
     });
 
-    it('uses Browse as the only Datasets navigation entry', async () => {
+    it('lists Browse and Upload a dataset under Datasets', async () => {
       renderSidebar(false);
       await userEvent.click(screen.getByRole('button', { name: /datasets/i }));
 
@@ -52,8 +61,27 @@ describe('Sidebar', () => {
         'href',
         '/datasets/browse',
       );
+      expect(screen.getByRole('link', { name: 'Upload a dataset' })).toHaveAttribute(
+        'href',
+        '/datasets/upload',
+      );
+      // Catalog access moved to the Access page.
+      expect(screen.queryByRole('link', { name: 'Catalog access' })).not.toBeInTheDocument();
       expect(screen.queryByRole('link', { name: 'Overview' })).not.toBeInTheDocument();
       expect(screen.queryByRole('link', { name: 'Search' })).not.toBeInTheDocument();
+    });
+
+    it('hides the Access link from people who manage nothing', () => {
+      renderSidebar(false);
+      expect(screen.queryByRole('link', { name: 'Access' })).not.toBeInTheDocument();
+    });
+
+    it('shows the Access link to people who manage catalog or run access', () => {
+      showAccess = true;
+      renderSidebar(false, '/admin/access');
+      const link = screen.getByRole('link', { name: 'Access' });
+      expect(link).toHaveAttribute('href', '/admin/access');
+      expect(link.className).toMatch(/bg-accent/);
     });
 
     it('renders the goal-based group captions', () => {
@@ -75,6 +103,45 @@ describe('Sidebar', () => {
       renderSidebar(true);
       expect(screen.queryByText('Explore')).not.toBeInTheDocument();
       expect(screen.queryByText('Decide')).not.toBeInTheDocument();
+    });
+  });
+
+  describe('active item', () => {
+    const items = [
+      { href: '/etl/register' },
+      { href: '/etl/register-piece' },
+      { href: '/etl/approvals' },
+      { href: '/etl' },
+    ];
+
+    it('picks the one item the address belongs to, the most specific', () => {
+      expect(activeItemHref(items, '/etl/register-piece')).toBe('/etl/register-piece');
+      expect(activeItemHref(items, '/etl/register')).toBe('/etl/register');
+      expect(activeItemHref(items, '/etl/approvals/some-spec')).toBe('/etl/approvals');
+      expect(activeItemHref(items, '/etl')).toBe('/etl');
+      expect(activeItemHref(items, '/etl/some-process')).toBe('/etl');
+    });
+
+    it('matches whole path segments only, and nothing outside the section', () => {
+      expect(activeItemHref([{ href: '/etl' }], '/etlx')).toBeNull();
+      expect(activeItemHref(items, '/datasets')).toBeNull();
+    });
+
+    it('lights only the register-a-piece link on its page', async () => {
+      const user = userEvent.setup();
+      renderSidebar(false, '/etl/register-piece');
+      const models = screen.queryByRole('link', { name: 'Register a piece from GitHub' })
+        ? null
+        : screen.getByRole('button', { name: /models/i });
+      if (models) await user.click(models);
+      const piece = screen.getByRole('link', { name: 'Register a piece from GitHub' });
+      const browse = screen.getByRole('link', { name: 'Browse ETL Processes' });
+      expect(piece.className).toMatch(/font-medium/);
+      expect(browse.className).not.toMatch(/font-medium/);
+      expect(screen.getByRole('link', { name: 'Piece approvals' })).toHaveAttribute(
+        'href',
+        '/etl/approvals',
+      );
     });
   });
 });

@@ -1,4 +1,5 @@
 import { gql } from '@apollo/client';
+import { SHARED_REGION_WHERE } from './regions';
 
 /**
  * Catalog sizes for the landing page's Explore cards.
@@ -19,7 +20,7 @@ export const GET_CATALOG_COUNTS = gql`
         count
       }
     }
-    region_aggregate {
+    region_aggregate(where: { ${SHARED_REGION_WHERE} }) {
       aggregate {
         count
       }

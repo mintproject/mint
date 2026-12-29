@@ -16,13 +16,20 @@ import {
   ModelSetupInfo,
   Thread,
   ThreadModel,
-  getUserPermission,
   getLatestEventOfType,
   useGetModelTreeWithRegionsQuery,
   useSetThreadModelsMutation,
 } from '@/graphql/generated/modeling';
+import { threadAccess } from '@/lib/modeling/thread-access';
 import { useAuth } from '@/lib/auth/useAuth';
 import { diffThreadModels } from '@/lib/thread-models';
+import { useRetiredConfigurationIds } from '@/hooks/useRetiredConfigurationIds';
+import { useModelUpdates } from '@/hooks/useModelUpdates';
+import { UpdateModelButton, UpdatesBanner } from '@/components/modeling/UpdateModelButton';
+import { getEnsembleManagerApiUrl } from '@/lib/config';
+import { updatedStatusText } from '@/lib/thread-model-update';
+import { withoutRetired } from '@/lib/retired-configurations';
+import { StatusBadge } from '@/components/ui/status-badge';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useSemanticSearch } from '@/hooks/useSemanticSearch';
 import { useToast } from '@/components/ui/use-toast';
@@ -38,6 +45,8 @@ interface ModelRow {
   description?: string | null;
   category: string;
   region: string;
+  /** Retired from the catalog but still on this thread. */
+  retired?: boolean;
 }
 
 interface ComparisonFeature {
@@ -128,6 +137,11 @@ function ModelTableRow({ row, checked, onToggle }: ModelTableRowProps) {
       </td>
       <td className="px-3 py-2">
         <span className="text-sm font-medium">{row.name}</span>
+        {row.retired && (
+          <StatusBadge tone="warning" className="ml-2">
+            Retired
+          </StatusBadge>
+        )}
         {row.description && (
           <p className="mt-0.5 line-clamp-2 text-xs text-gray-500">{row.description}</p>
         )}
@@ -217,7 +231,7 @@ interface MintModelsProps {
 export function MintModels({ thread, onContinue, onThreadUpdated }: MintModelsProps) {
   const { user } = useAuth();
   const { toast } = useToast();
-  const perm = getUserPermission(thread.permissions, thread.events, user?.username ?? null);
+  const perm = threadAccess(thread, user?.username ?? null);
 
   const [editMode, setEditMode] = useState(() => {
     // Start in edit mode when no models are selected yet
@@ -252,7 +266,39 @@ export function MintModels({ thread, onContinue, onThreadUpdated }: MintModelsPr
 
   // ── Flatten all rows ────────────────────────────────────────────────────────
 
-  const allRows = useMemo(() => flattenToRows(data), [data]);
+  const { retiredIds } = useRetiredConfigurationIds();
+  // What the thread already uses stays listed, marked Retired when it is.
+  const threadConfigurationIds = useMemo(
+    () =>
+      new Set(
+        (thread.thread_models ?? []).flatMap((tm: ThreadModel) =>
+          tm.modelcatalog_configuration_id ? [tm.modelcatalog_configuration_id] : [],
+        ),
+      ),
+    [thread.thread_models],
+  );
+  const allRows = useMemo(
+    () =>
+      flattenToRows(data && withoutRetired(data, retiredIds, threadConfigurationIds)).map((row) =>
+        retiredIds.has(row.id) ? { ...row, retired: true } : row,
+      ),
+    [data, retiredIds, threadConfigurationIds],
+  );
+
+  // ── Update a retired model to its newer version ────────────────────────────
+
+  const [updateNote, setUpdateNote] = useState<string | null>(null);
+  const updates = useModelUpdates({
+    api: getEnsembleManagerApiUrl(),
+    threadId: thread.id,
+    threadModels: thread.thread_models ?? [],
+    nameOf: (configurationId) =>
+      allRows.find((r) => r.id === configurationId)?.name ?? configurationId,
+    onUpdated: (applied) => {
+      setUpdateNote(updatedStatusText(applied));
+      onThreadUpdated?.();
+    },
+  });
 
   // ── Filter rows ─────────────────────────────────────────────────────────────
 
@@ -371,6 +417,13 @@ export function MintModels({ thread, onContinue, onThreadUpdated }: MintModelsPr
           The following models have been selected for this sub-task.
         </p>
 
+        {perm.write && <UpdatesBanner count={updates.updatable.length} onReview={updates.review} />}
+        {updateNote && (
+          <p className="text-sm text-foreground" role="status" data-testid="models-update-note">
+            {updateNote}
+          </p>
+        )}
+
         <div className="clt">
           <h3 className="mb-2 text-sm font-semibold">
             Selected Models
@@ -389,7 +442,26 @@ export function MintModels({ thread, onContinue, onThreadUpdated }: MintModelsPr
             {(thread.thread_models ?? []).map((tm: ThreadModel) => {
               const cfgId = tm.modelcatalog_configuration_id ?? tm.model_id ?? tm.id;
               const row = allRows.find((r) => r.id === cfgId);
-              return <li key={tm.id}>{row ? row.name : cfgId}</li>;
+              return (
+                <li key={tm.id}>
+                  {row ? row.name : cfgId}
+                  {row?.retired && (
+                    <StatusBadge tone="warning" className="ml-2">
+                      Retired
+                    </StatusBadge>
+                  )}
+                  {row?.retired && perm.write && (
+                    <span className="ml-2">
+                      <UpdateModelButton
+                        name={row.name}
+                        target={updates.targetFor(cfgId)}
+                        onClick={() => updates.open(cfgId)}
+                        testId={`models-update-${cfgId}`}
+                      />
+                    </span>
+                  )}
+                </li>
+              );
             })}
           </ul>
         </div>
@@ -406,6 +478,7 @@ export function MintModels({ thread, onContinue, onThreadUpdated }: MintModelsPr
             Continue
           </Button>
         </div>
+        {perm.write && updates.dialog}
       </div>
     );
   }

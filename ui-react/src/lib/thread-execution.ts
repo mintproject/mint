@@ -26,6 +26,7 @@ import type {
 } from '@/graphql/generated/thread-execution';
 import { adapterParametersComplete } from './adapter-execution';
 import { userParameters } from './secret-parameters';
+import type { LinkedInputs } from './thread-graph';
 
 /** A model-catalog parameter row as the adjustable/fixed parameter the UI edits. */
 export function parameterFromGQL(p: ParameterRow): ModelParameter {
@@ -82,6 +83,31 @@ export function bindingsFromGQL(tm: ThreadModelRow): IOBindings {
   return bindings;
 }
 
+/**
+ * The flow's inputs that take a collection, from its `thread_bindings_json`.
+ *
+ * `collections` is a list of input ids. Anything else (no flow, no marker, not
+ * an array, non-string entries) reads as "none": unknown keys are ignored.
+ */
+export function collectionInputsFromFlow(
+  flow: { thread_bindings_json?: unknown } | null | undefined,
+): string[] {
+  const raw = flow?.thread_bindings_json;
+  const parsed = typeof raw === 'string' ? safeParse(raw) : raw;
+  if (!parsed || typeof parsed !== 'object') return [];
+  const collections = (parsed as { collections?: unknown }).collections;
+  if (!Array.isArray(collections) || !collections.every((c) => typeof c === 'string')) return [];
+  return collections as string[];
+}
+
+function safeParse(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 /** The configuration a thread model points at, as the model the steps render. */
 export function threadModelFromGQL(tm: ThreadModelRow): ThreadModel | null {
   const cfg = tm.modelcatalog_configuration;
@@ -91,6 +117,9 @@ export function threadModelFromGQL(tm: ThreadModelRow): ThreadModel | null {
     id: cfg.id,
     name: cfg.label ?? cfg.id,
     usage_notes: cfg.usage_notes ?? null,
+    isFlow: Boolean(cfg.flow),
+    pauses: (cfg.flow?.steps ?? []).some((step) => step.pause_after === true),
+    collectionInputs: collectionInputsFromFlow(cfg.flow),
     // The data catalog filters by standard-variable NAME, so inputs carry the
     // labels. Outputs carry the ids, because the response variable they are
     // matched against is an id. Same split as the model-tree path.
@@ -106,6 +135,7 @@ export function threadModelFromGQL(tm: ThreadModelRow): ThreadModel | null {
       id: o.id,
       name: o.name,
       variables: o.variableIds,
+      variableLabels: o.variableLabels,
       format: o.format,
     })),
     input_parameters: (cfg.parameters ?? [])
@@ -187,7 +217,12 @@ export function executionFromGQL(ex: ExecutionRow): Execution {
     bindings[pb.model_parameter_id] = pb.parameter_value;
   }
   for (const db of ex.data_bindings ?? []) {
-    bindings[db.model_io_id] = db.resource;
+    // Several rows under one input are a collection (a flow input that took many
+    // files): keep every resource. One row stays the single resource it always was.
+    const held = bindings[db.model_io_id];
+    bindings[db.model_io_id] = held
+      ? [...(Array.isArray(held) ? held : [held]), db.resource]
+      : db.resource;
   }
   const results: Record<string, ExecutionResult> = {};
   for (const r of ex.results ?? []) {
@@ -223,6 +258,8 @@ export function totalConfigs(
 ): number {
   let total = 1;
   for (const io of model.input_files) {
+    // A collection input is one input however many files it holds: one run.
+    if (model.collectionInputs?.includes(io.id)) continue;
     if (io.value) {
       total *= (io.value.resources ?? []).filter((r) => r.selected !== false).length || 1;
       continue;
@@ -252,6 +289,8 @@ export function totalConfigs(
 export function inputResourceCount(model: ThreadModel, bindings: Record<string, string[]>): number {
   return model.input_files
     .map((input) => {
+      // A collection input contributes the neutral factor: its files are one input.
+      if (model.collectionInputs?.includes(input.id)) return 1;
       if (input.value) {
         return (input.value.resources ?? []).filter((resource) => resource.selected !== false)
           .length;
@@ -268,16 +307,22 @@ export function inputResourceCount(model: ThreadModel, bindings: Record<string, 
 // the rail can never disagree with the panel it links to. Each answers the same
 // question: has this step's write landed in the database?
 
-/** Every required input of every selected model has at least one dataslice bound. */
-export function datasetsComplete(threadData: ThreadExecutionData | null): boolean {
+/**
+ * Every required input of every selected model has at least one dataslice bound,
+ * except inputs a saved graph link feeds: those read another model's output.
+ */
+export function datasetsComplete(
+  threadData: ThreadExecutionData | null,
+  linked: LinkedInputs = {},
+): boolean {
   if (!threadData) return false;
   const modelIds = Object.keys(threadData.models ?? {});
   if (modelIds.length === 0) return false;
   return modelIds.every((mid) => {
     const bindings = threadData.model_ensembles[mid]?.bindings ?? {};
-    return threadData.models[mid]!.input_files.filter((f) => !f.isOptional).every(
-      (f) => (bindings[f.id] ?? []).length > 0,
-    );
+    return threadData.models[mid]!.input_files.filter(
+      (f) => !f.isOptional && linked[mid]?.[f.id] === undefined,
+    ).every((f) => (bindings[f.id] ?? []).length > 0);
   });
 }
 
@@ -294,6 +339,10 @@ export function parametersComplete(threadData: ThreadExecutionData | null): bool
   if (modelIds.length === 0) return false;
   return modelIds.every((mid) => {
     if (!threadData.execution_summary[mid]) return false;
+    // A flow's settings are mostly optional and have no default in the catalog,
+    // so "every setting has a value" would never hold. Which ones a run must
+    // supply is known when the flow is planned, at Run, and is checked there.
+    if (threadData.models[mid]!.isFlow) return true;
     const bindings = threadData.model_ensembles[mid]?.bindings ?? {};
     return (
       userParameters(threadData.models[mid]!)
@@ -304,17 +353,75 @@ export function parametersComplete(threadData: ThreadExecutionData | null): bool
   });
 }
 
+/** A model's runs were submitted and every one has finished. */
+export function modelRunsFinished(summary: ExecutionSummary | undefined): boolean {
+  if (!summary) return false;
+  return (
+    summary.submitted_runs > 0 &&
+    summary.total_runs > 0 &&
+    summary.successful_runs + summary.failed_runs >= summary.total_runs
+  );
+}
+
+/** A model has at least one finished, successful run whose results can be read. */
+export function modelHasResults(summary: ExecutionSummary | undefined): boolean {
+  return !!summary && summary.successful_runs > 0;
+}
+
 /** Every model's runs have been submitted and have all finished. */
 export function runsComplete(threadData: ThreadExecutionData | null): boolean {
   if (!threadData) return false;
   const modelIds = Object.keys(threadData.execution_summary ?? {});
   if (modelIds.length === 0) return false;
-  return modelIds.every((mid) => {
-    const s = threadData.execution_summary[mid]!;
-    return (
-      s.submitted_runs > 0 && s.successful_runs + s.failed_runs >= s.total_runs && s.total_runs > 0
-    );
-  });
+  return modelIds.every((mid) => modelRunsFinished(threadData.execution_summary[mid]));
+}
+
+/** At least one model on the thread has a finished successful run to show. */
+export function anyResults(threadData: ThreadExecutionData | null): boolean {
+  if (!threadData) return false;
+  return Object.values(threadData.execution_summary ?? {}).some(modelHasResults);
+}
+
+/** How many of the thread's models have finished all their runs. */
+export function finishedModelCount(threadData: ThreadExecutionData | null): {
+  finished: number;
+  total: number;
+} {
+  const modelIds = Object.keys(threadData?.models ?? {});
+  const finished = modelIds.filter((mid) =>
+    modelRunsFinished(threadData?.execution_summary?.[mid]),
+  ).length;
+  return { finished, total: modelIds.length };
+}
+
+/**
+ * The thread models a Parameters save must reset: those with no execution
+ * summary yet (newly added), a different run count, or different parameter
+ * values than the ones stored. Every other model keeps its runs and counts.
+ */
+export function changedParameterModelIds(
+  threadData: ThreadExecutionData,
+  ensembles: Record<string, { id: string; bindings: Record<string, string[]> }>,
+  summaries: Record<string, { total_runs: number }>,
+): string[] {
+  const changed: string[] = [];
+  for (const [mid, ensemble] of Object.entries(ensembles)) {
+    const model = threadData.models[mid];
+    if (!model || !ensemble.id) continue;
+    const stored = threadData.execution_summary?.[mid];
+    const storedBindings = threadData.model_ensembles[mid]?.bindings ?? {};
+    const sameParameters = userParameters(model)
+      .filter((p) => !p.value)
+      .every((p) => {
+        const before = storedBindings[p.id ?? ''] ?? [];
+        const after = ensemble.bindings[p.id ?? ''] ?? [];
+        return before.length === after.length && before.every((v, i) => v === after[i]);
+      });
+    if (!stored || !sameParameters || stored.total_runs !== summaries[mid]?.total_runs) {
+      changed.push(ensemble.id);
+    }
+  }
+  return changed;
 }
 
 /** True while any model still has runs the execution engine has not finished. */

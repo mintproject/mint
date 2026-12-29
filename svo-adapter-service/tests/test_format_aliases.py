@@ -52,3 +52,43 @@ def test_mime_typed_model_output_reaches_the_publish_piece():
     target = source.model_copy(update={"catalog": "ckan+stac"})
     path = find_path(source, target, registry)
     assert path is not None and [s["id"] for s in path] == ["ts-subside-stac-publish"]
+
+
+@pytest.mark.parametrize("spelling", ["folder", "Folder", "directory", "dir"])
+def test_a_folder_and_a_directory_are_the_same_format(spelling):
+    assert normalize_format(spelling) == "directory"
+
+
+def test_a_folder_output_fits_a_directory_input():
+    src = DataObjectContract(standard_variable_uri=SVO, format="folder")
+    tgt = DataObjectContract(standard_variable_uri=SVO, format="directory")
+    assert _check_format(src, tgt).compatible
+
+
+def test_known_formats_are_the_canonical_names():
+    from app.planner import is_known_format, known_formats
+    assert known_formats() == ["csv", "directory", "geojson", "geotiff", "json", "netcdf", "png"]
+    assert is_known_format("Folder") and is_known_format("image/tiff")
+    assert not is_known_format("xyz")
+
+
+def test_refusal_names_both_words():
+    src = DataObjectContract(standard_variable_uri=SVO, format="folder", resource_uri="x")
+    tgt = DataObjectContract(standard_variable_uri=SVO, format="xyz")
+    detail = _check_format(src, tgt).detail
+    assert detail.startswith("format conversion required")
+    assert "'folder'" in detail and "'xyz'" in detail
+    undeclared = DataObjectContract(standard_variable_uri=SVO, resource_uri="x")
+    assert "source 'none'" in _check_format(undeclared, tgt).detail
+
+
+def test_registration_stores_the_canonical_format_and_warns_on_unknown():
+    from app.main import _contract_insert_obj
+    from app.planner import format_warning
+    stored = _contract_insert_obj({"role": "input", "standard_variable_uri": SVO, "format": "Folder"})
+    assert stored["format"] == "directory"
+    assert _contract_insert_obj({"role": "input", "standard_variable_uri": SVO})["format"] is None
+    assert format_warning("Folder", "input") is None
+    warning = format_warning("XYZ", "output")
+    assert "'XYZ' on output contract is not a known format" in warning
+    assert "csv, directory, geojson, geotiff, json, netcdf, png" in warning

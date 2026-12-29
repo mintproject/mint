@@ -12,6 +12,10 @@ import { ModelsBrowsePage } from './components/models-browse/ModelsBrowsePage';
 import { RegisterPage } from './pages/RegisterPage';
 import { ETLProcessRegisterPage } from './pages/ETLProcessRegisterPage';
 import { ETLProcessBrowsePage } from './pages/ETLProcessBrowsePage';
+import { PieceFromRepositoryPage } from './pages/PieceFromRepositoryPage';
+import { PieceApprovalsPage } from './pages/PieceApprovalsPage';
+import { PieceApprovalPage } from './pages/PieceApprovalPage';
+import { FlowAuthoringPage } from './pages/FlowAuthoringPage';
 
 // Pages — modeling
 import { ModelingHome } from './pages/modeling/ModelingHome';
@@ -23,8 +27,10 @@ import { RunDiagnosticsPage } from './pages/modeling/RunDiagnosticsPage';
 import { GuidedModelSetup } from './pages/modeling/GuidedModelSetup';
 
 // Pages — datasets
+import { AccessAdminPage } from './pages/admin/AccessAdminPage';
 import { DatasetsHome } from './pages/datasets/DatasetsHome';
 import { DatasetsBrowse } from './pages/datasets/DatasetsBrowse';
+import { DatasetUploadPage } from './pages/datasets/DatasetUploadPage';
 import { DatasetsSearch } from './pages/datasets/DatasetsSearch';
 import { DatasetDetail } from './pages/datasets/DatasetDetail';
 
@@ -40,6 +46,9 @@ import { RegionRedirect } from './pages/regions/RegionRedirect';
 
 // Pages — variables
 import { VariablesHome } from './pages/variables/VariablesHome';
+
+// Account
+import { CredentialsPage } from './pages/account/CredentialsPage';
 
 // Auth
 import { OAuth2CallbackPage } from './pages/OAuth2CallbackPage';
@@ -81,6 +90,47 @@ export function App() {
             element={
               <ProtectedRoute>
                 <ETLProcessRegisterPage />
+              </ProtectedRoute>
+            }
+          />
+
+          <Route
+            path="/etl/register-piece"
+            element={
+              <ProtectedRoute>
+                <PieceFromRepositoryPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/etl/approvals"
+            element={
+              <ProtectedRoute>
+                <PieceApprovalsPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/etl/approvals/:specId"
+            element={
+              <ProtectedRoute>
+                <PieceApprovalPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/flows/new"
+            element={
+              <ProtectedRoute>
+                <FlowAuthoringPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/flows/new/:slugid"
+            element={
+              <ProtectedRoute>
+                <FlowAuthoringPage />
               </ProtectedRoute>
             }
           />
@@ -139,6 +189,16 @@ export function App() {
             }
           />
 
+          {/* Account */}
+          <Route
+            path="/account/credentials"
+            element={
+              <ProtectedRoute>
+                <CredentialsPage />
+              </ProtectedRoute>
+            }
+          />
+
           {/* Auth callback */}
           <Route path="/oauth2/callback" element={<OAuth2CallbackPage />} />
           <Route path="/login-required" element={<LoginRequiredPage />} />
@@ -148,6 +208,23 @@ export function App() {
           <Route path="/datasets/browse" element={<DatasetsBrowse />} />
           <Route path="/datasets/browse/:id" element={<DatasetsBrowse />} />
           <Route path="/datasets/search" element={<DatasetsSearch />} />
+          <Route
+            path="/datasets/upload"
+            element={
+              <ProtectedRoute>
+                <DatasetUploadPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route path="/datasets/access" element={<Navigate to="/admin/access" replace />} />
+          <Route
+            path="/admin/access"
+            element={
+              <ProtectedRoute>
+                <AccessAdminPage />
+              </ProtectedRoute>
+            }
+          />
           <Route path="/datasets/detail/:id" element={<DatasetDetail />} />
 
           {/* Regions */}

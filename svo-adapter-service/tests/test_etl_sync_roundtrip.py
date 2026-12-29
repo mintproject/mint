@@ -16,9 +16,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app.hasura import DELETE_SPEC_CONTRACTS_MUTATION  # noqa: E402
+from app.hasura import DELETE_SPEC_CONTRACTS_MUTATION, REPLACE_ETL_TRANSFORM_SPEC_MUTATION  # noqa: E402
 from app.mint_sync import etl_process_to_spec_row, sync_mint_to_adapter  # noqa: E402
 from app.planner import build_plan_json  # noqa: E402
+from app import app_approval  # noqa: E402
 
 _SCRIPT = ROOT / "scripts" / "register_existing_etl_pieces.py"
 _spec = importlib.util.spec_from_file_location("register_existing_etl_pieces", _SCRIPT)
@@ -52,7 +53,7 @@ def test_every_hosted_piece_keeps_its_plan_step_through_the_catalog():
     for spec in specs:
         direct = build_plan_json([spec])["steps"][0]
         synced = build_plan_json([_round_trip(spec)])["steps"][0]
-        for key in ("transform_type", "stage", "env_from_args", "file_inputs"):
+        for key in ("transform_type", "stage", "env_from_args", "file_inputs", "constants"):
             assert synced.get(key) == direct.get(key), (spec.get("id"), key)
         assert (synced.get("parameters_schema_json") or {}).get("properties") == \
             (direct.get("parameters_schema_json") or {}).get("properties"), spec.get("id")
@@ -95,13 +96,35 @@ class _FakeHasura:
         return {"insert_adapter_transform_spec_one": {"id": "x"}}
 
 
-def test_resync_clears_contracts_before_reinserting():
+def test_resync_replaces_contracts_in_the_same_request_as_the_upsert():
+    # One request per piece deletes its contracts and upserts it, which Hasura runs
+    # as one transaction: a flow checked mid-sync never sees a piece without them.
     aoi = next(s for s in _hosted_specs() if s.get("id") == "ts-aoi-from-boundary")
     fake = _FakeHasura([_as_catalog_row(register.to_object(aoi))], existing=[])
     asyncio.run(sync_mint_to_adapter(fake, dry_run=False))
 
-    kinds = [q for q, _ in fake.calls]
-    delete_at = next(i for i, q in enumerate(kinds) if q == DELETE_SPEC_CONTRACTS_MUTATION)
-    upsert_at = next(i for i, q in enumerate(kinds) if "UpsertMintETLSpec" in q)
-    assert delete_at < upsert_at
-    assert fake.calls[delete_at][1] == {"ids": ["ts-aoi-from-boundary"]}
+    assert not any(q == DELETE_SPEC_CONTRACTS_MUTATION for q, _ in fake.calls)
+    (query, variables), = [(q, v) for q, v in fake.calls if "ReplaceMintETLSpec" in q]
+    assert query == REPLACE_ETL_TRANSFORM_SPEC_MUTATION
+    assert query.index("delete_adapter_transform_contract") < query.index("insert_adapter_transform_spec_one")
+    assert variables["ids"] == ["ts-aoi-from-boundary"]
+    assert variables["obj"]["contracts"]
+
+
+def test_a_geo_toolkit_step_keeps_its_constants_through_the_catalog():
+    specs = [spec for _, spec in register.manifests(EXAMPLES) if spec.get("transform_type") == "geo_toolkit"]
+    assert len(specs) == 3
+    for spec in specs:
+        row = _round_trip(spec)
+        assert row["transform_type"] == "geo_toolkit" and row["id"] == spec["id"]
+        # Stored where the table has room (no constants column) and read back by job_hint.
+        assert "constants" not in row
+        assert app_approval.job_hint(row, "constants") == spec["constants"]
+        assert build_plan_json([row])["steps"][0]["constants"]["OPERATION"] == spec["constants"]["OPERATION"]
+
+
+def test_invalid_constants_are_not_synced():
+    spec = next(s for _, s in register.manifests(EXAMPLES) if s.get("transform_type") == "geo_toolkit")
+    obj = register.to_object({**spec, "constants": {"lower-case": "x"}})
+    warnings: list[str] = []
+    assert etl_process_to_spec_row(_as_catalog_row(obj), warnings) is None and warnings

@@ -55,7 +55,11 @@ export interface ProblemStatementRecommendationResponse {
 
 export async function recommendProblemStatement(
   request: ProblemStatementRecommendationRequest,
-  options: { signal?: AbortSignal } = {},
+  options: {
+    signal?: AbortSignal;
+    /** Configuration ids (retired ones, say) to drop from `results.model_configuration`. */
+    excludeConfigurationIds?: ReadonlySet<string>;
+  } = {},
 ): Promise<ProblemStatementRecommendationResponse> {
   const response = await fetch(`${getSemanticSearchApiUrl()}/problem-statements/recommendations`, {
     method: 'POST',
@@ -82,7 +86,9 @@ export async function recommendProblemStatement(
     results: {
       svo: Array.isArray(value.results.svo) ? value.results.svo : [],
       model_configuration: Array.isArray(value.results.model_configuration)
-        ? value.results.model_configuration
+        ? value.results.model_configuration.filter(
+            (item) => !options.excludeConfigurationIds?.has(item.id),
+          )
         : [],
     },
   };

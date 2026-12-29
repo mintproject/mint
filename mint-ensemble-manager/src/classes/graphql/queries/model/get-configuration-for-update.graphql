@@ -1,0 +1,67 @@
+# A configuration as an update to it needs it: who owns it, its software, its successor,
+# and the inputs, outputs, settings and pieces a thread model's state is matched against.
+query get_configuration_for_update($id: String!) {
+    modelcatalog_configuration_by_pk(id: $id) {
+        id
+        label
+        owner_username
+        valid_until
+        replaced_by
+        software_version {
+            software_id
+        }
+        parent_configuration {
+            software_version {
+                software_id
+            }
+        }
+        inputs {
+            is_optional
+            input {
+                id
+                label
+                has_format
+                position
+                presentations {
+                    presentation {
+                        has_standard_variable
+                    }
+                }
+            }
+        }
+        outputs {
+            output {
+                id
+                label
+                has_format
+                position
+            }
+        }
+        parameters {
+            parameter {
+                id
+                label
+                has_data_type
+                has_default_value
+                has_fixed_value
+                has_accepted_values
+                has_minimum_accepted_value
+                has_maximum_accepted_value
+                position
+            }
+        }
+        flow {
+            outputs_json
+            thread_bindings_json
+            steps {
+                position
+                etl_process_id
+                etl_process {
+                    id
+                    label
+                    runtime_json
+                }
+            }
+        }
+    }
+}
