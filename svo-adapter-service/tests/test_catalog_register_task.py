@@ -242,7 +242,9 @@ def run_task(fake, token=TOKEN, **overrides):
         "    sys.modules[_n] = types.ModuleType(_n)\n"
         "sys.modules['owe_python_sdk.runtime'].execution_context = _m\n"
         "sys.modules['owe_python_sdk.runtime.execution_context'] = _m\n"
-        f"sys.path.insert(0, {STAC_PLATFORM!r})\n" if STAC_PLATFORM else "")
+        # Only this line depends on the checkout: an unparenthesised `if` here would drop
+        # the whole stub when stac-platform is absent, and the task would fail to import.
+        + (f"sys.path.insert(0, {STAC_PLATFORM!r})\n" if STAC_PLATFORM else ""))
     settings.publish_enabled = True
     child_env = {k: v for k, v in os.environ.items() if k not in env}
     proc = subprocess.run([sys.executable, "-I", "-c", stub + get_code("catalog_register")],
@@ -406,6 +408,7 @@ def test_the_dataset_link_uses_the_name_ckan_reported(fake):
     assert result["ckan_dataset"] == fake.url + "/ckan/dataset/renamed-by-ckan"
 
 
+@needs_stacmap  # the task installs stac-platform before it lists the archive
 def test_a_redirect_is_refused_and_the_token_is_not_replayed(fake):
     fake.redirect_listing = True
     proc, result = run_task(fake)

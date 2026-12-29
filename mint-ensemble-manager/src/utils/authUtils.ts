@@ -1,6 +1,7 @@
 import jwt, { Algorithm } from "jsonwebtoken";
 import { getConfiguration } from "@/classes/mint/mint-functions";
 import { UnauthorizedError } from "@/classes/common/errors";
+import { checkedRawToken, type RawToken } from "@/utils/credentials";
 /** The part of a request the token readers look at. */
 interface TokenRequest {
     headers: { authorization?: string };
@@ -11,11 +12,11 @@ export const getTokenFromRequest = (req: TokenRequest) => {
     return getTokenFromAuthorizationHeader(authHeader);
 };
 
-export const getTokenFromAuthorizationHeader = (authorizationHeader: string) => {
+export const getTokenFromAuthorizationHeader = (authorizationHeader: string): RawToken => {
     if (!authorizationHeader || !authorizationHeader.startsWith("Bearer ")) {
         throw new UnauthorizedError("Invalid authorization header");
     }
-    return authorizationHeader.split(" ")[1];
+    return checkedRawToken(authorizationHeader.split(" ")[1]);
 };
 
 // Tenant public keys fetched from Tapis when none is configured, by tenant id.

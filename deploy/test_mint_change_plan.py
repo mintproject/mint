@@ -1,6 +1,6 @@
 import unittest
 
-from mint_change_plan import DEPLOY_ALL_SERVICES, develop_image_map, make_plan
+from mint_change_plan import DEPLOY_ALL_SERVICES, SERVICE_ORDER, develop_image_map, make_plan
 
 
 class MintChangePlanTests(unittest.TestCase):
@@ -96,11 +96,83 @@ class MintChangePlanTests(unittest.TestCase):
         self.assertEqual(plan["build_services"], [])
         self.assertEqual(plan["restart_services"], [])
 
+    def test_paths_outside_the_dev_stack_are_noop(self):
+        # A release commit, the chart, the chart-testing config and agent settings
+        # never reach an image or a pod spec.
+        for path in (
+            ".claude/settings.json",
+            ".claude/skills/test-on-k8s-dev/SKILL.md",
+            "CLAUDE.md",
+            "ct.yaml",
+            "ct-arm-64.yaml",
+            "charts/mint/Chart.yaml",
+            ".release-please-manifest-develop.json",
+            "release-please-config.json",
+            "acceptance/run.py",
+        ):
+            with self.subTest(path=path):
+                plan = make_plan([path])
+                self.assertFalse(plan["deploy_all"])
+                self.assertFalse(plan["has_changes"])
+
     def test_multi_service_order_is_canonical_and_duplicates_are_removed(self):
         plan = make_plan(["ui-react/a.tsx", "semantic-search-service/main.py", "ui-react/b.tsx"])
         self.assertEqual(plan["build_services"], ["semantic_search", "ui"])
         self.assertEqual(plan["restart_services"], ["semantic_search", "ui"])
 
+
+    def test_without_a_base_nothing_is_retagged(self):
+        plan = make_plan(["ui-react/src/App.tsx"], "abcdef123456")
+        self.assertEqual(plan["retag_services"], [])
+        self.assertEqual(plan["retag"], [])
+
+    def test_unchanged_services_are_retagged_from_the_base_commit(self):
+        plan = make_plan(["ui-react/src/App.tsx"], "abcdef123456", base_sha="0123456789ab")
+        self.assertEqual(plan["build_services"], ["ui"])
+        self.assertEqual(
+            plan["retag_services"],
+            ["postgres", "graphql", "api", "ensemble", "svo", "semantic_search"],
+        )
+        api = next(entry for entry in plan["retag"] if entry["service"] == "api")
+        self.assertEqual(api["source_ref"], "ghcr.io/mintproject/model-catalog-api:sha-0123456")
+        self.assertEqual(api["target_ref"], "ghcr.io/mintproject/model-catalog-api:sha-abcdef1")
+
+    def test_documentation_only_change_retags_every_image(self):
+        plan = make_plan(["README.md"], "abcdef123456", base_sha="0123456789ab")
+        self.assertFalse(plan["has_changes"])
+        self.assertEqual(plan["build_services"], [])
+        self.assertEqual(plan["retag_services"], list(SERVICE_ORDER))
+
+    def test_full_stack_change_still_retags_postgres(self):
+        plan = make_plan(["Makefile"], "abcdef123456", base_sha="0123456789ab")
+        self.assertEqual(plan["build_services"], list(DEPLOY_ALL_SERVICES))
+        self.assertEqual(plan["retag_services"], ["postgres"])
+
+    def test_a_service_without_a_base_image_is_built_and_restarted(self):
+        plan = make_plan(
+            ["README.md"], "abcdef123456", base_sha="0123456789ab", unavailable=["api"]
+        )
+        self.assertEqual(plan["build_services"], ["api"])
+        self.assertEqual(plan["restart_services"], ["api"])
+        self.assertNotIn("api", plan["retag_services"])
+        self.assertTrue(plan["has_changes"])
+        self.assertEqual(plan["images"]["api"]["tag"], "sha-abcdef1")
+        self.assertEqual([entry["service"] for entry in plan["matrix"]["include"]], ["api"])
+
+    def test_postgres_without_a_base_image_is_built_but_not_restarted(self):
+        plan = make_plan(
+            ["README.md"], "abcdef123456", base_sha="0123456789ab", unavailable=["postgres"]
+        )
+        self.assertEqual(plan["build_services"], ["postgres"])
+        self.assertEqual(plan["restart_services"], [])
+
+    def test_a_base_equal_to_the_source_retags_nothing(self):
+        plan = make_plan(["README.md"], "abcdef123456", base_sha="abcdef1999")
+        self.assertEqual(plan["retag_services"], [])
+
+    def test_unknown_unavailable_service_is_refused(self):
+        with self.assertRaises(ValueError):
+            make_plan(["README.md"], "abcdef123456", base_sha="0123456789ab", unavailable=["nope"])
 
 if __name__ == "__main__":
     unittest.main()

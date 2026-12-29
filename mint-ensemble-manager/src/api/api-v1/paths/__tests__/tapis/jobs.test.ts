@@ -1,5 +1,6 @@
 import request from "supertest";
 import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import jobsRouter from "../../tapis/jobs";
 import jobsService from "@/api/api-v1/services/tapis/jobsService";
 
@@ -20,12 +21,7 @@ describe("Tapis Jobs Router", () => {
     let app: express.Application;
 
     beforeEach(() => {
-        // Create a fresh app instance for each test
-        app = express();
-        app.use(express.json());
-
-        // Mount the router
-        app.use("/tapis/jobs", jobsRouter());
+        app = validatedApp((app) => app.use("/tapis/jobs", jobsRouter()), "");
     });
 
     afterEach(() => {
@@ -35,9 +31,9 @@ describe("Tapis Jobs Router", () => {
     describe("POST /tapis/jobs", () => {
         it("should return 200 with success message when job is submitted successfully", async () => {
             // Arrange
-            const mockJob = ["test-job-id"];
+            const mockJob = "test-job-id";
             const mockAuth = "Bearer test-token";
-            const mockJobData = { name: "test-job" };
+            const mockJobData = { name: "test-job", appId: "test-app", appVersion: "1.0" };
 
             (jobsService.submitJob as jest.Mock).mockResolvedValue(mockJob);
 
@@ -63,7 +59,10 @@ describe("Tapis Jobs Router", () => {
             (jobsService.submitJob as jest.Mock).mockRejectedValue(new Error(errorMessage));
 
             // Act
-            const response = await request(app).post("/tapis/jobs").send({}).expect(500);
+            const response = await request(app)
+                .post("/tapis/jobs")
+                .send({ name: "test-job", appId: "test-app", appVersion: "1.0" })
+                .expect(500);
 
             // Assert
             expect(response.body).toEqual({
@@ -114,10 +113,9 @@ describe("Tapis Jobs Router", () => {
     });
 
     describe("Router Integration", () => {
-        it("should handle invalid routes with 404", async () => {
-            // Act & Assert
-            await request(app).get("/tapis/jobs").expect(404);
-            await request(app).put("/tapis/jobs/test-id").expect(404);
+        it("answers 405 for a method the spec does not list", async () => {
+            await request(app).get("/tapis/jobs").expect(405);
+            await request(app).put("/tapis/jobs/test-id").expect(405);
         });
     });
 });

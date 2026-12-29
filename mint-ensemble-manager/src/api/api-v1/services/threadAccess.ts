@@ -6,6 +6,7 @@
  * docs/design/2026-12-07-problem-statement-sharing.md, section 6.
  */
 import { ForbiddenError, NotFoundError, UnauthorizedError } from "@/classes/common/errors";
+import { checkedRawToken, type RawToken } from "@/utils/credentials";
 import { getThread } from "@/classes/graphql/graphql_functions_v2";
 import { usernameFromToken } from "@/utils/authUtils";
 import { chainOfThread, modelingAccess, ThreadWithAncestors } from "./modelingAccess";
@@ -18,12 +19,12 @@ export interface ThreadAccessResult {
 }
 
 /** The bearer token, or 401. */
-export const bearerToken = (authorization?: string): string => {
+export const bearerToken = (authorization?: string): RawToken => {
     const [scheme, token] = (authorization || "").split(" ");
     if (scheme !== "Bearer" || !token) {
         throw new UnauthorizedError("Invalid authorization header");
     }
-    return token;
+    return checkedRawToken(token);
 };
 
 /**

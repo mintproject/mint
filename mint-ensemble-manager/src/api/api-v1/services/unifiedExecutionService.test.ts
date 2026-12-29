@@ -1,5 +1,6 @@
 import { createHash, createHmac } from "crypto";
-import express from "express";
+import { adapterSpec } from "@/test/adapterContract";
+import { validatedApp } from "@/test/validatedApp";
 import request from "supertest";
 import unifiedExecutionRouter from "@/api/api-v1/paths/unifiedExecution";
 import {
@@ -182,9 +183,9 @@ describe("unifiedExecutionService", () => {
                 }
             })
         });
-        const app = express();
-        app.use(express.json());
-        app.use("/plans", unifiedExecutionRouter(createUnifiedExecutionService(legacy)));
+        const app = validatedApp((app) => {
+            app.use("/plans", unifiedExecutionRouter(createUnifiedExecutionService(legacy)));
+        }, "");
 
         const response = await request(app)
             .post("/plans")
@@ -507,6 +508,57 @@ describe("unifiedExecutionService", () => {
             execution_mode: "workflow",
             child_execution_id: "adapter-run-1",
             parent_execution_id: "parent-1"
+        });
+    });
+
+    describe("a submit by plan id passes the caller's fields to the adapter", () => {
+        // Each field of the adapter's SubmitWorkflowIn either reaches the adapter as the caller
+        // sent it, or is named here with the reason it does not. A field the adapter adds fails
+        // this test until someone decides (#570: accept_flow_settings was silently dropped).
+        const NOT_PASSED_THROUGH: Record<string, string> = {
+            plan_id: "the service strips the svo_ prefix the caller sends",
+            args: "built from parameter_values",
+            model_task: "server-owned: built from the catalog for a model run from a thread",
+            through_step: "not offered: a flow submitted by plan id runs to its pause",
+            graph_digest: "graph plans submit through /threads/{id}/graph/submit",
+            accepted_nodes: "graph plans submit through /threads/{id}/graph/submit",
+            force_fresh: "graph plans submit through /threads/{id}/graph/submit"
+        };
+        const SAMPLE: Record<string, unknown> = {
+            boolean: true,
+            string: "caller-value",
+            integer: 3,
+            array: ["n1"],
+            object: { k: "v" }
+        };
+        const fields = Object.entries(
+            adapterSpec.components.schemas.SubmitWorkflowIn.properties as Record<
+                string,
+                { type?: string; anyOf?: { type: string }[] }
+            >
+        );
+
+        it.each(fields.filter(([name]) => !(name in NOT_PASSED_THROUGH)))(
+            "forwards %s",
+            async (name, schema) => {
+                (global.fetch as jest.Mock).mockResolvedValue({
+                    ok: true,
+                    json: async () => ({ run_id: "adapter-run-3", status: "running" })
+                });
+                const type = schema.type ?? schema.anyOf?.find((t) => t.type !== "null")?.type;
+                const value = SAMPLE[type ?? "string"];
+                await createUnifiedExecutionService(legacy).submit(
+                    { plan_id: "svo_plan-1", [name]: value } as never,
+                    "Bearer user-token"
+                );
+                const sent = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body);
+                expect(sent[name]).toEqual(value);
+            }
+        );
+
+        it("names only fields the adapter has", () => {
+            const known = new Set(fields.map(([name]) => name));
+            expect(Object.keys(NOT_PASSED_THROUGH).filter((n) => !known.has(n))).toEqual([]);
         });
     });
 

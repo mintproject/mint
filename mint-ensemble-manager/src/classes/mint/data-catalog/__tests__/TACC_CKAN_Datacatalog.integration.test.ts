@@ -1,12 +1,24 @@
 import { TACC_CKAN_DataCatalog } from "../TACC_CKAN_Datacatalog";
 import { MintPreferences, Dataset } from "../../mint-types";
 
+/**
+ * Calls a real TACC CKAN. Set CKAN_INTEGRATION_URL and CKAN_INTEGRATION_TOKEN (an API token for
+ * a test account), then run `npm run test:integration`. Without them the run fails: a skipped
+ * integration test reads as a pass.
+ */
+const CKAN_URL = process.env.CKAN_INTEGRATION_URL;
+const CKAN_TOKEN = process.env.CKAN_INTEGRATION_TOKEN;
+if (!CKAN_URL || !CKAN_TOKEN) {
+    throw new Error(
+        "Set CKAN_INTEGRATION_URL and CKAN_INTEGRATION_TOKEN to run the TACC CKAN integration tests"
+    );
+}
+
 describe("TACC_CKAN_DataCatalog Integration Tests", () => {
     let dataCatalog: TACC_CKAN_DataCatalog;
     const testPreferences: MintPreferences = {
-        data_catalog_api: "http://ckan.tacc.cloud:5000",
-        data_catalog_key:
-            "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJqdGkiOiJNS2RlNS1INXZQSWtfakJmYWU3Q2hJUDdUbUVibEJHU3BMcVExUkJMempCc0ZKdTY4U1QteDJrTko0TFV0TkV3MkE4bDg3R0xhd19PRktJYyIsImlhdCI6MTc1MTAzMjM5OH0.Z6c0iQZDYCwCOgTGUzBKYlR-4Br4fE4U3E1dJljlACE",
+        data_catalog_api: CKAN_URL,
+        data_catalog_key: CKAN_TOKEN,
         ensemble_manager_api: "http://localhost:3000",
         ingestion_api: "http://localhost:3001",
         visualization_url: "http://localhost:3002",

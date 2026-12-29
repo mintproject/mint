@@ -1,22 +1,22 @@
-import swaggerJSDoc from "swagger-jsdoc";
-import { OPENAPI_SOURCES } from "@/api/openapiSources";
+import { assertValidOpenApiSpec, buildOpenApiSpec } from "@/api/openapi";
 
-function buildSpec() {
-    return swaggerJSDoc({
-        definition: {
-            openapi: "3.0.0",
-            info: { title: "Mint Ensemble Manager API", version: "test" }
-        },
-        apis: OPENAPI_SOURCES,
-        // The server builds with the default (false), which drops a block that fails to
-        // parse and leaves its route answering 404. Here a parse error fails the test.
-        failOnErrors: true
-    }) as { paths?: Record<string, Record<string, unknown>> };
-}
+const buildSpec = () => buildOpenApiSpec([]);
 
 describe("OpenAPI spec built from the route comments", () => {
     it("parses every route comment", () => {
         expect(() => buildSpec()).not.toThrow();
+    });
+
+    it("is a spec the validator accepts", () => {
+        expect(() => assertValidOpenApiSpec(buildSpec())).not.toThrow();
+    });
+
+    it("refuses a spec the validator would refuse, so the server stops at startup", () => {
+        const spec = buildSpec() as ReturnType<typeof buildSpec> & {
+            components: { securitySchemes: Record<string, unknown> };
+        };
+        spec.components.securitySchemes.oauth2 = { type: "oauth2", flows: { implicit: {} } };
+        expect(() => assertValidOpenApiSpec(spec)).toThrow(/the OpenAPI spec is invalid/);
     });
 
     it("documents POST /regions, so the request validator lets it through", () => {

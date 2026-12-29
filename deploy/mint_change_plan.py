@@ -55,8 +55,22 @@ SHARED_FILES = {
     "requirements.txt",
     "uv.lock",
 }
-IGNORED_PREFIXES = (".wolf/", "docs/", ".git/")
-IGNORED_FILES = {"LICENSE", "README.md", ".gitignore", ".gitattributes"}
+# Paths that reach no image build context and no pod spec of the dev stack: agent
+# settings, the Helm chart and its release files, chart-testing config and the
+# acceptance harness. A release commit touches only these.
+IGNORED_PREFIXES = (".wolf/", "docs/", ".git/", ".claude/", "charts/", "acceptance/")
+IGNORED_FILES = {
+    "LICENSE",
+    "README.md",
+    ".gitignore",
+    ".gitattributes",
+    "ct.yaml",
+    "ct-arm-64.yaml",
+    ".release-please-manifest.json",
+    ".release-please-manifest-develop.json",
+    "release-please-config.json",
+    "release-please-config-develop.json",
+}
 
 
 def develop_image_map(services: Iterable[str]) -> dict[str, dict[str, str]]:
@@ -91,7 +105,26 @@ def _service_for(path: str) -> str | None:
     return None
 
 
-def make_plan(paths: Iterable[str], source_sha: str | None = None) -> dict[str, object]:
+def _image_ref(service: str, short_sha: str) -> str:
+    return f"ghcr.io/mintproject/{SERVICE_IMAGES[service]}:sha-{short_sha}"
+
+
+def make_plan(
+    paths: Iterable[str],
+    source_sha: str | None = None,
+    base_sha: str | None = None,
+    unavailable: Iterable[str] = (),
+) -> dict[str, object]:
+    """Plan which images to build, which to retag and which pods to restart.
+
+    With a base_sha, every service the commit does not build gets its sha- tag by
+    pointing it at the base commit's image. A service whose base image is listed
+    as unavailable is built instead, because the base run never published it.
+    """
+    unavailable = set(unavailable)
+    unknown = unavailable - set(SERVICE_ORDER)
+    if unknown:
+        raise ValueError("unknown services: " + ", ".join(sorted(unknown)))
     build: set[str] = set()
     schema_changed = False
     deploy_all = False
@@ -134,11 +167,22 @@ def make_plan(paths: Iterable[str], source_sha: str | None = None) -> dict[str, 
             restart.update(("graphql", "semantic_search"))
 
     short_sha = source_sha[:7] if source_sha else ""
+    base_short_sha = base_sha[:7] if base_sha else ""
+    retag: set[str] = set()
+    if short_sha and base_short_sha and base_short_sha != short_sha:
+        retag = set(SERVICE_ORDER) - build
+        missing = retag & unavailable
+        retag -= missing
+        build |= missing
+        # The base run that should have published these never finished, so its
+        # deploy never ran either. PostgreSQL stays out: it is persistent state.
+        restart |= missing - {"postgres"}
+
     images = {
         service: {
             "image": f"ghcr.io/mintproject/{SERVICE_IMAGES[service]}",
             "tag": f"sha-{short_sha}" if short_sha else "",
-            "image_ref": f"ghcr.io/mintproject/{SERVICE_IMAGES[service]}:sha-{short_sha}" if short_sha else "",
+            "image_ref": _image_ref(service, short_sha) if short_sha else "",
         }
         for service in sorted(build, key=SERVICE_ORDER.index)
     }
@@ -146,8 +190,18 @@ def make_plan(paths: Iterable[str], source_sha: str | None = None) -> dict[str, 
         "schema_version": 1,
         "source_sha": source_sha or "",
         "short_sha": short_sha,
+        "base_sha": base_sha or "",
         "build_services": sorted(build, key=SERVICE_ORDER.index),
         "restart_services": sorted(restart, key=SERVICE_ORDER.index),
+        "retag_services": sorted(retag, key=SERVICE_ORDER.index),
+        "retag": [
+            {
+                "service": service,
+                "source_ref": _image_ref(service, base_short_sha),
+                "target_ref": _image_ref(service, short_sha),
+            }
+            for service in sorted(retag, key=SERVICE_ORDER.index)
+        ],
         "schema_changed": schema_changed,
         "deploy_all": deploy_all,
         "images": images,
@@ -185,8 +239,16 @@ def make_plan(paths: Iterable[str], source_sha: str | None = None) -> dict[str, 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-sha", default="")
+    parser.add_argument("--base-sha", default="", help="retag unchanged services from this commit")
+    parser.add_argument(
+        "--unavailable",
+        default="",
+        help="comma-separated services with no sha- image for the base commit",
+    )
     args = parser.parse_args()
-    print(json.dumps(make_plan(sys.stdin, args.source_sha), separators=(",", ":")))
+    unavailable = [service for service in args.unavailable.split(",") if service]
+    plan = make_plan(sys.stdin, args.source_sha, args.base_sha, unavailable)
+    print(json.dumps(plan, separators=(",", ":")))
     return 0
 
 

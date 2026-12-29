@@ -1,4 +1,4 @@
-import express from "express";
+import { validatedApp } from "@/test/validatedApp";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import regionsRouter from "@/api/api-v1/paths/regions";
@@ -233,7 +233,7 @@ describe("canonicalizeGeometry with Features", () => {
 
 describe("regionsService.createRegion and POST /regions", () => {
     const insert = insertRegionIfAbsent as jest.Mock;
-    const app = express().use(express.json()).use("/regions", regionsRouter(regionsService));
+    const app = validatedApp((server) => server.use("/regions", regionsRouter(regionsService)), "");
 
     beforeEach(() => insert.mockReset());
 
@@ -341,13 +341,15 @@ describe("regionsService.createRegion and POST /regions", () => {
         });
     });
 
-    it("answers 401 to a forged JWT before validating the body", async () => {
+    // The OpenAPI validator runs before the route, so a body the spec refuses gets its 400
+    // before the token is checked. Either way nothing is written.
+    it("answers 400 to a forged JWT with a body the spec refuses, and writes nothing", async () => {
         const forged = `Bearer ${jwt.sign({ "tapis/username": "alice" }, "wrong-key", { algorithm: "HS256" })}`;
         const response = await request(app)
             .post("/regions")
             .set("Authorization", forged)
             .send({ geojson: "not even geojson" });
-        expect(response.status).toBe(401);
+        expect(response.status).toBe(400);
         expect(insert).not.toHaveBeenCalled();
     });
 
@@ -378,7 +380,7 @@ describe("regionsService.createRegion and POST /regions", () => {
 describe("POST /regions with kind dataset_area", () => {
     const insert = insertRegionIfAbsent as jest.Mock;
     const categoryOf = getRegionCategoryId as jest.Mock;
-    const app = express().use(express.json()).use("/regions", regionsRouter(regionsService));
+    const app = validatedApp((server) => server.use("/regions", regionsRouter(regionsService)), "");
     const fetchMock = jest.fn();
     const UUID = "11111111-2222-3333-4444-555555555555";
 
@@ -435,9 +437,7 @@ describe("POST /regions with kind dataset_area", () => {
 
     it.each([
         ["missing", undefined],
-        ["empty", ""],
-        ["not a string", 5],
-        ["too long", "x".repeat(201)]
+        ["empty", ""]
     ])("rejects a dataset_id that is %s", async (_label, dataset_id) => {
         const response = await post({ kind: "dataset_area", dataset_id });
         expect(response.status).toBe(422);
@@ -445,10 +445,15 @@ describe("POST /regions with kind dataset_area", () => {
         expect(fetchMock).not.toHaveBeenCalled();
     });
 
-    it("rejects an unknown kind", async () => {
-        const response = await post({ kind: "other", dataset_id: "d" });
-        expect(response.status).toBe(422);
-        expect(response.body.code).toBe("REGION_INVALID");
+    // The spec types dataset_id and kind, so the OpenAPI validator refuses these with 400
+    // before the route's own check runs.
+    it.each([
+        ["a dataset_id that is not a string", { kind: "dataset_area", dataset_id: 5 }],
+        ["a dataset_id that is too long", { kind: "dataset_area", dataset_id: "x".repeat(201) }],
+        ["an unknown kind", { kind: "other", dataset_id: "d" }]
+    ])("refuses %s with the validator's 400", async (_label, body) => {
+        const response = await post(body);
+        expect(response.status).toBe(400);
         expect(fetchMock).not.toHaveBeenCalled();
     });
 

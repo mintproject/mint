@@ -9,7 +9,7 @@ import { NotFoundError, UnauthorizedError, UnifiedExecutionError } from "@/class
 import { getExecutionThreadIds } from "@/classes/graphql/graphql_functions_v2";
 import { assertThreadReadable } from "./unifiedExecutionService";
 import { createHasuraUnifiedExecutionStore } from "./unifiedExecutionStore";
-import { internalSecretFrom } from "./adapterConfig";
+import { adapterFetch, internalSecretFrom } from "./adapterConfig";
 
 // ./api-v1/services/logsService.js
 export interface LogsService {
@@ -121,14 +121,18 @@ async function fetchWorkflowTaskLog(
     // that execution, so the adapter's owner check (the run's submitter) must decide.
     // The Ensemble Manager's own header would let any signed-in user read any run's log.
     const internalSecret = internalSecretFrom(prefs);
-    const response = await fetch(`${baseUrl}/runs/${encodeURIComponent(workflow.run_id)}/poll`, {
-        method: "POST",
-        headers: {
-            Authorization: `Bearer ${accessToken}`,
-            "Content-Type": "application/json",
-            ...(internalSecret ? { "X-Front-Door-Secret": internalSecret } : {})
+    const response = await adapterFetch(
+        baseUrl,
+        `/runs/${encodeURIComponent(workflow.run_id)}/poll`,
+        {
+            method: "POST",
+            headers: {
+                Authorization: `Bearer ${accessToken}`,
+                "Content-Type": "application/json",
+                ...(internalSecret ? { "X-Front-Door-Secret": internalSecret } : {})
+            }
         }
-    });
+    );
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
         throw new Error(
