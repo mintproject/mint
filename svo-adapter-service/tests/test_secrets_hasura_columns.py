@@ -143,9 +143,25 @@ def test_secret_version_queries_use_real_columns():
     assert {"secret_id", "version", "ciphertext", "fields", "superseded_at"} <= SECRET_VERSION
     written = _block_fields(hasura.GET_SECRET_VERSION, "adapter_secret_version_by_pk(secret_id: $id, version: $version)")
     assert written <= SECRET_VERSION, written - SECRET_VERSION
-    listed = _block_fields(hasura.LIST_SECRET_VERSIONS, "adapter_secret_version(limit: $limit)")
-    assert listed <= SECRET_VERSION, listed - SECRET_VERSION
+    purged = _block_fields(hasura.PURGE_SUPERSEDED_SECRET_VERSIONS, "adapter_purge_superseded_secret_versions")
+    assert purged <= SECRET_VERSION, purged - SECRET_VERSION
+    assert _block_fields(hasura.DELETE_UNBOUND_SECRET, "(args: {secret_id: $id})") <= SECRET
+    kept = hasura.SECRET_VERSION_KEPT
+    assert _block_fields(kept, "adapter_secret_by_pk(") <= SECRET
+    assert _block_fields(kept, "adapter_secret_version_by_pk(") <= SECRET_VERSION
     assert {"repository", "expires_at"} <= SECRET
+
+
+def test_the_purge_and_delete_functions_exist_and_are_tracked_as_mutations():
+    import yaml
+    sql = _migration("1771300000057_piece_owner_atomic_purge")
+    tracked = yaml.safe_load((MIGRATIONS.parent / "metadata" / "functions.yaml").read_text())
+    for name, query in (("purge_superseded_secret_versions", hasura.PURGE_SUPERSEDED_SECRET_VERSIONS),
+                        ("delete_unbound_secret", hasura.DELETE_UNBOUND_SECRET)):
+        assert f"CREATE FUNCTION adapter.{name}(" in sql
+        assert {"function": {"name": name, "schema": "adapter"},
+                "configuration": {"exposed_as": "mutation"}} in tracked
+        assert re.search(rf"\badapter_{name}\b", query)
 
 
 def test_the_bound_run_and_issued_event_queries_use_real_columns():

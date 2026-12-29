@@ -6,12 +6,17 @@
 (* Every action below is one Hasura call in the code, or one step that    *)
 (* reads no shared state between two calls. The adapter holds no lock and *)
 (* no transaction across these calls, so TLC may interleave them freely.   *)
+(* The purge and the plain delete are each one call: an SQL function that  *)
+(* locks adapter.workflow_run first, so a run insert cannot split it.      *)
 (*                                                                         *)
 (* Code paths (svo-adapter-service/app):                                   *)
 (*   Resolve      main.py _resolve_flow_secrets -> piece_secrets.resolve   *)
 (*                -> find_row -> FernetSecretStore.find (secrets.py)       *)
 (*   InsertRun    main.py INSERT_RUN in the submit (status submitting),    *)
 (*                and in _start_second_segment for a resume               *)
+(*   Recheck      right after each INSERT_RUN:                             *)
+(*                piece_secrets.check_still_readable ->                    *)
+(*                FernetSecretStore.readable (SECRET_VERSION_KEPT)         *)
 (*   FetchLive,   main.py GET /runs/{run_id}/steps/{step}/secrets ->       *)
 (*   FetchOld     FernetSecretStore.get: GET_SECRET, then                  *)
 (*                GET_SECRET_VERSION when the bound version is not live    *)
@@ -20,31 +25,38 @@
 (*   ReplRetain,  find, then _retain (GET_SECRET + INSERT_SECRET_VERSION), *)
 (*   ReplUpdate   then UPDATE_SECRET with version = found version + 1     *)
 (*   PurgeList,   secrets.purge_superseded, called by the PUT route and by *)
-(*   PurgeCheck,  poller.sweep_superseded_secrets: LIST_SECRET_VERSIONS,   *)
-(*   PurgeDelete  then per row active_runs_bound, then DELETE_SECRET_VERSION*)
-(*   DelCheck,    main.py DELETE /piece-secrets/... (revoke=false):        *)
-(*   DelRow,      active_run_rows_bound (after reconcile), then            *)
-(*   DelVersions  store.delete: DELETE_SECRET, DELETE_SECRET_VERSIONS      *)
+(*   PurgeCheck   poller.sweep_superseded_secrets: one call,               *)
+(*                PURGE_SUPERSEDED_SECRET_VERSIONS. The model checks and   *)
+(*                deletes one version per step, more orders than the call. *)
+(*   DelCheck     main.py DELETE /piece-secrets/... (revoke=false): after  *)
+(*                reconcile, FernetSecretStore.delete_unbound, one call    *)
+(*                (DELETE_UNBOUND_SECRET) that checks and deletes          *)
 (*   RevStart,    the same route with revoke=true: no check, then          *)
 (*   RevRow,      DELETE_SECRET, DELETE_SECRET_VERSIONS                    *)
 (*   RevVersions                                                           *)
 (*                                                                         *)
 (* Variant selects the code that the model describes:                      *)
 (*   "code"             the code as it is at the sync commit               *)
-(*   "fixed"            a candidate fix: the purge and the delete check    *)
-(*                      and delete in one atomic step, the purge keeps a   *)
-(*                      version that is still live, and the submit reads   *)
-(*                      the bound version again after INSERT_RUN           *)
-(*   "revoke_skips_row" a broken variant: revoke leaves the live row       *)
+(*   "before_fix"       the code before the fix of F1 and F2: the purge    *)
+(*                      (LIST_SECRET_VERSIONS, then per row                *)
+(*                      active_runs_bound, then DELETE_SECRET_VERSION:     *)
+(*                      PurgeDelete) and the delete (active_run_rows_bound,*)
+(*                      then store.delete: DelRow, DelVersions) check and  *)
+(*                      delete in separate calls, and there is no Recheck  *)
+(*   "revoke_skips_row" a broken variant of the code: revoke leaves the    *)
+(*                      live row                                           *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Runs, MaxVersion, Variant
 
-ASSUME Variant \in {"code", "fixed", "revoke_skips_row"}
+ASSUME Variant \in {"code", "before_fix", "revoke_skips_row"}
 ASSUME MaxVersion \in Nat /\ MaxVersion >= 2
 
 NONE == 0
+
+\* Every variant but before_fix has the fix of F1 and F2.
+Fixed == Variant # "before_fix"
 
 VARIABLES
     live,        \* adapter.secret: the live row's version, or NONE when the row is gone
@@ -135,12 +147,12 @@ Resolve(r) ==
 \* Many awaits run between Resolve and this step (userinfo, plan build).
 InsertRun(r) ==
     /\ run[r] = "resolved"
-    /\ run' = [run EXCEPT ![r] = IF Variant = "fixed" THEN "checking" ELSE "active"]
+    /\ run' = [run EXCEPT ![r] = IF Fixed THEN "checking" ELSE "active"]
     /\ UNCHANGED <<live, retained, purgedSet, bound, result, afterRevoke,
                    repl, replSeen, purge, todo, target, owner>>
 
-\* "fixed" only: after the row exists, read the bound version again. A version
-\* that is gone fails the run before Tapis gets it.
+\* Not in before_fix: after the row exists, read the bound version again. A
+\* version that is gone fails the run before Tapis gets it.
 Recheck(r) ==
     /\ run[r] = "checking"
     /\ IF live = bound[r] \/ bound[r] \in retained
@@ -231,11 +243,11 @@ PurgeCheck ==
               /\ UNCHANGED <<todo, target, retained, purgedSet>>
          ELSE \E v \in todo :
               /\ todo' = todo \ {v}
-              \* "fixed" also keeps a version that is still live: between _retain
+              \* The fix also keeps a version that is still live: between _retain
               \* and UPDATE_SECRET the retained copy is not superseded yet.
-              /\ IF BoundActive(v) \/ (Variant = "fixed" /\ v = live)
+              /\ IF BoundActive(v) \/ (Fixed /\ v = live)
                    THEN UNCHANGED <<purge, target, retained, purgedSet>>
-                   ELSE IF Variant = "fixed"
+                   ELSE IF Fixed
                      THEN /\ retained' = retained \ {v}
                           /\ purgedSet' = purgedSet \cup ({v} \cap retained)
                           /\ UNCHANGED <<purge, target>>
@@ -259,7 +271,7 @@ PurgeDelete ==
 DelCheck ==
     /\ owner = "has" /\ live # NONE
     /\ ~AnyBoundActive
-    /\ IF Variant = "fixed"
+    /\ IF Fixed
          THEN /\ owner' = "deleted" /\ live' = NONE /\ retained' = {}
          ELSE /\ owner' = "deleting" /\ UNCHANGED <<live, retained>>
     /\ UNCHANGED <<purgedSet, run, bound, result, afterRevoke, repl, replSeen,
