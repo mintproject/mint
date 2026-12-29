@@ -23,6 +23,25 @@ import { customHandlers } from './custom-handlers.js'
 
 const ID_PREFIX = 'https://w3id.org/okn/i/mint/'
 
+/**
+ * The Tapis username in a bearer token, or undefined when the token carries none.
+ *
+ * The API does not verify the token: Hasura does. The name only fills owner_username on
+ * insert, and Hasura's insert check refuses a row whose owner is not the caller.
+ */
+export function usernameFromBearer(authHeader: string | undefined): string | undefined {
+  const token = authHeader?.replace(/^Bearer\s+/i, '') ?? ''
+  const parts = token.split('.')
+  if (parts.length !== 3) return undefined
+  try {
+    const claims = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8'))
+    const username = claims?.['tapis/username']
+    return typeof username === 'string' && username !== '' ? username : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** A full resource URI must start with https:// or http://. */
 function isFullUri(id: string): boolean {
   return id.startsWith('https://') || id.startsWith('http://')
@@ -328,7 +347,7 @@ class CatalogServiceImpl {
       tree.columns['type'] = resourceConfig.typeUri
     }
 
-    const { mutation, variables } = compilePost(tree)
+    const { mutation, variables } = compilePost(tree, { ownerUsername: usernameFromBearer(authHeader) })
 
     try {
       const writeClient = getWriteClient(authHeader)
@@ -398,7 +417,7 @@ class CatalogServiceImpl {
       throw err
     }
 
-    const { mutation, variables } = compilePut(tree)
+    const { mutation, variables } = compilePut(tree, { ownerUsername: usernameFromBearer(authHeader) })
     const updateKey = `update_${resourceConfig.hasuraTable}_by_pk`
 
     try {

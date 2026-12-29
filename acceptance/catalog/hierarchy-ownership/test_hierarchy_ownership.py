@@ -14,9 +14,8 @@ A real client writes in two ways, and the tests cover both:
 - the REST API (`catalog`), which forwards the user's JWT to Hasura;
 - Hasura GraphQL with the user's JWT, the path that ui-react uses to edit a configuration.
 
-Alice's tree is made through GraphQL, as ui-react does, because only that path records her as
-the owner of the configuration and the setup (see the last test). Every write is checked with
-a new GET to the REST API with no token.
+Alice's tree is made through GraphQL, as ui-react does. The last test makes a tree through
+REST. Every write is checked with a new GET to the REST API with no token.
 """
 
 from __future__ import annotations
@@ -508,12 +507,6 @@ def test_alice_can_delete_her_own_setup(catalog, token, tree):
 # -- the REST registration path ---------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#585: the REST API never writes owner_username on modelcatalog_configuration, and Hasura's insert "
-    "check passes on NULL, so a configuration or setup made through REST has no owner and only an "
-    "admin can change it",
-)
 def test_alice_owns_the_configuration_and_setup_she_registers_through_rest(catalog, token, unique_id):
     """Alice can change the configuration and setup that she registers through the REST API"""
     alice = token("alice")

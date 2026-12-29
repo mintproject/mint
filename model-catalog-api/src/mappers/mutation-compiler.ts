@@ -16,14 +16,31 @@ function tableSuffix(table: string): string {
   return table.replace('modelcatalog_', '');
 }
 
-function buildInsertObject(node: WriteNode): Record<string, unknown> {
+export interface CompileOptions {
+  /** The caller's username. It becomes the owner of each configuration and setup inserted. */
+  ownerUsername?: string;
+}
+
+/**
+ * Tables whose owner the API writes on insert. Hasura presets the owner of a software and a
+ * version, but not of a configuration: ui-react names the owner itself, and Hasura's insert
+ * check makes the name equal to the caller.
+ */
+const OWNED_BY_INSERTER = new Set(['modelcatalog_configuration']);
+
+function buildInsertObject(node: WriteNode, opts: CompileOptions): Record<string, unknown> {
   const obj: Record<string, unknown> = { id: node.id, ...node.columns };
+  // Only on insert: owner_username never enters an upsert's update_columns, so an upsert
+  // never moves an existing row to the caller.
+  if (opts.ownerUsername && OWNED_BY_INSERTER.has(node.table)) {
+    obj.owner_username = opts.ownerUsername;
+  }
 
   for (const j of node.junctions) {
-    obj[j.hasuraRelName] = buildJunctionInsert(j);
+    obj[j.hasuraRelName] = buildJunctionInsert(j, opts);
   }
   for (const c of node.childFks) {
-    const insert = buildChildFkInsert(c);
+    const insert = buildChildFkInsert(c, opts);
     if (insert !== null) obj[c.hasuraRelName] = insert;
   }
   return obj;
@@ -74,8 +91,8 @@ function collectLinkOps(node: WriteNode, ops: LinkOp[]): void {
   }
 }
 
-function buildJunctionInsert(j: JunctionEdge): Record<string, unknown> {
-  const data = j.children.map((child, idx) => buildJunctionRow(j, child, idx));
+function buildJunctionInsert(j: JunctionEdge, opts: CompileOptions): Record<string, unknown> {
+  const data = j.children.map((child, idx) => buildJunctionRow(j, child, idx, opts));
   return {
     data,
     on_conflict: {
@@ -89,6 +106,7 @@ function buildJunctionRow(
   j: JunctionEdge,
   child: WriteNode,
   idx: number,
+  opts: CompileOptions,
 ): Record<string, unknown> {
   if (isLinkOnly(child)) {
     return {
@@ -99,7 +117,7 @@ function buildJunctionRow(
   return {
     ...j.junctionColumns[idx],
     [j.junctionRelName]: {
-      data: buildInsertObject(child),
+      data: buildInsertObject(child, opts),
       on_conflict: {
         constraint: `${child.table}_pkey`,
         update_columns: Object.keys(child.columns),
@@ -108,14 +126,14 @@ function buildJunctionRow(
   };
 }
 
-function buildChildFkInsert(c: ChildFkEdge): Record<string, unknown> | null {
+function buildChildFkInsert(c: ChildFkEdge, opts: CompileOptions): Record<string, unknown> | null {
   // Link-only children (id-only refs to existing rows) MUST NOT enter the
   // nested-array data — Hasura would emit a bare INSERT and Postgres NOT-NULL
   // constraints (e.g. label) would fire before ON CONFLICT can resolve.
   // They are handled out-of-band as aliased FK updates by compilePost/compilePut.
   const { inline } = partitionChildFkChildren(c);
   if (inline.length === 0) return null;
-  const data = inline.map((child) => buildInsertObject(child));
+  const data = inline.map((child) => buildInsertObject(child, opts));
   return {
     data,
     on_conflict: {
@@ -145,7 +163,7 @@ function appendLinkOps(
   });
 }
 
-export function compilePut(tree: WriteNode): CompiledMutation {
+export function compilePut(tree: WriteNode, opts: CompileOptions = {}): CompiledMutation {
   const suffix = tableSuffix(tree.table);
   // An empty _set makes Hasura skip the UPDATE and return the row, also to a user that the
   // update filter excludes. Setting the id to itself makes a real UPDATE that the filter checks.
@@ -165,7 +183,7 @@ export function compilePut(tree: WriteNode): CompiledMutation {
     if (inline.length > 0) {
       const targetTable = inline[0].table;
       const targetsVar = `targets_${j.hasuraRelName}`;
-      variables[targetsVar] = inline.map((ch) => buildInsertObject(ch));
+      variables[targetsVar] = inline.map((ch) => buildInsertObject(ch, opts));
       varDecls.push(`$${targetsVar}: [modelcatalog_${tableSuffix(targetTable)}_insert_input!]!`);
       const updateCols = [...new Set(inline.flatMap((ch) => Object.keys(ch.columns)))];
       parts.push(
@@ -206,7 +224,7 @@ export function compilePut(tree: WriteNode): CompiledMutation {
     // Upsert array contains ONLY inline-new (link-only goes to link op below).
     const { inline } = partitionChildFkChildren(c);
     if (inline.length > 0) {
-      const objects = inline.map((ch) => ({ ...buildInsertObject(ch), [c.childFkColumn]: tree.id }));
+      const objects = inline.map((ch) => ({ ...buildInsertObject(ch, opts), [c.childFkColumn]: tree.id }));
       variables[objsVar] = objects;
       varDecls.push(`$${objsVar}: [modelcatalog_${childSuffix}_insert_input!]!`);
       const updateCols = [...new Set(inline.flatMap((ch) => Object.keys(ch.columns)))];
@@ -229,8 +247,8 @@ export function compilePut(tree: WriteNode): CompiledMutation {
   return { mutation, variables };
 }
 
-export function compilePost(tree: WriteNode): CompiledMutation {
-  const object = buildInsertObject(tree);
+export function compilePost(tree: WriteNode, opts: CompileOptions = {}): CompiledMutation {
+  const object = buildInsertObject(tree, opts);
 
   // Hasura's nested-object insert auto-derives childFk columns from parent context.
   // Setting the FK explicitly raises 'cannot insert ... values are already being

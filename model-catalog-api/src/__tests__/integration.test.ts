@@ -779,6 +779,35 @@ describe('POST software with hasVersion links existing version rows', () => {
   })
 })
 
+describe('POST of a configuration writes the caller as its owner (#585)', () => {
+  beforeEach(() => { mockMutate.mockReset() })
+
+  const jwt = (claims: Record<string, unknown>) =>
+    ['{"alg":"RS256"}', JSON.stringify(claims), 'signature']
+      .map((part, i) => (i < 2 ? Buffer.from(part).toString('base64url') : part))
+      .join('.')
+
+  it('takes the owner from the tapis/username claim of the bearer token', async () => {
+    mockMutate.mockResolvedValueOnce({ data: { insert_modelcatalog_configuration_one: { id: 'x' } } })
+    const req = makeReq({
+      headers: { authorization: `Bearer ${jwt({ 'tapis/username': 'alice', sub: 'alice@tacc' })}` },
+      body: { id: 'https://w3id.org/okn/i/mint/CFG-NEW', label: ['C'] },
+    })
+    await (CatalogService as any).modelconfigurations_post(req, makeReply())
+    expect(mockMutate.mock.calls[0][0].variables.object.owner_username).toBe('alice')
+  })
+
+  it('writes no owner when the token is not a JWT', async () => {
+    mockMutate.mockResolvedValueOnce({ data: { insert_modelcatalog_configuration_one: { id: 'x' } } })
+    const req = makeReq({
+      headers: { authorization: 'Bearer test' },
+      body: { id: 'https://w3id.org/okn/i/mint/CFG-NEW', label: ['C'] },
+    })
+    await (CatalogService as any).modelconfigurations_post(req, makeReply())
+    expect(mockMutate.mock.calls[0][0].variables.object.owner_username).toBeUndefined()
+  })
+})
+
 // ---------------------------------------------------------------------------
 // Hasura returns null, not an error, when a permission filter excludes the row
 // of an update or delete by primary key. That must not be reported as success.

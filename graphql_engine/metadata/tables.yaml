@@ -4595,9 +4595,12 @@
   insert_permissions:
   - role: user
     permission:
+      # _is_null: false makes a row with no owner fail the check. Without it, Hasura
+      # accepted such a row (#585).
       check:
         owner_username:
           _eq: X-Hasura-User-Id
+          _is_null: false
       columns: &id003
       - id
       - software_version_id

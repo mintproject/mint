@@ -295,6 +295,49 @@ describe('compilePost', () => {
   });
 });
 
+describe('the owner of a configuration made through REST (#585)', () => {
+  const setup: WriteNode = { table: 'modelcatalog_configuration', id: 'setup-1', columns: { label: 's' }, junctions: [], childFks: [] };
+  const configuration: WriteNode = {
+    table: 'modelcatalog_configuration',
+    id: 'cfg-1',
+    columns: { label: 'c' },
+    junctions: [],
+    childFks: [{ apiFieldName: 'hasSetup', hasuraRelName: 'child_configurations', childTable: 'modelcatalog_configuration', childFkColumn: 'model_configuration_id', children: [setup] }],
+  };
+  const version: WriteNode = {
+    table: 'modelcatalog_software_version',
+    id: 'v-1',
+    columns: { label: 'v' },
+    junctions: [],
+    childFks: [{ apiFieldName: 'hasConfiguration', hasuraRelName: 'configurations', childTable: 'modelcatalog_configuration', childFkColumn: 'software_version_id', children: [configuration] }],
+  };
+
+  it('POST writes the caller as owner of each configuration and setup, and of nothing else', () => {
+    const { variables } = compilePost(version, { ownerUsername: 'alice' });
+    const object = variables.object as any;
+    // Hasura presets the owner of a version; the column is not insertable.
+    expect(object.owner_username).toBeUndefined();
+    const cfg = object.configurations.data[0];
+    expect(cfg.owner_username).toBe('alice');
+    expect(cfg.child_configurations.data[0].owner_username).toBe('alice');
+    // An upsert must never move an existing configuration to the caller.
+    expect(object.configurations.on_conflict.update_columns).not.toContain('owner_username');
+    expect(cfg.child_configurations.on_conflict.update_columns).not.toContain('owner_username');
+  });
+
+  it('PUT writes the caller as owner of a new setup', () => {
+    const { variables } = compilePut(configuration, { ownerUsername: 'alice' });
+    const upsert = (variables.child_configurations as any[])[0];
+    expect(upsert.owner_username).toBe('alice');
+    expect((variables.set as any).owner_username).toBeUndefined();
+  });
+
+  it('writes no owner when the caller has no username', () => {
+    const { variables } = compilePost(version);
+    expect((variables.object as any).configurations.data[0].owner_username).toBeUndefined();
+  });
+});
+
 describe('compilePut', () => {
   it('emits simple update_*_by_pk when tree has only scalars', () => {
     const tree: WriteNode = {
