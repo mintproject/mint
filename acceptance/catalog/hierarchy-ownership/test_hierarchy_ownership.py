@@ -256,7 +256,7 @@ def test_bob_cannot_change_alices_version(catalog, token, tree):
 
 @pytest.mark.xfail(
     strict=True,
-    reason="PUT /softwares answers 403 but still commits the hasVersion write: the refused root "
+    reason="#584: PUT /softwares answers 403 but still commits the hasVersion write: the refused root "
     "update returns null without an error, so Hasura does not roll back the version insert and link",
 )
 @pytest.mark.parametrize("kind", ["new", "existing"])
@@ -448,7 +448,7 @@ def test_bob_cannot_remove_the_inputs_and_parameters_of_alices_setup(catalog, to
 
 @pytest.mark.xfail(
     strict=True,
-    reason="a PUT with no scalar field sends an empty _set; Hasura then returns the row for a user who "
+    reason="#586: a PUT with no scalar field sends an empty _set; Hasura then returns the row for a user who "
     "may not update it, so the API answers 200 to a write it did not make",
 )
 def test_bob_is_told_that_he_cannot_remove_the_inputs_of_alices_setup(catalog, token, tree):
@@ -499,7 +499,7 @@ def test_alice_can_change_her_own_setup(catalog, hasura, token, tree):
 
 @pytest.mark.xfail(
     strict=True,
-    reason="PUT deletes the setup's parameter links before it upserts the parameter; the parameter then "
+    reason="#588: PUT deletes the setup's parameter links before it upserts the parameter; the parameter then "
     "belongs to no configuration, the update filter on modelcatalog_parameter matches nothing, and the "
     "API answers 500 'affects zero rows'",
 )
@@ -515,7 +515,7 @@ def test_alice_can_change_a_parameter_value_inside_her_own_setup(catalog, token,
 
 @pytest.mark.xfail(
     strict=True,
-    reason="the user delete filter on modelcatalog_configuration requires model_configuration_id IS NULL, "
+    reason="#587: the user delete filter on modelcatalog_configuration requires model_configuration_id IS NULL, "
     "so no owner can delete a setup; docs/runbook-catalog-ownership.md says an owner may delete a "
     "configuration unless it has setups",
 )
@@ -532,7 +532,7 @@ def test_alice_can_delete_her_own_setup(catalog, token, tree):
 
 @pytest.mark.xfail(
     strict=True,
-    reason="the REST API never writes owner_username on modelcatalog_configuration, and Hasura's insert "
+    reason="#585: the REST API never writes owner_username on modelcatalog_configuration, and Hasura's insert "
     "check passes on NULL, so a configuration or setup made through REST has no owner and only an "
     "admin can change it",
 )
