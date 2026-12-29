@@ -7,7 +7,9 @@
 # curl reads the header from the file, so the token is never in an argument or in the log.
 # Without the file it checks the server and its OpenAPI validator. With it, it also checks
 # that the Ensemble Manager reaches the SVO adapter with the caller's token. Exits non-zero
-# on the first check that fails, and prints the status and body it got.
+# when a check fails, and prints the status and body it got. A gateway answer (000, 502,
+# 503 or 504) means a pod behind the route is still starting after a restart, so each
+# check retries it until SMOKE_WAIT runs out.
 set -uo pipefail
 
 EM_URL="${EM_URL:?set EM_URL to the Ensemble Manager base URL, without /v1}"
@@ -23,13 +25,20 @@ status() {
     [ -n "${4:-}" ] && args+=(-H "@$4")
     # Empty the body first: a curl that fails before a response must not show the last one.
     : >"$BODY"
-    curl "${args[@]}" "$EM_URL$2" || echo "000"
+    # On a timeout or a refused connection curl still writes 000 for %{http_code}.
+    curl "${args[@]}" "$EM_URL$2" || true
 }
+
+transient() { case "$1" in 000 | 502 | 503 | 504) return 0 ;; *) return 1 ;; esac; }
 
 failures=0
 check() { # check NAME EXPECTED METHOD PATH [JSON] [HEADER_FILE]
     local name="$1" expected="$2" got
     got="$(status "$3" "$4" "${5:-}" "${6:-}")"
+    while [ "$got" != "$expected" ] && transient "$got" && [ "$SECONDS" -lt "$deadline" ]; do
+        sleep 10
+        got="$(status "$3" "$4" "${5:-}" "${6:-}")"
+    done
     if [ "$got" = "$expected" ]; then
         echo "ok    $name ($got)"
     else
