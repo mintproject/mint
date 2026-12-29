@@ -2,7 +2,7 @@ name: UI React — Build & Test
 
 on:
   push:
-    branches: ['**']
+    branches: [develop, main]
   pull_request:
     branches: [develop, main]
 

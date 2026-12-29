@@ -9,7 +9,7 @@ name: SVO Adapter
 # names the state of every service.
 on:
   push:
-    branches: ['**']
+    branches: [develop, main]
   pull_request:
     branches: [develop, main]
 

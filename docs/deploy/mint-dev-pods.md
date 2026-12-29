@@ -30,8 +30,14 @@ ghcr.io/mintproject/semantic-search:<tag>
 ghcr.io/mintproject/ui:<tag>
 ```
 
-For a source commit, `<tag>` is `sha-<7-character-commit>`. Pushes also publish
-a branch tag, and the default branch publishes `latest`. Automatic and manual
+For a source commit, `<tag>` is `sha-<7-character-commit>`. Every push to
+`develop` or `main` gives all seven images that tag. The workflow builds the
+changed services. It retags each other image from the `sha-` tag of the base
+commit with `docker buildx imagetools create`, so no unchanged image is rebuilt.
+If the base image does not exist, the workflow builds that service and restarts
+it (PostgreSQL is built but not restarted). Built images also get a branch tag,
+and the default branch publishes `latest`. Other branches publish only when
+someone runs the workflow on them by hand. Automatic and manual
 dev deployments use the moving `:develop` tags at runtime. The exact SHA image
 references remain in the build manifest for provenance and fail-closed
 validation.
@@ -39,8 +45,8 @@ validation.
 ## GitHub Actions
 
 - `MINT Dev Images` classifies changed paths, builds only affected custom images,
-  and uploads an exact change manifest. Documentation-only changes produce a
-  no-op manifest.
+  retags the unchanged ones, and uploads an exact change manifest.
+  Documentation-only changes build nothing and produce a no-op manifest.
 - `Deploy MINT Dev Pods` consumes that exact manifest after a successful image
   workflow on `develop`, plus manual dispatch. It validates the exact SHA
   image references recorded by the build, then updates only the changed
