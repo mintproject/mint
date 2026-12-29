@@ -1,9 +1,13 @@
 """Only the owner of a software, version, configuration or setup can change it.
 
 Alice owns a whole tree: software > version > configuration > setup, with an input and a
-parameter on the configuration and on the setup. Bob owns nothing in it. Each Bob test has an
-Alice test that makes the same write on her own tree, so a refusal for Bob is not just "every
-write fails".
+parameter on the configuration and on the setup. Bob owns nothing in it. Each refusal for Bob
+has an Alice test that makes the same write on her own tree, so a refusal for Bob is not just
+"every write fails".
+
+One write is open to Bob on purpose: docs/runbook-catalog-ownership.md lets any signed-in user
+add a version under any software. The version is his, and it gives him no rights over Alice's
+rows.
 
 A real client writes in two ways, and the tests cover both:
 
@@ -188,48 +192,66 @@ mutation SaveConfigurationMetadata($id: String!, $label: String!) {
 }
 """
 
-SOFTWARE_VERSION_OWNER = (
-    "modelcatalog_software_version insert and update checks do not look at the owner of the parent "
-    "software, so any signed-in user can put a version under any software. "
-    "docs/runbook-catalog-ownership.md allows this on purpose; the scenario backlog (row 2) asks for "
-    "the opposite, so the owner must decide which rule holds"
-)
-
-# -- Bob cannot add a version to Alice's software ---------------------------------------
+# -- Bob may add his own version to Alice's software ------------------------------------
+#
+# docs/runbook-catalog-ownership.md: "Any signed-in user may add a Version under any Software
+# ... The new row is theirs." So Bob's version is allowed, it belongs to Bob, and it gives Bob
+# no rights over Alice's rows.
 
 
-@pytest.mark.xfail(strict=True, reason=SOFTWARE_VERSION_OWNER)
-def test_bob_cannot_post_a_version_into_alices_software(catalog, token, tree):
-    """Bob cannot add a version to Alice's software with POST /softwareversions"""
+def assert_owned_by_bob(catalog, token, version_id: str) -> None:
+    """Bob can rename the version and Alice cannot, so the version is Bob's."""
+    response = catalog.put(path("softwareversions", version_id), json={"label": ["Renamed by Alice"]},
+                           headers=auth(token("alice")))
+    assert response.status_code == 403, response.text
+    assert label_of(read(catalog, "softwareversions", version_id)) != "Renamed by Alice"
+
+    response = catalog.put(path("softwareversions", version_id), json={"label": ["Renamed by Bob"]},
+                           headers=auth(token("bob")))
+    assert response.is_success, f"{response.status_code} {response.text}"
+    assert label_of(read(catalog, "softwareversions", version_id)) == "Renamed by Bob"
+
+
+def test_bob_can_post_his_own_version_into_alices_software(catalog, token, tree):
+    """Bob can add his own version to Alice's software with POST /softwareversions, and it is his"""
     bobs = f"{tree['software']}-bobs-version"
     body = {"id": bobs, "label": ["Bob's version"], "type": ["SoftwareVersion"], "softwareId": [tree["software"]]}
     response = catalog.post("/softwareversions", json=body, headers=auth(token("bob")))
 
-    assert versions_of(catalog, tree["software"]) == {tree["version"]}
-    assert response.status_code == 403, response.text
+    assert response.status_code == 201, response.text
+    assert versions_of(catalog, tree["software"]) == {tree["version"], bobs}
+    assert_owned_by_bob(catalog, token, bobs)
 
 
-@pytest.mark.xfail(strict=True, reason=SOFTWARE_VERSION_OWNER)
-def test_bob_cannot_move_his_version_into_alices_software(catalog, token, tree):
-    """Bob cannot move his own version into Alice's software with PUT /softwareversions"""
+def test_bob_can_move_his_own_version_into_alices_software(catalog, token, tree):
+    """Bob can move his own version into Alice's software with PUT /softwareversions, and it stays his"""
     bobs = f"{tree['software']}-bobs-version"
     new_version(catalog, token, bobs, "bob")
 
     body = {"label": ["Bob's version"], "softwareId": [tree["software"]]}
     response = catalog.put(path("softwareversions", bobs), json=body, headers=auth(token("bob")))
 
-    assert versions_of(catalog, tree["software"]) == {tree["version"]}
-    assert response.status_code == 403, response.text
+    assert response.is_success, f"{response.status_code} {response.text}"
+    assert versions_of(catalog, tree["software"]) == {tree["version"], bobs}
+    assert_owned_by_bob(catalog, token, bobs)
 
 
-@pytest.mark.xfail(strict=True, reason=SOFTWARE_VERSION_OWNER)
-def test_bob_cannot_insert_a_version_into_alices_software_through_graphql(catalog, hasura, token, tree):
-    """Bob cannot add a version to Alice's software through Hasura GraphQL"""
+def test_bob_can_insert_his_own_version_into_alices_software_through_graphql(catalog, hasura, token, tree):
+    """Bob can add his own version to Alice's software through Hasura GraphQL, and it is his"""
     bobs = f"{tree['software']}-bobs-version"
-    reply = graphql(hasura, INSERT_VERSION, {"id": bobs, "softwareId": tree["software"]}, token("bob"))
+    assert_ok(graphql(hasura, INSERT_VERSION, {"id": bobs, "softwareId": tree["software"]}, token("bob")))
 
-    assert versions_of(catalog, tree["software"]) == {tree["version"]}
-    assert refused(reply), reply
+    assert versions_of(catalog, tree["software"]) == {tree["version"], bobs}
+    assert_owned_by_bob(catalog, token, bobs)
+
+
+def test_bob_cannot_change_alices_version(catalog, token, tree):
+    """Bob cannot change Alice's version with PUT /softwareversions"""
+    response = catalog.put(path("softwareversions", tree["version"]), json={"label": ["Bob was here"]},
+                           headers=auth(token("bob")))
+
+    assert response.status_code == 403, response.text
+    assert label_of(read(catalog, "softwareversions", tree["version"])) == "Alice's version"
 
 
 @pytest.mark.xfail(
@@ -238,8 +260,8 @@ def test_bob_cannot_insert_a_version_into_alices_software_through_graphql(catalo
     "update returns null without an error, so Hasura does not roll back the version insert and link",
 )
 @pytest.mark.parametrize("kind", ["new", "existing"])
-def test_bob_cannot_add_a_version_through_alices_software(catalog, token, tree, kind):
-    """Bob cannot add a version to Alice's software with PUT /softwares hasVersion"""
+def test_a_refused_put_on_alices_software_writes_no_version(catalog, token, tree, kind):
+    """A PUT /softwares that Bob may not make writes none of its hasVersion links"""
     bobs = f"{tree['software']}-bobs-version"
     if kind == "existing":
         new_version(catalog, token, bobs, "bob")
