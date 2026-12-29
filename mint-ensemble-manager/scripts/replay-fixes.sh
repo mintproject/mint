@@ -86,7 +86,8 @@ verdict() {
         fi
     elif [ -n "$probe" ] && (cd "$SCRATCH/wt/$EM" &&
         ENSEMBLE_MANAGER_CONFIG_FILE=src/config/config.json npx jest \
-            --testNamePattern "$probe" 2>&1 | grep -qE "^Tests: +[1-9][0-9]* passed, [0-9]+ total"); then
+            --testNamePattern "$probe" >"$SCRATCH/probe.log" 2>&1) &&
+        grep -qE "^Tests: .* [1-9][0-9]* passed" "$SCRATCH/probe.log"; then
         harmless=$((harmless + 1))
         echo "HARMLESS      $name"
     else
