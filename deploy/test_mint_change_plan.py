@@ -96,6 +96,25 @@ class MintChangePlanTests(unittest.TestCase):
         self.assertEqual(plan["build_services"], [])
         self.assertEqual(plan["restart_services"], [])
 
+    def test_paths_outside_the_dev_stack_are_noop(self):
+        # A release commit, the chart, the chart-testing config and agent settings
+        # never reach an image or a pod spec.
+        for path in (
+            ".claude/settings.json",
+            ".claude/skills/test-on-k8s-dev/SKILL.md",
+            "CLAUDE.md",
+            "ct.yaml",
+            "ct-arm-64.yaml",
+            "charts/mint/Chart.yaml",
+            ".release-please-manifest-develop.json",
+            "release-please-config.json",
+            "acceptance/run.py",
+        ):
+            with self.subTest(path=path):
+                plan = make_plan([path])
+                self.assertFalse(plan["deploy_all"])
+                self.assertFalse(plan["has_changes"])
+
     def test_multi_service_order_is_canonical_and_duplicates_are_removed(self):
         plan = make_plan(["ui-react/a.tsx", "semantic-search-service/main.py", "ui-react/b.tsx"])
         self.assertEqual(plan["build_services"], ["semantic_search", "ui"])

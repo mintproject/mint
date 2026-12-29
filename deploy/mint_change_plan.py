@@ -55,8 +55,22 @@ SHARED_FILES = {
     "requirements.txt",
     "uv.lock",
 }
-IGNORED_PREFIXES = (".wolf/", "docs/", ".git/")
-IGNORED_FILES = {"LICENSE", "README.md", ".gitignore", ".gitattributes"}
+# Paths that reach no image build context and no pod spec of the dev stack: agent
+# settings, the Helm chart and its release files, chart-testing config and the
+# acceptance harness. A release commit touches only these.
+IGNORED_PREFIXES = (".wolf/", "docs/", ".git/", ".claude/", "charts/", "acceptance/")
+IGNORED_FILES = {
+    "LICENSE",
+    "README.md",
+    ".gitignore",
+    ".gitattributes",
+    "ct.yaml",
+    "ct-arm-64.yaml",
+    ".release-please-manifest.json",
+    ".release-please-manifest-develop.json",
+    "release-please-config.json",
+    "release-please-config-develop.json",
+}
 
 
 def develop_image_map(services: Iterable[str]) -> dict[str, dict[str, str]]:
