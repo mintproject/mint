@@ -401,6 +401,17 @@ def test_bob_cannot_change_a_parameter_value_of_alices_setup(catalog, token, tre
     assert setup_state(catalog, tree) == expected_setup(tree)
 
 
+def test_bob_cannot_add_a_parameter_to_alices_setup(catalog, token, tree):
+    """Bob cannot add a parameter to Alice's setup with PUT /modelconfigurationsetups"""
+    body = {"label": ["Alice's setup"],
+            "hasParameter": [{"id": tree["setup-parameter"]},
+                             {"id": f"{tree['setup']}-bobs-parameter", "label": ["Bob's parameter"]}]}
+    response = catalog.put(path("modelconfigurationsetups", tree["setup"]), json=body, headers=auth(token("bob")))
+
+    assert response.status_code == 403, response.text
+    assert setup_state(catalog, tree) == expected_setup(tree)
+
+
 def bob_clears_the_setup(catalog, token, tree) -> httpx.Response:
     body = {"hasInput": [], "hasParameter": []}
     return catalog.put(path("modelconfigurationsetups", tree["setup"]), json=body, headers=auth(token("bob")))
@@ -450,6 +461,13 @@ def test_alice_can_change_her_own_setup(catalog, hasura, token, tree):
     response = catalog.put(path("parameters", tree["setup-parameter"]), json=body, headers=auth(alice))
     assert response.is_success, f"{response.status_code} {response.text}"
     assert setup_state(catalog, tree)[3] == "2"
+
+    added = f"{tree['setup']}-added-parameter"
+    body = {"label": ["Renamed by GraphQL"],
+            "hasParameter": [{"id": tree["setup-parameter"]}, {"id": added, "label": ["Added parameter"]}]}
+    response = catalog.put(path("modelconfigurationsetups", tree["setup"]), json=body, headers=auth(alice))
+    assert response.is_success, f"{response.status_code} {response.text}"
+    assert setup_state(catalog, tree)[2] == {tree["setup-parameter"], added}
 
     body = {"label": ["Renamed by GraphQL"], "hasInput": [], "hasParameter": []}
     response = catalog.put(path("modelconfigurationsetups", tree["setup"]), json=body, headers=auth(alice))
