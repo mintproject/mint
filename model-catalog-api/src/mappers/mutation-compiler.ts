@@ -151,7 +151,10 @@ function appendLinkOps(
 
 export function compilePut(tree: WriteNode): CompiledMutation {
   const suffix = tableSuffix(tree.table);
-  const variables: Record<string, unknown> = { id: tree.id, set: tree.columns };
+  // An empty _set makes Hasura skip the UPDATE and return the row, also to a user that the
+  // update filter excludes. Setting the id to itself makes a real UPDATE that the filter checks.
+  const set = Object.keys(tree.columns).length > 0 ? tree.columns : { id: tree.id };
+  const variables: Record<string, unknown> = { id: tree.id, set };
   const parts: string[] = [
     `update_modelcatalog_${suffix}_by_pk(pk_columns: { id: $id }, _set: $set) { id }`,
   ];

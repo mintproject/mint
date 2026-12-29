@@ -446,11 +446,6 @@ def test_bob_cannot_remove_the_inputs_and_parameters_of_alices_setup(catalog, to
     assert setup_state(catalog, tree) == expected_setup(tree)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#586: a PUT with no scalar field sends an empty _set; Hasura then returns the row for a user who "
-    "may not update it, so the API answers 200 to a write it did not make",
-)
 def test_bob_is_told_that_he_cannot_remove_the_inputs_of_alices_setup(catalog, token, tree):
     """Bob gets 403 when he tries to remove the inputs and parameters of Alice's setup"""
     response = bob_clears_the_setup(catalog, token, tree)

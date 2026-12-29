@@ -310,6 +310,20 @@ describe('compilePut', () => {
     expect(variables).toEqual({ id: 'sw-1', set: { label: 'updated' } });
   });
 
+  it('sets the id to itself when the tree has no scalar column, so Hasura runs a real update', () => {
+    // With an empty _set Hasura makes no UPDATE: it returns the row even to a user that the
+    // update filter excludes, and the API would answer 200 to a write it did not make (#586).
+    const tree: WriteNode = {
+      table: 'modelcatalog_configuration',
+      id: 'setup-1',
+      columns: {},
+      junctions: [],
+      childFks: [],
+    };
+    const { variables } = compilePut(tree);
+    expect(variables.set).toEqual({ id: 'setup-1' });
+  });
+
   it('emits delete + insert pair per junction edge with replace semantics', () => {
     const tree: WriteNode = {
       table: 'modelcatalog_configuration',
