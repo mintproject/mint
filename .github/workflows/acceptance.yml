@@ -4,19 +4,16 @@ name: Acceptance
 # is built from the pull request's own commit. The stack uses a fake Tapis key
 # server, so no secret is necessary.
 #
-# The path filter is safe here: this workflow publishes nothing, and no other
-# job needs it. The check is not required yet.
+# The `Scenarios` check is required on develop and main. Branch protection
+# matches the job name, so do not rename the job.
+#
+# No path filter. A workflow that a `paths:` filter skips creates no check, and
+# a required check that never appears blocks the merge. The `changes` job
+# decides instead. A skipped `Scenarios` job means that no stack path changed,
+# and GitHub counts it as a pass.
 on:
   pull_request:
     branches: [develop, main]
-    paths:
-      - acceptance/**
-      - model-catalog-api/**
-      - graphql_engine/**
-      - docker/**
-      - compose/**
-      - compose.yaml
-      - .github/workflows/acceptance.yml
   workflow_dispatch:
 
 concurrency:
@@ -24,8 +21,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect stack changes
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      stack: ${{ steps.diff.outputs.stack }}
+    steps:
+      - id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          # The paths that the scenarios test. A renamed file counts by its old
+          # path too, so a file that moves out of the stack still runs them.
+          STACK_PATHS: '^(acceptance|model-catalog-api|graphql_engine|docker|compose)/|^compose\.yaml$|^\.github/workflows/acceptance\.yml$'
+        run: |
+          set -euo pipefail
+          # A manual run has no pull request, so it always tests.
+          if [ -z "$PR" ]; then
+            echo "stack=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh api "repos/$REPO/pulls/$PR/files" --paginate \
+            --jq '.[] | .filename, (.previous_filename // empty)' > changed.txt
+          stack=false
+          if grep -qE "$STACK_PATHS" changed.txt; then stack=true; fi
+          echo "$(wc -l < changed.txt) changed paths, stack=$stack"
+          echo "stack=$stack" >> "$GITHUB_OUTPUT"
+
   acceptance:
     name: Scenarios
+    needs: changes
+    # Run when a stack path changed. Also run when the changes job failed, so a
+    # broken detector never turns into a skipped job, which counts as a pass.
+    if: >-
+      !cancelled() &&
+      (needs.changes.result != 'success' || needs.changes.outputs.stack == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # This job runs the pull request's code, so it gets a read-only token.

@@ -80,12 +80,18 @@ cd acceptance && uv run pytest test_isolate.py test_report.py
 ## CI
 
 `.github/workflows/acceptance.yml` runs every scenario on a pull request to `develop` or `main`
-that touches `acceptance/`, `model-catalog-api/`, `graphql_engine/`, `docker/`, `compose/` or
-`compose.yaml`. You can also start it by hand (`workflow_dispatch`).
+that touches `acceptance/`, `model-catalog-api/`, `graphql_engine/`, `docker/`, `compose/`,
+`compose.yaml` or the workflow itself. You can also start it by hand (`workflow_dispatch`).
+
+- The `Scenarios` check is required on `develop` and `main`. Branch protection matches the job
+  name, so do not rename the job.
+- The workflow has no `paths:` filter, because a required check must always report. A first job,
+  `Detect stack changes`, reads the changed files of the pull request. When no stack path
+  changed, `Scenarios` is skipped, and GitHub counts a skipped job as a pass. When the first job
+  fails, `Scenarios` runs.
 
 - The job uploads `.acceptance/` as the artifact `acceptance-runs` for 14 days.
 - `report.py` renders `result.json` as a table. The table goes to the job summary and to one
   comment on the pull request. A new push updates that comment and does not add a new one.
 - The test job has a read-only token. A second job posts the comment and runs no code from the
   pull request. A pull request from a fork gets no comment, because its token cannot write.
-- The check is not required yet.
