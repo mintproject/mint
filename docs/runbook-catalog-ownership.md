@@ -20,6 +20,8 @@ Who may change a row in the model catalog, and how an operator manages owners an
 - An owner cannot give a row away or leave it without an owner. Only an admin changes
   `owner_username`.
 - A row with no owner is read-only for ordinary users.
+- The owner of a setup may delete it while threads or runs use it. Postgres then sets
+  their link to the setup to NULL; the threads and runs stay.
 - A user cannot link another user's parameter to their own configuration.
 - Because anyone may add a row under a shared model, an owner can be left unable to
   delete their own Software or Version: someone else's row is under it. Only an admin can
