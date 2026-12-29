@@ -496,6 +496,24 @@ def test_alice_can_change_a_parameter_value_inside_her_own_setup(catalog, token,
     assert setup_state(catalog, tree) == ("Alice's setup", {tree["setup-input"]}, {tree["setup-parameter"]}, "2")
 
 
+def test_alice_can_put_back_a_parameter_with_a_new_value(catalog, token, tree):
+    """Alice can put a parameter back into her own setup with a new value after she removed it"""
+    alice = auth(token("alice"))
+    body = {"label": ["Alice's setup"], "hasParameter": []}
+    response = catalog.put(path("modelconfigurationsetups", tree["setup"]), json=body, headers=alice)
+    assert response.is_success, f"{response.status_code} {response.text}"
+    assert setup_state(catalog, tree)[2] == set()
+
+    # The parameter now belongs to no configuration. A write that answers 200 must also
+    # change its value.
+    body = {"label": ["Alice's setup"],
+            "hasParameter": [{"id": tree["setup-parameter"], "label": ["Setup parameter"], "hasFixedValue": ["2"]}]}
+    response = catalog.put(path("modelconfigurationsetups", tree["setup"]), json=body, headers=alice)
+
+    assert response.is_success, f"{response.status_code} {response.text}"
+    assert setup_state(catalog, tree) == ("Alice's setup", {tree["setup-input"]}, {tree["setup-parameter"]}, "2")
+
+
 def test_alice_can_delete_her_own_setup(catalog, token, tree):
     """Alice can delete her own setup"""
     response = catalog.delete(path("modelconfigurationsetups", tree["setup"]), headers=auth(token("alice")))

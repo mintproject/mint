@@ -176,18 +176,41 @@ export function compilePut(tree: WriteNode, opts: CompileOptions = {}): Compiled
 
   for (const j of tree.junctions) {
     const juncSuffix = tableSuffix(j.junctionTable);
-    // Upsert the inline targets while their old links still exist. The update filter on
-    // modelcatalog_parameter needs the parameter to belong to the caller's configuration;
-    // after the delete below it belongs to none, and a nested upsert matches no row.
+    // An inline target must belong to the caller's configuration before its upsert: the
+    // update filter on modelcatalog_parameter needs that, and Hasura skips a filtered upsert
+    // with no error. So, in order:
+    //   1. ensure: insert each inline target that does not exist yet, and change nothing else;
+    //   2. prelink: link each inline target to the parent, if it is not linked yet;
+    //   3. upsert: change the targets;
+    //   4. and 5. below: replace all links, with their junction columns.
+    // If the filter still refuses a target in step 3, another user's configuration uses it,
+    // and the link check in step 5 then refuses the whole PUT.
     const inline = j.children.filter((ch) => !isLinkOnly(ch));
     if (inline.length > 0) {
       const targetTable = inline[0].table;
+      const targetSuffix = tableSuffix(targetTable);
+      const ensureVar = `ensure_${j.hasuraRelName}`;
+      variables[ensureVar] = inline.map((ch) => ({ id: ch.id, ...ch.columns }));
+      varDecls.push(`$${ensureVar}: [modelcatalog_${targetSuffix}_insert_input!]!`);
+      parts.push(
+        `ensure_${j.hasuraRelName}_targets: insert_modelcatalog_${targetSuffix}(objects: $${ensureVar}, on_conflict: { constraint: ${targetTable}_pkey, update_columns: [] }) { affected_rows }`,
+      );
+      const prelinkVar = `prelink_${j.hasuraRelName}`;
+      variables[prelinkVar] = j.children.flatMap((child, i) =>
+        isLinkOnly(child)
+          ? []
+          : [{ ...j.junctionColumns[i], [j.targetFkColumn]: child.id, [j.parentFkColumn]: tree.id }],
+      );
+      varDecls.push(`$${prelinkVar}: [modelcatalog_${juncSuffix}_insert_input!]!`);
+      parts.push(
+        `prelink_${j.hasuraRelName}: insert_modelcatalog_${juncSuffix}(objects: $${prelinkVar}, on_conflict: { constraint: modelcatalog_${juncSuffix}_pkey, update_columns: [] }) { affected_rows }`,
+      );
       const targetsVar = `targets_${j.hasuraRelName}`;
       variables[targetsVar] = inline.map((ch) => buildInsertObject(ch, opts));
-      varDecls.push(`$${targetsVar}: [modelcatalog_${tableSuffix(targetTable)}_insert_input!]!`);
+      varDecls.push(`$${targetsVar}: [modelcatalog_${targetSuffix}_insert_input!]!`);
       const updateCols = [...new Set(inline.flatMap((ch) => Object.keys(ch.columns)))];
       parts.push(
-        `upsert_${j.hasuraRelName}_targets: insert_modelcatalog_${tableSuffix(targetTable)}(objects: $${targetsVar}, on_conflict: { constraint: ${targetTable}_pkey, update_columns: [${updateCols.join(', ')}] }) { affected_rows }`,
+        `upsert_${j.hasuraRelName}_targets: insert_modelcatalog_${targetSuffix}(objects: $${targetsVar}, on_conflict: { constraint: ${targetTable}_pkey, update_columns: [${updateCols.join(', ')}] }) { affected_rows }`,
       );
     }
     parts.push(

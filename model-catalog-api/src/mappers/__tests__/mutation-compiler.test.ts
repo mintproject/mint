@@ -439,6 +439,49 @@ describe('compilePut', () => {
     expect(variables.junc_parameters).toEqual([{ parameter_id: 'p-1', configuration_id: 'setup-1' }]);
   });
 
+  it('links an inline junction target to the parent before it upserts the target', () => {
+    // A parameter that belongs to no configuration fails the update filter, and Hasura then
+    // skips the upsert with no error: the PUT answered 200 and kept the old value. compilePut
+    // first makes the target exist, then links it, then changes it.
+    const tree: WriteNode = {
+      table: 'modelcatalog_configuration',
+      id: 'setup-1',
+      columns: { label: 's' },
+      junctions: [
+        {
+          apiFieldName: 'hasParameter',
+          junctionTable: 'modelcatalog_configuration_parameter',
+          hasuraRelName: 'parameters',
+          junctionRelName: 'parameter',
+          parentFkColumn: 'configuration_id',
+          targetFkColumn: 'parameter_id',
+          junctionColumns: [{}, {}],
+          children: [
+            { table: 'modelcatalog_parameter', id: 'p-1', columns: { label: 'p', has_fixed_value: '2' }, junctions: [], childFks: [] },
+            { table: 'modelcatalog_parameter', id: 'p-link', columns: {}, junctions: [], childFks: [] },
+          ],
+        },
+      ],
+      childFks: [],
+    };
+    const { mutation, variables } = compilePut(tree);
+    // A field, not the $variable of the same name in the operation header.
+    const at = (field: string) => mutation.search(new RegExp(`\\s${field}: (insert|delete)_`));
+    expect(mutation).toMatch(
+      /ensure_parameters_targets: insert_modelcatalog_parameter\(objects: \$ensure_parameters, on_conflict: \{ constraint: modelcatalog_parameter_pkey, update_columns: \[\] \}\)/,
+    );
+    expect(mutation).toMatch(
+      /prelink_parameters: insert_modelcatalog_configuration_parameter\(objects: \$prelink_parameters, on_conflict: \{ constraint: modelcatalog_configuration_parameter_pkey, update_columns: \[\] \}\)/,
+    );
+    expect(at('ensure_parameters_targets')).toBeGreaterThan(-1);
+    expect(at('ensure_parameters_targets')).toBeLessThan(at('prelink_parameters'));
+    expect(at('prelink_parameters')).toBeLessThan(at('upsert_parameters_targets'));
+    expect(at('upsert_parameters_targets')).toBeLessThan(at('del_parameters'));
+    // Only the inline target: a link-only one already exists, and its link comes at the end.
+    expect(variables.ensure_parameters).toEqual([{ id: 'p-1', label: 'p', has_fixed_value: '2' }]);
+    expect(variables.prelink_parameters).toEqual([{ parameter_id: 'p-1', configuration_id: 'setup-1' }]);
+  });
+
   it('uses targetFkColumn from edge (bug-087 fold-in)', () => {
     const tree: WriteNode = {
       table: 'modelcatalog_configuration',
