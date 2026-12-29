@@ -1,6 +1,6 @@
 /**
  * The server validates its responses against the OpenAPI spec. Before every operation had a
- * `default` response, an error status the operation did not list reached the client as 500:
+ * `default` response, a 4xx the operation did not list reached the client as 500:
  * a 422 refusal looked like a crash (6b75a6c8). Error statuses mostly come from error
  * classes, not literals, so no scan of the code can list them. The spec therefore covers every
  * error status of every operation, and each route lists only the statuses it documents.
@@ -31,9 +31,9 @@ describe("error statuses an operation does not list", () => {
         expect(responses).toHaveProperty("default");
     });
 
-    // 409 is not in the plan route's spec. 403, 422 and 502 were not before 6b75a6c8, and
+    // 409 is not in the plan route's spec. 403 was not before 6b75a6c8, and
     // scripts/replay-fixes.sh runs this test with that fix undone.
-    it.each([403, 409, 422, 502])(
+    it.each([403, 409])(
         "the graph plan route answers %s with that status, not 500",
         async (status) => {
             jest.spyOn(console, "error").mockImplementation(() => undefined);

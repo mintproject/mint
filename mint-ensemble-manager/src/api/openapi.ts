@@ -35,9 +35,9 @@ const HTTP_METHODS = ["get", "put", "post", "delete", "patch", "options", "head"
 
 /**
  * The response for every status an operation does not list. Without it the response
- * validator turns such a status into 500, so a 422 refusal looks like a crash (6b75a6c8).
- * Error statuses mostly come from error classes, so a route cannot be checked to list them
- * all.
+ * validator turns such a 4xx into 500, so a 422 refusal looks like a crash (6b75a6c8). It
+ * does not check a 5xx at all. Error statuses mostly come from error classes, so a route
+ * cannot be checked to list them all.
  */
 const DEFAULT_ERROR_RESPONSE = {
     description: "An error. The operation lists the statuses it documents; this covers the rest.",

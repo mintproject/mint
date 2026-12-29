@@ -79,6 +79,8 @@ The services had 81-100 % line coverage. The bugs were at boundaries that the te
 
 ## Open
 
+- Done the same day: every operation now has a `default` error response, so the two items below
+  no longer cause a 500. Trail: `2026-12-28-undeclared-error-statuses.decisions.tsv`.
 - 6b75a6c8 stays missed. Graph route tests do not drive 403, 404 or 502. Either add those
   tests, or add a check of each operation's statuses against its code.
 - Routes with no route test still have no validator check. A coarse scan flagged about 15
