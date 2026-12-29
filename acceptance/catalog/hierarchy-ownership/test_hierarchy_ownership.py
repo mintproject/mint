@@ -497,12 +497,6 @@ def test_alice_can_change_a_parameter_value_inside_her_own_setup(catalog, token,
     assert setup_state(catalog, tree) == ("Alice's setup", {tree["setup-input"]}, {tree["setup-parameter"]}, "2")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#587: the user delete filter on modelcatalog_configuration requires model_configuration_id IS NULL, "
-    "so no owner can delete a setup; docs/runbook-catalog-ownership.md says an owner may delete a "
-    "configuration unless it has setups",
-)
 def test_alice_can_delete_her_own_setup(catalog, token, tree):
     """Alice can delete her own setup"""
     response = catalog.delete(path("modelconfigurationsetups", tree["setup"]), headers=auth(token("alice")))

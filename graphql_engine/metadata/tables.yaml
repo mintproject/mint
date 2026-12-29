@@ -4700,7 +4700,9 @@
         - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
         - _and:
           - {owner_username: {_eq: X-Hasura-User-Id}}
-          - model_configuration_id: {_is_null: true}
+          # A configuration that still has setups is not deleted. A setup has none, so its
+          # owner may delete it.
+          - _not: {child_configurations: {}}
   event_triggers:
   - name: semantic_search_configuration
     definition:
