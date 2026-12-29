@@ -31,12 +31,47 @@ type OpenApiSpec = ReturnType<typeof swaggerJSDoc> & {
     paths?: Record<string, Record<string, unknown>>;
 };
 
+const HTTP_METHODS = ["get", "put", "post", "delete", "patch", "options", "head", "trace"];
+
+/**
+ * The response for every status an operation does not list. Without it the response
+ * validator turns such a status into 500, so a 422 refusal looks like a crash (6b75a6c8).
+ * Error statuses mostly come from error classes, so a route cannot be checked to list them
+ * all.
+ */
+const DEFAULT_ERROR_RESPONSE = {
+    description: "An error. The operation lists the statuses it documents; this covers the rest.",
+    content: {
+        "application/json": {
+            schema: {
+                type: "object",
+                properties: {
+                    message: { type: "string" },
+                    code: { type: "string", nullable: true }
+                }
+            }
+        }
+    }
+};
+
+function addDefaultErrorResponses(spec: OpenApiSpec): OpenApiSpec {
+    for (const item of Object.values(spec.paths ?? {})) {
+        for (const [method, operation] of Object.entries(item)) {
+            if (!HTTP_METHODS.includes(method)) continue;
+            const responses = ((operation as { responses?: Record<string, unknown> }).responses ??=
+                {});
+            responses.default ??= structuredClone(DEFAULT_ERROR_RESPONSE);
+        }
+    }
+    return spec;
+}
+
 /**
  * Build the spec from the route comments. A comment that is not valid YAML throws: by
  * default swagger-jsdoc drops the block, and its route then answers 404 in production.
  */
 export function buildOpenApiSpec(servers: OpenApiServer[]): OpenApiSpec {
-    return swaggerJSDoc({
+    const spec = swaggerJSDoc({
         definition: {
             openapi: "3.0.0",
             info: {
@@ -50,6 +85,7 @@ export function buildOpenApiSpec(servers: OpenApiServer[]): OpenApiSpec {
         apis: OPENAPI_SOURCES,
         failOnErrors: true
     }) as OpenApiSpec;
+    return addDefaultErrorResponses(spec);
 }
 
 /**
