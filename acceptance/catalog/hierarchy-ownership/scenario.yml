@@ -1,0 +1,2 @@
+title: Only the owner of a software, version, configuration or setup can change it
+services: [model-catalog-api, hasura]   # hasura: the GraphQL path that ui-react writes through
