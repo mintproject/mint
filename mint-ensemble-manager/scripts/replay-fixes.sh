@@ -6,6 +6,10 @@
 # the bug. The question is: would the generic gates, without the test written after the
 # fact, have stopped this bug before it shipped?
 #
+# Outcomes: CAUGHT (a gate failed), HARMLESS (the gates pass, and the case's probe tests ran
+# and show the bug no longer has its effect), MISSED, and INCONCLUSIVE (the undo does not
+# apply, or a test timed out: a timeout under load is not a gate that saw the bug).
+#
 # Usage: scripts/replay-fixes.sh [ref]     (default ref: HEAD)
 #        REPLAY_DETAIL=4 scripts/replay-fixes.sh   (also show the first failures of each catch)
 # Run it from mint-ensemble-manager/. It needs node_modules in place (npm ci).
@@ -22,13 +26,15 @@ PATHS=$EM/src/api/api-v1/paths
 # name | commits to undo, newest first | paths to undo (only these; gates stay as they are)
 #      | optional: the names of the tests written for that one bug, which the run skips
 #        (for a fix whose test file later changes too much to undo)
+#      | optional: a probe, the names of tests that must run and pass for HARMLESS
 CASES=(
     "570 submit by plan id drops accept_flow_settings|e51971ba|$SVC/unifiedExecutionService.ts|forwards the acceptance of a flow's author settings"
     "adapter routes missing from the allowlist|3a6105f7 2025cbb4|$SVC/adapterAllowlist.ts $SVC/adapterFrontService.test.ts"
     # ec69eacd also added responseStatuses.test.ts, and this case keeps it: it is a guard over
     # every route file, not a test of this one route. Without it, nothing catches this case.
     "graph submit sends a 202 its spec does not declare|ec69eacd|$PATHS/threads/graph.ts"
-    "graph routes send 403/404/422/502 undeclared|6b75a6c8|$PATHS/threads/graph.ts"
+    # Every operation now has a default error response, so the undo leaves correct routes.
+    "graph routes send 403/404/422/502 undeclared|6b75a6c8|$PATHS/threads/graph.ts||the graph plan route answers"
     "a jsdoc block that is not YAML drops POST /regions|05576b3c|$PATHS/regions.ts"
 )
 
@@ -65,10 +71,34 @@ if ! run_gates; then
     exit 2
 fi
 
+# verdict <name> <exit status of the gates> [probe]
+verdict() {
+    local name="$1" status="$2" probe="${3:-}"
+    if [ "$status" != 0 ]; then
+        if grep -q "Exceeded timeout" "$SCRATCH/gate.log"; then
+            echo "INCONCLUSIVE  $name (a test timed out)"
+            return
+        fi
+        caught=$((caught + 1))
+        echo "CAUGHT        $name"
+        if [ "${REPLAY_DETAIL:-0}" -gt 0 ]; then
+            grep -E "error TS|●" "$SCRATCH/gate.log" | sed 's/^/                /' | sort -u | head -"$REPLAY_DETAIL"
+        fi
+    elif [ -n "$probe" ] && (cd "$SCRATCH/wt/$EM" &&
+        ENSEMBLE_MANAGER_CONFIG_FILE=src/config/config.json npx jest \
+            --testNamePattern "$probe" 2>&1 | grep -qE "^Tests: +[1-9][0-9]* passed, [0-9]+ total"); then
+        harmless=$((harmless + 1))
+        echo "HARMLESS      $name"
+    else
+        echo "MISSED        $name"
+    fi
+}
+
 caught=0
+harmless=0
 total=0
 for entry in "${CASES[@]}"; do
-    IFS='|' read -r name commits paths skip <<<"$entry"
+    IFS='|' read -r name commits paths skip probe <<<"$entry"
     total=$((total + 1))
     git -C "$SCRATCH/wt" reset -q --hard && git -C "$SCRATCH/wt" clean -qfd -e node_modules
     applied=1
@@ -80,19 +110,12 @@ for entry in "${CASES[@]}"; do
         echo "INCONCLUSIVE  $name (the undo does not apply on $REF)"
         continue
     fi
-    if run_gates "$skip"; then
-        echo "MISSED        $name"
-    else
-        caught=$((caught + 1))
-        echo "CAUGHT        $name"
-        if [ "${REPLAY_DETAIL:-0}" -gt 0 ]; then
-            grep -E "error TS|●" "$SCRATCH/gate.log" | sed 's/^/                /' | sort -u | head -"$REPLAY_DETAIL"
-        fi
-    fi
+    run_gates "$skip"
+    verdict "$name" $? "${probe:-}"
 done
 
 for entry in "${INJECTIONS[@]}"; do
-    IFS='|' read -r name files expr skip <<<"$entry"
+    IFS='|' read -r name files expr skip probe <<<"$entry"
     total=$((total + 1))
     git -C "$SCRATCH/wt" reset -q --hard && git -C "$SCRATCH/wt" clean -qfd -e node_modules
     for file in $files; do perl -pi -e "$expr" "$SCRATCH/wt/$file"; done
@@ -100,15 +123,8 @@ for entry in "${INJECTIONS[@]}"; do
         echo "INCONCLUSIVE  $name (the bug does not fit $REF)"
         continue
     fi
-    if run_gates "$skip"; then
-        echo "MISSED        $name"
-    else
-        caught=$((caught + 1))
-        echo "CAUGHT        $name"
-        if [ "${REPLAY_DETAIL:-0}" -gt 0 ]; then
-            grep -E "error TS|●" "$SCRATCH/gate.log" | sed 's/^/                /' | sort -u | head -"$REPLAY_DETAIL"
-        fi
-    fi
+    run_gates "$skip"
+    verdict "$name" $? "${probe:-}"
 done
 
-echo "$caught of $total past bugs caught by the generic gates at $(git -C "$ROOT" rev-parse --short "$REF")"
+echo "$caught of $total past bugs caught and $harmless made harmless by the generic gates at $(git -C "$ROOT" rev-parse --short "$REF")"
