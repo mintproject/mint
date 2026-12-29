@@ -560,3 +560,19 @@ def test_alice_owns_the_configuration_and_setup_she_registers_through_rest(catal
         response = catalog.put(path(resource, item_id), json={"label": ["Renamed"]}, headers=auth(alice))
         assert response.is_success, f"{resource}: {response.status_code} {response.text}"
         assert label_of(read(catalog, resource, item_id)) == "Renamed"
+
+
+INSERT_CONFIGURATION_WITH_NO_OWNER = """
+mutation InsertConfiguration($id: String!) {
+  insert_modelcatalog_configuration_one(object: {id: $id, label: "No owner"}) { id }
+}
+"""
+
+
+def test_nobody_can_insert_a_configuration_with_no_owner_through_graphql(catalog, hasura, token, unique_id):
+    """Alice cannot insert a configuration with no owner through Hasura GraphQL"""
+    configuration = f"{unique_id}-configuration"
+    reply = graphql(hasura, INSERT_CONFIGURATION_WITH_NO_OWNER, {"id": configuration}, token("alice"))
+
+    assert refused(reply), reply
+    assert read(catalog, "modelconfigurations", configuration) is None
