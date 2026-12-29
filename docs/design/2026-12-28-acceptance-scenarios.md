@@ -236,6 +236,16 @@ Date: 2026-12-29 (UTC). Docker 29.8.2 on OrbStack, Apple Silicon.
 
 Both runs ended with `verified: true` and `cleanup.ok: true`. The throwaway worktree is deleted.
 
+### Step 5: cleanup after a failure and after Ctrl+C
+
+| Case | Run id | Exit | `result.json` | Left on the Docker host |
+|---|---|---|---|---|
+| A test fails (the step 4 run) | `20261229-005537-f9d2c9` | 1 | yes, `pytest_exit: 1` | nothing |
+| SIGINT to the run's process group while 5 containers start | `20261229-005730-1589ab` | 130 | yes, `error: interrupted by SIGINT` | nothing |
+
+"Nothing" means no container, network, volume or image with the run's name, and no temporary
+directory. The cleanup after SIGINT took 13 s.
+
 ### Notes
 
 - The first live run found that `docker/postgres-pgvector` did not build: `apt.postgresql.org` no
