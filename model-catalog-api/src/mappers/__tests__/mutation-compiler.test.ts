@@ -295,6 +295,49 @@ describe('compilePost', () => {
   });
 });
 
+describe('the owner of a configuration made through REST (#585)', () => {
+  const setup: WriteNode = { table: 'modelcatalog_configuration', id: 'setup-1', columns: { label: 's' }, junctions: [], childFks: [] };
+  const configuration: WriteNode = {
+    table: 'modelcatalog_configuration',
+    id: 'cfg-1',
+    columns: { label: 'c' },
+    junctions: [],
+    childFks: [{ apiFieldName: 'hasSetup', hasuraRelName: 'child_configurations', childTable: 'modelcatalog_configuration', childFkColumn: 'model_configuration_id', children: [setup] }],
+  };
+  const version: WriteNode = {
+    table: 'modelcatalog_software_version',
+    id: 'v-1',
+    columns: { label: 'v' },
+    junctions: [],
+    childFks: [{ apiFieldName: 'hasConfiguration', hasuraRelName: 'configurations', childTable: 'modelcatalog_configuration', childFkColumn: 'software_version_id', children: [configuration] }],
+  };
+
+  it('POST writes the caller as owner of each configuration and setup, and of nothing else', () => {
+    const { variables } = compilePost(version, { ownerUsername: 'alice' });
+    const object = variables.object as any;
+    // Hasura presets the owner of a version; the column is not insertable.
+    expect(object.owner_username).toBeUndefined();
+    const cfg = object.configurations.data[0];
+    expect(cfg.owner_username).toBe('alice');
+    expect(cfg.child_configurations.data[0].owner_username).toBe('alice');
+    // An upsert must never move an existing configuration to the caller.
+    expect(object.configurations.on_conflict.update_columns).not.toContain('owner_username');
+    expect(cfg.child_configurations.on_conflict.update_columns).not.toContain('owner_username');
+  });
+
+  it('PUT writes the caller as owner of a new setup', () => {
+    const { variables } = compilePut(configuration, { ownerUsername: 'alice' });
+    const upsert = (variables.child_configurations as any[])[0];
+    expect(upsert.owner_username).toBe('alice');
+    expect((variables.set as any).owner_username).toBeUndefined();
+  });
+
+  it('writes no owner when the caller has no username', () => {
+    const { variables } = compilePost(version);
+    expect((variables.object as any).configurations.data[0].owner_username).toBeUndefined();
+  });
+});
+
 describe('compilePut', () => {
   it('emits simple update_*_by_pk when tree has only scalars', () => {
     const tree: WriteNode = {
@@ -308,6 +351,20 @@ describe('compilePut', () => {
     expect(mutation).toMatch(/update_modelcatalog_software_by_pk/);
     expect(mutation).toMatch(/_set: \$set/);
     expect(variables).toEqual({ id: 'sw-1', set: { label: 'updated' } });
+  });
+
+  it('sets the id to itself when the tree has no scalar column, so Hasura runs a real update', () => {
+    // With an empty _set Hasura makes no UPDATE: it returns the row even to a user that the
+    // update filter excludes, and the API would answer 200 to a write it did not make (#586).
+    const tree: WriteNode = {
+      table: 'modelcatalog_configuration',
+      id: 'setup-1',
+      columns: {},
+      junctions: [],
+      childFks: [],
+    };
+    const { variables } = compilePut(tree);
+    expect(variables.set).toEqual({ id: 'setup-1' });
   });
 
   it('emits delete + insert pair per junction edge with replace semantics', () => {
@@ -338,9 +395,91 @@ describe('compilePut', () => {
     const juncVar = variables.junc_inputs as Record<string, unknown>[];
     expect(juncVar).toHaveLength(1);
     const row = juncVar[0] as any;
-    expect(row.input.data.id).toBe('ds-new');
-    expect(row.input.data.label).toBe('new');
-    expect(row.input.on_conflict.update_columns).toEqual(['label']);
+    expect(row.input_id).toBe('ds-new');
+    expect(row.input).toBeUndefined();
+    const targets = variables.targets_inputs as any[];
+    expect(targets).toEqual([{ id: 'ds-new', label: 'new' }]);
+    expect(mutation).toMatch(
+      /upsert_inputs_targets:\s*insert_modelcatalog_dataset_specification\(objects: \$targets_inputs, on_conflict: \{ constraint: modelcatalog_dataset_specification_pkey, update_columns: \[label\] \}\)/,
+    );
+  });
+
+  it('upserts an inline junction target before it deletes the links (#588)', () => {
+    // The update filter on modelcatalog_parameter needs the parameter to belong to the
+    // caller's configuration. Deleting the link first leaves it with no configuration, and
+    // the upsert then matches no row.
+    const tree: WriteNode = {
+      table: 'modelcatalog_configuration',
+      id: 'setup-1',
+      columns: { label: 's' },
+      junctions: [
+        {
+          apiFieldName: 'hasParameter',
+          junctionTable: 'modelcatalog_configuration_parameter',
+          hasuraRelName: 'parameters',
+          junctionRelName: 'parameter',
+          parentFkColumn: 'configuration_id',
+          targetFkColumn: 'parameter_id',
+          junctionColumns: [{}],
+          children: [
+            { table: 'modelcatalog_parameter', id: 'p-1', columns: { label: 'p', has_fixed_value: '2' }, junctions: [], childFks: [] },
+          ],
+        },
+      ],
+      childFks: [],
+    };
+    const { mutation, variables } = compilePut(tree);
+    const upsert = mutation.indexOf('upsert_parameters_targets: insert_modelcatalog_parameter(');
+    const del = mutation.indexOf('del_parameters: delete_modelcatalog_configuration_parameter(');
+    const ins = mutation.indexOf('ins_parameters: insert_modelcatalog_configuration_parameter(');
+    expect(upsert).toBeGreaterThan(-1);
+    expect(upsert).toBeLessThan(del);
+    expect(del).toBeLessThan(ins);
+    expect(variables.targets_parameters).toEqual([{ id: 'p-1', label: 'p', has_fixed_value: '2' }]);
+    expect(variables.junc_parameters).toEqual([{ parameter_id: 'p-1', configuration_id: 'setup-1' }]);
+  });
+
+  it('links an inline junction target to the parent before it upserts the target', () => {
+    // A parameter that belongs to no configuration fails the update filter, and Hasura then
+    // skips the upsert with no error: the PUT answered 200 and kept the old value. compilePut
+    // first makes the target exist, then links it, then changes it.
+    const tree: WriteNode = {
+      table: 'modelcatalog_configuration',
+      id: 'setup-1',
+      columns: { label: 's' },
+      junctions: [
+        {
+          apiFieldName: 'hasParameter',
+          junctionTable: 'modelcatalog_configuration_parameter',
+          hasuraRelName: 'parameters',
+          junctionRelName: 'parameter',
+          parentFkColumn: 'configuration_id',
+          targetFkColumn: 'parameter_id',
+          junctionColumns: [{}, {}],
+          children: [
+            { table: 'modelcatalog_parameter', id: 'p-1', columns: { label: 'p', has_fixed_value: '2' }, junctions: [], childFks: [] },
+            { table: 'modelcatalog_parameter', id: 'p-link', columns: {}, junctions: [], childFks: [] },
+          ],
+        },
+      ],
+      childFks: [],
+    };
+    const { mutation, variables } = compilePut(tree);
+    // A field, not the $variable of the same name in the operation header.
+    const at = (field: string) => mutation.search(new RegExp(`\\s${field}: (insert|delete)_`));
+    expect(mutation).toMatch(
+      /ensure_parameters_targets: insert_modelcatalog_parameter\(objects: \$ensure_parameters, on_conflict: \{ constraint: modelcatalog_parameter_pkey, update_columns: \[\] \}\)/,
+    );
+    expect(mutation).toMatch(
+      /prelink_parameters: insert_modelcatalog_configuration_parameter\(objects: \$prelink_parameters, on_conflict: \{ constraint: modelcatalog_configuration_parameter_pkey, update_columns: \[\] \}\)/,
+    );
+    expect(at('ensure_parameters_targets')).toBeGreaterThan(-1);
+    expect(at('ensure_parameters_targets')).toBeLessThan(at('prelink_parameters'));
+    expect(at('prelink_parameters')).toBeLessThan(at('upsert_parameters_targets'));
+    expect(at('upsert_parameters_targets')).toBeLessThan(at('del_parameters'));
+    // Only the inline target: a link-only one already exists, and its link comes at the end.
+    expect(variables.ensure_parameters).toEqual([{ id: 'p-1', label: 'p', has_fixed_value: '2' }]);
+    expect(variables.prelink_parameters).toEqual([{ parameter_id: 'p-1', configuration_id: 'setup-1' }]);
   });
 
   it('uses targetFkColumn from edge (bug-087 fold-in)', () => {

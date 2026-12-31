@@ -14,9 +14,8 @@ A real client writes in two ways, and the tests cover both:
 - the REST API (`catalog`), which forwards the user's JWT to Hasura;
 - Hasura GraphQL with the user's JWT, the path that ui-react uses to edit a configuration.
 
-Alice's tree is made through GraphQL, as ui-react does, because only that path records her as
-the owner of the configuration and the setup (see the last test). Every write is checked with
-a new GET to the REST API with no token.
+Alice's tree is made through GraphQL, as ui-react does. The last test makes a tree through
+REST. Every write is checked with a new GET to the REST API with no token.
 """
 
 from __future__ import annotations
@@ -254,11 +253,6 @@ def test_bob_cannot_change_alices_version(catalog, token, tree):
     assert label_of(read(catalog, "softwareversions", tree["version"])) == "Alice's version"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#584: PUT /softwares answers 403 but still commits the hasVersion write: the refused root "
-    "update returns null without an error, so Hasura does not roll back the version insert and link",
-)
 @pytest.mark.parametrize("kind", ["new", "existing"])
 def test_a_refused_put_on_alices_software_writes_no_version(catalog, token, tree, kind):
     """A PUT /softwares that Bob may not make writes none of its hasVersion links"""
@@ -446,11 +440,6 @@ def test_bob_cannot_remove_the_inputs_and_parameters_of_alices_setup(catalog, to
     assert setup_state(catalog, tree) == expected_setup(tree)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#586: a PUT with no scalar field sends an empty _set; Hasura then returns the row for a user who "
-    "may not update it, so the API answers 200 to a write it did not make",
-)
 def test_bob_is_told_that_he_cannot_remove_the_inputs_of_alices_setup(catalog, token, tree):
     """Bob gets 403 when he tries to remove the inputs and parameters of Alice's setup"""
     response = bob_clears_the_setup(catalog, token, tree)
@@ -497,12 +486,6 @@ def test_alice_can_change_her_own_setup(catalog, hasura, token, tree):
     assert setup_state(catalog, tree)[1:3] == (set(), set())
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#588: PUT deletes the setup's parameter links before it upserts the parameter; the parameter then "
-    "belongs to no configuration, the update filter on modelcatalog_parameter matches nothing, and the "
-    "API answers 500 'affects zero rows'",
-)
 def test_alice_can_change_a_parameter_value_inside_her_own_setup(catalog, token, tree):
     """Alice can change a parameter value of her own setup with PUT /modelconfigurationsetups"""
     body = {"label": ["Alice's setup"],
@@ -513,12 +496,24 @@ def test_alice_can_change_a_parameter_value_inside_her_own_setup(catalog, token,
     assert setup_state(catalog, tree) == ("Alice's setup", {tree["setup-input"]}, {tree["setup-parameter"]}, "2")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#587: the user delete filter on modelcatalog_configuration requires model_configuration_id IS NULL, "
-    "so no owner can delete a setup; docs/runbook-catalog-ownership.md says an owner may delete a "
-    "configuration unless it has setups",
-)
+def test_alice_can_put_back_a_parameter_with_a_new_value(catalog, token, tree):
+    """Alice can put a parameter back into her own setup with a new value after she removed it"""
+    alice = auth(token("alice"))
+    body = {"label": ["Alice's setup"], "hasParameter": []}
+    response = catalog.put(path("modelconfigurationsetups", tree["setup"]), json=body, headers=alice)
+    assert response.is_success, f"{response.status_code} {response.text}"
+    assert setup_state(catalog, tree)[2] == set()
+
+    # The parameter now belongs to no configuration. A write that answers 200 must also
+    # change its value.
+    body = {"label": ["Alice's setup"],
+            "hasParameter": [{"id": tree["setup-parameter"], "label": ["Setup parameter"], "hasFixedValue": ["2"]}]}
+    response = catalog.put(path("modelconfigurationsetups", tree["setup"]), json=body, headers=alice)
+
+    assert response.is_success, f"{response.status_code} {response.text}"
+    assert setup_state(catalog, tree) == ("Alice's setup", {tree["setup-input"]}, {tree["setup-parameter"]}, "2")
+
+
 def test_alice_can_delete_her_own_setup(catalog, token, tree):
     """Alice can delete her own setup"""
     response = catalog.delete(path("modelconfigurationsetups", tree["setup"]), headers=auth(token("alice")))
@@ -527,15 +522,28 @@ def test_alice_can_delete_her_own_setup(catalog, token, tree):
     assert read(catalog, "modelconfigurationsetups", tree["setup"]) is None
 
 
+RECORD_RUN = """
+mutation RecordRun($configurationId: String!) {
+  insert_execution_one(object: {modelcatalog_configuration_id: $configurationId, status: "SUCCESS"}) { id }
+}
+"""
+
+def test_alice_cannot_delete_her_own_setup_while_a_run_uses_it(catalog, hasura, token, tree):
+    """Alice cannot delete her own setup while a run of another user uses it"""
+    reply = graphql(hasura, RECORD_RUN, {"configurationId": tree["setup"]}, token("bob"))
+    assert assert_ok(reply)["insert_execution_one"]["id"]
+
+    response = catalog.delete(path("modelconfigurationsetups", tree["setup"]), headers=auth(token("alice")))
+
+    assert response.status_code == 403, response.text
+    # The setup is still there, so its delete never ran and the run keeps its link. No user can
+    # read the run itself: the select filter on execution goes through a thread.
+    assert setup_state(catalog, tree) == expected_setup(tree)
+
+
 # -- the REST registration path ---------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#585: the REST API never writes owner_username on modelcatalog_configuration, and Hasura's insert "
-    "check passes on NULL, so a configuration or setup made through REST has no owner and only an "
-    "admin can change it",
-)
 def test_alice_owns_the_configuration_and_setup_she_registers_through_rest(catalog, token, unique_id):
     """Alice can change the configuration and setup that she registers through the REST API"""
     alice = token("alice")
@@ -552,3 +560,19 @@ def test_alice_owns_the_configuration_and_setup_she_registers_through_rest(catal
         response = catalog.put(path(resource, item_id), json={"label": ["Renamed"]}, headers=auth(alice))
         assert response.is_success, f"{resource}: {response.status_code} {response.text}"
         assert label_of(read(catalog, resource, item_id)) == "Renamed"
+
+
+INSERT_CONFIGURATION_WITH_NO_OWNER = """
+mutation InsertConfiguration($id: String!) {
+  insert_modelcatalog_configuration_one(object: {id: $id, label: "No owner"}) { id }
+}
+"""
+
+
+def test_nobody_can_insert_a_configuration_with_no_owner_through_graphql(catalog, hasura, token, unique_id):
+    """Alice cannot insert a configuration with no owner through Hasura GraphQL"""
+    configuration = f"{unique_id}-configuration"
+    reply = graphql(hasura, INSERT_CONFIGURATION_WITH_NO_OWNER, {"id": configuration}, token("alice"))
+
+    assert refused(reply), reply
+    assert read(catalog, "modelconfigurations", configuration) is None

@@ -50,6 +50,10 @@ import {
 } from '@/graphql/owned-model-configurations';
 import { useAuth } from '@/lib/auth/useAuth';
 import { useToast } from '@/components/ui/use-toast';
+import {
+  DELETE_REFUSED_MESSAGE,
+  deleteConfirmationText,
+} from '@/components/models-browse/delete-messages';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { Switch } from '@/components/ui/switch';
 
@@ -193,7 +197,7 @@ export function ModelsBrowsePage({
     try {
       const result = await deleteConfiguration({ variables: { id: target.id } });
       if (!result.data?.delete_modelcatalog_configuration_by_pk) {
-        throw new Error('The model configuration was not deleted. You may no longer own it.');
+        throw new Error(DELETE_REFUSED_MESSAGE);
       }
       await Promise.all([refetch(), refetchOwned()]);
       apolloClient.cache.evict({
@@ -302,11 +306,7 @@ export function ModelsBrowsePage({
         open={deleteTarget !== null}
         onOpenChange={(open) => !open && setDeleteTarget(null)}
         title="Delete model configuration?"
-        description={
-          deleteTarget
-            ? `Delete ${deleteTarget.label}? This removes its catalog metadata. Existing execution records are preserved, but their configuration link may be cleared.`
-            : ''
-        }
+        description={deleteTarget ? deleteConfirmationText(deleteTarget.label) : ''}
         onConfirm={handleDelete}
         confirmLabel="Delete configuration"
         variant="destructive"

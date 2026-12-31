@@ -4595,9 +4595,12 @@
   insert_permissions:
   - role: user
     permission:
+      # _is_null: false makes a row with no owner fail the check. Without it, Hasura
+      # accepted such a row (#585).
       check:
         owner_username:
           _eq: X-Hasura-User-Id
+          _is_null: false
       columns: &id003
       - id
       - software_version_id
@@ -4700,7 +4703,13 @@
         - {_exists: {_table: {name: modelcatalog_admin, schema: public}, _where: {username: {_eq: X-Hasura-User-Id}}}}
         - _and:
           - {owner_username: {_eq: X-Hasura-User-Id}}
-          - model_configuration_id: {_is_null: true}
+          # A configuration that still has setups is not deleted. A setup has none, so its
+          # owner may delete it.
+          - _not: {child_configurations: {}}
+          # A configuration that a thread or a run uses is not deleted: the delete would set
+          # their link to NULL. These terms see every user's threads and runs.
+          - _not: {thread_models: {}}
+          - _not: {executions: {}}
   event_triggers:
   - name: semantic_search_configuration
     definition:

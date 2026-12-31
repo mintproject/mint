@@ -20,6 +20,7 @@ const NOT_PERMITTED =
 import { getFieldSelection } from './hasura/field-maps.js'
 import { NOT_RETIRED_WHERE, todayUtc } from './retired.js'
 import { customHandlers } from './custom-handlers.js'
+import { usernameFromBearer } from './flows.js'
 
 const ID_PREFIX = 'https://w3id.org/okn/i/mint/'
 
@@ -328,7 +329,7 @@ class CatalogServiceImpl {
       tree.columns['type'] = resourceConfig.typeUri
     }
 
-    const { mutation, variables } = compilePost(tree)
+    const { mutation, variables } = compilePost(tree, { ownerUsername: usernameFromBearer(authHeader) })
 
     try {
       const writeClient = getWriteClient(authHeader)
@@ -398,15 +399,30 @@ class CatalogServiceImpl {
       throw err
     }
 
-    const { mutation, variables } = compilePut(tree)
+    const { mutation, variables } = compilePut(tree, { ownerUsername: usernameFromBearer(authHeader) })
+    const updateKey = `update_${resourceConfig.hasuraTable}_by_pk`
 
     try {
       const writeClient = getWriteClient(authHeader)
+      // Hasura answers a filtered update by primary key with null, not with an error, so it
+      // does not roll back the other fields of the same mutation. A PUT with nested writes
+      // therefore first proves, with an update that changes nothing, that the caller may
+      // change the row. A refused PUT then writes no link and no child row.
+      if (tree.junctions.length > 0 || tree.childFks.length > 0) {
+        const probe = await writeClient.mutate({
+          mutation: gql`mutation ProbeUpdate($id: String!) {
+            ${updateKey}(pk_columns: { id: $id }, _set: { id: $id }) { id }
+          }`,
+          variables: { id: fullId },
+        })
+        if (await this.replyIfNoRowWritten(probe?.data, updateKey, resourceConfig.hasuraTable, fullId, reply)) {
+          return
+        }
+      }
       const result = await writeClient.mutate({
         mutation: gql`${mutation}`,
         variables,
       })
-      const updateKey = `update_${resourceConfig.hasuraTable}_by_pk`
       if (await this.replyIfNoRowWritten(result?.data, updateKey, resourceConfig.hasuraTable, fullId, reply)) {
         return
       }
